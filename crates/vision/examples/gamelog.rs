@@ -37,6 +37,7 @@ use io::gamelog::{self, MessageType};
 use proto::Message as _;
 use proto::tracker::TrackerWrapperPacket;
 use vision::clock::Beat;
+use vision::kick::Kind;
 use vision::{Config, Input, State};
 
 /// A ball or robot further than this from where its own velocity put it has jumped, mm.
@@ -142,6 +143,20 @@ struct Pair {
     turn: Option<(f32, f32, f32)>,
 }
 
+/// A while in which our ball and a tracker's are far apart on the ground.
+struct Spell {
+    from: f64,
+    to: f64,
+    samples: u32,
+    /// In how many of them a camera had just detected a ball at ours, and at the tracker's.
+    detected: [u32; 2],
+    /// The stage and the referee's command when it began.
+    referee: String,
+    /// Our ball and the tracker's.
+    first: (Vec2, Vec2),
+    last: (Vec2, Vec2),
+}
+
 /// One tracker in the log, and how vision compares with it.
 #[derive(Default)]
 struct Reference {
@@ -172,6 +187,7 @@ struct Reference {
     apart: u64,
     apart_detected_theirs: u64,
     apart_detected_ours: u64,
+    apart_spells: Vec<Spell>,
     /// The tracker's flights: start, end, greatest height, whether ours flew during it.
     flights: Vec<(f64, f64, f32, bool)>,
     flight: Option<(f64, f64, f32, bool)>,
@@ -233,9 +249,12 @@ struct Stats {
     flying: u64,
     flights: Vec<(f64, f64, f32)>,
     flight: Option<(Timestamp, f32)>,
+    /// How the two kick fits compared in each tick of our flights.
+    flight_fits: Vec<(f64, Vec<String>)>,
     sliding: u64,
     slides: u64,
     was_sliding: bool,
+    was_flying: bool,
     too_fast: u64,
     fastest: f32,
     last_ball: Option<(Timestamp, BallState)>,
@@ -263,6 +282,8 @@ struct Stats {
     captured: BTreeMap<u32, VecDeque<i64>>,
     /// The tracker whose ball goes into the clips.
     clip_reference: Option<usize>,
+    /// The stage of the game and the command in force.
+    referee: String,
     geometry_seen: Option<Geometry>,
 }
 
@@ -306,6 +327,13 @@ fn run(path: &Path, division: Division, mut stats: Stats) -> Result<(String, Vec
                     vision::tick(&mut state, &input, &cfg, &mut world);
                     stats.tick_ns.push(before.elapsed().as_nanos() as u64);
                     stats.world(&world, start);
+                    stats.fits(&state, &world, start);
+                }
+            }
+            MessageType::Referee => {
+                *stats.packets.entry("referee").or_default() += 1;
+                if let Ok(packet) = proto::referee::decode(message.bytes) {
+                    stats.referee = format!("{:?}, {:?}", packet.stage(), packet.command());
                 }
             }
             MessageType::Tracker => {
@@ -315,7 +343,6 @@ fn run(path: &Path, division: Division, mut stats: Stats) -> Result<(String, Vec
                     Err(_) => stats.bad_packets += 1,
                 }
             }
-            MessageType::Referee => *stats.packets.entry("referee").or_default() += 1,
             MessageType::Vision2010 => *stats.packets.entry("vision 2010").or_default() += 1,
             MessageType::Other(_) => *stats.packets.entry("other").or_default() += 1,
         }
@@ -464,6 +491,39 @@ impl Stats {
                 }
             }
         }
+    }
+
+    /// Notes the two kick fits while the ball is in the air, and in the tick after.
+    fn fits(&mut self, state: &State, world: &WorldFrame, start: Timestamp) {
+        let flying = world.ball.is_some_and(|ball| ball.position.z > 0.0);
+        let kicks = vision::kicks(state);
+        let of = |kind| {
+            kicks.fit(kind).map_or("-".to_owned(), |fit| {
+                format!(
+                    "{:.1}/{:.0}ms/{:.0}/{:.0}",
+                    fit.error,
+                    seconds(fit.time, world.time) * 1e3,
+                    fit.kick.velocity.truncate().length(),
+                    fit.kick.velocity.z
+                )
+            })
+        };
+        let line = || format!("{} {}", of(Kind::Flat), of(Kind::Chip));
+        if flying {
+            if !self.was_flying {
+                self.flight_fits.push((seconds(start, world.time), Vec::new()));
+            }
+            if let Some((_, lines)) = self.flight_fits.last_mut()
+                && lines.len() < 6
+            {
+                lines.push(line());
+            }
+        } else if self.was_flying
+            && let Some((_, lines)) = self.flight_fits.last_mut()
+        {
+            lines.push(format!("end {:?} {}", kicks.best(), line()));
+        }
+        self.was_flying = flying;
     }
 
     fn traced(&self, at: f64) -> bool {
@@ -707,6 +767,25 @@ impl Stats {
                     reference.apart += 1;
                     reference.apart_detected_theirs += u64::from(detected_theirs);
                     reference.apart_detected_ours += u64::from(detected_ours);
+                    let (ours, theirs) = (ours.position.truncate(), theirs.truncate());
+                    match reference.apart_spells.last_mut() {
+                        Some(spell) if at - spell.to < 0.2 => {
+                            spell.to = at;
+                            spell.last = (ours, theirs);
+                            spell.samples += 1;
+                            spell.detected[0] += u32::from(detected_ours);
+                            spell.detected[1] += u32::from(detected_theirs);
+                        }
+                        _ => reference.apart_spells.push(Spell {
+                            from: at,
+                            to: at,
+                            samples: 1,
+                            detected: [u32::from(detected_ours), u32::from(detected_theirs)],
+                            referee: self.referee.clone(),
+                            first: (ours, theirs),
+                            last: (ours, theirs),
+                        }),
+                    }
                 }
             }
             (Some(_), None) => reference.ball_only_ours += 1,
@@ -869,14 +948,20 @@ impl Stats {
         for (at, lasted, height) in self.flights.iter().take(15) {
             line(format!("    at {at:8.2} s: {lasted:.2} s, up to {height:.0} mm"));
         }
-        let blips: Vec<String> = self
-            .flights
-            .iter()
-            .filter(|flight| flight.1 < 0.1)
-            .take(40)
-            .map(|(at, lasted, height)| format!("{at:.2} ({:.0} ms, {height:.0} mm)", lasted * 1e3))
-            .collect();
-        line(format!("    the short ones: {}", blips.join(", ")));
+        line(
+            "    the short ones, with the flat and the chip fit in their first ticks: error/age/speed/climb"
+                .to_owned(),
+        );
+        self.flights.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for ((at, fits), (_, lasted, height)) in self.flight_fits.iter().zip(&self.flights) {
+            if *lasted < 0.1 {
+                line(format!(
+                    "    at {at:.2} s: {:.0} ms, {height:.0} mm: {}",
+                    lasted * 1e3,
+                    fits.join(" | ")
+                ));
+            }
+        }
 
         line(String::new());
         for team in TeamColor::BOTH {
@@ -1006,6 +1091,23 @@ impl Stats {
                 "  ball on the ground more than 300 mm from the tracker's: {} samples; a camera had just detected a ball at the tracker's in {}, at ours in {}",
                 reference.apart, reference.apart_detected_theirs, reference.apart_detected_ours
             ));
+            let mut spells: Vec<&Spell> = reference.apart_spells.iter().collect();
+            spells.sort_by_key(|spell| std::cmp::Reverse(spell.samples));
+            for spell in spells.iter().take(10) {
+                line(format!(
+                    "    from {:.2} s for {:.2} s: {} samples, a ball seen at ours {} at theirs {}: ours {:.0} to {:.0}, the tracker's {:.0} to {:.0} ({})",
+                    spell.from,
+                    spell.to - spell.from,
+                    spell.samples,
+                    spell.detected[0],
+                    spell.detected[1],
+                    spell.first.0,
+                    spell.last.0,
+                    spell.first.1,
+                    spell.last.1,
+                    spell.referee
+                ));
+            }
             let lost = reference.lost_distance.len();
             line(format!(
                 "  ball lost by us and not by the tracker: {lost} samples, only we have it {}; of the {lost}: the tracker's ball is at a robot in {}, a camera had just detected a ball there in {}",

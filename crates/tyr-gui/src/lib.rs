@@ -1,24 +1,33 @@
-//! The viewer of the Immortals stack.
+//! The GUI of the Immortals stack.
 //!
 //! It is to the stack what a profiler's viewer is to a game: a separate process that reads
 //! the recording the stack writes, live or finished, and shows it. It links no module crate.
 //! Everything it knows about the world it decodes from the recording by the schema stored
 //! there, so an old recording stays readable and a crash here cannot touch the robots.
 //!
+//! What it tells a running stack goes over the stack's control socket, and what the stack
+//! made of it comes back through the recording like everything else.
+//!
 //! - [`source`] opens a session and indexes it on a worker thread ([`index`]).
 //! - [`transport`] is the one time cursor; every pane shows the session at that moment.
+//! - [`link`] is the connection to the stack; [`controls`] is what the window always shows
+//!   of it: the emergency stop, the teams' switches, the robots held by hand.
+//! - [`ops`] is what the shell recorded about people and robots: owners, halts, reports.
 //! - [`panes`] are the docked views; [`widgets`] is what they share.
-//! - [`demo`] writes a made-up session, for trying the viewer without a stack.
+//! - [`demo`] writes a made-up session and plays a stack, for trying the GUI without one.
 //!
 //! Unlike the rest of the workspace this crate calls the maths functions of `f32` and `f64`
 //! directly: nothing it computes is replayed or compared across machines.
 
 pub mod app;
 pub mod cfg;
+pub mod controls;
 pub mod demo;
 pub mod index;
 pub mod layout;
+pub mod link;
 pub mod numfmt;
+pub mod ops;
 pub mod panes;
 pub mod settings;
 pub mod sites;
@@ -44,7 +53,8 @@ const USAGE: &str = "\
 Usage: tyr-gui [PATH] [options]
 
   PATH          a recorded session, or a directory of sessions (default: sessions)
-  --demo        show a made-up session that keeps growing, as a running stack's does
+  --demo        show a made-up session that keeps growing, with a made-up stack to control
+  --port N      the control port of the stack on this machine (default: 5680)
   --write-demo DIR
                 write two minutes of the made-up session into the new directory DIR
   --help, -h    show this text
@@ -54,6 +64,7 @@ Usage: tyr-gui [PATH] [options]
 /// Runs the viewer with the arguments of the command line, the program name left out.
 pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
     let mut start = Start::Nothing;
+    let mut port = base::msg::control::PORT;
     let mut args = args;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -62,6 +73,13 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
                 return say(concat!("tyr-gui ", env!("CARGO_PKG_VERSION")), ExitCode::SUCCESS);
             }
             Some("--demo") => start = Start::Demo,
+            Some("--port") => {
+                let given = args.next().and_then(|port| port.to_str()?.parse().ok());
+                let Some(given) = given.filter(|port| *port != 0) else {
+                    return say("tyr-gui: --port needs a number from 1 to 65535", ExitCode::from(2));
+                };
+                port = given;
+            }
             Some("--write-demo") => {
                 let Some(dir) = args.next().map(PathBuf::from) else {
                     return say("tyr-gui: --write-demo needs a directory", ExitCode::from(2));
@@ -93,7 +111,7 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-    match eframe::run_native("tyr-gui", options, Box::new(|cc| Ok(Box::new(App::new(cc, start))))) {
+    match eframe::run_native("tyr-gui", options, Box::new(|cc| Ok(Box::new(App::new(cc, start, port))))) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => say(&format!("tyr-gui: cannot open a window: {error}"), ExitCode::FAILURE),
     }

@@ -116,7 +116,7 @@ fn robot_from(team: TeamColor, id: usize, state: &Value<'_>) -> Option<Robot> {
 }
 
 /// The value itself, or what an option holds.
-fn present<'a, 'b>(value: &'b Value<'a>) -> Option<&'b Value<'a>> {
+pub fn present<'a, 'b>(value: &'b Value<'a>) -> Option<&'b Value<'a>> {
     match value {
         Value::Option(inner) => inner.as_deref(),
         _ => Some(value),
@@ -124,7 +124,7 @@ fn present<'a, 'b>(value: &'b Value<'a>) -> Option<&'b Value<'a>> {
 }
 
 /// A finite number, also one in a wrapper such as `Angle { rad }`.
-fn number(value: &Value<'_>) -> Option<f32> {
+pub fn number(value: &Value<'_>) -> Option<f32> {
     let number = match value {
         Value::F32(number) => *number,
         Value::F64(number) => *number as f32,
@@ -144,7 +144,8 @@ fn length(value: &Value<'_>) -> Option<f32> {
     number(value).filter(|length| (0.0..=100_000.0).contains(length))
 }
 
-fn vec2(value: &Value<'_>) -> Option<Vec2> {
+/// A point whose two coordinates are finite.
+pub fn vec2(value: &Value<'_>) -> Option<Vec2> {
     Some(Vec2::new(number(value.field("x")?)?, number(value.field("y")?)?))
 }
 
@@ -152,7 +153,8 @@ fn vec3(value: &Value<'_>) -> Option<Vec3> {
     Some(vec2(value)?.extend(value.field("z").and_then(number).unwrap_or(0.0)))
 }
 
-fn nanos(value: &Value<'_>) -> Option<Timestamp> {
+/// A moment, also in its wrapper.
+pub fn nanos(value: &Value<'_>) -> Option<Timestamp> {
     match value {
         Value::Int(ns) => Some(Timestamp::from_nanos(*ns)),
         Value::Struct(fields) => match fields.as_slice() {

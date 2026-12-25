@@ -1,23 +1,19 @@
 //! The configuration a session recorded, read back from its TOML records.
 //!
 //! The stack writes three kinds of config record: the schema and the values when the session
-//! starts, and every change after that. Their formats are documented on `schema_toml` and
-//! `changes_toml` of `tyr::session`; the parsers here are the inverse. A part that makes no
-//! sense is left out and named among the problems, so that a recording from a newer stack
-//! still shows what this build does understand.
+//! starts, and every change after that. `config` writes the schema and the changes and reads
+//! them back; a record it cannot read is named among the problems.
 
 use std::collections::HashMap;
 
 use base::Timestamp;
-use config::{Entry, Kind, Restart};
+use config::{Entry, Restart, Source};
 use record::reader::{Body, Reader, StreamId};
 use record::store::ConfigPart;
-use toml_edit::{Array, DocumentMut, InlineTable, Item, Value};
+use toml_edit::{DocumentMut, Value};
 
 use crate::settings;
 
-/// More steps than any real path has, and few enough to build a tree by recursion.
-const MAX_STEPS: usize = 32;
 /// Change records parsed per call of [`Recorded::update`], so that a long session does not
 /// hold up a frame.
 const CHANGES_PER_UPDATE: usize = 256;
@@ -47,7 +43,7 @@ pub struct Toml {
 
 impl Toml {
     /// A value without the spaces and comments around it.
-    fn new(value: &Value) -> Self {
+    pub fn new(value: &Value) -> Self {
         let value = value.clone().decorated("", "");
         Self { text: value.to_string(), value }
     }
@@ -70,8 +66,18 @@ pub struct ValueChange {
     pub path: String,
     pub old: Toml,
     pub new: Toml,
-    /// The layer the new value comes from: `default`, `project`, `user` or `edit`.
-    pub source: String,
+    /// The layer the new value comes from.
+    pub source: Source,
+}
+
+/// What a layer of the configuration is called on the screen.
+pub fn source_name(source: Source) -> &'static str {
+    match source {
+        Source::Default => "default",
+        Source::Project => "project",
+        Source::User => "this machine",
+        Source::Edit => "edit",
+    }
 }
 
 /// A [`ValueChange`] and when it happened.
@@ -84,128 +90,26 @@ pub struct Change {
     pub value: ValueChange,
 }
 
-/// The entries of a schema record and what in it could not be read.
-///
-/// A record of an older build has neither the limits of an integer type, so that every
-/// [`Kind::Int`] has those of `i64`, nor the docs of groups, so that every string of
-/// [`Entry::groups`] is empty.
+/// The entries of a schema record, or why it could not be read.
 pub fn parse_schema(text: &str) -> (Vec<Entry>, Vec<String>) {
-    parse_list(text, "values", "schema", entry)
+    match config::parse_schema(text) {
+        Ok(entries) => (entries, vec![]),
+        Err(error) => (vec![], vec![format!("config schema: {error}")]),
+    }
 }
 
-/// The values of a change record and what in it could not be read.
+/// The values of a change record, or why it could not be read.
 pub fn parse_changes(text: &str) -> (Vec<ValueChange>, Vec<String>) {
-    parse_list(text, "changes", "change", |table| {
-        let toml = |key| table.get(key).map(Toml::new).ok_or(format!("no `{key}`"));
-        Ok(ValueChange {
-            path: text_of(table, "path")?,
-            old: toml("old")?,
-            new: toml("new")?,
-            source: text_of(table, "source").unwrap_or_default(),
-        })
-    })
-}
-
-fn parse_list<T>(
-    text: &str,
-    key: &str,
-    what: &str,
-    parse: impl Fn(&InlineTable) -> Result<T, String>,
-) -> (Vec<T>, Vec<String>) {
-    let doc: DocumentMut = match text.parse() {
-        Ok(doc) => doc,
-        Err(error) => return (vec![], vec![format!("config {what}: {error}")]),
+    let change = |change: config::Change| ValueChange {
+        path: change.path,
+        old: Toml::parse(&change.old),
+        new: Toml::parse(&change.new),
+        source: change.source,
     };
-    let Some(list) = doc.get(key).and_then(Item::as_array) else {
-        return (vec![], vec![format!("config {what}: no list `{key}`")]);
-    };
-    let (mut out, mut problems) = (vec![], vec![]);
-    for (index, value) in list.iter().enumerate() {
-        match value.as_inline_table().ok_or("not a table".to_string()).and_then(&parse) {
-            Ok(parsed) => out.push(parsed),
-            Err(problem) => problems.push(format!("config {what}: entry {index}: {problem}")),
-        }
+    match config::parse_changes(text) {
+        Ok(changes) => (changes.into_iter().map(change).collect(), vec![]),
+        Err(error) => (vec![], vec![format!("config change: {error}")]),
     }
-    (out, problems)
-}
-
-fn text_of(table: &InlineTable, key: &str) -> Result<String, String> {
-    table.get(key).and_then(Value::as_str).map(str::to_string).ok_or(format!("no text `{key}`"))
-}
-
-fn entry(table: &InlineTable) -> Result<Entry, String> {
-    let path = text_of(table, "path")?;
-    let steps = path.split('.').count();
-    if steps > MAX_STEPS {
-        return Err(format!("a path of {steps} steps"));
-    }
-    let wrong = |error: String| format!("`{path}`: {error}");
-    let toml = |key| table.get(key).map(value_text);
-    Ok(Entry {
-        doc: text_of(table, "doc").unwrap_or_default(),
-        groups: match table.get("groups").and_then(Value::as_array) {
-            Some(docs) => docs.iter().map(|doc| doc.as_str().unwrap_or_default().to_string()).collect(),
-            None => vec![String::new(); steps - 1],
-        },
-        kind: kind(table.get("type").ok_or("no `type`".into()).map_err(wrong)?).map_err(wrong)?,
-        unit: text_of(table, "unit").unwrap_or_default(),
-        range: toml("min").zip(toml("max")),
-        step: toml("step"),
-        default: toml("default").ok_or("no `default`".into()).map_err(wrong)?,
-        user: table.get("user").and_then(Value::as_bool).unwrap_or(false),
-        restart: match table.get("restart").and_then(Value::as_str) {
-            Some("module") => Restart::Module,
-            Some("process") => Restart::Process,
-            _ => Restart::Live,
-        },
-        path,
-    })
-}
-
-/// The recursion is bounded by the nesting the TOML parser accepts.
-fn kind(value: &Value) -> Result<Kind, String> {
-    if let Some(name) = value.as_str() {
-        return Ok(match name {
-            "bool" => Kind::Bool,
-            "int" => Kind::Int { min: i64::MIN, max: i64::MAX },
-            "float" => Kind::Float,
-            "duration" => Kind::Duration,
-            "angle" => Kind::Angle,
-            "vec2" => Kind::Vec2,
-            "address" => Kind::Address,
-            "text" => Kind::Text { max: None },
-            _ => return Err(format!("unknown type `{name}`")),
-        });
-    }
-    let unknown = || format!("unknown type `{}`", value_text(value));
-    let (key, part) = value.as_inline_table().and_then(|table| table.iter().next()).ok_or_else(unknown)?;
-    let size = |part: &Value, key: Option<&str>| {
-        let number = key.map_or(Some(part), |key| part.as_inline_table()?.get(key));
-        number.and_then(Value::as_integer).and_then(|size| usize::try_from(size).ok()).ok_or_else(unknown)
-    };
-    let item = || {
-        let item = part.as_inline_table().and_then(|part| part.get("item")).ok_or_else(unknown)?;
-        kind(item).map(Box::new)
-    };
-    let list = || part.as_array().ok_or_else(unknown);
-    Ok(match key {
-        "int" => match list()?.iter().map(Value::as_integer).collect::<Option<Vec<_>>>().as_deref() {
-            Some(&[min, max]) => Kind::Int { min, max },
-            _ => return Err(unknown()),
-        },
-        "text" => Kind::Text { max: Some(size(part, None)?) },
-        "enum" => Kind::Enum(list()?.iter().filter_map(Value::as_str).map(str::to_string).collect()),
-        "array" => Kind::Array { len: size(part, Some("len"))?, item: item()? },
-        "list" => Kind::List { max: size(part, Some("max"))?, item: item()? },
-        "per_robot" => Kind::PerRobot(Box::new(kind(part)?)),
-        "optional" => Kind::Optional(Box::new(kind(part)?)),
-        "struct" => Kind::Struct(entries(list()?)?),
-        _ => return Err(unknown()),
-    })
-}
-
-fn entries(list: &Array) -> Result<Vec<Entry>, String> {
-    list.iter().map(|value| entry(value.as_inline_table().ok_or("not a table")?)).collect()
 }
 
 /// The value at a dotted path of a values document, with its text on one line.
@@ -220,7 +124,7 @@ fn value_text(value: &Value) -> String {
 
 /// Whether two TOML texts say the same value: `600` and `600.0` do, and so do `[1,2]` and
 /// `[1, 2]`.
-fn same_value(a: &Toml, b: &Toml) -> bool {
+pub fn same_value(a: &Toml, b: &Toml) -> bool {
     fn same(a: &Value, b: &Value) -> bool {
         match (a, b) {
             (Value::Integer(a), Value::Integer(b)) => a.value() == b.value(),
@@ -253,8 +157,9 @@ pub struct Recorded {
     pub defaults: Vec<Toml>,
     /// The value of each entry at the cursor. `None` when it is not recorded.
     pub values: Vec<Option<Toml>>,
-    /// The values the recording started from, before any change.
-    pub initial: Vec<Option<Toml>>,
+    /// The values the modules run with at the cursor, as the stack last recorded them in full.
+    /// A value that waits for a restart is the old one here.
+    pub running: Vec<Option<Toml>>,
     /// For each entry, its positions in [`Self::changes`].
     pub history: Vec<Vec<usize>>,
     /// Every change of the session, oldest first, also those after the cursor.
@@ -268,6 +173,10 @@ pub struct Recorded {
     values_record: Option<u64>,
     values_version: u64,
     values_problems: Vec<String>,
+    /// The first values of the session: what a value that needs a restart runs with.
+    startup: Vec<Option<Toml>>,
+    /// The newest config version of which every edit is known to be saved.
+    saved_version: u64,
     change_problems: Vec<String>,
     change_records: usize,
     /// How many of `changes` are at or before the cursor.
@@ -329,11 +238,17 @@ impl Recorded {
             self.values_record = values;
             self.read_values(reader);
         }
+        if new_schema {
+            let first = reader.stream(StreamId::config(ConfigPart::Values)).first();
+            // One that cannot be read is among the problems when the cursor is at it.
+            let first = first.and_then(|record| read_document(reader, *record).ok());
+            self.startup = self.values_in(first.as_ref().map(|(_, doc)| doc));
+        }
 
         let applied = self.changes.partition_point(|change| change.time <= cursor);
         if new_values || !new.is_empty() || applied != self.applied {
             if new_values || applied < self.applied {
-                self.values.clone_from(&self.initial);
+                self.values.clone_from(&self.running);
                 self.version = self.values_record.map(|_| self.values_version);
                 self.applied = 0;
             }
@@ -354,6 +269,11 @@ impl Recorded {
         self.by_path.get(path).and_then(|index| self.entries.get(*index))
     }
 
+    /// The value at the cursor of the entry with this path.
+    pub fn value(&self, path: &str) -> Option<&Toml> {
+        self.by_path.get(path).and_then(|index| self.values.get(*index)?.as_ref())
+    }
+
     /// Whether the change at this position of [`Self::changes`] is at or before the cursor.
     pub fn is_applied(&self, change: usize) -> bool {
         change < self.applied
@@ -367,9 +287,36 @@ impl Recorded {
     /// Whether the entry was changed to a value that the stack does not use yet, because
     /// something has to restart first.
     pub fn is_pending(&self, index: usize) -> bool {
-        let (now, before) = (&self.values[index], &self.initial[index]);
+        let (now, running) = (&self.values[index], &self.running[index]);
         self.entries[index].restart != Restart::Live
-            && matches!((now, before), (Some(now), Some(before)) if !same_value(now, before))
+            && matches!((now, running), (Some(now), Some(running)) if !same_value(now, running))
+    }
+
+    /// Takes in what the running stack says of its configuration: how many edits wait for a
+    /// save, and at which version. Only of the stack that records this session.
+    pub fn note_status(&mut self, pending: u32, version: u64) {
+        if pending == 0 && self.saved_version != version {
+            self.saved_version = version;
+            self.generation += 1;
+        }
+    }
+
+    /// Whether the value at the cursor is an edit that is not saved. An approximation from the
+    /// recorded changes, because the recording does not say which edits wait: a reset that
+    /// waits for a save is not seen, and a save does not come back as a change, so it is
+    /// known only from the status of the stack ([`Self::note_status`]). Without one, an edit
+    /// counts as not saved.
+    pub fn is_unsaved(&self, index: usize) -> bool {
+        self.saved_value(index).is_some()
+    }
+
+    /// The value an entry had before its edits that are not saved. `None` without any.
+    pub fn saved_value(&self, index: usize) -> Option<&Toml> {
+        let applied = self.history[index].iter().rev().filter(|change| self.is_applied(**change));
+        let edits = applied
+            .map(|change| &self.changes[*change])
+            .take_while(|change| change.value.source == Source::Edit && change.version > self.saved_version);
+        edits.last().map(|first| &first.value.old)
     }
 
     fn read_changes(&mut self, reader: &Reader, record: u64) {
@@ -384,36 +331,53 @@ impl Recorded {
     }
 
     fn read_values(&mut self, reader: &Reader) {
-        self.initial = vec![None; self.entries.len()];
         self.values_problems.clear();
-        let Some(record) = self.values_record else { return };
-        let parsed = config_text(reader, record).and_then(|(version, text)| {
-            let doc = text.parse::<DocumentMut>().map_err(|error| error.to_string())?;
-            Ok((version, doc))
-        });
-        match parsed {
-            Ok((version, doc)) => {
+        let document = self.values_record.map(|record| read_document(reader, record));
+        let document = match document {
+            Some(Ok((version, doc))) => {
                 self.values_version = version;
-                self.initial = self.entries.iter().map(|entry| lookup(&doc, &entry.path)).collect();
+                Some(doc)
             }
-            Err(problem) => self.values_problems.push(format!("config values: {problem}")),
-        }
+            Some(Err(problem)) => {
+                self.values_problems.push(format!("config values: {problem}"));
+                None
+            }
+            None => None,
+        };
+        self.running = self.values_in(document.as_ref());
+    }
+
+    /// The value a document has for each entry.
+    fn values_in(&self, doc: Option<&DocumentMut>) -> Vec<Option<Toml>> {
+        self.entries.iter().map(|entry| lookup(doc?, &entry.path)).collect()
     }
 
     /// Applies the changes that follow on those that are applied, up to position `end`.
     fn apply_until(&mut self, end: usize) {
         for change in &self.changes[self.applied..end] {
-            // One written before the values is already in them.
-            if self.values_record.is_none_or(|values| change.record < values) {
+            let Some(values) = self.values_record else { continue };
+            let index = self.by_path.get(&change.value.path).copied();
+            // One written before the values is already in them, unless it still waits for a
+            // restart: the values are what the modules run with.
+            let waits = |index: usize| {
+                self.entries[index].restart != Restart::Live && self.running[index] == self.startup[index]
+            };
+            if change.record < values && !index.is_some_and(waits) {
                 continue;
             }
-            self.version = Some(change.version);
-            if let Some(index) = self.by_path.get(&change.value.path) {
-                self.values[*index] = Some(change.value.new.clone());
+            self.version = self.version.max(Some(change.version));
+            if let Some(index) = index {
+                self.values[index] = Some(change.value.new.clone());
             }
         }
         self.applied = end;
     }
+}
+
+/// The version and the content of a values record.
+fn read_document(reader: &Reader, record: u64) -> Result<(u64, DocumentMut), String> {
+    let (version, text) = config_text(reader, record)?;
+    Ok((version, text.parse::<DocumentMut>().map_err(|error| error.to_string())?))
 }
 
 /// The version and the text of a config record.
@@ -427,10 +391,9 @@ fn config_text(reader: &Reader, record: u64) -> Result<(u64, &str), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::demo::stack::Cfg;
     use crate::testing::{Recording, START, TempDir, at};
-    use base::containers::FixedVec;
-    use base::{Duration, RobotArray, Vec2};
-    use config::Config;
+    use config::{Kind, Store};
     use record::store::{SegmentSize, Writer};
 
     const SIZE: SegmentSize = SegmentSize { bytes: 1 << 20, rows: 1 << 10 };
@@ -445,7 +408,7 @@ mod tests {
         let mut recorded = Recorded::default();
         assert!(!recorded.update(reader, 1, at(1.0)));
         assert_eq!(recorded.problems().count(), 0, "{:?}", recorded.problems().collect::<Vec<_>>());
-        assert_eq!(recorded.entries.len(), 12);
+        assert_eq!(recorded.entries.len(), 14);
         assert!(recorded.values.iter().all(Option::is_some));
 
         let notch = recorded.find("soccer.goalie.box_notch").unwrap();
@@ -463,7 +426,7 @@ mod tests {
         assert_eq!(value(&recorded, "soccer.kick.calibration"), "{ 3 = 1.05 }", "a table of its own");
         assert_eq!(value(&recorded, "soccer.goalie.box_notch"), "600.0");
         assert_eq!(recorded.version, Some(1));
-        let modified: Vec<_> = (0..12)
+        let modified: Vec<_> = (0..14)
             .filter(|index| recorded.is_modified(*index))
             .map(|index| recorded.entries[index].path.as_str())
             .collect();
@@ -479,7 +442,7 @@ mod tests {
         recorded.update(reader, 1, at(29.0));
         assert_eq!(value(&recorded, "soccer.attack.aggressive"), "true");
         assert_eq!(value(&recorded, "soccer.attack.shot_cone"), "30.0");
-        assert_eq!(recorded.version, Some(3));
+        assert_eq!(recorded.version, Some(4), "each of the two edits at 26 s made a version");
         recorded.update(reader, 1, at(1.0));
         assert_eq!(value(&recorded, "soccer.goalie.box_notch"), "600.0", "back in time");
     }
@@ -488,15 +451,25 @@ mod tests {
     fn newer_values_replace_the_changes_before_them() {
         let dir = TempDir::new("values");
         let mut writer = Writer::create(dir.path(), START, START, "test", SIZE).unwrap();
-        let schema = r#"values = [{ path = "a", type = "int", default = 0, restart = "process" }]"#;
+        let schema = r#"values = [{ path = "a", doc = "", type = "int", default = 0, user = false, restart = "process" }]"#;
         let mut put = |part, version, seconds, text: &str| {
             writer.config(part, version, at(seconds), text.as_bytes()).unwrap();
         };
         put(ConfigPart::Schema, 1, 0.0, schema);
         put(ConfigPart::Values, 1, 0.0, "a = 1");
-        put(ConfigPart::Change, 2, 1.0, "changes = [{ path = 'a', old = 1, new = 2, source = 'edit' }]");
+        put(
+            ConfigPart::Change,
+            2,
+            1.0,
+            "changes = [{ path = 'a', old = 1, new = 2, source = 'edit', restart = 'live' }]",
+        );
         put(ConfigPart::Values, 3, 2.0, "a = 3");
-        put(ConfigPart::Change, 4, 3.0, "changes = [{ path = 'a', old = 3, new = 4, source = 'edit' }]");
+        put(
+            ConfigPart::Change,
+            4,
+            3.0,
+            "changes = [{ path = 'a', old = 3, new = 4, source = 'edit', restart = 'live' }]",
+        );
         put(ConfigPart::Change, 5, 4.0, "changes = [");
         writer.close();
         let recording = Recording::open(dir);
@@ -512,6 +485,98 @@ mod tests {
         assert_eq!(recorded.problems().count(), 1, "the broken change is reported");
     }
 
+    type Edit = fn(&mut Store<Cfg>) -> Vec<config::Change>;
+
+    /// Records what a real store does with `edits`, as the stack does it: a second for each,
+    /// the values the modules run with and the changes.
+    fn edited(label: &str, edits: &[Edit]) -> Recording {
+        let dir = TempDir::new(label);
+        let mut writer = Writer::create(dir.path(), START, START, "test", SIZE).unwrap();
+        let mut store = Store::<Cfg>::open(dir.path().join("config.toml"), dir.path().join("user.toml"));
+        let mut put = |part, version, text: &str| {
+            writer.config(part, version, at(version as f64 - 1.0), text.as_bytes()).unwrap();
+        };
+        put(ConfigPart::Schema, 1, &config::schema_toml(store.schema()));
+        put(ConfigPart::Values, 1, &config::to_text(&store.running()));
+        for (number, edit) in edits.iter().enumerate() {
+            let (changes, version) = (edit(&mut store), number as u64 + 2);
+            if !changes.is_empty() {
+                put(ConfigPart::Values, version, &config::to_text(&store.running()));
+                put(ConfigPart::Change, version, &config::changes_toml(&changes));
+            }
+        }
+        writer.close();
+        Recording::open(dir)
+    }
+
+    #[test]
+    fn a_value_that_waits_for_a_restart_waits_also_after_other_edits() {
+        let recording = edited(
+            "restart",
+            &[
+                |store| store.set("shell.tick_rate", "200").unwrap(),
+                |store| store.set("soccer.goalie.box_notch", "900.0").unwrap(),
+                |store| store.revert("shell.tick_rate"),
+            ],
+        );
+        let mut recorded = Recorded::default();
+        for (seconds, rate, waits, version) in
+            [(0.0, "100", false, 1), (1.0, "200", true, 2), (2.0, "200", true, 3), (3.0, "100", false, 4)]
+        {
+            recorded.update(&recording.reader, 1, at(seconds));
+            let index = recorded.by_path["shell.tick_rate"];
+            assert_eq!(value(&recorded, "shell.tick_rate"), rate, "at {seconds} s");
+            assert_eq!((recorded.is_pending(index), recorded.version), (waits, Some(version)));
+            assert_eq!(recorded.running[index].as_ref().unwrap().text, "100");
+        }
+    }
+
+    #[test]
+    fn an_edit_is_unsaved_until_it_is_reverted_reset_or_saved() {
+        let recording = edited(
+            "unsaved",
+            &[
+                |store| store.set("soccer.goalie.box_notch", "900.0").unwrap(),
+                |store| store.set("soccer.goalie.box_notch", "950.0").unwrap(),
+                |store| store.set("vision.merge_distance", "200.0").unwrap(),
+                |store| store.revert("soccer.goalie"),
+                |store| store.reset("vision", Source::Default),
+                |store| store.set("vision.merge_distance", "210.0").unwrap(),
+            ],
+        );
+        let mut recorded = Recorded::default();
+        let unsaved = |recorded: &Recorded| {
+            ["soccer.goalie.box_notch", "vision.merge_distance"].map(|path| {
+                let index = recorded.by_path[path];
+                assert_eq!(recorded.is_unsaved(index), recorded.saved_value(index).is_some());
+                recorded.saved_value(index).map(|value| value.text.clone())
+            })
+        };
+        let (notch, merge) = (Some("600.0".to_string()), Some("150.0".to_string()));
+        for (seconds, expected) in [
+            (0.0, [None, None]),
+            (1.0, [notch.clone(), None]),
+            (2.0, [notch.clone(), None]),
+            (3.0, [notch, merge.clone()]),
+            (4.0, [None, merge.clone()]),
+            (5.0, [None, None]),
+            (6.0, [None, merge]),
+        ] {
+            recorded.update(&recording.reader, 1, at(seconds));
+            assert_eq!(unsaved(&recorded), expected, "at {seconds} s");
+        }
+
+        // The stack says that version 2 had nothing to save any more, and later that all has.
+        recorded.update(&recording.reader, 1, at(3.0));
+        recorded.note_status(0, 2);
+        assert_eq!(unsaved(&recorded)[0].as_deref(), Some("900.0"), "only what came after the save");
+        recorded.note_status(2, 4);
+        assert_eq!(unsaved(&recorded)[1].as_deref(), Some("150.0"), "a save that is not over");
+        let generation = recorded.generation;
+        recorded.note_status(0, 4);
+        assert_eq!((unsaved(&recorded), recorded.generation), ([None, None], generation + 1));
+    }
+
     /// More changes than one update takes in, twice a second, to three entries of which the
     /// schema has two.
     fn many_changes(label: &str) -> Recording {
@@ -520,12 +585,17 @@ mod tests {
         let mut put = |part, version, seconds, text: &str| {
             writer.config(part, version, at(seconds), text.as_bytes()).unwrap();
         };
-        let schema = r#"values = [{ path = "a", type = "int", default = 0 }, { path = "b", type = "int", default = 0 }]"#;
+        let schema = r#"values = [
+            { path = "a", doc = "", type = "int", default = 0, user = false, restart = "live" },
+            { path = "b", doc = "", type = "int", default = 0, user = false, restart = "live" },
+        ]"#;
         put(ConfigPart::Schema, 1, 0.0, schema);
         put(ConfigPart::Values, 1, 0.0, "a = 0\nb = 0");
         for n in 1..=600 {
             let path = ["a", "b", "gone"][n % 3];
-            let text = format!("changes = [{{ path = '{path}', old = 0, new = {n}, source = 'edit' }}]");
+            let text = format!(
+                "changes = [{{ path = '{path}', old = 0, new = {n}, source = 'edit', restart = 'live' }}]"
+            );
             put(ConfigPart::Change, n as u64 + 1, n as f64 / 2.0, &text);
         }
         writer.close();
@@ -586,27 +656,13 @@ mod tests {
     }
 
     #[test]
-    fn what_makes_no_sense_is_reported_and_the_rest_is_kept() {
-        assert_eq!(parse_schema("values = [").1.len(), 1);
-        assert_eq!(parse_schema("").1.len(), 1);
-        assert_eq!(parse_changes("changes = 3").1.len(), 1);
-        let deep = "a.".repeat(100_000) + "a";
-        let text = format!(
-            r#"values = [
-              3,
-              {{ path = "{deep}", type = "int", default = 0 }},
-              {{ path = "a", type = "quaternion", default = 0 }},
-              {{ path = "b", type = {{ array = {{ len = -1, item = "int" }} }}, default = 0 }},
-              {{ path = "c", type = {{ list = 3 }}, default = 0 }},
-              {{ path = "d", type = "int" }},
-              {{ path = "e", type = "int", default = 7, colour = "red" }},
-            ]
-            other = 1"#
-        );
-        let (entries, problems) = parse_schema(&text);
-        assert_eq!(entries.iter().map(|entry| entry.path.as_str()).collect::<Vec<_>>(), ["e"]);
-        assert_eq!(problems.len(), 6, "{problems:?}");
-        assert!(problems[2].contains("quaternion"));
+    fn a_text_that_cannot_be_read_is_a_problem_and_no_entries() {
+        for text in ["values = [", "", "values = [3]"] {
+            let (entries, problems) = parse_schema(text);
+            assert_eq!((entries.len(), problems.len()), (0, 1), "{text}");
+        }
+        let (changes, problems) = parse_changes("changes = 3");
+        assert_eq!((changes.len(), problems.len()), (0, 1));
     }
 
     #[test]
@@ -616,90 +672,5 @@ mod tests {
         assert!(same_value("{ a = 1, b = 2 }", "{b=2,a=1}") && same_value("\"x\"", "'x'"));
         assert!(!same_value("1", "true") && !same_value("[1]", "[1, 2]"));
         assert!(!same_value("9007199254740993", "9007199254740992"), "beyond the precision of a float");
-    }
-
-    #[derive(Config, Clone, Copy)]
-    struct Item {
-        /// Has a "quote"
-        #[config(default = 1.5, unit = "mm", range = 0.0..=2.0, step = 0.5)]
-        x: f32,
-    }
-
-    #[derive(Config, Clone)]
-    struct Everything {
-        /// A whole number
-        #[config(default = 3, user, restart = "module")]
-        int: i64,
-        /// Text
-        #[config(default = "it's".into())]
-        text: base::FixedStr<16>,
-        /// Any text
-        #[config(default = "a\nb".into())]
-        long: String,
-        /// An array
-        #[config(default = [Vec2::X; 2])]
-        array: [Vec2; 2],
-        /// A list of structs
-        #[config(default = FixedVec::new())]
-        list: FixedVec<Item, 4>,
-        /// For some robots
-        #[config(default = RobotArray::new())]
-        per_robot: RobotArray<bool>,
-        /// Perhaps
-        #[config(default = None, range = Duration::ZERO..=Duration::from_secs(1))]
-        optional: Option<Duration>,
-        /// A direction
-        #[config(default = base::Angle::from_deg(45.0), range = 0.0..=90.0)]
-        angle: base::Angle,
-        item: Item,
-    }
-
-    #[test]
-    fn the_schema_the_stack_writes_is_read_back() {
-        for schema in [config::schema::<tyr::shell_cfg::Cfg>(), config::schema::<Everything>()] {
-            let (entries, problems) = parse_schema(&config::schema_toml(&schema));
-            assert_eq!(problems, Vec::<String>::new());
-            assert_eq!(entries, schema);
-        }
-    }
-
-    #[test]
-    fn the_values_the_stack_writes_are_read_back() {
-        let text = config::to_text(&tyr::shell_cfg::Cfg::default());
-        let doc: DocumentMut = text.parse().unwrap();
-        for entry in config::schema::<tyr::shell_cfg::Cfg>() {
-            let value = lookup(&doc, &entry.path).map(|value| value.text);
-            assert_eq!(value.as_ref(), Some(&entry.default), "{}", entry.path);
-        }
-    }
-
-    #[test]
-    fn the_changes_the_stack_writes_are_read_back() {
-        use config::Source;
-        let sources = [
-            (Source::Default, "default"),
-            (Source::Project, "project"),
-            (Source::User, "user"),
-            (Source::Edit, "edit"),
-        ];
-        let values =
-            [("600.0", "900.0"), ("\"1s\"", "\"a\\nb\""), ("[1.0, 2.0]", "[]"), ("{ 3 = 1.05 }", "{}")];
-        let changes = sources.iter().zip(values).map(|((source, _), (old, new))| config::Change {
-            path: format!("a.{old}"),
-            old: old.into(),
-            new: new.into(),
-            source: *source,
-            restart: Restart::Live,
-        });
-        let changes: Vec<_> = changes.collect();
-        let (parsed, problems) = parse_changes(&config::changes_toml(&changes));
-        assert_eq!(problems, Vec::<String>::new());
-        let expected = changes.into_iter().zip(sources).map(|(change, (_, source))| ValueChange {
-            path: change.path,
-            old: Toml::parse(&change.old),
-            new: Toml::parse(&change.new),
-            source: source.into(),
-        });
-        assert_eq!(parsed, expected.collect::<Vec<_>>());
     }
 }

@@ -55,12 +55,15 @@ pub enum Request {
     /// A holder that falls silent makes room, but its robots stay halted: they go back to the AI only
     /// when somebody decides it. From then on another connection has to take over all of them, with a
     /// `Manual` for the same team that has an order for each and may have more, or to free all of them
-    /// with one that has no orders. Any other is refused. [`Status::held`] says which they are. The
-    /// silent holder itself may go on with fewer, as before.
+    /// with [`Request::Release`]. Any other is refused, also one without orders. [`Status::held`] says
+    /// which they are. The silent holder itself may go on with fewer, as before.
     ///
     /// One that would free a robot, and waited in the stack's socket for longer than the manual timeout
     /// because the stack hung, is refused like a late [`Request::Rearm`]: give it again.
     Manual { manual: Manual },
+    /// Gives every robot that is held back to the AI, whoever held it. Refused while another connection
+    /// holds them and is heard, and when it waited in the stack's socket like a late [`Request::Rearm`].
+    Release,
     /// Starts or stops the AI of one team. A stopped team's robots halt, except those that a person
     /// holds: orders by hand are carried out either way. A start that waited in the stack's socket
     /// for longer than the manual timeout is refused, like a [`Request::Rearm`]; a stop never is.
@@ -159,6 +162,7 @@ mod tests {
             Request::Stop,
             Request::Rearm { stop: Timestamp::from_nanos(5) },
             Request::Manual { manual: Manual { team: TeamColor::Blue, ..Manual::default() } },
+            Request::Release,
             Request::Team { team: TeamColor::Yellow, run: true },
             Request::ConfigSet { path, value },
             Request::ConfigReset { path, to_default: true },

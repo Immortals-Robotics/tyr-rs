@@ -159,6 +159,7 @@ fn every_request_is_answered() {
         Request::Stop,
         Request::Rearm { stop: Timestamp::from_nanos(3) },
         Request::Manual { manual: Manual { team: TeamColor::Blue, ..Manual::default() } },
+        Request::Release,
         Request::Team { team: TeamColor::Blue, run: true },
         Request::ConfigSet { path, value },
         Request::ConfigReset { path, to_default: true },

@@ -328,19 +328,22 @@ mod tests {
         let mut robots: BTreeMap<RobotId, Robot> = BTreeMap::new();
         robots.insert(ids[0], robot(0, Vec2::ZERO, 0.0));
         robots.insert(ids[1], robot(1, Vec2::new(1.0, 0.0), std::f64::consts::PI));
-        let mut ball = ball_with(Vec3::new(0.5, 0.0, cfg.ball.radius), Vec3::new(-4.0, 0.0, 0.0));
-        ball.state.spin = ball.state.vel_xy();
-        let mut touches = Vec::new();
-        for _ in 0..3000 {
-            let mut events = Vec::new();
-            step(&mut ball, &mut robots, &field, &[], &cfg, &mut events);
-            touches.extend(events.iter().filter_map(|event| match event {
-                Event::BallTouch { robot } => Some(*robot),
-                _ => None,
-            }));
+        // The second time, both have touched a ball before.
+        for round in 0..2 {
+            let mut ball = ball_with(Vec3::new(0.5, 0.0, cfg.ball.radius), Vec3::new(-4.0, 0.0, 0.0));
+            ball.state.spin = ball.state.vel_xy();
+            let mut touches = Vec::new();
+            for _ in 0..3000 {
+                let mut events = Vec::new();
+                step(&mut ball, &mut robots, &field, &[], &cfg, &mut events);
+                touches.extend(events.iter().filter_map(|event| match event {
+                    Event::BallTouch { robot } => Some(*robot),
+                    _ => None,
+                }));
+            }
+            // It comes back from the first to the second.
+            assert!(touches.starts_with(&ids), "round {round}: {touches:?}");
         }
-        // It comes back from the first to the second.
-        assert!(touches.starts_with(&ids), "{touches:?}");
 
         // A ball that rolls by within a centimetre touches nobody.
         let mut ball = ball_with(Vec3::new(-1.0, 0.12, cfg.ball.radius), Vec3::new(4.0, 0.0, 0.0));

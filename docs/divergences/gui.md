@@ -4,10 +4,10 @@
 ported from it. All entries are design changes. The audit has the findings behind them; the
 TyrSharp paths are at commit 568d84c.
 
-This file covers the viewer: field, timeline, plots, logs, call-site filter, config view,
-message inspector and the list of sessions. The controls that act on a running stack
-(manual control, config edits, stop and re-arm, the bench tool) add their entries when they
-are built.
+The first part covers the viewer: field, timeline, plots, logs, call-site filter, config
+view, message inspector and the list of sessions. The second covers the controls that act
+on a running stack: stop and re-arm, the teams' AI switches, control by hand, the bench
+tool, config edits and call-site switches.
 
 ### A separate process that only reads
 - Kind: design
@@ -55,7 +55,18 @@ are built.
 - What Rust does: hiding is the viewer's own state, kept with its settings and keyed by the
   recorder's site id (file relative to the workspace, kind and name), and it applies to
   drawings, plots and logs separately. Whether a site emits at all is the stack's setting
-  and its declared default; the viewer will change it over the control socket.
+  and its declared default; a second column of the tree changes it over the control socket,
+  and shows what the session recorded of it at the cursor, whoever switched it.
+
+### A config edit is applied at once and saved only on request
+- Kind: design
+- TyrSharp: `Gui/Views/ConfigsView.cs`, `Common/Config/Storage.cs`
+- What C# does: an edit is written to the project file 0.2 s later, so every experiment lands
+  in the committed file; lists cannot grow or shrink, and null values cannot be edited.
+- What Rust does: an edit goes to the running stack and comes back through the recording. A
+  file is written only from a dialog that lists every edit it knows of, with its old value
+  and the file it goes to. Every kind of value has an editor. Editing needs a view that
+  follows the stack's own session; anything else is read-only and says why.
 
 ### Logs in time order
 - Kind: design
@@ -109,7 +120,114 @@ are built.
   directories the viewer removes are the made-up sessions that its own `--demo` wrote into
   the temp directory.
 
+## Controls of a running stack
+
+### A stop that latches, and wins
+- Kind: design
+- TyrSharp: `Gui/Views/RobotDebugView.cs:412-422`
+- What C# does: the halt of the bench window is undone by the next stick movement, and the
+  AI's next command replaces it. Manual mode never looks at the referee.
+- What Rust does: STOP is always on the screen and on Esc, acts on the stack the window is
+  connected to whatever the screen shows, and stays set until the Re-arm button names that
+  very stop. No pane can lift it. Re-arm has a place of its own in the row below the menu,
+  where nothing else ever is, and does nothing for the first second after a stop came up, so
+  a click that was aimed at another button when the stop was set lifts nothing. Every other
+  part of that row has its place too, and what the window has to say besides lies over the
+  panes, so nothing moves a control under a click.
+- Esc is not the stop while it has something to leave first: a text field, an open menu or a
+  pick on the field (which is taken back after 20 s without an answer). The row says which
+  it is at that moment; the STOP button always stops.
+- A stop is the one request that is not given up when the connection fails or there is none:
+  STOP and Esc are taken whenever the window looks for a stack. The stop goes ahead of
+  everything that waits, and to the next connection for up to 5 s. A stack that stopped
+  answering may only hang, so its connection is kept and the stop is written to it, where
+  the stack finds it first when it wakes. Until a stack has answered, the row says that the
+  stop is not confirmed, and a notice says so when it is given up. A stop that was asked for
+  as the window closes is still sent.
+- A demo plays a stack of its own inside the window, and STOP then stops only that. The menu
+  does not start a demo while a real stack is connected. For as long as the demo runs the
+  top bar says DEMO STACK, the button is STOP DEMO, and its stop reads DEMO STOPPED and that
+  no robot hears it. Closing the demo looks for a real stack again.
+
+### One owner per robot, shown
+- Kind: design
+- TyrSharp: `Gui/Views/ManualControlView.cs`, `Gui/Views/RobotDebugView.cs`
+- What C# does: manual mode halts every other robot of the team without saying so, the
+  bench window sends to the robot beside the AI over a socket of its own, and no window
+  shows who commands a robot.
+- What Rust does: a robot is taken from the AI one at a time, by an order (the AI's skills
+  carry it out) or on the bench (a raw command, no vision needed); the rest play on. Both go
+  through the stack's arbiter. The Robots pane shows for every robot who owns it and, when
+  it halts although its owner did not ask for that, why. It reads this from the recording,
+  so a replay shows it too.
+
+### Held robots need a window that is drawn
+- Kind: design
+- TyrSharp: `Gui/Views/RobotDebugView.cs`
+- What C# does: commands are sent from the window's draw code, so hiding the tab stops them
+  with no final halt, and selecting another robot hands it the current velocity.
+- What Rust does: the window says in every frame what it holds, a thread repeats that to the
+  stack, and orders that were not renewed for 100 ms are not repeated. A window that hangs,
+  is hidden or is closed lets go, and the stack halts those robots. From the last frame to
+  the halt it takes at most those 100 ms, then the stack's `shell.safety.manual_timeout`
+  (200 ms by default, 2 s at most), then one tick: 310 ms by default.
+- Nothing comes back by itself. Robots that were let go stay with the hand and halted; they
+  do not return to the AI. When the window is drawn again it holds nobody and says so: it
+  does not know what became of its robots, nor whom another window has taken since. The same
+  holds for a machine that slept, which the clock on the wall shows.
+- A window that was closed, was not drawn or lost its connection leaves its robots halted.
+  Any window whose view is live, itself included, shows them as held elsewhere, also while
+  their team's AI is off, and offers two things in the top row: Take over, which holds every
+  one of them from this window as it was (standing still, or on the bench and halted), and
+  Give all back to the AI. Until one of the two is done no robot can be taken by hand. The
+  stack takes the orders of a new holder as the whole set, so taking one robot would hand
+  the others to the AI without a word. While the view is not live the row says that it does
+  not know who is held, and offers only to give all back.
+- Orders belong to one connection: a stack that restarts is not handed what the one before
+  held, and orders the stack refuses, because another window holds robots, are dropped and
+  not tried again. The window says which robots it does not hold any more.
+- An edited order does nothing until Send. The bench command is built from the input of the
+  frame: keys and the kick button act only while they are held down and the pane has the
+  focus, and a bench robot that is not tended is halted until that halt is released. HALT
+  and its release are two buttons at two places. Command state is per robot, and robots of
+  one team are held at a time.
+
+### Controls act on what is shown only when that is now
+- Kind: design
+- What C# does: config edits, manual control and the bench act on the live stack while the
+  windows around them show a replay.
+- What Rust does: a control that acts on what the screen shows (a point of the field, a
+  displayed config value, a call site) is enabled only while the session on the screen is
+  the one the connected stack records and the cursor follows it. Otherwise it is greyed out
+  and says why. The stop and the teams' AI switches work whatever is shown.
+
 ## Known limits
+
+- The controls need a stack that records: without a recording the screen cannot show what
+  the stack does, and only the stop and the AI switches are offered.
+- The stack does not record which config edits wait for a save. The config pane works it
+  out from the recorded changes; a reset that waits for a save is not seen.
+- A robot counts as held elsewhere from what the recording shows, so only while the screen
+  follows the running stack, and as late as the screen is. The stack does not say who is
+  held, and it records nothing for a team that nobody plays. So robots that another window
+  gave back while their team's AI was off still show as held elsewhere here, until this
+  window gives all back too. And in the moment before the screen shows robots that another
+  window just left, taking a robot here still hands those to the AI. Both end when
+  the stack reports the held robots in its status and refuses a new holder that does not
+  take all of them; the core has been asked for that.
+- A machine that sleeps stops the stack with it. Robots that the AI plays go on when it
+  wakes; only the ones held by hand are halted for it.
+- The directory a demo writes to stays behind when the viewer is ended by a signal.
+- The stack reports its recording directory in 256 bytes. A longer path is cut, the screen
+  is then never taken for the stack's session, and only the stop and the AI switches work.
+- A notice lies over the top right corner of the panes for 12 s or until it is closed, and
+  covers what is under it. It stays while the pointer is on it.
+- In the dialog that lists what a save writes, the file column goes by where a value is
+  declared to belong; the stack writes a value that the per-machine file overrides to that
+  file.
+- No gamepad yet, and the game controller and the simulator are not started from the GUI.
+- Not tried with real robots, a radio, real vision or a real referee, nor on Windows or
+  macOS, nor with two windows on one stack (a second client was a test program).
 
 - The index of plots and logs is built by walking every tick once and is kept in memory, so
   it grows with the session: about 300 MB for an hour of the demo's four streams (1.35

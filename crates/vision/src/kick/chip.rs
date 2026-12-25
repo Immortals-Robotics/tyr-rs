@@ -38,6 +38,11 @@ pub struct ChipCfg {
     /// average over all of them or over the newest ten
     #[config(default = 100.0, unit = "mm", range = 1.0..=1000.0)]
     pub max_error: f64,
+    /// A fit that rises less than this is not taken for a chip: a hard flat kick hops too, a
+    /// chip fits a hop better than a flat kick does, and a robot stops either. A chip already
+    /// believed is followed to the ground whatever its height
+    #[config(default = 75.0, unit = "mm", range = 0.0..=1000.0)]
+    pub min_height: f32,
     /// Also estimate where the ball was kicked from while two cameras see it
     #[config(default = false)]
     pub fit_position: bool,
@@ -74,6 +79,8 @@ pub struct ChipEstimator {
     fit: Option<KickFit>,
     /// Like the error of the fit, over the newest detections.
     latest_error: f64,
+    /// Whether a fit of this kick has been taken for a chip.
+    believed: bool,
     /// Since when every fit has failed.
     failing_since: Option<Timestamp>,
 }
@@ -116,6 +123,11 @@ impl ChipEstimator {
         Self { fit: Some(fit), ..Self::default() }
     }
 
+    #[cfg(test)]
+    pub(super) fn set_fit(&mut self, fit: Option<KickFit>) {
+        self.fit = fit;
+    }
+
     /// Takes one more detection and fits again.
     pub fn add(&mut self, ball: &RawBall, ctx: &Ctx<'_>) {
         if !self.record(ball, ctx) || self.records.as_slice().len() < ctx.cfg.chip.min_records as usize {
@@ -156,6 +168,20 @@ impl ChipEstimator {
     /// The fit to the detections so far.
     pub fn fit(&self) -> Option<&KickFit> {
         self.fit.as_ref()
+    }
+
+    /// Remembers that this kick has been taken for a chip.
+    pub fn believe(&mut self) {
+        self.believed = true;
+    }
+
+    /// Whether the fit can be taken for a chip: it rises high enough to be told from the hop of
+    /// a flat kick, or this kick has been taken for one before.
+    pub fn is_chip(&self, cfg: &ChipCfg) -> bool {
+        self.fit.is_some_and(|fit| {
+            let climb = fit.kick.velocity.z;
+            self.believed || climb * climb >= 2.0 * GRAVITY * cfg.min_height
+        })
     }
 
     /// Whether this kick is over: the detections no longer follow it, or by now the ball has

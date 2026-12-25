@@ -642,7 +642,9 @@ fn robots_stay_halted_until_somebody_takes_over_or_releases_all_of_them() {
     rig.yellow.wait_moving(3);
     drop(hand);
     wait_until("this one is gone too", || seen(&mut other) == (YELLOW, 0b1110, Holder::Gone));
-    order(&mut other, nobody(BLUE));
+    let reply = ask(&mut other, nobody(YELLOW));
+    assert!(is_refused(&reply, "gone: yellow 1 2 3"), "{reply:?}");
+    order(&mut other, Request::Release);
     assert_eq!(seen(&mut other).1, 0);
     let one = holding(YELLOW, 0, go_ahead(YELLOW, 0));
     let _hand = hold(&rig, one);
@@ -1086,7 +1088,7 @@ fn a_run_replays_without_a_difference() {
     rig.yellow.wait_halted();
     rearm(&mut client);
     rig.yellow.wait_moving(0);
-    order(&mut client, set("shell.safety.manual_timeout", "'60ms'"));
+    order(&mut client, set("shell.safety.world_timeout", "'120ms'"));
     rig.field.see(false);
     rig.wait_cause(0, HaltCause::StaleWorld);
     rig.field.see(true);

@@ -4,7 +4,7 @@
 //! is dimmed, because at that moment it had not happened yet. Two switches narrow it down:
 //! `at cursor` to the tick each module was in, `group` to one row per distinct line.
 //!
-//! Which lines pass the filter is worked out once per line and remembered ([`Lines`]), a few
+//! Which lines pass the filter is worked out once per line and remembered (`Lines`), a few
 //! milliseconds per frame, so the length of the session does not matter to the frame time.
 
 use std::borrow::Cow;
@@ -20,7 +20,7 @@ use record::reader::{Body, Reader};
 use toml_edit::{Item, Table, value};
 
 use super::{Action, Cx, GONE, Pane, Session, filter};
-use crate::index::{Index, LogRef, items, log_text};
+use crate::index::{Index, LogRef, log_text};
 use crate::sites::SiteFilter;
 use crate::widgets::search::{self, Query};
 use crate::widgets::table::{self, Column, Row, Spec, TableState};
@@ -339,7 +339,8 @@ fn lines_at(session: &Session<'_>, data: &Data<'_>, filter: &Filter, cursor: Tim
         }
         let Ok(entry) = session.reader.get(tick.record) else { continue };
         let Body::Tick(body) = entry.body else { continue };
-        for (offset, item) in items(body.debug) {
+        for (offset, item) in record::item::decode_with_offsets(body.debug) {
+            let offset = offset as u32;
             let ItemBody::Log { level, .. } = item.body else { continue };
             let (time, record, site) = (tick.start, tick.record, item.site);
             let log = LogRef { time, record, offset, site, stream: position as u16, level };

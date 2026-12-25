@@ -120,7 +120,7 @@ impl Housekeeper {
                     // mean that; somebody else may not even know that it is held.
                     Holder::Gone if self.holder != arrived.connection => {
                         let covers = after.0 == before.0 && before.1 & !after.1 == 0;
-                        if after.1 != 0 && !covers {
+                        if !covers {
                             let held = Held(before);
                             return refuse(&format!(
                                 "still held by a client that is gone: {held}; take over all of them or \
@@ -130,15 +130,16 @@ impl Housekeeper {
                     }
                     Holder::Nobody | Holder::You | Holder::Gone => {}
                 }
-                self.holder = arrived.connection;
-                // Not the time now: orders that waited while we hung are as old as they are.
-                let manual = Manual { time: arrived.time, ..*manual };
-                shared.manual.publish(&manual);
-                // It comes many times a second. What is in the orders is in the recording.
-                if before != after && before.1 | after.1 != 0 {
-                    log.info(format_args!("held by hand: {}, before {}", Held(after), Held(before)));
+                self.hold(arrived, manual);
+            }
+            Request::Release => {
+                if let Some(why) = self.waited(arrived) {
+                    return refuse(why);
                 }
-                self.manual = manual;
+                if self.holder(arrived, shared.clock.now()) == Holder::Other {
+                    return refuse("another client holds robots by hand");
+                }
+                self.hold(arrived, &Manual { team: self.manual.team, ..Manual::default() });
             }
             Request::Team { team, run } => {
                 if let Some(why) = self.waited(arrived).filter(|_| *run) {
@@ -188,6 +189,20 @@ impl Housekeeper {
             }
         }
         Reply::Done
+    }
+
+    /// From now on the robots in `manual` are held, by the connection that this arrived on.
+    fn hold(&mut self, arrived: Arrived, manual: &Manual) {
+        let [before, after] = [&self.manual, manual].map(|manual| (manual.team, manual.orders.mask()));
+        self.holder = arrived.connection;
+        // Not the time now: orders that waited while we hung are as old as they are.
+        self.manual = Manual { time: arrived.time, ..*manual };
+        self.shared.manual.publish(&self.manual);
+        // It comes many times a second. What is in the orders is in the recording.
+        if before != after && before.1 | after.1 != 0 {
+            let log = &self.shared.log;
+            log.info(format_args!("held by hand: {}, before {}", Held(after), Held(before)));
+        }
     }
 
     /// Who holds the robots in `manual`, as seen by the connection that this arrived on.
@@ -347,7 +362,7 @@ impl fmt::Display for Switch {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::shared;
+    use super::super::tests::{shared, shared_with};
     use super::*;
     use std::sync::Mutex;
 
@@ -493,13 +508,13 @@ mod tests {
     const B: u64 = 1;
 
     fn hands() -> Hands {
-        let mut housekeeper = housekeeper();
+        let mut cfg = Cfg::default();
         // The longest there is, so that nothing gets old on a slow machine before a test says so.
-        let (path, value) = ("shell.safety.manual_timeout".into(), "'2s'".into());
-        let time = housekeeper.shared.clock.now();
-        let arrived = Arrived { connection: A, time };
-        assert_eq!(housekeeper.handle(arrived, &Request::ConfigSet { path, value }), Reply::Done);
-        Hands { housekeeper, time }
+        cfg.shell.safety.manual_timeout = Duration::from_secs(2);
+        let shared = Arc::new(shared_with(cfg, std::io::sink()));
+        let time = shared.clock.now();
+        let live = Live::open("no such file", "no such file");
+        Hands { housekeeper: Housekeeper::new(shared, live, None, None, None), time }
     }
 
     impl Hands {
@@ -514,6 +529,11 @@ mod tests {
 
         fn holds(&mut self, connection: u64, robots: &[usize]) {
             assert_eq!(self.send(connection, TeamColor::Blue, robots), Reply::Done);
+        }
+
+        fn release(&mut self, connection: u64) -> Reply {
+            let arrived = Arrived { connection, time: self.housekeeper.shared.clock.now() };
+            self.housekeeper.handle(arrived, &Request::Release)
         }
 
         /// Whoever holds robots says nothing more for longer than the timeout.
@@ -606,17 +626,38 @@ mod tests {
         }
     }
 
+    /// Prevents: a client that holds nothing says so, as it may do many times a second, and robots that
+    /// somebody else left behind drive off.
     #[test]
-    fn anybody_can_release_the_robots_of_a_holder_that_is_gone() {
+    fn robots_of_a_holder_that_is_gone_are_released_only_on_purpose() {
+        let mut hands = hands();
+        hands.holds(A, &[2, 5]);
+        assert!(matches!(hands.release(B), Reply::Refused { .. }), "A is still there");
+        hands.silence();
         for team in TeamColor::BOTH {
-            let mut hands = hands();
-            hands.holds(A, &[2, 5]);
-            assert!(matches!(hands.send(B, team, &[]), Reply::Refused { .. }), "A is still there");
-            hands.silence();
-            assert_eq!(hands.send(B, team, &[]), Reply::Done);
-            assert_eq!(hands.moving(), all_but(&[]));
-            hands.holds(B, &[3]);
+            assert!(matches!(hands.send(B, team, &[]), Reply::Refused { .. }), "{team}");
+            assert_eq!(hands.moving(), all_but(&[2, 5]));
         }
+        assert_eq!(hands.release(B), Reply::Done);
+        assert_eq!((hands.moving(), hands.holders()), (all_but(&[]), [Holder::Nobody; 2]));
+        assert_eq!(hands.release(B), Reply::Done, "of nobody");
+        hands.holds(B, &[3]);
+        assert_eq!(hands.release(B), Reply::Done, "its own");
+        assert_eq!(hands.moving(), all_but(&[]));
+    }
+
+    /// Prevents: somebody raises the timeout, and a robot drives on with the last orders of a person who
+    /// left a second ago.
+    #[test]
+    fn a_longer_timeout_does_not_bring_a_holder_back() {
+        let time = Timestamp::ZERO;
+        let mut housekeeper = housekeeper();
+        let timeout = |h: &Housekeeper| h.shared.cfg.snapshot().value.shell.safety.manual_timeout;
+        let before = timeout(&housekeeper);
+        let (path, value) = ("shell.safety.manual_timeout".into(), "'2s'".into());
+        let arrived = Arrived { connection: A, time };
+        assert_eq!(housekeeper.handle(arrived, &Request::ConfigSet { path, value }), Reply::Done);
+        assert_eq!(timeout(&housekeeper), before, "it waits for a restart");
     }
 
     #[test]
@@ -632,12 +673,13 @@ mod tests {
         };
         hands.holds(A, &[2, 5]);
         hands.silence();
-        for (connection, team, robots) in [
-            (B, TeamColor::Blue, &[][..]),
-            (A, TeamColor::Blue, &[]),
-            (A, TeamColor::Blue, &[5]),
-            (A, TeamColor::Yellow, &[2, 5]),
-        ] {
+        let time = hands.housekeeper.shared.clock.now() - Duration::from_secs(10);
+        let reply = hands.housekeeper.handle(Arrived { connection: B, time }, &Request::Release);
+        assert!(matches!(reply, Reply::Refused { .. }));
+        assert_eq!(hands.moving(), all_but(&[2, 5]));
+        for (connection, team, robots) in
+            [(A, TeamColor::Blue, &[][..]), (A, TeamColor::Blue, &[5]), (A, TeamColor::Yellow, &[2, 5])]
+        {
             let reply = late(&mut hands, connection, team, robots);
             assert!(matches!(reply, Reply::Refused { .. }), "{connection} {team} {robots:?}");
             assert_eq!(hands.moving(), all_but(&[2, 5]), "{connection} {team} {robots:?}");
@@ -645,7 +687,7 @@ mod tests {
         // One that frees nobody is taken, and moves nothing because it is old.
         assert_eq!(late(&mut hands, A, TeamColor::Blue, &[2, 5]), Reply::Done);
         assert_eq!(hands.moving(), all_but(&[2, 5]));
-        assert_eq!(hands.send(B, TeamColor::Blue, &[]), Reply::Done, "given again");
+        assert_eq!(hands.release(B), Reply::Done, "given again");
     }
 
     #[test]
@@ -683,7 +725,7 @@ mod tests {
         hands.holds(B, &[2, 5]);
         assert_eq!((hands.holders(), held(&mut hands)), ([Holder::Other, Holder::You], robots));
         hands.silence();
-        hands.holds(A, &[]);
+        assert_eq!(hands.release(A), Reply::Done);
         assert_eq!((hands.holders(), hands.status(B).held), ([Holder::Nobody; 2], 0));
     }
 

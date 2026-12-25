@@ -639,20 +639,20 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
             }
             let mut world = None;
             if let Some(id) = tick.world {
-                let published = tick.world_published;
-                world = Some(World { published, ..headless.world })
-                    .filter(|world| made == Some(id) && world.frame.id == id);
-                if world.is_none() {
+                let mut frame = Some(headless.world.frame).filter(|f| made == Some(id) && f.id == id);
+                if frame.is_none() {
                     // The step that made it is missing, or panicked in the replay, which is
                     // reported there. The recorded one is as good.
                     report.miss(u64::from(made != Some(id)), place("world"));
-                    world = recorded_worlds.read(id).map(|frame| World {
-                        frame,
-                        packet_arrival: tick.packet_arrival,
-                        frame_arrival: tick.frame_arrival,
-                        published,
-                    });
+                    frame = recorded_worlds.read(id);
                 }
+                // The arrivals as recorded: after a gap the replay has not seen every packet.
+                world = frame.map(|frame| World {
+                    frame,
+                    packet_arrival: tick.packet_arrival,
+                    frame_arrival: tick.frame_arrival,
+                    published: tick.world_published,
+                });
             }
 
             headless.team(color).resume(&tick);

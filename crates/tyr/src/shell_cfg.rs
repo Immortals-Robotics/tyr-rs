@@ -83,7 +83,12 @@ impl Teams {
 pub struct SafetyCfg {
     /// A robot under manual or bench control halts when nothing was heard from the person for
     /// this long
-    #[config(default = Duration::from_millis(200), range = Duration::from_millis(50)..=Duration::from_secs(2))]
+    // A longer one would make a robot drive again on the last orders of a person who is gone.
+    #[config(
+        default = Duration::from_millis(200),
+        range = Duration::from_millis(50)..=Duration::from_secs(2),
+        restart = "process"
+    )]
     pub manual_timeout: Duration,
     /// Robots driven by the AI halt when vision has shown nothing new for this long
     #[config(default = Duration::from_millis(150), range = Duration::from_millis(50)..=Duration::from_secs(2))]
@@ -317,17 +322,17 @@ mod tests {
         assert_eq!(live.version(), snapshot.version);
         assert_eq!(live.poll(), None);
 
-        fs::write(&project, "shell.safety.manual_timeout = '150ms'").unwrap();
+        fs::write(&project, "shell.safety.world_timeout = '120ms'").unwrap();
         assert_eq!(live.poll(), None, "not settled yet");
         let update = live.poll().unwrap();
         let paths: Vec<_> = update.changes.iter().map(|change| change.path.as_str()).collect();
-        assert_eq!(paths, ["shell.workers", "shell.safety.manual_timeout"]);
+        assert_eq!(paths, ["shell.workers", "shell.safety.world_timeout"]);
         assert!(shared.refresh(&mut snapshot));
         assert_eq!(snapshot.version, update.version);
-        assert_eq!(snapshot.value.shell.safety.manual_timeout, Duration::from_millis(150));
+        assert_eq!(snapshot.value.shell.safety.world_timeout, Duration::from_millis(120));
 
         // A broken file changes nothing, and is reported.
-        fs::write(&project, "shell.safety.manual_timeout = ").unwrap();
+        fs::write(&project, "shell.safety.world_timeout = ").unwrap();
         live.poll();
         let version = update.version;
         assert_eq!(live.poll(), Some(Update { version, changes: vec![] }));

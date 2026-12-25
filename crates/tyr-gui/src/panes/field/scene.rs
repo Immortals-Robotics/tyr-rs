@@ -1,19 +1,18 @@
 //! What is on the field at one moment, as one list of shapes in paint order.
 //!
 //! [`Scene`] is built from the world frame and the ticks current at the cursor, and only
-//! when one of them changes. It is in field coordinates and knows no camera: [`instances`]
+//! when one of them changes. It is in field coordinates and knows no camera: `instances`
 //! turns it into what the GPU draws, [`Scene::hit`] finds the drawing under the pointer, and
 //! the pane paints its texts.
 
 use base::field::FieldGeometry;
-use base::{Angle, Duration, RobotId, TeamColor, Vec2};
+use base::{Angle, Duration, TeamColor, Vec2};
 use record::item::{Align, Body, Shape as Recorded};
 use record::{Color, Style};
 
 use super::render::{Instance, InstanceKind};
 use super::world::World;
-use crate::index;
-use crate::panes::{GONE, STALE};
+use crate::panes::{GONE, Robot, STALE};
 use crate::sites::SiteFilter;
 
 /// Endless lines end this far from the centre of the field, mm per axis. Every view the
@@ -31,6 +30,8 @@ const CARPET: Color = Color::rgb(0x1d3a2a);
 const SURROUND: Color = Color::rgb(0x16291f);
 const LINES: Color = Color::rgb(0xc9d6cd);
 const GOALS: Color = Color::rgb(0x9ca3af);
+/// What is held by hand: the colour of no team and of nothing that is usually drawn.
+const HELD: Color = Color::rgb(0xe879f9);
 
 /// How old what a stream last said is at the cursor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,6 +75,8 @@ pub enum Origin {
         site: u32,
         stream: u16,
     },
+    /// An order by hand.
+    Held,
 }
 
 /// [`record::item::Shape`] without borrows: points and texts are ranges of the scene's.
@@ -117,7 +120,18 @@ pub struct Prim {
 pub struct WorldLayer<'a> {
     pub world: &'a World,
     pub freshness: Freshness,
-    pub selected: Option<(TeamColor, RobotId)>,
+    pub selected: Option<Robot>,
+}
+
+/// A robot that a person holds, and the points of its order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Held {
+    pub robot: Robot,
+    pub freshness: Freshness,
+    /// Where it was sent.
+    pub target: Option<Vec2>,
+    /// What it kicks at or faces.
+    pub aim: Option<Vec2>,
 }
 
 /// The debug items of the tick that a stream is at.
@@ -143,6 +157,7 @@ impl Scene {
         field: &FieldGeometry,
         world: Option<WorldLayer<'_>>,
         ticks: impl Iterator<Item = TickLayer<'a>>,
+        held: &[Held],
         sites: &SiteFilter,
     ) {
         self.prims.clear();
@@ -154,6 +169,9 @@ impl Scene {
         }
         for tick in ticks {
             self.add_tick(tick, sites);
+        }
+        for held in held {
+            self.add_held(held, world, field.robot_radius);
         }
     }
 
@@ -243,12 +261,42 @@ impl Scene {
         }
     }
 
+    /// A frame around the robot, a cross in a circle where it was sent, and an arrow to what
+    /// it kicks at or faces.
+    fn add_held(&mut self, held: &Held, world: Option<WorldLayer<'_>>, radius: f32) {
+        let color = HELD.with_alpha(held.freshness.opacity());
+        let robots = world.filter(|layer| layer.freshness != Freshness::Gone);
+        let mut robots = robots.into_iter().flat_map(|layer| &layer.world.robots);
+        let at = robots.find(|robot| (robot.team, robot.id) == held.robot).map(|robot| robot.position);
+        if let Some(at) = at {
+            let half = Vec2::splat(radius + 60.0);
+            let frame = Shape::Rectangle { min: at - half, max: at + half };
+            self.push(Origin::Held, Style::outline(color, 16.0), frame);
+        }
+        if let Some(target) = held.target {
+            if let Some(at) = at {
+                self.push(Origin::Held, Style::outline(color, 10.0), Shape::Segment { from: at, to: target });
+            }
+            self.push(Origin::Held, Style::outline(color, 12.0), Shape::Point { at: target });
+            let circle = Shape::Circle { center: target, radius };
+            self.push(Origin::Held, Style::outline(color, 12.0), circle);
+            let (team, id) = held.robot;
+            let above = target + Vec2::new(0.0, radius + 30.0);
+            let text = format!("{team} {id}");
+            self.push_text(Origin::Held, color, above, 110.0, Align::BottomCenter, &text);
+        }
+        if let (Some(aim), Some(from)) = (held.aim, held.target.or(at)) {
+            let faint = color.with_alpha(0.6 * held.freshness.opacity());
+            self.push(Origin::Held, Style::outline(faint, 8.0), Shape::Arrow { from, to: aim });
+        }
+    }
+
     fn add_tick(&mut self, tick: TickLayer<'_>, sites: &SiteFilter) {
         let opacity = tick.freshness.opacity();
         if opacity == 0.0 {
             return;
         }
-        for (_, item) in index::items(tick.debug) {
+        for item in record::item::decode(tick.debug) {
             let Body::Draw { style, shape } = item.body else { continue };
             if !sites.is_visible(item.site) || !is_finite(&shape) {
                 continue;
@@ -551,7 +599,7 @@ mod tests {
     use super::*;
     use crate::panes::field::world;
     use crate::testing::{Recording, at};
-    use base::{Module, Timestamp};
+    use base::{Module, RobotId, Timestamp};
     use record::buffer::Buffer;
     use record::draw;
     use record::reader::{Body as RecordBody, StreamId};
@@ -580,7 +628,7 @@ mod tests {
     fn scene_of(debug: &[u8], freshness: Freshness, sites: &SiteFilter) -> Scene {
         let mut scene = Scene::default();
         let tick = TickLayer { stream: 3, debug, freshness };
-        scene.rebuild(&FieldGeometry::DIVISION_B, None, std::iter::once(tick), sites);
+        scene.rebuild(&FieldGeometry::DIVISION_B, None, std::iter::once(tick), &[], sites);
         scene
     }
 
@@ -639,16 +687,52 @@ mod tests {
         let layer = WorldLayer { world: &world, freshness: Freshness::Fresh, selected };
         let tick = TickLayer { stream: 0, debug: tick.debug, freshness: Freshness::Fresh };
         let mut scene = Scene::default();
-        scene.rebuild(&world.field, Some(layer), std::iter::once(tick), &SiteFilter::default());
+        let held = Held {
+            robot: (TeamColor::Blue, RobotId::from_index(3)),
+            freshness: Freshness::Fresh,
+            target: Some(v(100.0, 200.0)),
+            aim: Some(v(0.0, 0.0)),
+        };
+        scene.rebuild(&world.field, Some(layer), std::iter::once(tick), &[held], &SiteFilter::default());
         let rank = |prim: &Prim| match prim.origin {
             Origin::Field => 0,
             Origin::Robot => 1,
             Origin::Ball => 2,
             Origin::Drawing { .. } => 3,
+            Origin::Held => 4,
         };
         assert!(scene.prims.is_sorted_by_key(rank));
         let robots = scene.prims.iter().filter(|prim| prim.origin == Origin::Robot);
         assert_eq!(robots.count(), 12 * 2 + 1, "a body and an id each, and a ring around one");
+    }
+
+    #[test]
+    fn a_held_robot_is_framed_and_its_target_marked() {
+        let robot = (TeamColor::Blue, RobotId::from_index(3));
+        let (at, target) = (v(-500.0, 0.0), v(1000.0, 200.0));
+        let shown =
+            world::Robot { team: robot.0, id: robot.1, position: at, velocity: v(0.0, 0.0), angle: None };
+        let world = World { robots: vec![shown], ..World::default() };
+        let marks = |held: Held, world: Option<&World>| {
+            let layer = world.map(|world| WorldLayer { world, freshness: Freshness::Fresh, selected: None });
+            let mut scene = Scene::default();
+            let ticks = std::iter::empty();
+            scene.rebuild(&FieldGeometry::DIVISION_B, layer, ticks, &[held], &SiteFilter::default());
+            let marks = scene.prims.iter().filter(|prim| prim.origin == Origin::Held);
+            marks.map(|prim| prim.shape).collect::<Vec<_>>()
+        };
+        let standing = Held { robot, freshness: Freshness::Fresh, target: None, aim: None };
+        let frame = Shape::Rectangle { min: at - Vec2::splat(150.0), max: at + Vec2::splat(150.0) };
+        assert_eq!(marks(standing, Some(&world)), [frame]);
+        let sent = Held { target: Some(target), ..standing };
+        let all = marks(sent, Some(&world));
+        assert!(all.contains(&Shape::Segment { from: at, to: target }));
+        assert!(all.contains(&Shape::Point { at: target }));
+        // Vision does not see the robot: where it was sent is still marked.
+        let blind = marks(sent, None);
+        assert!(blind.contains(&Shape::Point { at: target }) && !blind.contains(&frame));
+        let kicking = Held { aim: Some(target), ..standing };
+        assert!(marks(kicking, Some(&world)).contains(&Shape::Arrow { from: at, to: target }));
     }
 
     #[test]

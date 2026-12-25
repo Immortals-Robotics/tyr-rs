@@ -392,6 +392,7 @@ fn a_panic_in_vision_keeps_the_last_world_and_the_referee() {
     assert_eq!(after.frame.id, before.frame.id + 1);
     assert_eq!(after.frame.field, before.frame.field);
     assert_eq!((after.frame.referee.game, after.frame.referee.since), (GameState::Halt, at(5)));
+    assert_eq!(after.frame_arrival, before.frame_arrival, "the frame of the panic was not seen");
     assert_eq!(logged(&h.perception.debug.referee), "0 packets, Halt, ball false");
     assert_eq!(after.frame.time, before.frame.time, "time does not go back");
     assert!(after.frame.ball.is_none());

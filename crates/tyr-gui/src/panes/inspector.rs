@@ -740,7 +740,7 @@ mod tests {
             ("50".into(), "0:00.500".into(), "10.0 ms".into())
         );
         assert_eq!((text("config_version"), text("commands_sent")), ("1".into(), "none".into()));
-        assert_eq!((text("debug lost"), text("feedback")), ("no".into(), "none".into()));
+        assert_eq!((text("debug lost"), text("feedback")), ("no".into(), "1 from number 5".into()));
     }
 
     #[test]

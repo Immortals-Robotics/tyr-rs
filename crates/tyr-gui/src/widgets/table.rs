@@ -74,19 +74,20 @@ impl Row<'_> {
         painter.with_clip_rect(self.response.interact_rect).rect_filled(self.rect, 0.0, color);
     }
 
-    /// A cell of plain text on one line, clipped to its column. This is the cheap path, for
-    /// tables with many rows in view.
+    /// A cell of plain text on one line, cut to its column with a mark that it was: a number
+    /// or a unit that just ends at the edge reads as another one. This is the cheap path,
+    /// for tables with many rows in view.
     pub fn text(&mut self, text: &str, font: FontId, color: Color32) {
         let rect = self.next_rect();
-        if rect.width() > 0.0 {
-            self.ui.painter().with_clip_rect(rect).text(
-                rect.left_center(),
-                Align2::LEFT_CENTER,
-                text,
-                font,
-                color,
-            );
+        if rect.width() <= 0.0 {
+            return;
         }
+        let painter = self.ui.painter().with_clip_rect(rect);
+        let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
+        let galley = painter.layout_job(job);
+        let at = Align2::LEFT_CENTER.anchor_size(rect.left_center(), galley.size()).min;
+        painter.galley(at, galley, color);
     }
 
     /// A cell with any widgets in it.
