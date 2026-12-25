@@ -5,7 +5,7 @@
 //! begins at the last snapshot of the state before the cursor, which are 2 s apart. Both sessions stay
 //! open, so switching is a matter of a frame.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 use base::{Duration, Timestamp};
@@ -48,6 +48,22 @@ struct Pair {
     other: Source,
     replay_shown: bool,
     report: Report,
+    /// Where the replay was asked for, until it is on the screen for the first time.
+    asked: Option<Timestamp>,
+    /// The moment that was on the screen, when the one that is shown now does not have it, and the
+    /// nearest that it has.
+    cut: Option<(Timestamp, Timestamp)>,
+}
+
+/// What a run has to do.
+#[derive(Debug, PartialEq)]
+struct Order {
+    session: PathBuf,
+    from: Duration,
+    to: Option<Duration>,
+    dir: PathBuf,
+    /// What no one looks at any more.
+    old: Vec<PathBuf>,
 }
 
 /// What `tyr replay` says about it.
@@ -59,8 +75,8 @@ struct Report {
     result: String,
     /// The first output that differs.
     differs: Option<Timestamp>,
-    /// Some module could not go on from the snapshot.
-    afresh: bool,
+    /// Some module could not go on from the snapshot, or the new code panicked.
+    warns: bool,
 }
 
 impl Default for State {
@@ -77,19 +93,8 @@ impl State {
 
     /// Starts a replay of the original from the cursor on. `shown` is the session on the screen.
     pub fn start(&mut self, shown: &Source, cursor: Timestamp, ctx: &egui::Context) -> Result<(), String> {
-        let (original, replayed) = match &self.pair {
-            Some(pair) if pair.replay_shown => (&pair.other, Some(shown)),
-            Some(pair) => (shown, Some(&pair.other)),
-            None => (shown, None),
-        };
-        let from = cursor - original.range().0;
-        let to = self.length.map(|seconds| from + Duration::from_secs(seconds));
-        let session = original.dir.clone();
-        let (dir, old) = self.scratch.next(replayed.map(|source| source.dir.as_path()));
-        let work = move |stop: &AtomicBool| {
-            tyr::remove(old);
-            run(&session, &dir, from, to, stop)
-        };
+        let order = self.order(shown, cursor);
+        let work = move |stop: &AtomicBool| run(order, stop);
         let ctx = ctx.clone();
         // One that is going on is not wanted any more.
         self.running = None;
@@ -99,14 +104,30 @@ impl State {
         Ok(())
     }
 
-    /// Once a run is done, shows what came out, at the moment that it was asked for. Returns what went
-    /// wrong.
+    fn order(&mut self, shown: &Source, cursor: Timestamp) -> Order {
+        let (original, replayed) = match &self.pair {
+            Some(pair) if pair.replay_shown => (&pair.other, Some(shown)),
+            Some(pair) => (shown, Some(&pair.other)),
+            None => (shown, None),
+        };
+        let from = cursor - original.range().0;
+        let to = self.length.map(|seconds| from + Duration::from_secs(seconds));
+        let (dir, old) = self.scratch.next(replayed.map(|source| source.dir.as_path()));
+        Order { session: original.dir.clone(), from, to, dir, old }
+    }
+
+    /// Once a run is done, shows what came out, at the moment that it was asked for. Who went back to
+    /// what is live now stays there. Returns what went wrong.
     pub fn poll(
         &mut self,
         shown: &mut Option<Source>,
         transport: &mut Transport,
         ctx: &egui::Context,
     ) -> Option<String> {
+        if let Some(pair) = &mut self.pair {
+            // The original may go on, and what can be replayed of it with it.
+            pair.other.poll();
+        }
         let running = self.running.as_ref()?;
         let outcome = running.task.poll()?;
         let at = running.at;
@@ -115,8 +136,7 @@ impl State {
         let done = match outcome {
             Ok(done) => done,
             Err(why) if why == STOPPED => return None,
-            // A program that does not know what it is asked explains itself at length.
-            Err(why) => return failed(&why.lines().take(4).collect::<Vec<_>>().join("\n")),
+            Err(why) => return failed(&reason(&why)),
         };
         let repaint = ctx.clone();
         let mut replay = match Source::open(&done.session, move || repaint.request_repaint()) {
@@ -129,26 +149,51 @@ impl State {
             _ => was_shown,
         };
         (replay.zero, replay.name) = (original.zero, original.name.clone());
-        *shown = Some(replay);
-        self.pair = Some(Pair { other: original, replay_shown: true, report: done.report });
-        transport.seek(at);
+        let mut pair =
+            Pair { other: replay, replay_shown: false, report: done.report, asked: Some(at), cut: None };
+        let mut original = original;
+        if transport.mode != Mode::Follow {
+            pair.switch(&mut original, transport);
+        }
+        (*shown, self.pair) = (Some(original), Some(pair));
         None
     }
 
     /// Shows the other one of the pair, at the same moment.
     pub fn switch(&mut self, shown: &mut Option<Source>, transport: &mut Transport) {
-        let (Some(pair), Some(shown)) = (&mut self.pair, shown) else { return };
-        std::mem::swap(&mut pair.other, shown);
-        pair.replay_shown = !pair.replay_shown;
-        if transport.mode == Mode::Follow {
-            // The other one ends somewhere else.
-            transport.seek(transport.cursor);
+        if let (Some(pair), Some(shown)) = (&mut self.pair, shown) {
+            pair.switch(shown, transport);
         }
+    }
+
+    /// The end of the original, when what is on the screen ends at `shown`.
+    fn end(&self, shown: Timestamp) -> Timestamp {
+        let original = self.pair.as_ref().filter(|pair| pair.replay_shown);
+        original.map_or(shown, |pair| pair.other.range().1)
     }
 
     /// Whether what is on the screen came out of a replay.
     pub fn is_shown(&self) -> bool {
         self.pair.as_ref().is_some_and(|pair| pair.replay_shown)
+    }
+}
+
+impl Pair {
+    fn switch(&mut self, shown: &mut Source, transport: &mut Transport) {
+        std::mem::swap(&mut self.other, shown);
+        self.replay_shown = !self.replay_shown;
+        if let Some(asked) = self.asked.take() {
+            transport.seek(asked);
+        } else if transport.mode == Mode::Follow {
+            // The other one ends somewhere else.
+            transport.seek(transport.cursor);
+        }
+        // Someone who did not go elsewhere meanwhile is back where they were.
+        let cut = self.cut.filter(|(_, nearest)| *nearest == transport.cursor);
+        let wanted = cut.map_or(transport.cursor, |(wanted, _)| wanted);
+        let (start, end) = shown.range();
+        transport.cursor = wanted.clamp(start, end);
+        self.cut = (transport.cursor != wanted).then_some((wanted, transport.cursor));
     }
 }
 
@@ -158,16 +203,12 @@ fn seconds(time: Duration) -> String {
     format!("{}.{:09}", ns / 1_000_000_000, ns % 1_000_000_000)
 }
 
-fn run(
-    session: &Path,
-    dir: &Path,
-    from: Duration,
-    to: Option<Duration>,
-    stop: &AtomicBool,
-) -> Result<Done, String> {
+fn run(order: Order, stop: &AtomicBool) -> Result<Done, String> {
+    let Order { session, from, to, dir, old } = order;
+    tyr::remove(old);
     let record = dir.join("sessions");
-    let said = tyr::run(dir, stop, |command| {
-        command.arg("replay").arg(session).arg("--from").arg(seconds(from));
+    let said = tyr::run(&dir, stop, |command| {
+        command.arg("replay").arg(&session).arg("--from").arg(seconds(from));
         if let Some(to) = to {
             command.arg("--to").arg(seconds(to));
         }
@@ -176,9 +217,23 @@ fn run(
     Ok(Done { session: tyr::session_in(&record)?, report: report(&said) })
 }
 
-fn report(said: &str) -> Report {
+/// A line of the log without the time, the level and the module.
+fn message(line: &str) -> &str {
     // `1798230383.445901s INFO shell began with a snapshot at 4.065 s`
-    let lines = said.lines().map(|line| line.splitn(4, ' ').nth(3).unwrap_or(line));
+    let is_time = |word: &str| word.ends_with('s') && word.starts_with(|c: char| c.is_ascii_digit());
+    let mut words = line.splitn(4, ' ');
+    if words.next().is_some_and(is_time) { words.nth(2).unwrap_or(line) } else { line }
+}
+
+/// Why it failed, from all that the program said.
+fn reason(why: &str) -> String {
+    // One that does not know what it is asked explains itself at length after an empty line.
+    let lines = why.lines().take_while(|line| !line.is_empty());
+    lines.map(message).collect::<Vec<_>>().join("\n")
+}
+
+fn report(said: &str) -> Report {
+    let lines = said.lines().map(message);
     let lines: Vec<_> = lines.filter(|line| !line.starts_with("recorded to")).collect();
     let result = lines.last().copied().unwrap_or_default();
     // `3 of 2010 outputs differ, the first is the Commands of soccer blue tick 412 at 1798230383.445901s`
@@ -191,7 +246,9 @@ fn report(said: &str) -> Report {
         // There is not much room for it, and the whole text is in the tooltip.
         result: result.replace(" outputs", ""),
         differs,
-        afresh: lines.iter().any(|line| line.contains("started afresh")),
+        warns: ["started afresh", "panicked in the replay"]
+            .iter()
+            .any(|what| lines.iter().any(|line| line.contains(what))),
     }
 }
 
@@ -207,7 +264,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     } else {
         length(ui, &mut state.length);
         // At the end there is nothing to replay; a session that is followed is always there.
-        let any = cx.transport.cursor < session.range.1;
+        let any = cx.transport.cursor < state.end(session.range.1);
         let button = ui.add_enabled(any, Button::new("Replay from here"));
         let button = button.on_hover_text(
             "Give the recorded camera and referee packets to the AI as it is built now, and show what it \
@@ -248,9 +305,9 @@ fn length(ui: &mut Ui, length: &mut Option<i64>) {
 
 /// What came out different, and the way to it.
 fn result(ui: &mut Ui, transport: &mut Transport, pair: &Pair) {
-    let Report { text, result, differs, afresh } = &pair.report;
+    let Report { text, result, differs, warns } = &pair.report;
     let mut label = RichText::new(result);
-    if *afresh {
+    if *warns {
         label = label.color(ui.visuals().warn_fg_color);
     }
     let Some(first) = *differs else {
@@ -280,19 +337,21 @@ mod tests {
     fn the_report_says_what_differs_and_since_when() {
         let differs = report(SAID);
         assert_eq!(differs.result, "3 of 2010 differ");
-        assert!(differs.afresh && differs.text.starts_with("began with") && !differs.text.contains("out/"));
+        assert!(differs.warns && differs.text.starts_with("began with") && !differs.text.contains("out/"));
         // The tick may have started up to half a microsecond after the time that is printed.
         let tick = Timestamp::from_nanos(1_798_230_380_123_457_499);
         let first = differs.differs.unwrap();
         assert!(first >= tick && first - tick < Duration::from_micros(3), "{first:?}");
 
         let same = report("1.5s INFO shell all 1263 outputs are the same\n");
-        assert_eq!((same.result.as_str(), same.differs, same.afresh), ("all 1263 are the same", None, false));
+        assert_eq!((same.result.as_str(), same.differs, same.warns), ("all 1263 are the same", None, false));
         // Of a tick that is missing there is no time.
         let missing =
             report("1.5s INFO shell 1 of 2 outputs differ, the first is the tick of soccer blue tick 4");
         assert_eq!((missing.result.as_str(), missing.differs), ("1 of 2 differ", None));
         assert_eq!(report(""), Report::default());
+        let panics = "1.5s INFO shell 2 ticks panicked in the replay and not in the original, the first is x";
+        assert!(report(panics).warns);
     }
 
     #[test]
@@ -306,7 +365,8 @@ mod tests {
         let session = dir.path().join(state.scratch.next(None).0.file_name().unwrap());
         crate::demo::write(&session, START + Duration::from_secs(2), 1.0).unwrap();
         let task = Task::start("test", |_| Ok(Done { session, report: report(SAID) }), || {}).unwrap();
-        state.running = Some(Running { task, at: transport.cursor });
+        let at = START + Duration::from_millis(2500);
+        state.running = Some(Running { task, at });
         while state.running.is_some() {
             assert_eq!(state.poll(shown, transport, &egui::Context::default()), None);
             std::thread::yield_now();
@@ -332,6 +392,18 @@ mod tests {
         assert!(!state.is_shown() && shown.as_ref().unwrap().dir == original.path());
         assert_eq!(transport.cursor, at);
 
+        // A moment that the replay, which ends at 3 s, does not have.
+        let late = START + Duration::from_millis(3700);
+        transport.seek(late);
+        state.switch(&mut shown, &mut transport);
+        assert_eq!(transport.cursor, shown.as_ref().unwrap().range().1);
+        state.switch(&mut shown, &mut transport);
+        assert_eq!(transport.cursor, late, "back where it was");
+        state.switch(&mut shown, &mut transport);
+        transport.seek(at);
+        state.switch(&mut shown, &mut transport);
+        assert_eq!(transport.cursor, at, "it was moved meanwhile");
+
         // Again, with the original on the screen and then with the replay: the original stays.
         for _ in 0..2 {
             replayed(&mut state, &mut shown, &mut transport, &replays);
@@ -346,13 +418,98 @@ mod tests {
     }
 
     #[test]
+    fn a_replay_is_always_one_of_the_original() {
+        let (original, replays) = (TempDir::new("order"), TempDir::new("order-replays"));
+        crate::demo::write(original.path(), START, 4.0).unwrap();
+        let mut shown = Some(Source::open(original.path(), || {}).unwrap());
+        let (mut state, mut transport) = (State::default(), Transport::default());
+        replayed(&mut state, &mut shown, &mut transport, &replays);
+        // As if this one had left what is on the screen.
+        let first = state.order(shown.as_ref().unwrap(), START);
+        assert_eq!((first.from, first.to), (Duration::ZERO, Some(Duration::from_secs(10))));
+        state.length = None;
+        for replay_shown in [true, false] {
+            assert_eq!(state.is_shown(), replay_shown);
+            let pair = state.pair.as_mut().unwrap();
+            let replay = if replay_shown { shown.as_mut().unwrap() } else { &mut pair.other };
+            replay.dir = first.dir.join("sessions/replay");
+            let order = state.order(shown.as_ref().unwrap(), START + Duration::from_millis(2500));
+            assert_eq!(order.session, original.path());
+            assert_eq!((order.from, order.to), (Duration::from_millis(2500), None));
+            assert!(!order.old.contains(&first.dir), "it is still open");
+            state.switch(&mut shown, &mut transport);
+        }
+        state.forget();
+        let order = state.order(shown.as_ref().unwrap(), START);
+        assert!(order.old.contains(&first.dir));
+    }
+
+    #[test]
+    fn an_original_goes_on_behind_its_replay() {
+        let (original, replays) = (TempDir::new("growing"), TempDir::new("growing-replays"));
+        let size = record::store::SegmentSize { bytes: 1 << 20, rows: 1024 };
+        let mut writer = record::store::Writer::create(original.path(), START, START, "test", size).unwrap();
+        let mut write = |number, seconds| {
+            let time = START + Duration::from_secs(seconds);
+            writer.message(2, None, number, time, &base::msg::RefereeState::default()).unwrap();
+        };
+        write(0, 0);
+        write(1, 4);
+        let mut shown = Some(Source::open(original.path(), || {}).unwrap());
+        let (mut state, mut transport) = (State::default(), Transport::default());
+        replayed(&mut state, &mut shown, &mut transport, &replays);
+        assert!(state.is_shown());
+        write(2, 9);
+        assert_eq!(state.poll(&mut shown, &mut transport, &egui::Context::default()), None);
+        let replay = shown.as_ref().unwrap().range().1;
+        assert_eq!(state.end(replay), START + Duration::from_secs(9));
+        state.switch(&mut shown, &mut transport);
+        assert_eq!(state.end(START), START, "the original is what is on the screen");
+    }
+
+    #[test]
+    fn who_went_back_to_live_stays_there_until_they_ask_for_the_replay() {
+        let (original, replays) = (TempDir::new("live"), TempDir::new("live-replays"));
+        crate::demo::write(original.path(), START, 4.0).unwrap();
+        let mut shown = Some(Source::open(original.path(), || {}).unwrap());
+        let (mut state, mut transport) = (State::default(), Transport::default());
+        let live = START + Duration::from_secs(4);
+        (transport.cursor, transport.mode) = (live, Mode::Follow);
+        replayed(&mut state, &mut shown, &mut transport, &replays);
+        assert!(!state.is_shown() && shown.as_ref().unwrap().dir == original.path());
+        assert_eq!((transport.cursor, transport.mode), (live, Mode::Follow));
+
+        state.switch(&mut shown, &mut transport);
+        let asked = START + Duration::from_millis(2500);
+        assert!(state.is_shown());
+        assert_eq!((transport.cursor, transport.mode), (asked, Mode::Paused));
+        // Only the first time.
+        state.switch(&mut shown, &mut transport);
+        (transport.cursor, transport.mode) = (START + Duration::from_millis(2700), Mode::Follow);
+        state.switch(&mut shown, &mut transport);
+        let now = START + Duration::from_millis(2700);
+        assert_eq!((transport.cursor, transport.mode), (now, Mode::Paused));
+    }
+
+    #[test]
     fn a_run_that_fails_leaves_the_screen_as_it_is() {
         let original = TempDir::new("failed");
         crate::demo::write(original.path(), START, 0.1).unwrap();
         let mut shown = Some(Source::open(original.path(), || {}).unwrap());
         let serial = shown.as_ref().unwrap().serial;
         let (mut state, mut transport) = (State::default(), Transport::default());
-        for (why, told) in [("It failed.\na\nb\nc\nd", true), (STOPPED, false)] {
+        let usage = "It failed.\ntyr: unknown option --from\n\nUsage:\n  tyr replay";
+        let full = "It failed.\n1.5s INFO shell began\n1.5s INFO shell replayed\n1.5s INFO shell that \
+                    recording ended early: disk full\n1.5s INFO shell all 3 outputs are the same";
+        for (why, told) in [
+            (usage, "The replay did not work. It failed.\ntyr: unknown option --from"),
+            (
+                full,
+                "The replay did not work. It failed.\nbegan\nreplayed\nthat recording ended early: disk \
+                 full\nall 3 outputs are the same",
+            ),
+            (STOPPED, ""),
+        ] {
             let task = Task::start("test", |_| Err(why.into()), || {}).unwrap();
             state.running = Some(Running { task, at: START });
             let problem = loop {
@@ -362,8 +519,7 @@ mod tests {
                 }
                 std::thread::yield_now();
             };
-            assert_eq!(problem.is_some(), told, "{problem:?}");
-            assert!(problem.is_none_or(|text| text.ends_with("It failed.\na\nb\nc")));
+            assert_eq!(problem.unwrap_or_default(), told);
             assert!(state.pair.is_none() && shown.as_ref().unwrap().serial == serial);
         }
     }

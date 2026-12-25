@@ -266,12 +266,16 @@ tool, config edits and call-site switches.
 - What Rust does: "Replay from here" runs `tyr replay --from`, the program beside the GUI's own, so
   after a change of the AI that program is built and the button pressed again. The original stays
   open. The result is shown at the same moment and its times count from the start of the original,
-  so R goes back and forth between the two without anything else moving. The bar says how many
-  outputs differ and goes to the first one.
+  so R goes back and forth between the two without anything else moving. A replay is short: a moment
+  or a zoom that it does not have is cut to what it has, and is back with the original. The bar says
+  how many outputs differ and goes to the first one.
+- Who went back to live while the replay was still running stays there, and gets to it with R.
 - The original can be a session that is still being recorded. A replay of a replay does not exist:
   the button always takes the original.
 - The new AI runs from the last snapshot, up to 2 s before the cursor. So what it does at the cursor
   can come from a decision that it made in those 2 s.
+  Vision and each team have snapshots of their own, so one of them can begin up to 2 s after another.
+  Until then its lane in the timeline is red, as for any stream that is silent.
 
 ### Controls act on what is shown only when that is now
 - Kind: design

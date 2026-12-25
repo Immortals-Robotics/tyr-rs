@@ -17,7 +17,12 @@ pub(super) struct Window {
     pub(super) width: f64,
     /// Whether the window goes with the cursor.
     pub(super) follow: bool,
+    /// Where it was put, which a shorter session may not have.
     left: f64,
+    /// Where it was in the last frame.
+    shown: f64,
+    /// It was moved by hand since then.
+    moved: bool,
     /// The cursor was put here by a click in a plot. The window stays where it is until the
     /// cursor moves on, or the plot would slide away under the pointer.
     held: Option<Timestamp>,
@@ -26,7 +31,7 @@ pub(super) struct Window {
 impl Window {
     pub(super) fn new(width: f64, follow: bool) -> Self {
         let width = if width.is_finite() { width.clamp(MIN_WIDTH, WHOLE) } else { 10.0 };
-        Self { width, follow, left: 0.0, held: None }
+        Self { width, follow, left: 0.0, shown: 0.0, moved: false, held: None }
     }
 
     /// Moves the window for a cursor at `cursor` in a session that goes from `start` to `end`,
@@ -45,8 +50,14 @@ impl Window {
         if self.follow && self.held.is_none() {
             self.left = (cursor - zero).as_secs_f64() - CURSOR_AT * width;
         }
-        self.left = self.left.clamp(start, end - width);
-        (self.left, self.left + width)
+        // With a rounding error the last left edge can be before `start`.
+        self.shown = self.left.clamp(start, (end - width).max(start));
+        if std::mem::take(&mut self.moved) {
+            // No further than there is something to see. At any other time it is another session that
+            // ends the window, and the one before may come back.
+            self.left = self.shown;
+        }
+        (self.shown, self.shown + width)
     }
 
     /// Keeps the window in place although the cursor jumps to `cursor`.
@@ -61,8 +72,8 @@ impl Window {
 
     /// Moves the window by hand, which takes it off the cursor.
     pub(super) fn pan(&mut self, seconds: f64) {
-        self.left += seconds;
-        self.follow = false;
+        self.left = self.shown + seconds;
+        (self.follow, self.moved) = (false, true);
     }
 
     /// Shows `factor` times less time. The moment `around` stays where it is, but for a
@@ -71,7 +82,8 @@ impl Window {
         let end = length.max(MIN_WIDTH);
         let before = self.width.min(end);
         let after = (before / factor).clamp(MIN_WIDTH, end);
-        self.left = around - (around - self.left) * after / before;
+        self.left = around - (around - self.shown) * after / before;
+        self.moved = true;
         self.width = if after >= end { WHOLE } else { after };
     }
 }
@@ -149,6 +161,34 @@ mod tests {
         close(window.place(at(55.0), at(0.0), (0.0, 60.0)), (0.0, 10.0));
         window.resume();
         close(window.place(at(50.0), at(0.0), (0.0, 60.0)), (42.0, 52.0));
+    }
+
+    #[test]
+    fn a_window_as_long_as_a_replay_shows_all_of_it() {
+        // Lengths that lose their last bit when they are subtracted.
+        let mut rand = base::rng::Rng::new(33);
+        for _ in 0..10_000 {
+            let start = f64::from(rand.f32()) * 5.0 + 1e-9;
+            let ends = (start, start + f64::from(rand.f32()) * 10.0 + 0.1);
+            for (width, follow) in [(WHOLE, true), (10.2, false)] {
+                close(Window::new(width, follow).place(at(3.0), at(0.0), ends), ends);
+            }
+        }
+        close(Window::new(1.0, true).place(at(102.0), at(100.0), (1.9, 6.0)), (1.9, 2.9));
+    }
+
+    #[test]
+    fn a_window_comes_back_with_the_session_it_was_put_in() {
+        let mut window = Window::new(2.0, false);
+        window.pan(3.0);
+        let (original, replay) = ((0.0, 60.0), (10.0, 15.0));
+        close(window.place(at(3.0), at(0.0), original), (3.0, 5.0));
+        close(window.place(at(10.0), at(0.0), replay), (10.0, 12.0));
+        close(window.place(at(3.0), at(0.0), original), (3.0, 5.0));
+        window.place(at(10.0), at(0.0), replay);
+        window.pan(1.0);
+        window.place(at(10.0), at(0.0), replay);
+        close(window.place(at(3.0), at(0.0), original), (11.0, 13.0));
     }
 
     #[test]

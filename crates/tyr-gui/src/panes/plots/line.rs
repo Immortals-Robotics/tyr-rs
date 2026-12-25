@@ -17,7 +17,7 @@ use crate::panes::STALE;
 /// One sample as [`reduce`] takes it.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Sample {
-    /// Nanoseconds since the start of the session.
+    /// Nanoseconds since [`crate::panes::Session::zero`].
     pub(super) time: i64,
     pub(super) value: f64,
     /// Nothing was measured between the sample before and this one.

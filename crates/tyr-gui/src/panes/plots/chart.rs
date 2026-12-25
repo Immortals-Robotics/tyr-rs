@@ -512,6 +512,19 @@ mod tests {
     }
 
     #[test]
+    fn a_click_in_the_plot_of_a_replay_is_a_time_of_the_original() {
+        let recording = crate::testing::Recording::demo("plot-click", 2.0);
+        let index = recording.index();
+        let start = recording.reader.time_range().0;
+        // The original began 5 s before.
+        let zero = start - Duration::from_secs(5);
+        let session = Session { zero, ..recording.session(&index) };
+        let outcome = Outcome { seek: Some(6.0), ..Outcome::default() };
+        let time = apply(&outcome, &mut Window::new(10.0, true), &session);
+        assert_eq!(time, Some(start + Duration::from_secs(1)));
+    }
+
+    #[test]
     fn values_zoom_around_the_pointer() {
         assert_eq!(zoom_values((0.0, 10.0), 2.0, 5.0), (2.5, 7.5));
         assert_eq!(zoom_values((0.0, 10.0), 1e30, 5.0), (0.0, 10.0));
