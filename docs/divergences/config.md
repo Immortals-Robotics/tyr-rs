@@ -19,6 +19,16 @@ the C# was not run for them.
 - Test: `config::tests/store.rs::save_changes_one_value_and_nothing_else`
 - Parity: none
 
+### Some values wait for a restart
+- Kind: design
+- TyrSharp: `Common/Config/Configurable.cs:179`
+- What C# does: every value changes while the stack runs, also one that is read only at startup,
+  which then differs from what the stack does.
+- What Rust does: a value tagged `restart` is changed in the store and the file, and the modules
+  keep the one from startup until the process restarts.
+- Test: `config::tests/store.rs::modules_keep_the_startup_value_of_a_restart_field`
+- Parity: none
+
 ### Values are checked and written differently
 - Kind: design
 - TyrSharp: `Common/Config/ConfigEntry.cs:56`, `Common/Config/TomlMappers.cs`

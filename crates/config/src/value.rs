@@ -35,6 +35,10 @@ pub trait Config: Clone {
         true
     }
 
+    /// Sets every value tagged `restart` to what it is in `startup`. The tags inside a container
+    /// do not count, only the one of the container.
+    fn hold_restart(&mut self, _startup: &Self) {}
+
     /// For a group, appends the entries below `path` with `self` as the defaults.
     fn describe(&self, _path: &str, _out: &mut Vec<Entry>) {}
 }

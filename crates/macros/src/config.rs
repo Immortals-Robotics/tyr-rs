@@ -67,7 +67,7 @@ fn derive_enum(ident: &Ident, data: &DataEnum) -> Result<TokenStream> {
 
 fn derive_struct(ident: &Ident, fields: &[&Field]) -> Result<TokenStream> {
     let (mut defaults, mut checks, mut loads) = (vec![], vec![], vec![]);
-    let (mut saves, mut describes, mut names) = (vec![], vec![], vec![]);
+    let (mut saves, mut holds, mut describes, mut names) = (vec![], vec![], vec![], vec![]);
     for field in fields {
         let id = field.ident.as_ref().expect("the caller passes named fields");
         let ty = &field.ty;
@@ -100,6 +100,10 @@ fn derive_struct(ident: &Ident, fields: &[&Field]) -> Result<TokenStream> {
         defaults.push(quote!(#id: #default));
         loads.push(quote!(loader.field(item, #name, &mut self.#id, #range);));
         saves.push(quote!((#name, ::config::Config::to_toml(&self.#id))));
+        holds.push(match restart {
+            None => quote!(::config::Config::hold_restart(&mut self.#id, &startup.#id);),
+            Some(_) => quote!(::core::clone::Clone::clone_from(&mut self.#id, &startup.#id);),
+        });
         describes.push(quote! {
             ::config::describe(&self.#id, path, #name, ::config::Meta {
                 doc: #doc, unit: #unit, range: #range, step: #step, user: #user,
@@ -130,6 +134,9 @@ fn derive_struct(ident: &Ident, fields: &[&Field]) -> Result<TokenStream> {
             }
             fn to_toml(&self) -> ::config::toml::Value {
                 ::config::inline_table([#(#saves),*])
+            }
+            fn hold_restart(&mut self, startup: &Self) {
+                #(#holds)*
             }
             fn describe(&self, path: &str, out: &mut ::std::vec::Vec<::config::Entry>) {
                 #(#describes)*

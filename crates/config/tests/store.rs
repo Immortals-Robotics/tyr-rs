@@ -693,6 +693,21 @@ fn a_resized_list_keeps_comments_and_unknown_keys() {
 }
 
 #[test]
+fn modules_keep_the_startup_value_of_a_restart_field() {
+    let dir = Dir::with("", "net.interface = \"eth0\"");
+    let mut store = dir.open();
+    assert_eq!(store.running(), *store.value());
+    let changes = store.set("net.interface", "\"eth1\"").unwrap();
+    assert_eq!(changes[0].restart, Restart::Module);
+    store.set(NOTCH, "700").unwrap();
+    assert_eq!(store.save("", SaveTo::Home), (vec![], vec![]));
+    assert_eq!(store.value().net.interface.as_str(), "eth1");
+    let running = store.running();
+    assert_eq!((running.net.interface.as_str(), running.soccer.goalie.notch), ("eth0", 700.0));
+    assert_eq!(dir.open().running().net.interface.as_str(), "eth1");
+}
+
+#[test]
 fn an_override_is_removed() {
     let (project, user) =
         ("[soccer.goalie]\nnotch = 700.0 # tuned\nother = 1\n", "soccer.goalie.notch = 800.0\n");

@@ -19,7 +19,7 @@ pub struct Change {
     /// The layer the new value comes from.
     pub source: Source,
     /// What has to restart before the change takes effect. The new value is in
-    /// [`Store::value`] either way.
+    /// [`Store::value`] either way, and in [`Store::running`] only when nothing has to.
     pub restart: Restart,
 }
 
@@ -51,6 +51,8 @@ pub struct Store<T> {
     /// Edits that are applied and not saved, by index into `schema`.
     edits: Vec<(usize, Edit)>,
     value: T,
+    /// The value when the store was opened.
+    startup: T,
     /// The effective values as TOML text, one per schema entry.
     texts: Vec<String>,
     /// The value without the edits.
@@ -73,6 +75,7 @@ impl<T: Config + Default> Store<T> {
             user: Layer::new(Source::User, user.into()),
             edits: vec![],
             value: T::default(),
+            startup: T::default(),
             texts: vec![],
             saved: defaults,
             default_problems,
@@ -83,12 +86,21 @@ impl<T: Config + Default> Store<T> {
             layer.take(contents);
         }
         store.rebuild();
+        store.startup = store.value.clone();
         store
     }
 
-    /// The effective value.
+    /// The effective value, for the editor. Modules get [`running`](Self::running).
     pub fn value(&self) -> &T {
         &self.value
+    }
+
+    /// The value to hand to the modules: the effective one, except that a value tagged
+    /// `restart` stays what it was when the store was opened.
+    pub fn running(&self) -> T {
+        let mut value = self.value.clone();
+        value.hold_restart(&self.startup);
+        value
     }
 
     /// Every value of the tree, in declaration order.
@@ -245,7 +257,8 @@ impl<T: Config + Default> Store<T> {
         (project || user).then(|| self.rebuild())
     }
 
-    /// The effective value as a TOML document that [`from_text`] reads back.
+    /// The effective value as a TOML document that [`from_text`] reads back. For what the
+    /// modules run with, as a recording needs it, use [`to_text`] on [`running`](Self::running).
     pub fn text(&self) -> String {
         to_text(&self.value)
     }
