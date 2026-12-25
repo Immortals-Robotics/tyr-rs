@@ -57,16 +57,22 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
   keeps them, and `clock.regular_frames` turns it off.
 - Limits: a stamp a whole period late looks like an image left out. That frame is given out
   a period late, and the frame that shows the mistake is left out, as it is on the beat
-  already given out. A source without a fixed rate whose gaps vary by less than a
-  millisecond passes for a camera with a beat, and its times are moved by 0.2 ms on average
-  (2.7 ms at worst in a trial with random gaps): turn `clock.regular_frames` off for a
-  simulator that steps by the wall clock.
+  already given out: a stall of several periods costs a frame for each of them. A sender's
+  clock set back by less than the time between two frames looks the same, and takes out an
+  image that was left out in the 16 frames before it. A source without a fixed rate whose
+  gaps vary by less than a millisecond passes for a camera with a beat, and its times are
+  moved by 0.2 ms on average (2.7 ms at worst in a trial with random gaps): turn
+  `clock.regular_frames` off for a simulator that steps by the wall clock.
 - Test: `vision::clock::tests::late_frames_are_put_back_on_the_beat`,
   `an_image_left_out_is_not_a_late_frame`, `a_stamp_a_period_late_is_not_an_image_left_out`,
-  `a_camera_without_a_beat_keeps_its_times`, `a_new_rate_is_followed`,
-  `a_beat_found_again_is_right_from_its_first_frame`, `a_silence_starts_the_beat_anew`,
-  `a_sender_clock_set_back_starts_the_beat_anew`, `the_count_of_beats_wraps`;
-  `vision::camera::tests::a_late_capture_time_goes_back_on_the_beat_unless_told_not_to`; on a
+  `images_stamped_all_at_once_are_not_images_left_out`,
+  `a_busy_spell_does_not_take_out_an_image_that_was_left_out`,
+  `a_clock_set_back_a_little_takes_no_beat_out`, `a_camera_without_a_beat_keeps_its_times`,
+  `a_new_rate_is_followed`, `a_beat_found_again_is_right_from_its_first_frame`,
+  `a_silence_starts_the_beat_anew`, `a_sender_clock_set_back_starts_the_beat_anew`,
+  `the_count_of_beats_wraps`;
+  `vision::camera::tests::a_late_capture_time_goes_back_on_the_beat_unless_told_not_to` and
+  `a_frame_on_the_beat_of_the_one_before_is_left_out`; on a
   chip of a real match, `vision::clips::a_chip_seen_by_one_camera_has_its_height` and
   `either_camera_alone_sees_the_same_chip`
 - Parity: on a recording, frames stamped late differ in time by up to a period (14 ms);

@@ -119,7 +119,11 @@ impl Camera {
         }
         let captured = match cfg.clock.regular_frames {
             true => self.beat.on_frame(frame.captured),
-            false => frame.captured,
+            false => Some(frame.captured),
+        };
+        let Some(captured) = captured else {
+            log::debug!("camera {}: frame {} is on the beat of the one before", self.id, frame.number);
+            return false;
         };
         let time = self.clock.to_stack(captured);
         if self.started && time <= self.time {
@@ -404,6 +408,44 @@ mod tests {
             let before = camera.time();
             assert!(world.see(&mut camera, &CameraFrame { number: 1, ..late(2020) }));
             assert_eq!(camera.time() - before, Duration::from_millis(16), "regular {regular}");
+        }
+    }
+
+    #[test]
+    fn a_frame_on_the_beat_of_the_one_before_is_left_out() {
+        use base::rng::Rng;
+        let at = |us: i64| SourceTime::from_nanos((T0 * 1000 + us) * 1000);
+        for seed in 0..40 {
+            let mut rng = Rng::new(seed);
+            let world = World::new();
+            let mut camera = Camera::new(0);
+            for number in 0..400_i64 {
+                // One stamp is more than the 10 ms between two images late, and is taken for
+                // the image after it. The next frame is that image.
+                let behind = match number {
+                    300 => 10_500,
+                    301 => 6_500,
+                    302 => 2_500,
+                    _ => 0,
+                };
+                let captured = number * 10_000 + behind + 100 + i64::from(rng.below(300));
+                // Packets take their time, so the estimate of the camera's clock moves a
+                // little with each of them.
+                let arrival = captured + 5_100 + i64::from(rng.below(300));
+                let frame = CameraFrame {
+                    number: number as u32,
+                    captured: at(captured),
+                    sent: at(captured + 5_000),
+                    arrival: Timestamp::from_nanos((T0 * 1000 + arrival) * 1000),
+                    ..Default::default()
+                };
+                let before = camera.time();
+                let taken = world.see(&mut camera, &frame);
+                assert_eq!(taken, number != 301, "seed {seed} frame {number}");
+                let step = camera.time() - before;
+                let whole = step == Duration::ZERO || step > Duration::from_millis(9);
+                assert!(number == 0 || whole, "seed {seed} frame {number}: {step} after the frame before");
+            }
         }
     }
 
