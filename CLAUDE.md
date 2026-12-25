@@ -35,7 +35,7 @@ Every module (vision, referee, nav, soccer) is plain data plus one deterministic
 function. Sockets, clocks, threads and files live in the shell (`io`, `tyr`).
 
 ```rust
-pub fn tick(state: &mut State, input: &Input, cfg: &Config, jobs: &Jobs, out: &mut Output);
+pub fn tick(state: &mut State, input: &Input, cfg: &Config, jobs: &mut Jobs, out: &mut Output);
 ```
 
 - Time is data. A module sees only the timestamp and `dt` in its input. Hysteresis is a
