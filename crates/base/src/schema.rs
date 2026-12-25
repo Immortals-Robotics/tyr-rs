@@ -12,6 +12,7 @@ use glam::{DVec2, DVec3, Vec2, Vec3};
 
 use crate::angle::Angle;
 use crate::containers::{FixedStr, FixedVec, Ring, RobotArray};
+use crate::hash::Fnv;
 use crate::ids::{MAX_ROBOTS, RobotId, TeamColor};
 use crate::time::{Duration, Timestamp};
 
@@ -89,22 +90,17 @@ pub struct VariantDesc {
 /// A hash of everything that decides how bytes map to fields: names, kinds, sizes, offsets.
 /// Equal hashes mean bytes written by one build are read correctly by the other.
 pub fn layout_hash(desc: &TypeDesc) -> u64 {
-    fn mix(hash: &mut u64, bytes: &[u8]) {
-        for byte in bytes {
-            *hash = (*hash ^ *byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    fn fields(hash: &mut u64, list: &[FieldDesc]) {
-        mix(hash, &(list.len() as u64).to_le_bytes());
+    fn fields(hash: &mut Fnv, list: &[FieldDesc]) {
+        hash.write(&(list.len() as u64).to_le_bytes());
         for field in list {
-            mix(hash, field.name.as_bytes());
-            mix(hash, &(field.offset as u64).to_le_bytes());
+            hash.write(field.name.as_bytes());
+            hash.write(&(field.offset as u64).to_le_bytes());
             walk(hash, field.ty);
         }
     }
-    fn walk(hash: &mut u64, desc: &TypeDesc) {
-        mix(hash, desc.name.as_bytes());
-        mix(hash, &(desc.size as u64).to_le_bytes());
+    fn walk(hash: &mut Fnv, desc: &TypeDesc) {
+        hash.write(desc.name.as_bytes());
+        hash.write(&(desc.size as u64).to_le_bytes());
         let (tag, count): (u8, usize) = match &desc.kind {
             Kind::Bool => (0, 0),
             Kind::U8 => (1, 0),
@@ -124,14 +120,14 @@ pub fn layout_hash(desc: &TypeDesc) -> u64 {
             Kind::Str { cap } => (15, *cap),
             Kind::Option(_) => (16, 0),
         };
-        mix(hash, &[tag]);
-        mix(hash, &(count as u64).to_le_bytes());
+        hash.write(&[tag]);
+        hash.write(&(count as u64).to_le_bytes());
         match &desc.kind {
             Kind::Struct(list) => fields(hash, list),
             Kind::Enum(variants) => {
                 for variant in *variants {
-                    mix(hash, variant.name.as_bytes());
-                    mix(hash, &[variant.tag]);
+                    hash.write(variant.name.as_bytes());
+                    hash.write(&[variant.tag]);
                     fields(hash, variant.fields);
                 }
             }
@@ -139,9 +135,9 @@ pub fn layout_hash(desc: &TypeDesc) -> u64 {
             _ => {}
         }
     }
-    let mut hash = 0xcbf2_9ce4_8422_2325;
+    let mut hash = Fnv::new();
     walk(&mut hash, desc);
-    hash
+    hash.finish()
 }
 
 macro_rules! number {

@@ -448,7 +448,7 @@ impl<T: Copy + Default, const N: usize> Ring<T, N> {
     }
 
     /// Oldest to newest.
-    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &T> + ExactSizeIterator {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &T> + ExactSizeIterator + Clone {
         let head = self.head as usize;
         (0..self.len()).map(move |i| &self.items[(head + i) % N])
     }
