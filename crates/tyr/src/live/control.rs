@@ -10,7 +10,7 @@ use ::io::control::Arrived;
 use base::containers::FixedStr;
 use base::ids::{Module, TeamColor};
 use base::msg::Manual;
-use base::msg::control::{Reply, Request, Status};
+use base::msg::control::{Holder, Reply, Request, Status};
 use base::msg::shell::{MAX_SITES, Override, Sites, StopReason};
 use base::time::{Duration, Timestamp};
 use config::{Change, Problem, Restart, SaveTo, Source};
@@ -80,7 +80,7 @@ impl Housekeeper {
         let shared = self.shared.clone();
         let log = &shared.log;
         match request {
-            Request::Status => return Reply::Status { status: self.status() },
+            Request::Status => return Reply::Status { status: self.status(arrived) },
             Request::Stop => {
                 let before = shared.latch.get();
                 shared.latch.trip(StopReason::Operator, shared.clock.now());
@@ -107,19 +107,29 @@ impl Housekeeper {
                 log.warn(format_args!("the emergency stop is lifted; it was {reason:?}"));
             }
             Request::Manual { manual } => {
-                let timeout = shared.cfg.snapshot().value.shell.safety.manual_timeout;
-                let held = !self.manual.orders.is_empty()
-                    && !is_stale(self.manual.time, shared.clock.now(), timeout);
-                if held && self.holder != arrived.connection {
-                    return refuse("another client holds robots by hand");
+                let held = |manual: &Manual| (manual.team, manual.orders.mask());
+                let (before, after) = (held(&self.manual), held(manual));
+                match self.holder(arrived, shared.clock.now()) {
+                    Holder::Other => return refuse("another client holds robots by hand"),
+                    // Leaving a robot out gives it to the AI, and it drives off. Only its own holder can
+                    // mean that; somebody else may not even know that it is held.
+                    Holder::Gone if self.holder != arrived.connection => {
+                        let covers = after.0 == before.0 && before.1 & !after.1 == 0;
+                        if after.1 != 0 && !covers {
+                            let held = Held(before);
+                            return refuse(&format!(
+                                "still held by a client that is gone: {held}; take over all of them or \
+                                 release all"
+                            ));
+                        }
+                    }
+                    Holder::Nobody | Holder::You | Holder::Gone => {}
                 }
                 self.holder = arrived.connection;
                 // Not the time now: orders that waited while we hung are as old as they are.
                 let manual = Manual { time: arrived.time, ..*manual };
                 shared.manual.publish(&manual);
-                let held = |manual: &Manual| (manual.team, manual.orders.mask());
                 // It comes many times a second. What is in the orders is in the recording.
-                let (before, after) = (held(&self.manual), held(&manual));
                 if before != after && before.1 | after.1 != 0 {
                     log.info(format_args!("held by hand: {}, before {}", Held(after), Held(before)));
                 }
@@ -175,12 +185,30 @@ impl Housekeeper {
         Reply::Done
     }
 
-    fn status(&self) -> Status {
+    /// Who holds the robots in `manual`, as seen by the connection that this arrived on.
+    fn holder(&self, arrived: Arrived, now: Timestamp) -> Holder {
+        let timeout = self.shared.cfg.snapshot().value.shell.safety.manual_timeout;
+        if self.manual.orders.is_empty() {
+            Holder::Nobody
+        } else if is_stale(self.manual.time, now, timeout) {
+            Holder::Gone
+        } else if self.holder == arrived.connection {
+            Holder::You
+        } else {
+            Holder::Other
+        }
+    }
+
+    fn status(&self, arrived: Arrived) -> Status {
+        let now = self.shared.clock.now();
         Status {
-            time: self.shared.clock.now(),
+            time: now,
             session: FixedStr::from_str_truncated(&self.session),
             stop: self.shared.latch.get().stop.map(|stop| stop.time),
             teams: TeamColor::BOTH.map(|team| self.shared.teams[team.index()].run.load(Ordering::Relaxed)),
+            held_team: self.manual.team,
+            held: self.manual.orders.mask(),
+            holder: self.holder(arrived, now),
             config_version: self.live.version(),
             config_pending: self.live.store().pending().len() as u32,
         }
@@ -318,8 +346,12 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    use crate::safety::{AiTick, Sources, arbitrate};
     use crate::streams::{CONFIG_ROOM, SITES_ROOM};
     use crate::sync::queue;
+    use base::ids::RobotId;
+    use base::msg::shell::StopLatch;
+    use base::msg::{Commands, GameState, ManualOrder, RefereeState, RobotCommand, WorldFrame};
     use record::reader::{Body, Reader, StreamId};
     use record::recorder;
     use record::store::{SegmentSize, Writer};
@@ -443,6 +475,182 @@ mod tests {
         assert!(shared.latch.get().is_set());
         assert_eq!(housekeeper.handle(fresh, &Request::Rearm { stop }), Reply::Done);
         assert!(!shared.latch.get().is_set());
+    }
+
+    /// Two people at two GUIs, A and B, who hold robots of blue unless a test says otherwise.
+    struct Hands {
+        housekeeper: Housekeeper,
+        /// Of the newest order.
+        time: Timestamp,
+    }
+
+    const A: u64 = 0;
+    const B: u64 = 1;
+
+    fn hands() -> Hands {
+        let mut housekeeper = housekeeper();
+        // The longest there is, so that nothing gets old on a slow machine before a test says so.
+        let (path, value) = ("shell.safety.manual_timeout".into(), "'2s'".into());
+        let time = housekeeper.shared.clock.now();
+        let arrived = Arrived { connection: A, time };
+        assert_eq!(housekeeper.handle(arrived, &Request::ConfigSet { path, value }), Reply::Done);
+        Hands { housekeeper, time }
+    }
+
+    impl Hands {
+        fn send(&mut self, connection: u64, team: TeamColor, robots: &[usize]) -> Reply {
+            self.time = self.housekeeper.shared.clock.now();
+            let mut manual = Manual { team, ..Manual::default() };
+            for &i in robots {
+                manual.orders.insert(RobotId::from_index(i), ManualOrder::Hold);
+            }
+            self.housekeeper.handle(Arrived { connection, time: self.time }, &Request::Manual { manual })
+        }
+
+        fn holds(&mut self, connection: u64, robots: &[usize]) {
+            assert_eq!(self.send(connection, TeamColor::Blue, robots), Reply::Done);
+        }
+
+        /// Whoever holds robots says nothing more for longer than the timeout.
+        fn silence(&mut self) {
+            self.housekeeper.manual.time = self.time - Duration::from_secs(10);
+            self.housekeeper.shared.manual.publish(&self.housekeeper.manual);
+        }
+
+        /// The robots of blue that move when the AI and every person want all of theirs to.
+        fn moving(&self) -> Vec<usize> {
+            let shared = &self.housekeeper.shared;
+            let mut manual = Manual::default();
+            shared.manual.read(&mut 0, &mut manual);
+            let (team, now) = (TeamColor::Blue, shared.clock.now());
+            let mut commands = Commands { team, time: now, ..Commands::default() };
+            for id in RobotId::all() {
+                commands.robots.insert(id, RobotCommand { halt: false, ..RobotCommand::HALT });
+            }
+            let referee = RefereeState { game: GameState::Running, ..RefereeState::default() };
+            let world = WorldFrame { time: now, referee, ..WorldFrame::default() };
+            let from = Sources {
+                team,
+                now,
+                latch: StopLatch::default(),
+                run: true,
+                ai: Some(AiTick { commands: &commands, manual: &manual }),
+                manual: &manual,
+                world: Some(&world),
+            };
+            let out = arbitrate(&from, &shared.cfg.snapshot().value.shell.safety);
+            out.commands.robots.iter().filter(|(_, c)| !c.halt).map(|(id, _)| id.index()).collect()
+        }
+
+        fn status(&mut self, connection: u64) -> Status {
+            let arrived = Arrived { connection, time: self.housekeeper.shared.clock.now() };
+            match self.housekeeper.handle(arrived, &Request::Status) {
+                Reply::Status { status } => status,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// What A and B are told.
+        fn holders(&mut self) -> [Holder; 2] {
+            [A, B].map(|connection| self.status(connection).holder)
+        }
+    }
+
+    fn all_but(robots: &[usize]) -> Vec<usize> {
+        (0..16).filter(|i| !robots.contains(i)).collect()
+    }
+
+    /// Prevents: the GUI that holds blue 2 and 5 crashes, somebody else takes blue 3, and 2 and 5 drive
+    /// off next to the person who was working on them.
+    #[test]
+    fn the_robots_of_a_holder_that_is_gone_are_not_freed_by_the_way() {
+        let mut hands = hands();
+        hands.holds(A, &[2, 5]);
+        hands.silence();
+        assert_eq!(hands.moving(), all_but(&[2, 5]));
+        for (team, robots) in [
+            (TeamColor::Blue, &[3][..]),
+            (TeamColor::Blue, &[2, 3]),
+            (TeamColor::Yellow, &[3]),
+            (TeamColor::Yellow, &[2, 3, 5]),
+        ] {
+            let Reply::Refused { why } = hands.send(B, team, robots) else {
+                panic!("{team} {robots:?} is accepted")
+            };
+            assert_eq!(
+                &*why,
+                "still held by a client that is gone: blue 2 5; take over all of them or release all"
+            );
+            assert_eq!(hands.moving(), all_but(&[2, 5]), "{team} {robots:?}");
+        }
+    }
+
+    #[test]
+    fn another_client_can_take_over_all_robots_of_one_that_is_gone() {
+        for robots in [&[2, 5][..], &[2, 3, 5]] {
+            let mut hands = hands();
+            hands.holds(A, &[2, 5]);
+            hands.silence();
+            hands.holds(B, robots);
+            assert_eq!(hands.moving(), all_but(&[]), "B moves them");
+            assert_eq!(hands.holders(), [Holder::Other, Holder::You]);
+            // They are B's now, to let go one by one.
+            hands.holds(B, &[3]);
+            hands.silence();
+            assert_eq!(hands.moving(), all_but(&[3]));
+        }
+    }
+
+    #[test]
+    fn anybody_can_release_the_robots_of_a_holder_that_is_gone() {
+        for team in TeamColor::BOTH {
+            let mut hands = hands();
+            hands.holds(A, &[2, 5]);
+            assert!(matches!(hands.send(B, team, &[]), Reply::Refused { .. }), "A is still there");
+            hands.silence();
+            assert_eq!(hands.send(B, team, &[]), Reply::Done);
+            assert_eq!(hands.moving(), all_but(&[]));
+            hands.holds(B, &[3]);
+        }
+    }
+
+    #[test]
+    fn a_holder_can_let_go_of_some_of_its_own_robots() {
+        let mut hands = hands();
+        hands.holds(A, &[2, 5]);
+        hands.holds(A, &[5]);
+        assert_eq!(hands.status(A).held, 1 << 5);
+        // Also after it was silent for a while: its person is back and says so.
+        hands.holds(A, &[2, 5]);
+        hands.silence();
+        hands.holds(A, &[2]);
+        hands.silence();
+        assert_eq!(hands.moving(), all_but(&[2]));
+    }
+
+    #[test]
+    fn the_status_says_which_robots_are_held_and_by_whom() {
+        let mut hands = hands();
+        let held = |hands: &mut Hands| {
+            let [a, b] = [A, B].map(|connection| hands.status(connection));
+            assert_eq!((a.held_team, a.held), (b.held_team, b.held));
+            (a.held_team, a.held)
+        };
+        // A's number is also what the holder is before there is one.
+        assert_eq!((hands.holders(), hands.status(A).held), ([Holder::Nobody; 2], 0));
+        let robots = (TeamColor::Blue, 1 << 2 | 1 << 5);
+        hands.holds(A, &[2, 5]);
+        assert_eq!((hands.holders(), held(&mut hands)), ([Holder::You, Holder::Other], robots));
+        hands.silence();
+        assert_eq!((hands.holders(), held(&mut hands)), ([Holder::Gone; 2], robots));
+        // What is refused changes nothing.
+        assert!(matches!(hands.send(B, TeamColor::Yellow, &[3]), Reply::Refused { .. }));
+        assert_eq!((hands.holders(), held(&mut hands)), ([Holder::Gone; 2], robots));
+        hands.holds(B, &[2, 5]);
+        assert_eq!((hands.holders(), held(&mut hands)), ([Holder::Other, Holder::You], robots));
+        hands.silence();
+        hands.holds(A, &[]);
+        assert_eq!((hands.holders(), hands.status(B).held), ([Holder::Nobody; 2], 0));
     }
 
     /// Prevents: a client that makes up numbers fills the memory of the stack.

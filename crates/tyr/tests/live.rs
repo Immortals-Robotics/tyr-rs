@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use base::containers::FixedStr;
 use base::ids::{Module, TeamColor};
-use base::msg::control::{Reply, Request, Status};
+use base::msg::control::{Holder, Reply, Request, Status};
 use base::msg::shell::{Arbitrated, HaltCause, Override, Sites};
 use base::msg::{Facing, Feedback, Kick, Manual, ManualOrder, RobotCommand};
 use base::time::{Duration, Timestamp};
@@ -595,8 +595,58 @@ fn one_client_at_a_time_holds_robots() {
     let hand = hold(&rig, holding(YELLOW, 1, go_ahead(YELLOW, 1)));
     rig.yellow.wait_moving(1);
     drop(hand);
-    let _hand = hold(&rig, holding(YELLOW, 2, go_ahead(YELLOW, 2)));
+    let mut both = holding(YELLOW, 1, ManualOrder::Hold);
+    both.orders.insert(id(2), go_ahead(YELLOW, 2));
+    let _hand = hold(&rig, both);
     rig.yellow.wait_moving(2);
+    rig.finish();
+}
+
+/// Prevents: a GUI that holds two robots crashes, somebody else takes a third one, and the two are the
+/// AI's again although nobody decided that.
+#[test]
+fn robots_stay_halted_until_somebody_takes_over_or_releases_all_of_them() {
+    let mut rig = Rig::start("live-left-behind", Setup { record: true, ..Setup::default() });
+    let mut two = holding(YELLOW, 1, go_ahead(YELLOW, 1));
+    two.orders.insert(id(2), go_ahead(YELLOW, 2));
+    let mut other = rig.client();
+    let seen = |client: &mut Client| {
+        let status = status(client);
+        (status.held_team, status.held, status.holder)
+    };
+    assert_eq!(seen(&mut other), (YELLOW, 0, Holder::Nobody));
+    let hand = hold(&rig, two);
+    rig.yellow.wait_moving(1);
+    wait_until("it is seen", || seen(&mut other) == (YELLOW, 0b110, Holder::Other));
+    drop(hand);
+    rig.yellow.wait_halted();
+    wait_until("the holder is gone", || seen(&mut other) == (YELLOW, 0b110, Holder::Gone));
+
+    let mut three = holding(YELLOW, 3, go_ahead(YELLOW, 3));
+    let ticks = rig.yellow.count();
+    wait_until("20 more ticks", || {
+        let reply = ask(&mut other, Request::Manual { manual: three });
+        assert!(is_refused(&reply, "gone: yellow 1 2; take over all"), "{reply:?}");
+        rig.yellow.count() > ticks + 20
+    });
+    assert!(rig.yellow.heard.lock().unwrap()[ticks..].iter().all(halts_all));
+    // Not the AI's, which has nothing to do for them here and would halt them as well.
+    for i in [1, 2] {
+        rig.wait_cause(i, HaltCause::ManualTimeout);
+    }
+
+    for i in [1, 2] {
+        three.orders.insert(id(i), ManualOrder::Hold);
+    }
+    let hand = hold(&rig, three);
+    rig.yellow.wait_moving(3);
+    drop(hand);
+    wait_until("this one is gone too", || seen(&mut other) == (YELLOW, 0b1110, Holder::Gone));
+    order(&mut other, nobody(BLUE));
+    assert_eq!(seen(&mut other).1, 0);
+    let one = holding(YELLOW, 0, go_ahead(YELLOW, 0));
+    let _hand = hold(&rig, one);
+    rig.yellow.wait_moving(0);
     rig.finish();
 }
 
