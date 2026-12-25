@@ -45,30 +45,148 @@
 - Test: `proto::robot::tests::beacon_rejects_bad_input`
 - Parity: none.
 
-## Open: what the senders put on the wire
+## Conversion in (`io::convert`)
 
-`proto` defines the formats and does not convert. These are the disagreements between the C#
-senders (at 568d84c) that the conversion in `io` has to settle. They become entries when it does.
+### A robot without an orientation faces +x
+- Kind: bug
+- TyrSharp: `Vision/Tracking/RobotTracker.cs:68`, `:114` and `:126` at 568d84c
+- What C# does: `orientation` is optional on the wire, and a missing one is read as 0 with
+  `GetValueOrDefault`. The heading filter then takes it for a measurement of 0°. Found by reading.
+- What Rust does: `RobotDetection::angle` is `None`.
+- Test: `io::convert::vision::tests::a_detection_frame`
+- Parity: none while every detection has an orientation.
+
+### A camera without a derived position is at the field centre, on the ground
+- Kind: bug
+- TyrSharp: `Common/Data/Ssl/Vision/Geometry/CameraCalibration.cs:99`,
+  `Vision/Util/BallProjection.cs:22` at 568d84c
+- What C# does: `derived_camera_world_t*` are optional, and missing ones become 0. With a camera at
+  height 0 the scale in `ProjectToGround` is 0, so every ball in the air projects to (0, 0) and no
+  chip can be fitted. Found by reading and working the formula through.
+- What Rust does: works the position out from the quaternion and translation that every calibration
+  has. A calibration that gives no usable position is left out and counted.
+- Test: `io::convert::vision::tests::{a_camera_position_is_worked_out_when_it_is_not_sent,
+  any_camera_pose_is_recovered}`
+- Parity: none when vision sends the derived position.
+
+### A missing placement position is the field centre
+- Kind: bug
+- TyrSharp: `Common/Data/Ssl/Gc/Referee.cs:73` at 568d84c
+- What C# does: `DesignatedPosition` is not nullable, so a missing one is (0, 0), which
+  `Soccer/Tactics/BallPlacement.cs:82` would place the ball at.
+- What Rust does: `raw::Referee::designated_position` is `None`.
+- Test: `io::convert::referee::tests::what_is_not_sent_is_none`
+- Parity: none for packets that have it.
+
+### An unknown side is taken for blue on the left
+- Kind: bug
+- TyrSharp: `Common/Data/Ssl/Gc/Referee.cs:80` at 568d84c
+- What C# does: a missing `blue_team_on_positive_half` reads as false, and both teams get a side.
+- What Rust does: `raw::Referee::positive_half` is `None`, and the referee module decides.
+- Test: `io::convert::referee::tests::what_is_not_sent_is_none`
+- Parity: none for packets that have it.
+
+### Bad detections are left out
+- Kind: design
+- TyrSharp: `Vision/Camera.cs:152` at 568d84c
+- What C# does: passes on NaN and infinite coordinates, ids above 15, and robots without an id, which
+  share one tracker per team.
+- What Rust does: leaves them out and counts them in `CameraFrame::dropped`.
+- Test: `io::convert::vision::tests::{bad_detections_are_left_out_and_counted,
+  too_many_detections_are_counted}`
+- Parity: mask robots without an id.
+
+### Simulator feedback is per team and expires
+- Kind: bug
+- TyrSharp: `Sender/Simulator.cs:110`, `Soccer/TeamRunner.cs:103` at 568d84c
+- What C# does: see "Simulator feedback reaches both teams" and "Ball contact from the simulator never
+  expires" in [base-msg.md](base-msg.md).
+- What Rust does: `sim_feedback` writes into the `Feedback` of one team, which the caller chooses by
+  socket, and `expire` removes robots that went silent.
+- Test: `io::convert::feedback::tests::{simulated_contact, a_silent_robot_is_removed}`
+- Parity: `HasBallContact` in simulation.
+
+## Conversion out (`io::convert`)
+
+What the C# senders (at 568d84c) put on the wire, and what Rust sends. The simulators take physical
+units, so those rows are physics. The robots take device units that no source documents, so those are a
+calibration (`LinkCfg`) whose defaults send what TyrSharp sent.
 
 | | NRF (`Sender/Nrf.cs`) | ZeroMQ (`Sender/ZmqRobotSender.cs`) | Simulator (`Sender/Simulator.cs`) |
 |---|---|---|---|
-| Speed | mm/s ÷ 22 (:77) | m/s × 1.2 (:88) | m/s (:70) |
-| Turning | target and current angle, degrees | target and current angle, degrees | rad/s: angle error in degrees ÷ 10, a gain of 5.7 per second (:48) |
-| Flat kick | mm/s limited to 6500, ÷ 1000, per-robot calibration, whole number 0 to 100 (:85) | m/s × 0.7, no limit, **in the field `chip`** (:92) | the mm/s number **sent as m/s** (:55) |
-| Chip | power limited to 150, per-robot calibration, whole number 0 to 100 (:94) | **5 or nothing**: 5 when above 10 and there is no flat kick, in the field `shoot` (:93) | power × 5 as m/s at 45° (:59) |
-| Dribbler | not sent | speed, and a force that is **5 N when none was asked for**, also with the dribbler off (:95) | the speed number **sent as rpm** (:77) |
-| Halt | a separate frame | `halted`, and the capacitors discharge (:81) | not sent |
+| Speed | C#: mm/s ÷ 22 (:77). Rust: same | C#: m/s × 1.2 (:88). Rust: same | m/s (:70). Rust: same |
+| Turning | target and current angle, degrees. Rust: same | target and current angle, degrees. Rust: same | rad/s: 5.7 per second of error (:48). Rust: same, `sim.turn_gain` |
+| Flat kick | calibrated per robot (:85). Rust: same | m/s × 0.7, no limit, in the field `chip` (:92). Rust: same, limited to 6500 mm/s | **mm/s sent as m/s** (:55). Rust: m/s |
+| Chip | power up to 150, calibrated (:94). Rust: power from the distance | 5 or nothing, in the field `shoot` (:93). Rust: same | **power × 5 as m/s** (:59). Rust: m/s from the distance |
+| Dribbler | not sent. Rust: same, the format has no field | speed, and force **5 N when none was asked for** (:95). Rust: as asked | **the number sent as rpm** (:77). Rust: rpm from the surface speed |
+| Halt | a separate frame. Rust: same | `halted`, and the capacitors discharge (:81). Rust: same | **not sent**. Rust: everything zero |
 
-- **The chip has no unit.** The AI asks for a chip as a power (35 to 150 in the config). NRF scales
-  it, ZeroMQ only tests it, the simulator turns 35 into 175 m/s.
-- **Flat and chip are crossed over ZeroMQ.** C++ Tyr does the same
-  (`source/sender/zmq_robot_sender.cpp:165`), so it is probably deliberate. TyrSharp's bench tool
-  does not cross them (`Gui/Views/RobotDebugView.cs:354`), so its SHOOT button fires the kicker that
-  the AI chips with. The firmware source is needed to say which name is wrong.
-- **The simulator's kick speed is a bug.** The protocol wants m/s. C++ Tyr divides by 1000
-  (`source/sender/simulator.cpp:28`); the C# port lost it and asks for 3000 m/s where it means 3.
-  C++ Tyr also uses chip ÷ 20 (:33), not × 5.
-- **The dribbler speed is not rpm.** The simulation protocol wants rpm. The AI's value is 2, and
-  TyrSharp's bench tool labels it m/s.
-- **C++ Tyr differs over ZeroMQ** in three ways: it limits the flat kick to 6500 mm/s, sends no force
-  when the dribbler is off, and sends nothing at all to a halted robot, where C# sends `halted`.
+### Simulator kicks and dribbler are in the wrong units
+- Kind: bug
+- TyrSharp: `Sender/Simulator.cs:55`, `:59` and `:77` at 568d84c
+- What C# does: asks for 3000 m/s where it means 3, for 175 m/s for a chip of power 35, and for 2 rpm
+  where it means 2 m/s of surface speed. The protocol wants m/s and rpm. C++ Tyr divides the kick by
+  1000 (`source/sender/simulator.cpp:28`); the C# port lost it.
+- What Rust does: a flat kick is its speed in m/s. A chip of distance `d` at angle `a` is
+  `sqrt(g d / sin 2a)`, with 45° by default. The dribbler is `speed / (2π r)` turns, with the radius
+  `sim.dribbler_radius`.
+- Test: `io::convert::command::tests::{simulated_kicks, a_chip_lands_where_it_was_asked_to,
+  simulated_dribbler}`
+- Parity: every kick, chip and dribble in simulation.
+
+### The dribbler gets a force when it is off
+- Kind: bug
+- TyrSharp: `Sender/ZmqRobotSender.cs:95` at 568d84c
+- What C# does: replaces a force of 0 by 5 N, also for a robot whose dribbler is off. C++ Tyr sends 0
+  then (`source/sender/zmq_robot_sender.cpp`). What the firmware does with a force and no speed is
+  not known.
+- What Rust does: sends the force that was asked for, and 0 when the dribbler is off.
+- Test: `io::convert::command::tests::network_robots_match_tyrsharp`
+- Parity: mask `dribbler_force` where the AI asked for none.
+
+### A chip has a distance
+- Kind: design
+- TyrSharp: `Sender/Nrf.cs:94` at 568d84c
+- What C# does: scales a chip "power" of 35 to 150 that has no unit.
+- What Rust does: turns the distance into a launch speed and that into a power. To keep the measured
+  coefficients, one m/s stands for 20 of the old power. That comes from C++ Tyr's simulator
+  (`source/sender/simulator.cpp:33`), the one place that gives the power a meaning. It has not been
+  checked on a robot. By it, 35 is a chip of 0.31 m, 50 of 0.64 m, 80 of 1.63 m and 150 of 5.7 m.
+- Test: `io::convert::command::tests::radio_frames_match_tyrsharp`
+- Parity: none for the powers TyrSharp uses.
+
+### Every kick is limited to the legal speed
+- Kind: design
+- TyrSharp: `Sender/ZmqRobotSender.cs:92` at 568d84c
+- What C# does: limits the flat kick on the radio link only.
+- What Rust does: `max_kick_speed`, 6500 mm/s, holds for flat kicks and chips on every link.
+- Test: `io::convert::command::tests::{simulated_kicks, radio_frames_match_tyrsharp}`
+- Parity: none, the AI asks for 6500 at most.
+
+### A robot without a good command is told to halt
+- Kind: design
+- TyrSharp: `Soccer/Ai.cs:138`, `Sender/Simulator.cs:45` at 568d84c
+- What C# does: sends nothing to a robot that vision does not see, and ignores `Halted` in simulation.
+- What Rust does: on every link a robot that is absent, halted, or has a number that is not finite in
+  any field gets a halt. A simulator can answer that it does not know some of the 16 robots.
+- Test: `io::convert::command::tests::everything_that_is_not_a_good_command_is_a_halt`
+- Parity: mask robots that C# sends nothing to.
+
+### Open: flat and chip are crossed over ZeroMQ
+C++ Tyr does the same (`source/sender/zmq_robot_sender.cpp:165`), so it is probably deliberate, and
+`zmq_commands` keeps it. TyrSharp's bench tool does not cross them (`Gui/Views/RobotDebugView.cs:354`),
+so its SHOOT button fires the kicker that the AI chips with. A robot or the firmware source is needed
+to say which name is wrong.
+
+## Game logs (`io::gamelog`)
+
+### A file that is not a game log is refused
+- Kind: design
+- TyrSharp: `Vision/SslLogFile.cs:81` at 568d84c
+- What C# does: with a wrong header it reads the file as messages from the first byte, and it does not
+  look at the version. A damaged or cut file ends early with a log line.
+- What Rust does: a wrong header or version is an error. A cut or damaged file gives the messages
+  before the damage and then an error.
+- Test: `io::gamelog::tests::{bad_headers, a_cut_file_gives_what_came_before,
+  a_length_field_is_not_trusted}`
+- Parity: none for good logs.
