@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::ops::Range;
+use std::sync::Arc;
 
 use base::{Duration, TeamColor, Timestamp};
 use egui::{TextStyle, Ui};
@@ -29,12 +30,26 @@ pub struct State {
     opened: BTreeSet<String>,
     table: TableState,
 
+    /// The streams to choose from with their names, and what they were listed for. Shared, so
+    /// that a frame can hold on to them while it changes the rest.
+    streams: Arc<[(StreamId, String)]>,
+    listed: Listed,
+
     /// What the rows below were made of, to make them again only when that is another.
     shown: Option<Shown>,
     rows: Vec<Row>,
     /// Fields that pass the search, out of all.
     passing: usize,
     fields: usize,
+}
+
+/// A session and how many streams and types it had. Both only grow, and a stream has no name
+/// before its type is there.
+#[derive(PartialEq, Default)]
+struct Listed {
+    session: u64,
+    streams: usize,
+    types: usize,
 }
 
 #[derive(PartialEq)]
@@ -86,13 +101,24 @@ fn stream_label(reader: &Reader, id: StreamId) -> Option<String> {
     Some(format!("{} {what}", sites::stream_name(id.source, id.team)))
 }
 
-pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
-    let Some(session) = cx.session else { return super::no_session(ui) };
-    let (reader, cursor, start) = (session.reader, cx.transport.cursor, session.range.0);
-    let mut streams: Vec<(StreamId, String)> =
+/// The streams that have a name: messages first, then the ticks.
+fn list_streams(reader: &Reader) -> Arc<[(StreamId, String)]> {
+    let mut streams: Vec<_> =
         reader.streams().filter_map(|id| Some((id, stream_label(reader, id)?))).collect();
     streams
         .sort_by_key(|(id, _)| (id.kind != Kind::Message, id.source, id.team.map(TeamColor::index), id.ty));
+    streams.into()
+}
+
+pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
+    let Some(session) = cx.session else { return super::no_session(ui) };
+    let (reader, cursor, start) = (session.reader, cx.transport.cursor, session.range.0);
+    let listed =
+        Listed { session: session.serial, streams: reader.streams().count(), types: reader.types().len() };
+    if state.listed != listed {
+        (state.streams, state.listed) = (list_streams(reader), listed);
+    }
+    let streams = Arc::clone(&state.streams);
     if streams.is_empty() {
         ui.weak("No messages and no ticks recorded yet.");
         return;

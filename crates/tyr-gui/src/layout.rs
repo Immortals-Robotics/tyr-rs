@@ -125,7 +125,7 @@ fn build(value: &Value, tiles: &mut Tiles<Pane>, used: &mut Vec<Pane>) -> Option
     };
     let mut linear = Linear::new(dir, children);
     let shares = table.get("shares").and_then(Value::as_array);
-    let shares = shares.into_iter().flatten().map(|share| share.as_float().unwrap_or(1.0) as f32);
+    let shares = shares.into_iter().flatten().map(|share| settings::number(share).unwrap_or(1.0) as f32);
     // Shares that are not all there, because a child was dropped, would go to the wrong ones.
     let shares: Vec<f32> = shares.collect();
     if shares.len() == linear.children.len() {

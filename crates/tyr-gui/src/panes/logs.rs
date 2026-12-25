@@ -44,13 +44,16 @@ pub struct State {
     history_table: TableState,
     group_table: TableState,
 
+    /// What is judged by: `level`, `search` and `group` as of this frame. The search text is
+    /// parsed when it changes.
+    filter: Filter,
     /// The serial number of the session that everything below was worked out for.
     session: u64,
     lines: Lines,
     /// The lines of the ticks at the cursor, while `at_cursor` is on.
     tick: Vec<LogRef>,
     /// What `tick` was worked out for: the cursor, the records there were, the filter.
-    tick_for: Option<(Timestamp, u64, u64, Filter)>,
+    tick_for: Option<((Timestamp, u64, u64), Filter)>,
     /// The rows of the grouped view, and what they were worked out for.
     grouped: Vec<GroupRow>,
     grouped_for: Option<GroupKey>,
@@ -88,12 +91,16 @@ pub fn save(state: &State, out: &mut Table) {
 pub fn load(table: &Table) -> State {
     let level = settings::get_str(table, "level");
     let part = |name: &str| table.get(name).and_then(Item::as_table).map(TableState::load);
+    let search = settings::get_str(table, "search").unwrap_or_default().to_string();
+    let level = LEVELS.into_iter().find(|known| Some(level_name(*known)) == level).unwrap_or(Level::Info);
+    let group = settings::get_bool(table, "group").unwrap_or(false);
     State {
-        level: LEVELS.into_iter().find(|known| Some(level_name(*known)) == level).unwrap_or(Level::Info),
-        search: settings::get_str(table, "search").unwrap_or_default().to_string(),
+        filter: Filter { level, query: Query::parse(&search), group, sites: 0, epoch: 0 },
+        level,
+        search,
         follow: settings::get_bool(table, "follow").unwrap_or(true),
         at_cursor: settings::get_bool(table, "at_cursor").unwrap_or(false),
-        group: settings::get_bool(table, "group").unwrap_or(false),
+        group,
         history_table: part("history").unwrap_or_default(),
         group_table: part("groups").unwrap_or_default(),
         session: 0,
@@ -281,8 +288,8 @@ struct Lines {
 }
 
 impl Lines {
-    fn update(&mut self, data: &Data<'_>, filter: Filter, mut go_on: impl FnMut() -> bool) {
-        if self.filter.as_ref() != Some(&filter) {
+    fn update(&mut self, data: &Data<'_>, filter: &Filter, mut go_on: impl FnMut() -> bool) {
+        if self.filter.as_ref() != Some(filter) {
             self.next = Some((Found::default(), data.index.logs.len()));
             self.filter = Some(filter.clone());
             if self.shown.rows.is_empty() {
@@ -290,13 +297,13 @@ impl Lines {
             }
         }
         if let Some((next, target)) = &mut self.next {
-            next.extend(data, &filter, &mut go_on);
+            next.extend(data, filter, &mut go_on);
             if next.done >= *target {
                 self.take_next();
             }
         }
         if self.next.is_none() {
-            self.shown.extend(data, &filter, &mut go_on);
+            self.shown.extend(data, filter, &mut go_on);
         }
     }
 
@@ -409,23 +416,19 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     let cursor = cx.transport.cursor;
     let moving = cx.transport.is_moving(session.is_live());
     let data = Data::new(&session, cx.sites);
-    let filter = Filter {
-        level: state.level,
-        query: Query::parse(&state.search),
-        group: state.group,
-        sites: cx.sites.generation,
-        epoch: session.index.logs_epoch,
-    };
+    (state.filter.level, state.filter.group) = (state.level, state.group);
+    (state.filter.sites, state.filter.epoch) = (cx.sites.generation, session.index.logs_epoch);
+    let filter = &state.filter;
     let began = Instant::now();
-    state.lines.update(&data, filter.clone(), || began.elapsed() < BUDGET);
+    state.lines.update(&data, filter, || began.elapsed() < BUDGET);
     if state.lines.done() < session.index.logs.len() {
         ui.ctx().request_repaint();
     }
     if state.at_cursor {
-        let key = (cursor, session.reader.records(), session.index.generation, filter);
-        if state.tick_for.as_ref() != Some(&key) {
-            state.tick = lines_at(&session, &data, &key.3, cursor);
-            state.tick_for = Some(key);
+        let key = (cursor, session.reader.records(), session.index.generation);
+        if state.tick_for.as_ref().is_none_or(|(old, judged)| *old != key || judged != filter) {
+            state.tick = lines_at(&session, &data, filter, cursor);
+            state.tick_for = Some((key, filter.clone()));
             // Its groups are of these lines.
             state.grouped_for = None;
         }
@@ -559,8 +562,11 @@ fn controls(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, session: &Session<'
     };
     let bar = |ui: &mut Ui, state: &mut State| {
         let passing = if state.at_cursor { state.tick.len() } else { state.lines.shown.rows.len() };
-        search::bar(ui, &mut state.search, "Search, -word to exclude", Some((passing, total)))
-            .on_hover_text("Words that must occur in the text, the source or the file of a line");
+        let bar = search::bar(ui, &mut state.search, "Search, -word to exclude", Some((passing, total)));
+        if bar.changed() {
+            state.filter.query = Query::parse(&state.search);
+        }
+        bar.on_hover_text("Words that must occur in the text, the source or the file of a line");
     };
     // The toggles, the shortest useful search box and its counter.
     if ui.available_width() < 500.0 {
@@ -787,13 +793,13 @@ mod tests {
             index.apply(ingest.run(&demo.reader, 97, true));
             let data = Data::new(&demo.session(&index), &sites);
             let mut chunks = 3;
-            lines.update(&data, filter(Level::Debug, "ROBOT -blue -goalie", &sites, &index), || {
+            lines.update(&data, &filter(Level::Debug, "ROBOT -blue -goalie", &sites, &index), || {
                 chunks -= 1;
                 chunks > 0
             });
         }
         let data = Data::new(&demo.session(&index), &sites);
-        lines.update(&data, filter(Level::Debug, "robot -blue -goalie", &sites, &index), || true);
+        lines.update(&data, &filter(Level::Debug, "robot -blue -goalie", &sites, &index), || true);
         let passes = |text: &str, stream: &str| {
             text.contains("robot") && !text.contains("goalie") && !stream.contains("blue")
         };
@@ -812,7 +818,7 @@ mod tests {
         let mut lines = Lines::default();
         lines.update(
             &Data::new(&demo.session(&index), &sites),
-            filter(Level::Info, "", &sites, &index),
+            &filter(Level::Info, "", &sites, &index),
             || true,
         );
         let before = lines.shown.rows.clone();
@@ -821,18 +827,18 @@ mod tests {
         let noisy = index.logs.iter().find(|log| log.level == Level::Debug).unwrap().site;
         let other = filter(Level::Debug, "", &sites, &index);
         let mut chunks = 2;
-        lines.update(&Data::new(&demo.session(&index), &sites), other.clone(), || {
+        lines.update(&Data::new(&demo.session(&index), &sites), &other, || {
             chunks -= 1;
             chunks > 0
         });
         assert_eq!(lines.shown.rows, before, "the old lines stay while the new ones are looked for");
         assert_eq!(lines.done(), CHUNK);
-        lines.update(&Data::new(&demo.session(&index), &sites), other, || true);
+        lines.update(&Data::new(&demo.session(&index), &sites), &other, || true);
         assert_eq!(lines.shown.rows.len(), index.logs.len());
 
         sites.set_visible(noisy, false);
         let hiding = filter(Level::Debug, "", &sites, &index);
-        lines.update(&Data::new(&demo.session(&index), &sites), hiding, || true);
+        lines.update(&Data::new(&demo.session(&index), &sites), &hiding, || true);
         assert_eq!(lines.shown.rows, expected(&demo, &index, &sites, Level::Debug, |_, _| true));
         assert_eq!(lines.shown.rows.len() + lines.shown.hidden, index.logs.len());
     }
@@ -844,7 +850,7 @@ mod tests {
         let sites = SiteFilter::default();
         let mut lines = Lines::default();
         let warnings = filter(Level::Warn, "", &sites, &index);
-        lines.update(&Data::new(&demo.session(&index), &sites), warnings, || true);
+        lines.update(&Data::new(&demo.session(&index), &sites), &warnings, || true);
         let logs = &index.logs;
         let times: Vec<Timestamp> = lines.shown.rows.iter().map(|at| logs[*at as usize].time).collect();
         assert!(times.len() > 3);
@@ -862,7 +868,7 @@ mod tests {
         let sites = SiteFilter::default();
         let mut lines = Lines::default();
         let all = filter(Level::Debug, "", &sites, &index);
-        lines.update(&Data::new(&demo.session(&index), &sites), all, || true);
+        lines.update(&Data::new(&demo.session(&index), &sites), &all, || true);
         let logs = &index.logs;
         // There and back again.
         for tenth in [0, 3, 20, 55, 70, 31, 5, 0] {
@@ -890,7 +896,7 @@ mod tests {
         let sites = SiteFilter::default();
         let data = Data::new(&demo.session(&index), &sites);
         let mut lines = Lines::default();
-        lines.update(&data, filter(Level::Debug, "", &sites, &index), || true);
+        lines.update(&data, &filter(Level::Debug, "", &sites, &index), || true);
         let mut rows = lines.shown.groups.at(&index.logs, Timestamp::MAX);
         sort_groups(&mut rows, Some((1, true)), &data);
         assert!(rows.is_sorted_by_key(|row| std::cmp::Reverse(row.count)));
@@ -953,6 +959,7 @@ mod tests {
         let doc: toml_edit::DocumentMut = doc.to_string().parse().unwrap();
         let loaded = load(&settings::table(&doc, "logs"));
         assert_eq!((loaded.level, loaded.search.as_str()), (Level::Trace, "goalie -box"));
+        assert_eq!(loaded.filter.query, Query::parse("goalie -box"));
         assert_eq!((loaded.follow, loaded.at_cursor, loaded.group), (false, false, true));
         assert_eq!(loaded.group_table, state.group_table);
     }
