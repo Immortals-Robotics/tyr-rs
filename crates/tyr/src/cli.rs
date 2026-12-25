@@ -17,6 +17,7 @@ Plays live:
   --team <team>       play as yellow, blue or both, whatever the configuration says
   --record <dir>      record to a new session in this directory
   --no-record         do not record
+  --control-port <n>  take the orders of the GUI on this TCP port
 
 Runs a recording again and compares the results:
 
@@ -45,6 +46,8 @@ pub struct Args {
     /// `None` leaves it to the configuration.
     pub teams: Option<Teams>,
     pub record: Record,
+    /// `None` leaves it to the configuration.
+    pub control_port: Option<u16>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -72,6 +75,7 @@ pub enum Error {
     /// Given twice, or together with an option that says the opposite.
     Conflict(&'static str),
     UnknownTeam(String),
+    NotAPort(String),
     ExtraArgument(String),
     /// `replay` alone.
     NoRecording,
@@ -84,6 +88,7 @@ impl fmt::Display for Error {
             Self::MissingValue(option) => write!(f, "`{option}` needs a value"),
             Self::Conflict(option) => write!(f, "`{option}` is given twice or contradicts another option"),
             Self::UnknownTeam(team) => write!(f, "`{team}` is not a team: use yellow, blue or both"),
+            Self::NotAPort(port) => write!(f, "`{port}` is not a port: use a number from 1 to 65535"),
             Self::ExtraArgument(argument) => write!(f, "unexpected argument `{argument}`"),
             Self::NoRecording => write!(f, "`replay` needs a session or a league log"),
         }
@@ -98,7 +103,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
     if args.next_if(|first| first == "replay").is_some() {
         return parse_replay(args);
     }
-    let (mut config, mut user, mut teams, mut record) = (None, None, None, None);
+    let (mut config, mut user, mut teams, mut record, mut control) = (None, None, None, None, None);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(Command::Help),
@@ -109,6 +114,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
             }
             Some("--no-record") => set(&mut record, "--no-record", Record::Off)?,
             Some("--team") => set(&mut teams, "--team", team(&value(&mut args, "--team")?)?)?,
+            Some("--control-port") => {
+                let number = port(&value(&mut args, "--control-port")?)?;
+                set(&mut control, "--control-port", number)?;
+            }
             _ if is_option(&arg) => return Err(Error::UnknownOption(arg.to_string_lossy().into())),
             _ if config.is_none() && !arg.is_empty() => config = Some(PathBuf::from(arg)),
             _ => return Err(Error::ExtraArgument(arg.to_string_lossy().into())),
@@ -119,6 +128,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
         user: user.unwrap_or_else(|| "user.toml".into()),
         teams,
         record: record.unwrap_or(Record::AsConfigured),
+        control_port: control,
     }))
 }
 
@@ -160,6 +170,11 @@ fn team(name: &OsString) -> Result<Teams, Error> {
     }
 }
 
+fn port(number: &OsString) -> Result<u16, Error> {
+    let port = number.to_str().and_then(|number| number.parse().ok()).filter(|&port| port != 0);
+    port.ok_or_else(|| Error::NotAPort(number.to_string_lossy().into()))
+}
+
 fn is_option(arg: &OsString) -> bool {
     arg.as_encoded_bytes().starts_with(b"-")
 }
@@ -194,18 +209,20 @@ mod tests {
             user: "user.toml".into(),
             teams: None,
             record: Record::AsConfigured,
+            control_port: None,
         };
         assert_eq!(args(""), expected);
     }
 
     #[test]
     fn every_option() {
-        let all = args("--team blue --user me.toml my.toml --record /tmp/rec");
+        let all = args("--team blue --user me.toml my.toml --record /tmp/rec --control-port 5700");
         let expected = Args {
             config: "my.toml".into(),
             user: "me.toml".into(),
             teams: Some(Teams::Blue),
             record: Record::To("/tmp/rec".into()),
+            control_port: Some(5700),
         };
         assert_eq!(all, expected);
         assert_eq!(args("--team yellow").teams, Some(Teams::Yellow));
@@ -225,6 +242,7 @@ mod tests {
             "--team",
             "--record",
             "--no-record",
+            "--control-port",
             "--config",
             "--check",
             "--help",
@@ -275,6 +293,9 @@ mod tests {
             ("--user", Error::MissingValue("--user")),
             ("--team", Error::MissingValue("--team")),
             ("--team Yellow", Error::UnknownTeam("Yellow".into())),
+            ("--control-port", Error::MissingValue("--control-port")),
+            ("--control-port 0", Error::NotAPort("0".into())),
+            ("--control-port 65536", Error::NotAPort("65536".into())),
             ("--record x --no-record", Error::Conflict("--no-record")),
             ("--no-record --record x", Error::Conflict("--record")),
             ("--team blue --team yellow", Error::Conflict("--team")),
