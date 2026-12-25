@@ -12,7 +12,6 @@ use record::{Color, Style};
 
 use super::render::{Instance, InstanceKind};
 use super::world::World;
-use crate::index;
 use crate::panes::{GONE, STALE};
 use crate::sites::SiteFilter;
 
@@ -248,7 +247,7 @@ impl Scene {
         if opacity == 0.0 {
             return;
         }
-        for (_, item) in index::items(tick.debug) {
+        for item in record::item::decode(tick.debug) {
             let Body::Draw { style, shape } = item.body else { continue };
             if !sites.is_visible(item.site) || !is_finite(&shape) {
                 continue;

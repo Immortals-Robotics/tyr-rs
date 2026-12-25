@@ -39,18 +39,18 @@ const PREROLL: Duration = Duration::from_secs(20);
 const SEGMENT: SegmentSize = SegmentSize { bytes: 8 << 20, rows: 8 << 10 };
 
 const SCHEMA: &str = r#"values = [
-  { path = "shell.tick_rate", doc = "Ticks of the AI per second", type = "int", unit = "Hz", min = 10, max = 1000, default = 100, user = false, restart = "process" },
-  { path = "shell.teams", doc = "Which teams this process plays", type = { enum = ["None", "Yellow", "Blue", "Both"] }, default = "Both", user = true, restart = "live" },
-  { path = "shell.network.vision", doc = "Multicast group and port of SSL-Vision", type = "address", default = "224.5.23.2:10006", user = true, restart = "process" },
-  { path = "soccer.goalie.box_notch", doc = "Depth of the notch in the goalie box", type = "float", unit = "mm", min = 0.0, max = 2000.0, step = 10.0, default = 600.0, user = false, restart = "live" },
-  { path = "soccer.goalie.clear_hysteresis", doc = "How long the ball must be clear before the goalie stops clearing", type = "duration", default = "300ms", user = false, restart = "live" },
-  { path = "soccer.attack.shot_cone", doc = "Widest angle of a shot that is still taken", type = "angle", unit = "deg", min = 0.0, max = 90.0, default = 25.0, user = false, restart = "live" },
-  { path = "soccer.attack.aggressive", doc = "Shoot from the own half", type = "bool", default = false, user = false, restart = "live" },
-  { path = "soccer.kickoff.positions", doc = "Where the robots wait at a kickoff", type = { list = { max = 8, item = "vec2" } }, unit = "mm", default = [[-200.0, 0.0], [-1000.0, 1500.0]], user = false, restart = "live" },
-  { path = "soccer.kick.calibration", doc = "Kick speed per unit of charge, for the robots that were measured", type = { per_robot = "float" }, default = { 3 = 1.05 }, user = false, restart = "live" },
-  { path = "soccer.name", doc = "The team name sent to the game controller", type = { text = 32 }, default = "Immortals", user = false, restart = "module" },
-  { path = "vision.ball.max_speed", doc = "A ball faster than this is a wrong detection", type = { optional = "float" }, unit = "mm/s", default = "none", user = false, restart = "live" },
-  { path = "vision.merge_distance", doc = "Detections of two cameras closer than this are one object", type = "float", unit = "mm", min = 0.0, max = 500.0, step = 5.0, default = 150.0, user = false, restart = "live" },
+  { path = "shell.tick_rate", doc = "Ticks of the AI per second", groups = ["The process and its threads"], type = "int", unit = "Hz", min = 10, max = 1000, default = 100, user = false, restart = "process" },
+  { path = "shell.teams", doc = "Which teams this process plays", groups = ["The process and its threads"], type = { enum = ["None", "Yellow", "Blue", "Both"] }, default = "Both", user = true, restart = "live" },
+  { path = "shell.network.vision", doc = "Multicast group and port of SSL-Vision", groups = ["The process and its threads", "Addresses of the league software"], type = "address", default = "224.5.23.2:10006", user = true, restart = "process" },
+  { path = "soccer.goalie.box_notch", doc = "Depth of the notch in the goalie box", groups = ["The soccer AI", "The goalie"], type = "float", unit = "mm", min = 0.0, max = 2000.0, step = 10.0, default = 600.0, user = false, restart = "live" },
+  { path = "soccer.goalie.clear_hysteresis", doc = "How long the ball must be clear before the goalie stops clearing", groups = ["The soccer AI", "The goalie"], type = "duration", default = "300ms", user = false, restart = "live" },
+  { path = "soccer.attack.shot_cone", doc = "Widest angle of a shot that is still taken", groups = ["The soccer AI", "Shots at the goal"], type = "angle", unit = "deg", min = 0.0, max = 90.0, default = 25.0, user = false, restart = "live" },
+  { path = "soccer.attack.aggressive", doc = "Shoot from the own half", groups = ["The soccer AI", "Shots at the goal"], type = "bool", default = false, user = false, restart = "live" },
+  { path = "soccer.kickoff.positions", doc = "Where the robots wait at a kickoff", groups = ["The soccer AI", "Kickoffs"], type = { list = { max = 8, item = "vec2" } }, unit = "mm", default = [[-200.0, 0.0], [-1000.0, 1500.0]], user = false, restart = "live" },
+  { path = "soccer.kick.calibration", doc = "Kick speed per unit of charge, for the robots that were measured", groups = ["The soccer AI", "Kicker calibration"], type = { per_robot = "float" }, default = { 3 = 1.05 }, user = false, restart = "live" },
+  { path = "soccer.name", doc = "The team name sent to the game controller", groups = ["The soccer AI"], type = { text = 32 }, default = "Immortals", user = false, restart = "module" },
+  { path = "vision.ball.max_speed", doc = "A ball faster than this is a wrong detection", groups = ["The vision filter", "The ball filter"], type = { optional = "float" }, unit = "mm/s", default = "none", user = false, restart = "live" },
+  { path = "vision.merge_distance", doc = "Detections of two cameras closer than this are one object", groups = ["The vision filter"], type = "float", unit = "mm", min = 0.0, max = 500.0, step = 5.0, default = 150.0, user = false, restart = "live" },
 ]
 "#;
 
@@ -89,11 +89,11 @@ max_speed = "none"
 const CHANGES: [(f32, &str); 2] = [
     (
         8.0,
-        "changes = [\n  { path = \"soccer.goalie.box_notch\", old = 600.0, new = 900.0, source = \"edit\" },\n]\n",
+        "changes = [\n  { path = \"soccer.goalie.box_notch\", old = 600.0, new = 900.0, source = \"edit\", restart = \"live\" },\n]\n",
     ),
     (
         26.0,
-        "changes = [\n  { path = \"soccer.attack.aggressive\", old = false, new = true, source = \"edit\" },\n  { path = \"soccer.attack.shot_cone\", old = 25.0, new = 30.0, source = \"edit\" },\n]\n",
+        "changes = [\n  { path = \"soccer.attack.aggressive\", old = false, new = true, source = \"edit\", restart = \"live\" },\n  { path = \"soccer.attack.shot_cone\", old = 25.0, new = 30.0, source = \"edit\", restart = \"live\" },\n]\n",
     ),
 ];
 

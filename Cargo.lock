@@ -2707,7 +2707,6 @@ dependencies = [
  "record",
  "rfd",
  "toml_edit",
- "tyr",
 ]
 
 [[package]]

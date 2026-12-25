@@ -10,7 +10,7 @@ use egui::{Color32, FontId, TextStyle, Ui};
 use toml_edit::{Array, Item, Table, Value, value};
 
 use super::{Cx, Session};
-use crate::cfg::{Change, Recorded, Toml, ValueChange};
+use crate::cfg::{Change, Recorded, Toml, ValueChange, source_name};
 use crate::widgets::search::{self, Query};
 use crate::widgets::table::{self, Column, Row as TableRow, Spec, TableState};
 use crate::widgets::{copy_item, tree_cell};
@@ -269,17 +269,17 @@ fn change_rows(recorded: &Recorded, query: &Query, sort: Option<(usize, bool)>) 
     let passes = |change: &Change| {
         let ValueChange { path, old, new, source } = &change.value;
         let doc = recorded.find(path).map_or("", |entry| &entry.doc);
-        query.matches(&[path, &old.text, &new.text, source, doc])
+        query.matches(&[path, &old.text, &new.text, source_name(*source), doc])
     };
     let mut rows: Vec<usize> = (0..changes.len()).filter(|index| passes(&changes[*index])).collect();
     if let Some((column, descending)) = sort {
         let text = |index: usize| {
             let change = &changes[index].value;
             match column {
-                1 => &change.path,
-                2 => &change.old.text,
-                3 => &change.new.text,
-                _ => &change.source,
+                1 => change.path.as_str(),
+                2 => change.old.text.as_str(),
+                3 => change.new.text.as_str(),
+                _ => source_name(change.source),
             }
         };
         if column != 0 {
@@ -534,7 +534,7 @@ fn changes_table(ui: &mut Ui, cx: &mut Cx<'_>, session: &Session<'_>, state: &mu
         row.text(&value.path, font.clone(), color);
         row.text(&show(&value.old), font.clone(), color);
         row.text(&show(&value.new), font.clone(), new_color);
-        row.text(&value.source, font, color);
+        row.text(source_name(value.source), font, color);
         if row.response.clicked() {
             seek = Some(*time);
         }

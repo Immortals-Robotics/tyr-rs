@@ -24,9 +24,5 @@ rfd.workspace = true
 log.workspace = true
 toml_edit.workspace = true
 
-# Only to test that what the stack writes can be read back; the viewer never links it.
-[dev-dependencies]
-tyr = { path = "../tyr" }
-
 [lints]
 workspace = true

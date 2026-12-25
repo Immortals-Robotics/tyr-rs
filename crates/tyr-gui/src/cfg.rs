@@ -1,23 +1,19 @@
 //! The configuration a session recorded, read back from its TOML records.
 //!
 //! The stack writes three kinds of config record: the schema and the values when the session
-//! starts, and every change after that. Their formats are documented on `schema_toml` and
-//! `changes_toml` of `tyr::session`; the parsers here are the inverse. A part that makes no
-//! sense is left out and named among the problems, so that a recording from a newer stack
-//! still shows what this build does understand.
+//! starts, and every change after that. `config` writes the schema and the changes and reads
+//! them back; a record it cannot read is named among the problems.
 
 use std::collections::HashMap;
 
 use base::Timestamp;
-use config::{Entry, Kind, Restart};
+use config::{Entry, Restart, Source};
 use record::reader::{Body, Reader, StreamId};
 use record::store::ConfigPart;
-use toml_edit::{Array, DocumentMut, InlineTable, Item, Value};
+use toml_edit::{DocumentMut, Value};
 
 use crate::settings;
 
-/// More steps than any real path has, and few enough to build a tree by recursion.
-const MAX_STEPS: usize = 32;
 /// Change records parsed per call of [`Recorded::update`], so that a long session does not
 /// hold up a frame.
 const CHANGES_PER_UPDATE: usize = 256;
@@ -70,8 +66,18 @@ pub struct ValueChange {
     pub path: String,
     pub old: Toml,
     pub new: Toml,
-    /// The layer the new value comes from: `default`, `project`, `user` or `edit`.
-    pub source: String,
+    /// The layer the new value comes from.
+    pub source: Source,
+}
+
+/// What a layer of the configuration is called on the screen.
+pub fn source_name(source: Source) -> &'static str {
+    match source {
+        Source::Default => "default",
+        Source::Project => "project",
+        Source::User => "this machine",
+        Source::Edit => "edit, not saved",
+    }
 }
 
 /// A [`ValueChange`] and when it happened.
@@ -84,121 +90,26 @@ pub struct Change {
     pub value: ValueChange,
 }
 
-/// The entries of a schema record and what in it could not be read.
-///
-/// Two things are not in the record: the limits of an integer type, so that every
-/// [`Kind::Int`] here has those of `i64`, and the docs of groups, so that every string of
-/// [`Entry::groups`] is empty.
+/// The entries of a schema record, or why it could not be read.
 pub fn parse_schema(text: &str) -> (Vec<Entry>, Vec<String>) {
-    parse_list(text, "values", "schema", entry)
+    match config::parse_schema(text) {
+        Ok(entries) => (entries, vec![]),
+        Err(error) => (vec![], vec![format!("config schema: {error}")]),
+    }
 }
 
-/// The values of a change record and what in it could not be read.
+/// The values of a change record, or why it could not be read.
 pub fn parse_changes(text: &str) -> (Vec<ValueChange>, Vec<String>) {
-    parse_list(text, "changes", "change", |table| {
-        let toml = |key| table.get(key).map(Toml::new).ok_or(format!("no `{key}`"));
-        Ok(ValueChange {
-            path: text_of(table, "path")?,
-            old: toml("old")?,
-            new: toml("new")?,
-            source: text_of(table, "source").unwrap_or_default(),
-        })
-    })
-}
-
-fn parse_list<T>(
-    text: &str,
-    key: &str,
-    what: &str,
-    parse: impl Fn(&InlineTable) -> Result<T, String>,
-) -> (Vec<T>, Vec<String>) {
-    let doc: DocumentMut = match text.parse() {
-        Ok(doc) => doc,
-        Err(error) => return (vec![], vec![format!("config {what}: {error}")]),
+    let change = |change: config::Change| ValueChange {
+        path: change.path,
+        old: Toml::parse(&change.old),
+        new: Toml::parse(&change.new),
+        source: change.source,
     };
-    let Some(list) = doc.get(key).and_then(Item::as_array) else {
-        return (vec![], vec![format!("config {what}: no list `{key}`")]);
-    };
-    let (mut out, mut problems) = (vec![], vec![]);
-    for (index, value) in list.iter().enumerate() {
-        match value.as_inline_table().ok_or("not a table".to_string()).and_then(&parse) {
-            Ok(parsed) => out.push(parsed),
-            Err(problem) => problems.push(format!("config {what}: entry {index}: {problem}")),
-        }
+    match config::parse_changes(text) {
+        Ok(changes) => (changes.into_iter().map(change).collect(), vec![]),
+        Err(error) => (vec![], vec![format!("config change: {error}")]),
     }
-    (out, problems)
-}
-
-fn text_of(table: &InlineTable, key: &str) -> Result<String, String> {
-    table.get(key).and_then(Value::as_str).map(str::to_string).ok_or(format!("no text `{key}`"))
-}
-
-fn entry(table: &InlineTable) -> Result<Entry, String> {
-    let path = text_of(table, "path")?;
-    let steps = path.split('.').count();
-    if steps > MAX_STEPS {
-        return Err(format!("a path of {steps} steps"));
-    }
-    let wrong = |error: String| format!("`{path}`: {error}");
-    let toml = |key| table.get(key).map(value_text);
-    Ok(Entry {
-        doc: text_of(table, "doc").unwrap_or_default(),
-        groups: vec![String::new(); steps - 1],
-        kind: kind(table.get("type").ok_or("no `type`".into()).map_err(wrong)?).map_err(wrong)?,
-        unit: text_of(table, "unit").unwrap_or_default(),
-        range: toml("min").zip(toml("max")),
-        step: toml("step"),
-        default: toml("default").ok_or("no `default`".into()).map_err(wrong)?,
-        user: table.get("user").and_then(Value::as_bool).unwrap_or(false),
-        restart: match table.get("restart").and_then(Value::as_str) {
-            Some("module") => Restart::Module,
-            Some("process") => Restart::Process,
-            _ => Restart::Live,
-        },
-        path,
-    })
-}
-
-/// The recursion is bounded by the nesting the TOML parser accepts.
-fn kind(value: &Value) -> Result<Kind, String> {
-    if let Some(name) = value.as_str() {
-        return Ok(match name {
-            "bool" => Kind::Bool,
-            "int" => Kind::Int { min: i64::MIN, max: i64::MAX },
-            "float" => Kind::Float,
-            "duration" => Kind::Duration,
-            "angle" => Kind::Angle,
-            "vec2" => Kind::Vec2,
-            "address" => Kind::Address,
-            "text" => Kind::Text { max: None },
-            _ => return Err(format!("unknown type `{name}`")),
-        });
-    }
-    let unknown = || format!("unknown type `{}`", value_text(value));
-    let (key, part) = value.as_inline_table().and_then(|table| table.iter().next()).ok_or_else(unknown)?;
-    let size = |part: &Value, key: Option<&str>| {
-        let number = key.map_or(Some(part), |key| part.as_inline_table()?.get(key));
-        number.and_then(Value::as_integer).and_then(|size| usize::try_from(size).ok()).ok_or_else(unknown)
-    };
-    let item = || {
-        let item = part.as_inline_table().and_then(|part| part.get("item")).ok_or_else(unknown)?;
-        kind(item).map(Box::new)
-    };
-    let list = || part.as_array().ok_or_else(unknown);
-    Ok(match key {
-        "text" => Kind::Text { max: Some(size(part, None)?) },
-        "enum" => Kind::Enum(list()?.iter().filter_map(Value::as_str).map(str::to_string).collect()),
-        "array" => Kind::Array { len: size(part, Some("len"))?, item: item()? },
-        "list" => Kind::List { max: size(part, Some("max"))?, item: item()? },
-        "per_robot" => Kind::PerRobot(Box::new(kind(part)?)),
-        "optional" => Kind::Optional(Box::new(kind(part)?)),
-        "struct" => Kind::Struct(entries(list()?)?),
-        _ => return Err(unknown()),
-    })
-}
-
-fn entries(list: &Array) -> Result<Vec<Entry>, String> {
-    list.iter().map(|value| entry(value.as_inline_table().ok_or("not a table")?)).collect()
 }
 
 /// The value at a dotted path of a values document, with its text on one line.
@@ -421,9 +332,7 @@ fn config_text(reader: &Reader, record: u64) -> Result<(u64, &str), String> {
 mod tests {
     use super::*;
     use crate::testing::{Recording, START, TempDir, at};
-    use base::containers::FixedVec;
-    use base::{Duration, RobotArray, Vec2};
-    use config::Config;
+    use config::Kind;
     use record::store::{SegmentSize, Writer};
 
     const SIZE: SegmentSize = SegmentSize { bytes: 1 << 20, rows: 1 << 10 };
@@ -481,15 +390,25 @@ mod tests {
     fn newer_values_replace_the_changes_before_them() {
         let dir = TempDir::new("values");
         let mut writer = Writer::create(dir.path(), START, START, "test", SIZE).unwrap();
-        let schema = r#"values = [{ path = "a", type = "int", default = 0, restart = "process" }]"#;
+        let schema = r#"values = [{ path = "a", doc = "", type = "int", default = 0, user = false, restart = "process" }]"#;
         let mut put = |part, version, seconds, text: &str| {
             writer.config(part, version, at(seconds), text.as_bytes()).unwrap();
         };
         put(ConfigPart::Schema, 1, 0.0, schema);
         put(ConfigPart::Values, 1, 0.0, "a = 1");
-        put(ConfigPart::Change, 2, 1.0, "changes = [{ path = 'a', old = 1, new = 2, source = 'edit' }]");
+        put(
+            ConfigPart::Change,
+            2,
+            1.0,
+            "changes = [{ path = 'a', old = 1, new = 2, source = 'edit', restart = 'live' }]",
+        );
         put(ConfigPart::Values, 3, 2.0, "a = 3");
-        put(ConfigPart::Change, 4, 3.0, "changes = [{ path = 'a', old = 3, new = 4, source = 'edit' }]");
+        put(
+            ConfigPart::Change,
+            4,
+            3.0,
+            "changes = [{ path = 'a', old = 3, new = 4, source = 'edit', restart = 'live' }]",
+        );
         put(ConfigPart::Change, 5, 4.0, "changes = [");
         writer.close();
         let recording = Recording::open(dir);
@@ -513,12 +432,17 @@ mod tests {
         let mut put = |part, version, seconds, text: &str| {
             writer.config(part, version, at(seconds), text.as_bytes()).unwrap();
         };
-        let schema = r#"values = [{ path = "a", type = "int", default = 0 }, { path = "b", type = "int", default = 0 }]"#;
+        let schema = r#"values = [
+            { path = "a", doc = "", type = "int", default = 0, user = false, restart = "live" },
+            { path = "b", doc = "", type = "int", default = 0, user = false, restart = "live" },
+        ]"#;
         put(ConfigPart::Schema, 1, 0.0, schema);
         put(ConfigPart::Values, 1, 0.0, "a = 0\nb = 0");
         for n in 1..=600 {
             let path = ["a", "b", "gone"][n % 3];
-            let text = format!("changes = [{{ path = '{path}', old = 0, new = {n}, source = 'edit' }}]");
+            let text = format!(
+                "changes = [{{ path = '{path}', old = 0, new = {n}, source = 'edit', restart = 'live' }}]"
+            );
             put(ConfigPart::Change, n as u64 + 1, n as f64 / 2.0, &text);
         }
         writer.close();
@@ -579,27 +503,13 @@ mod tests {
     }
 
     #[test]
-    fn what_makes_no_sense_is_reported_and_the_rest_is_kept() {
-        assert_eq!(parse_schema("values = [").1.len(), 1);
-        assert_eq!(parse_schema("").1.len(), 1);
-        assert_eq!(parse_changes("changes = 3").1.len(), 1);
-        let deep = "a.".repeat(100_000) + "a";
-        let text = format!(
-            r#"values = [
-              3,
-              {{ path = "{deep}", type = "int", default = 0 }},
-              {{ path = "a", type = "quaternion", default = 0 }},
-              {{ path = "b", type = {{ array = {{ len = -1, item = "int" }} }}, default = 0 }},
-              {{ path = "c", type = {{ list = 3 }}, default = 0 }},
-              {{ path = "d", type = "int" }},
-              {{ path = "e", type = "int", default = 7, colour = "red" }},
-            ]
-            other = 1"#
-        );
-        let (entries, problems) = parse_schema(&text);
-        assert_eq!(entries.iter().map(|entry| entry.path.as_str()).collect::<Vec<_>>(), ["e"]);
-        assert_eq!(problems.len(), 6, "{problems:?}");
-        assert!(problems[2].contains("quaternion"));
+    fn a_text_that_cannot_be_read_is_a_problem_and_no_entries() {
+        for text in ["values = [", "", "values = [3]"] {
+            let (entries, problems) = parse_schema(text);
+            assert_eq!((entries.len(), problems.len()), (0, 1), "{text}");
+        }
+        let (changes, problems) = parse_changes("changes = 3");
+        assert_eq!((changes.len(), problems.len()), (0, 1));
     }
 
     #[test]
@@ -609,107 +519,5 @@ mod tests {
         assert!(same_value("{ a = 1, b = 2 }", "{b=2,a=1}") && same_value("\"x\"", "'x'"));
         assert!(!same_value("1", "true") && !same_value("[1]", "[1, 2]"));
         assert!(!same_value("9007199254740993", "9007199254740992"), "beyond the precision of a float");
-    }
-
-    #[derive(Config, Clone, Copy)]
-    struct Item {
-        /// Has a "quote"
-        #[config(default = 1.5, unit = "mm", range = 0.0..=2.0, step = 0.5)]
-        x: f32,
-    }
-
-    #[derive(Config, Clone)]
-    struct Everything {
-        /// A whole number
-        #[config(default = 3, user, restart = "module")]
-        int: i64,
-        /// Text
-        #[config(default = "it's".into())]
-        text: base::FixedStr<16>,
-        /// Any text
-        #[config(default = "a\nb".into())]
-        long: String,
-        /// An array
-        #[config(default = [Vec2::X; 2])]
-        array: [Vec2; 2],
-        /// A list of structs
-        #[config(default = FixedVec::new())]
-        list: FixedVec<Item, 4>,
-        /// For some robots
-        #[config(default = RobotArray::new())]
-        per_robot: RobotArray<bool>,
-        /// Perhaps
-        #[config(default = None, range = Duration::ZERO..=Duration::from_secs(1))]
-        optional: Option<Duration>,
-        /// A direction
-        #[config(default = base::Angle::from_deg(45.0), range = 0.0..=90.0)]
-        angle: base::Angle,
-        item: Item,
-    }
-
-    /// Takes the type's own limits out of every integer: the recording does not have them.
-    fn without_limits(entries: Vec<Entry>) -> Vec<Entry> {
-        fn free(kind: Kind) -> Kind {
-            let boxed = |item: Box<Kind>| Box::new(free(*item));
-            match kind {
-                Kind::Int { .. } => Kind::Int { min: i64::MIN, max: i64::MAX },
-                Kind::Array { len, item } => Kind::Array { len, item: boxed(item) },
-                Kind::List { max, item } => Kind::List { max, item: boxed(item) },
-                Kind::PerRobot(item) => Kind::PerRobot(boxed(item)),
-                Kind::Optional(item) => Kind::Optional(boxed(item)),
-                Kind::Struct(entries) => Kind::Struct(without_limits(entries)),
-                other => other,
-            }
-        }
-        entries.into_iter().map(|entry| Entry { kind: free(entry.kind.clone()), ..entry }).collect()
-    }
-
-    #[test]
-    fn the_schema_the_stack_writes_is_read_back() {
-        for schema in [config::schema::<tyr::shell_cfg::Cfg>(), config::schema::<Everything>()] {
-            let (entries, problems) = parse_schema(&tyr::session::schema_toml(&schema));
-            assert_eq!(problems, Vec::<String>::new());
-            assert_eq!(entries, without_limits(schema));
-        }
-    }
-
-    #[test]
-    fn the_values_the_stack_writes_are_read_back() {
-        let text = config::to_text(&tyr::shell_cfg::Cfg::default());
-        let doc: DocumentMut = text.parse().unwrap();
-        for entry in config::schema::<tyr::shell_cfg::Cfg>() {
-            let value = lookup(&doc, &entry.path).map(|value| value.text);
-            assert_eq!(value.as_ref(), Some(&entry.default), "{}", entry.path);
-        }
-    }
-
-    #[test]
-    fn the_changes_the_stack_writes_are_read_back() {
-        use config::Source;
-        let sources = [
-            (Source::Default, "default"),
-            (Source::Project, "project"),
-            (Source::User, "user"),
-            (Source::Edit, "edit"),
-        ];
-        let values =
-            [("600.0", "900.0"), ("\"1s\"", "\"a\\nb\""), ("[1.0, 2.0]", "[]"), ("{ 3 = 1.05 }", "{}")];
-        let changes = sources.iter().zip(values).map(|((source, _), (old, new))| config::Change {
-            path: format!("a.{old}"),
-            old: old.into(),
-            new: new.into(),
-            source: *source,
-            restart: Restart::Live,
-        });
-        let changes: Vec<_> = changes.collect();
-        let (parsed, problems) = parse_changes(&tyr::session::changes_toml(&changes));
-        assert_eq!(problems, Vec::<String>::new());
-        let expected = changes.into_iter().zip(sources).map(|(change, (_, source))| ValueChange {
-            path: change.path,
-            old: Toml::parse(&change.old),
-            new: Toml::parse(&change.new),
-            source: source.into(),
-        });
-        assert_eq!(parsed, expected.collect::<Vec<_>>());
     }
 }
