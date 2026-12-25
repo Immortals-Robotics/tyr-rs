@@ -469,9 +469,12 @@ pub(crate) const LOCK_FILE: &str = "lock";
 
 /// Whether a writer is alive. A session copied without its lock file has none.
 pub(crate) fn has_writer(dir: &Path) -> bool {
-    let Ok(lock) = File::open(dir.join(LOCK_FILE)) else { return false };
-    // Any failure to take the lock counts as held: wrong only in the safe direction.
-    lock.try_lock_shared().is_err()
+    match File::open(dir.join(LOCK_FILE)) {
+        // Any other failure, here or to take the lock, counts as held: wrong only in the safe
+        // direction.
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+        Ok(lock) => lock.try_lock_shared().is_err(),
+    }
 }
 
 #[cfg(test)]

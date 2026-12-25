@@ -556,6 +556,20 @@ fn pruning_takes_the_oldest_and_leaves_live_sessions() {
     assert_eq!(sessions::prune(&temp.0, 0, 0).unwrap().deleted, 1, "its writer is gone");
 }
 
+/// Out of file descriptors, for one. Here the lock is a link to itself, which works for root.
+#[cfg(unix)]
+#[test]
+fn a_lock_that_cannot_be_opened_counts_as_held() {
+    let temp = TempDir::new();
+    let dir = temp.join("a");
+    create(&dir, SMALL).close();
+    fs::remove_file(dir.join("lock")).unwrap();
+    assert!(!sessions::list(&temp.0).unwrap()[0].live, "no lock, no writer");
+    std::os::unix::fs::symlink("lock", dir.join("lock")).unwrap();
+    assert!(sessions::list(&temp.0).unwrap()[0].live);
+    assert_eq!(sessions::prune(&temp.0, 0, 0).unwrap().deleted, 0);
+}
+
 /// Run it on a file system of a megabyte or so; without the reservation it ends in SIGBUS:
 ///
 /// ```sh
