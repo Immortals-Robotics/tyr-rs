@@ -318,15 +318,17 @@ calibration (`LinkCfg`) whose defaults send what TyrSharp sent.
 - What Rust does: in Rust an absent robot is told to halt, so discharging on every halt would empty
   the kicker at every occlusion. A halt therefore carries a flag, `RobotCommand::discharge`, and
   `zmq_commands` sends the message to discharge only with it. The shell sets the flag when people may
-  handle the robots: the referee's halt (also a referee that went silent or was never heard), the
-  emergency stop, a team that is switched off (its robots that nobody holds), and the final halt at the
-  end of a run. Every other halt (the robot or the whole
-  picture lost, a person's controller silent, a broken command, the AI telling a robot to stand
+  handle the robots: the referee's halt (also a referee that went silent, and for robots of the AI one
+  that was never heard), the emergency stop, a team that is switched off (its robots that nobody
+  holds), and the final halt at the end of a run. It looks at each of these and not at the one cause
+  that the recording gives for a halt, so a referee's halt discharges also when vision or a person's
+  controller is silent at the same time. Every other halt (the robot or the whole picture lost, a
+  person's controller silent, a broken command, a thread that hangs, the AI telling a robot to stand
   still) says nothing about the capacitors, so the last message, to charge, stands. The rule is one
-  function, `tyr::safety::discharges`. What the firmware does with the charge when the messages stop
-  is not known.
+  function, `people_may_come` in `tyr::safety`. What the firmware does with the charge when the
+  messages stop is not known.
 - Test: `io::convert::command::tests::only_a_halt_that_says_so_discharges`,
-  `tyr::safety::tests::only_people_on_the_field_discharge`,
+  `tyr::safety::tests::{only_people_on_the_field_discharge, a_halt_discharges_whatever_else_is_wrong}`,
   `tyr::live::robots::tests::a_robot_is_left_alone_only_after_it_has_heard_the_halt`
 - Parity: mask `MikonaCommand` of halted robots.
 
