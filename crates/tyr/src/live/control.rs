@@ -624,9 +624,9 @@ mod tests {
         let mut hands = hands();
         let late = |hands: &mut Hands, connection, team, robots: &[usize]| {
             let mut manual = Manual { team, ..Manual::default() };
-            robots
-                .iter()
-                .for_each(|&i| drop(manual.orders.insert(RobotId::from_index(i), ManualOrder::Hold)));
+            for &i in robots {
+                manual.orders.insert(RobotId::from_index(i), ManualOrder::Hold);
+            }
             let time = hands.housekeeper.shared.clock.now() - Duration::from_secs(10);
             hands.housekeeper.handle(Arrived { connection, time }, &Request::Manual { manual })
         };
