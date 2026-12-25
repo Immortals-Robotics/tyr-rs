@@ -188,6 +188,40 @@ fn numbers_are_written_as_short_as_they_read() {
 }
 
 #[test]
+fn every_angle_and_number_reads_back_exactly() {
+    #[derive(Config, Clone)]
+    struct Free {
+        /// Any angle
+        #[config(default = Angle::ZERO)]
+        angle: Angle,
+    }
+    let check = |angle: Angle| {
+        let text = to_text(&Free { angle });
+        let (back, problems) = from_text::<Free>(&text);
+        assert!(problems.is_empty(), "{text}: {problems:?}");
+        assert_eq!(back.angle.rad().to_bits(), angle.rad().to_bits(), "{text} for {:?}", angle.rad());
+    };
+    check(Angle::from_deg(107.83139));
+    for rad in [0.0, -0.0, 0.3, 1e-20, f32::MIN_POSITIVE, 1e-45, 3.1415925, -3.1415925] {
+        check(Angle::from_rad(rad));
+    }
+    check(Angle::HALF_TURN);
+    let mut state = 0x99_u64;
+    for _ in 0..200_000 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        check(Angle::from_deg(((state % 36_000_000) as f64 / 1e5 - 180.0) as f32));
+        check(Angle::from_rad((state % 6_283_185) as f32 / 1e6 - 3.1415925));
+        let number = f32::from_bits(state as u32);
+        if number.is_finite() {
+            let written = number.to_toml().as_float().unwrap() as f32;
+            assert_eq!(written.to_bits(), number.to_bits(), "{number}");
+        }
+    }
+}
+
+#[test]
 fn bad_values_are_rejected_whole_and_reported() {
     use ProblemKind::{OutOfRange, WrongType};
     for (text, kind, path, message) in [
