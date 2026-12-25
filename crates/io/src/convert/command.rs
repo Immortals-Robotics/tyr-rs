@@ -196,14 +196,16 @@ fn clamp_abs(value: f32, max: f32) -> f32 {
 /// The speed at which the ball should leave the robot, in m/s, as (flat, chip). At least one
 /// of them is 0.
 fn launch_speeds(kick: Kick, cfg: &LinkCfg) -> (f32, f32) {
-    let max = cfg.max_kick_speed / MM_PER_M;
+    let max = cfg.max_kick_speed.max(0.0) / MM_PER_M;
     match kick {
         Kick::None => (0.0, 0.0),
         Kick::Flat { speed } => ((speed / MM_PER_M).clamp(0.0, max), 0.0),
         Kick::Chip { distance } => {
-            let distance = distance.max(0.0) / MM_PER_M;
             let sin_2a = (cfg.chip_angle + cfg.chip_angle).sin();
-            (0.0, (GRAVITY * distance / sin_2a).sqrt().min(max))
+            // Along the ground or straight up no speed gives a distance. The sine of half a turn
+            // is not quite 0, hence the margin; the range of `chip_angle` stays above 0.34.
+            let possible = distance > 0.0 && sin_2a > 0.01;
+            (0.0, if possible { (GRAVITY * distance / MM_PER_M / sin_2a).sqrt().min(max) } else { 0.0 })
         }
     }
 }
@@ -629,6 +631,25 @@ mod tests {
         assert_close!(speed, 4.429_447, 1e-5);
         assert_close!(angle, 45.0, 1e-4);
         assert_eq!(kick(Kick::Chip { distance: 10_000.0 }).0, 6.5);
+    }
+
+    /// The config file cannot hold these values, but code can.
+    #[test]
+    fn a_kick_that_makes_no_sense_is_no_kick() {
+        let speeds = |degrees, max_kick_speed, kick| {
+            let chip_angle = Angle::from_deg(degrees);
+            launch_speeds(kick, &LinkCfg { chip_angle, max_kick_speed, ..Default::default() })
+        };
+        for degrees in [0.0, 90.0, 100.0, 180.0, -45.0] {
+            for distance in [0.0, 2000.0, 1e30] {
+                assert_eq!(speeds(degrees, 6500.0, Kick::Chip { distance }), (0.0, 0.0), "{degrees}");
+            }
+        }
+        assert_eq!(speeds(45.0, 6500.0, Kick::Chip { distance: 0.0 }), (0.0, 0.0));
+        for max in [-1.0, f32::NAN] {
+            assert_eq!(speeds(45.0, max, Kick::Flat { speed: 3000.0 }), (0.0, 0.0));
+            assert_eq!(speeds(45.0, max, Kick::Chip { distance: 2000.0 }), (0.0, 0.0));
+        }
     }
 
     /// Flies the ball in small steps at several angles.
