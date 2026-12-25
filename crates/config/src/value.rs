@@ -35,6 +35,10 @@ pub trait Config: Clone {
         true
     }
 
+    /// Sets every value tagged `restart` to what it is in `startup`. The tags inside a container
+    /// do not count, only the one of the container.
+    fn hold_restart(&mut self, _startup: &Self) {}
+
     /// For a group, appends the entries below `path` with `self` as the defaults.
     fn describe(&self, _path: &str, _out: &mut Vec<Entry>) {}
 }
@@ -294,9 +298,11 @@ macro_rules! integers {
                 let max = i64::try_from(<$t>::MAX).unwrap_or(i64::MAX);
                 loader.set(item, self, value, format_args!("a whole number from {} to {max}", <$t>::MIN));
             }
-            /// TOML integers are `i64`; a larger `u64` is written as the largest `i64`.
+            /// TOML integers are `i64`. A larger `u64`, which only a default can be, is written
+            /// as text, so that it is reported when it is read back and never becomes another
+            /// number.
             fn to_toml(&self) -> Value {
-                Value::from(i64::try_from(*self).unwrap_or(i64::MAX))
+                i64::try_from(*self).map_or_else(|_| Value::from(self.to_string()), Value::from)
             }
             fn in_range(&self, range: &RangeInclusive<$t>) -> bool {
                 range.contains(self)
@@ -309,7 +315,33 @@ integers!(i8 i16 i32 i64 isize u8 u16 u32 u64 usize);
 /// The `f64` with the shortest decimal form that reads back as `value`, so that `1.2` is
 /// written `1.2` and not `1.2000000476837158`.
 fn shortest(value: f32) -> f64 {
-    value.to_string().parse().unwrap_or(value as f64)
+    value.to_string().parse().ok().filter(|&short: &f64| short as f32 == value).unwrap_or(value as f64)
+}
+
+/// The angle of this many degrees. Not every angle is a whole number of `f32` steps in degrees,
+/// so a number with more digits than an `f32` has is converted in `f64`.
+fn angle_from_deg(deg: f64) -> Angle {
+    let single = deg as f32;
+    if shortest(single) == deg { Angle::from_deg(single) } else { Angle::from_rad(deg.to_radians() as f32) }
+}
+
+/// Text as TOML, on one line: line breaks inside a value would be at the mercy of the line
+/// endings of the file.
+fn text_value(text: &str) -> Value {
+    if !text.contains('\n') {
+        return Value::from(text);
+    }
+    let mut quoted = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '\n' => quoted.push_str("\\n"),
+            '"' | '\\' => quoted.extend(['\\', c]),
+            c if c.is_control() => quoted.push_str(&format!("\\u{:04X}", c as u32)),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted.parse().expect("everything special is escaped")
 }
 
 fn number(item: &Item) -> Option<f64> {
@@ -387,15 +419,17 @@ impl Config for Angle {
         Kind::Angle
     }
     fn load(&mut self, item: &Item, loader: &mut Loader<'_>) {
-        let value = number(item).map(|v| v as f32).filter(|v| v.is_finite()).map(Angle::from_deg);
+        let value = number(item).filter(|v| (*v as f32).is_finite()).map(angle_from_deg);
         loader.set(item, self, value, "an angle in degrees");
     }
-    /// Radians do not convert back to the degrees they came from, so this looks for the
-    /// fewest decimals that give the same angle: 45 is written `45.0` and not `45.000004`.
+    /// The fewest digits that give the same angle: 45 is written `45.0` and not `45.000004`.
     fn to_toml(&self) -> Value {
-        let deg = self.deg();
-        let rounded = (0..8).filter_map(|decimals| format!("{deg:.decimals$}").parse::<f32>().ok());
-        rounded.into_iter().find(|&deg| Angle::from_deg(deg) == *self).unwrap_or(deg).to_toml()
+        let deg = (self.rad() as f64).to_degrees();
+        let rounded = (0..17).filter_map(|digits| format!("{deg:.digits$e}").parse().ok());
+        let exact = |&deg: &f64| angle_from_deg(deg).rad().to_bits() == self.rad().to_bits();
+        // All 17 digits fail only when they happen to be the short form of an `f32`, and then
+        // the next number is not.
+        Value::from(rounded.into_iter().find(exact).unwrap_or(deg.next_up()))
     }
     /// Whether the direction lies on the arc, however it is written: 270 and -90 are the same
     /// direction. The margin covers the conversion to radians and back.
@@ -448,7 +482,7 @@ impl<const N: usize> Config for FixedStr<N> {
         loader.set(item, self, value, format_args!("text of at most {N} bytes"));
     }
     fn to_toml(&self) -> Value {
-        Value::from(self.as_str())
+        text_value(self.as_str())
     }
 }
 
@@ -462,7 +496,7 @@ impl Config for String {
         loader.set(item, self, item.as_str().map(str::to_string), "text");
     }
     fn to_toml(&self) -> Value {
-        Value::from(self.as_str())
+        text_value(self.as_str())
     }
 }
 
@@ -520,7 +554,8 @@ impl<T: Config + Copy + Default, const N: usize> Config for FixedVec<T, N> {
         for (i, item) in items.iter().enumerate() {
             let mut value = T::default();
             loader.below(format_args!("[{i}]"), |loader| value.load(item, loader));
-            self.push(value);
+            // Fits: the length was checked above.
+            let _ = self.push(value);
         }
     }
     fn to_toml(&self) -> Value {

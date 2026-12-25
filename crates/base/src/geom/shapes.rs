@@ -3,6 +3,24 @@ use macros::Record;
 
 use crate::angle::Angle;
 
+/// `a.min(b)`, but NaN on an axis where either is. `Vec2::min` can answer with the other one.
+#[inline]
+fn min(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2::select(a.cmplt(b) | a.is_nan_mask(), a, b)
+}
+
+/// `a.max(b)`, but NaN on an axis where either is.
+#[inline]
+fn max(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2::select(a.cmpgt(b) | a.is_nan_mask(), a, b)
+}
+
+/// Zero for a negative length. NaN stays, unlike with `f32::max`.
+#[inline]
+fn at_least_zero(length: f32) -> f32 {
+    if length < 0.0 { 0.0 } else { length }
+}
+
 /// An infinite line: a point on it and a unit direction.
 ///
 /// The direction makes the two sides distinct (see [`Line::signed_distance`]) and orders the
@@ -98,7 +116,7 @@ impl Segment {
     }
 }
 
-/// A filled circle.
+/// A filled circle. One with a negative or NaN radius is empty.
 #[derive(Clone, Copy, PartialEq, Debug, Default, Record)]
 #[repr(C)]
 pub struct Circle {
@@ -114,7 +132,7 @@ impl Circle {
     /// Grown by `margin`, or shrunk by a negative one, down to a point at most.
     #[inline]
     pub fn expanded(self, margin: f32) -> Self {
-        Self { center: self.center, radius: (self.radius + margin).max(0.0) }
+        Self { center: self.center, radius: at_least_zero(self.radius + margin) }
     }
     /// Distance from the edge, negative inside.
     #[inline]
@@ -124,7 +142,7 @@ impl Circle {
     /// The edge counts as inside.
     #[inline]
     pub fn contains(self, p: Vec2) -> bool {
-        self.center.distance_squared(p) <= self.radius * self.radius
+        self.radius >= 0.0 && self.center.distance_squared(p) <= self.radius * self.radius
     }
     /// The closest point that is not in the interior: `p` itself when it is outside, else a
     /// point on the edge. Rounding can leave that point a hair inside, so expand by a little
@@ -155,7 +173,7 @@ impl Rect {
     /// From any two opposite corners.
     #[inline]
     pub fn from_corners(a: Vec2, b: Vec2) -> Self {
-        Self { min: a.min(b), max: a.max(b) }
+        Self { min: min(a, b), max: max(a, b) }
     }
     #[inline]
     pub fn from_center(center: Vec2, size: Vec2) -> Self {
@@ -175,16 +193,16 @@ impl Rect {
     pub fn expanded(self, margin: f32) -> Self {
         let center = self.center();
         Self {
-            min: (self.min - Vec2::splat(margin)).min(center),
-            max: (self.max + Vec2::splat(margin)).max(center),
+            min: min(self.min - Vec2::splat(margin), center),
+            max: max(self.max + Vec2::splat(margin), center),
         }
     }
     /// Distance from the edge, negative inside. Beyond a corner this is the distance to the
     /// corner, so it can exceed `margin` for a point that `expanded(margin)` contains.
     #[inline]
     pub fn distance(self, p: Vec2) -> f32 {
-        let beyond = (self.min - p).max(p - self.max);
-        beyond.max(Vec2::ZERO).length() + beyond.max_element().min(0.0)
+        let beyond = max(self.min - p, p - self.max);
+        max(beyond, Vec2::ZERO).length() + beyond.max_element().min(0.0)
     }
     /// The edge counts as inside.
     #[inline]
@@ -194,7 +212,7 @@ impl Rect {
     /// The closest point of the rectangle: `p` itself when it is inside.
     #[inline]
     pub fn nearest_inside(self, p: Vec2) -> Vec2 {
-        p.max(self.min).min(self.max)
+        min(max(p, self.min), self.max)
     }
     /// The closest point that is not in the interior: `p` itself when it is outside, else a
     /// point on the closest side. That point is on the edge, which [`Rect::contains`] counts
@@ -230,12 +248,16 @@ impl Rect {
             let (min, max) = (self.min[axis] - origin[axis], self.max[axis] - origin[axis]);
             if delta[axis] == 0.0 {
                 // Parallel to this pair of sides: in between them everywhere or nowhere.
-                if min > 0.0 || max < 0.0 {
+                let between = min <= 0.0 && max >= 0.0;
+                if !between {
                     return None;
                 }
                 continue;
             }
             let (a, b) = (min / delta[axis], max / delta[axis]);
+            if a.is_nan() || b.is_nan() {
+                return None;
+            }
             enter = enter.max(a.min(b));
             exit = exit.min(a.max(b));
         }
@@ -258,7 +280,11 @@ impl RobotShape {
     /// Every side moved outwards by `margin`, the front as much as the round part.
     #[inline]
     pub fn expanded(self, margin: f32) -> Self {
-        Self { radius: (self.radius + margin).max(0.0), front: (self.front + margin).max(0.0), ..self }
+        Self {
+            radius: at_least_zero(self.radius + margin),
+            front: at_least_zero(self.front + margin),
+            ..self
+        }
     }
     /// The edge counts as inside.
     #[inline]
@@ -269,20 +295,21 @@ impl RobotShape {
     /// The flat front, from its left end to its right end as the robot sees them.
     #[inline]
     pub fn front_line(self) -> Segment {
-        let front = self.front.min(self.radius);
+        let front = if self.front > self.radius { self.radius } else { self.front };
         let forward = self.angle.to_vec();
         let middle = self.center + forward * front;
-        let half = forward.perp() * (self.radius * self.radius - front * front).max(0.0).sqrt();
+        let half = forward.perp() * at_least_zero(self.radius * self.radius - front * front).sqrt();
         Segment::new(middle + half, middle - half)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::testing::{Rand, assert_near};
+    use super::super::testing::{assert_near, point};
     use super::super::vec::Vec2Ext;
     use super::*;
     use crate::math::PI;
+    use crate::rng::Rng;
 
     fn v(x: f32, y: f32) -> Vec2 {
         Vec2::new(x, y)
@@ -319,15 +346,15 @@ mod tests {
     #[test]
     fn line_closest_point_is_the_closest() {
         let seed = 2;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..500 {
-            let (a, b, p) = (rand.point(6000.0), rand.point(6000.0), rand.point(6000.0));
+            let (a, b, p) = (point(&mut rng, 6000.0), point(&mut rng, 6000.0), point(&mut rng, 6000.0));
             let line = Line::through(a, b).unwrap();
             assert!(line.distance(b) < 0.01, "seed {seed}: {a} {b}");
             let best = line.closest_point(p).distance(p);
             assert!((best - line.distance(p)).abs() < 0.01, "seed {seed}: {a} {b} {p}");
             for _ in 0..20 {
-                let other = line.at(rand.range(-9000.0, 9000.0));
+                let other = line.at(rng.range(-9000.0, 9000.0));
                 assert!(other.distance(p) >= best - 0.01, "seed {seed}: {a} {b} {p} {other}");
             }
         }
@@ -346,10 +373,10 @@ mod tests {
         assert_eq!(dot.line(), None);
 
         let seed = 3;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..500 {
-            let s = Segment::new(rand.point(6000.0), rand.point(6000.0));
-            let p = rand.point(6000.0);
+            let s = Segment::new(point(&mut rng, 6000.0), point(&mut rng, 6000.0));
+            let p = point(&mut rng, 6000.0);
             let best = s.distance(p);
             for i in 0..=20 {
                 let other = s.start.lerp(s.end, i as f32 / 20.0);
@@ -401,10 +428,10 @@ mod tests {
         assert_eq!(r.distance(v(100.0, 100.0)), 0.0);
 
         let seed = 4;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..2000 {
-            let r = Rect::from_corners(rand.point(1000.0), rand.point(1000.0));
-            let p = rand.point(2000.0);
+            let r = Rect::from_corners(point(&mut rng, 1000.0), point(&mut rng, 1000.0));
+            let p = point(&mut rng, 2000.0);
             let expected = if r.contains(p) {
                 -p.distance(r.nearest_outside(p))
             } else {
@@ -442,17 +469,17 @@ mod tests {
     #[test]
     fn nearest_outside_is_outside_and_nearest() {
         let seed = 5;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..500 {
-            let r =
-                Rect::from_corners(rand.point(1000.0), rand.point(1000.0)).expanded(rand.range(0.0, 200.0));
-            let c = Circle::new(rand.point(1000.0), rand.range(0.0, 800.0));
-            let p = rand.point(1500.0);
+            let r = Rect::from_corners(point(&mut rng, 1000.0), point(&mut rng, 1000.0))
+                .expanded(rng.range(0.0, 200.0));
+            let c = Circle::new(point(&mut rng, 1000.0), rng.range(0.0, 800.0));
+            let p = point(&mut rng, 1500.0);
             let (by_rect, by_circle) = (r.nearest_outside(p), c.nearest_outside(p));
             assert!(r.distance(by_rect) > -0.01, "seed {seed}: {r:?} {p}");
             assert!(c.distance(by_circle) > -0.01, "seed {seed}: {c:?} {p}");
             for _ in 0..50 {
-                let other = rand.point(2000.0);
+                let other = point(&mut rng, 2000.0);
                 if !r.contains(other) {
                     assert!(
                         other.distance(p) >= by_rect.distance(p) - 0.01,
@@ -486,11 +513,11 @@ mod tests {
         assert_eq!(hits(v(100.0, 50.0), v(200.0, 50.0)), (true, true), "leaves from the edge");
 
         let seed = 6;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..3000 {
-            let r = Rect::from_corners(rand.point(500.0), rand.point(500.0));
-            let c = Circle::new(rand.point(500.0), rand.range(0.0, 300.0));
-            let s = Segment::new(rand.point(1000.0), rand.point(1000.0));
+            let r = Rect::from_corners(point(&mut rng, 500.0), point(&mut rng, 500.0));
+            let c = Circle::new(point(&mut rng, 500.0), rng.range(0.0, 300.0));
+            let s = Segment::new(point(&mut rng, 1000.0), point(&mut rng, 1000.0));
             // Sampling can miss a graze, so shrink or grow the shape by the sampling step.
             let samples = || (0..=400).map(|i| s.start.lerp(s.end, i as f32 / 400.0));
             let slack = s.length() / 400.0;
@@ -526,10 +553,10 @@ mod tests {
         assert_eq!(round.front_line().length(), 0.0);
 
         let seed = 7;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..500 {
-            let angle = Angle::from_rad(rand.range(-PI, PI));
-            let turned = RobotShape { center: rand.point(6000.0), angle, ..robot };
+            let angle = Angle::from_rad(rng.range(-PI, PI));
+            let turned = RobotShape { center: point(&mut rng, 6000.0), angle, ..robot };
             let front = turned.front_line();
             for end in [front.start, front.end] {
                 assert!((end.distance(turned.center) - 90.0).abs() < 0.01, "seed {seed}: {turned:?}");
@@ -537,6 +564,57 @@ mod tests {
             let middle = front.start.midpoint(front.end) - turned.center;
             assert_near(middle, angle.to_vec() * 75.0, 0.01);
             assert!(angle.to_vec().rotation_to(front.start - turned.center).rad() > 0.0);
+        }
+    }
+
+    #[test]
+    fn a_circle_with_a_negative_radius_is_empty() {
+        let c = Circle::new(Vec2::ZERO, -50.0);
+        assert!(!c.contains(v(30.0, 0.0)) && !c.contains(Vec2::ZERO));
+        assert_eq!(c.nearest_outside(v(10.0, 0.0)), v(10.0, 0.0));
+        assert!(!c.hits_segment(Segment::new(v(-90.0, 0.0), v(90.0, 0.0))));
+        let robot = RobotShape { center: Vec2::ZERO, angle: Angle::ZERO, radius: -90.0, front: 75.0 };
+        assert!(!robot.contains(Vec2::ZERO));
+    }
+
+    #[test]
+    fn nan_is_in_nothing_and_stays_nan() {
+        const NAN: f32 = f32::NAN;
+        let rect = Rect::from_corners(Vec2::ZERO, v(100.0, 100.0));
+        let circle = Circle::new(v(50.0, 50.0), 50.0);
+        let inside = v(40.0, 50.0);
+        for bad in [v(NAN, 50.0), v(50.0, NAN), Vec2::NAN] {
+            for s in [Segment::new(bad, inside), Segment::new(inside, bad), Segment::new(bad, bad)] {
+                assert!(!rect.hits_segment(s) && !circle.hits_segment(s), "{s:?}");
+            }
+            assert!(!rect.contains(bad) && !circle.contains(bad), "{bad}");
+            assert!(rect.distance(bad).is_nan() && circle.distance(bad).is_nan(), "{bad}");
+            assert!(rect.nearest_inside(bad).is_nan() && rect.nearest_outside(bad).is_nan(), "{bad}");
+            assert!(circle.nearest_outside(bad).is_nan(), "{bad}");
+
+            let through = Segment::new(v(-9.0, 50.0), v(109.0, 50.0));
+            assert!(!Circle::new(bad, 50.0).hits_segment(through), "{bad}");
+            let rects = [Rect::from_corners(bad, inside), Rect::from_corners(inside, bad)];
+            for r in rects.into_iter().chain(rects.map(|r| r.expanded(10.0))) {
+                assert!(!r.contains(inside) && !r.hits_segment(through), "{r:?}");
+                assert!(r.distance(inside).is_nan() && r.nearest_inside(inside).is_nan(), "{r:?}");
+            }
+        }
+        for c in [Circle::new(inside, NAN), circle.expanded(NAN), Circle::new(inside, NAN).expanded(1.0)] {
+            assert!(!c.contains(c.center) && !c.hits_segment(Segment::new(inside, v(60.0, 50.0))), "{c:?}");
+        }
+        assert!(!rect.expanded(NAN).contains(rect.center()));
+
+        let robot = RobotShape { center: inside, angle: Angle::ZERO, radius: 90.0, front: 75.0 };
+        let broken = [
+            RobotShape { center: v(NAN, 0.0), ..robot },
+            RobotShape { radius: NAN, ..robot },
+            RobotShape { front: NAN, ..robot },
+            robot.expanded(NAN),
+        ];
+        for r in broken.into_iter().chain(broken.map(|r| r.expanded(1.0))) {
+            let front = r.front_line();
+            assert!(!r.contains(inside) && front.start.is_nan() && front.end.is_nan(), "{r:?}");
         }
     }
 }

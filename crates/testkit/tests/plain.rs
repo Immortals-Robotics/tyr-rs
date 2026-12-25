@@ -59,7 +59,7 @@ fn failing_seed_is_reported_and_can_be_pinned() {
 #[ignore = "run by bench_reports_and_appends_csv"]
 fn bench_a_sleep() {
     let sleep = || std::thread::sleep(std::time::Duration::from_millis(2));
-    let timing = testkit::bench("sleep", sleep);
+    let timing = testkit::bench("sleep, \"2 ms\"", sleep);
     assert!(timing.min >= 2e6, "{timing:?}");
     assert!(timing.min <= timing.median && timing.min <= timing.mean, "{timing:?}");
 }
@@ -75,9 +75,19 @@ fn bench_reports_and_appends_csv() {
     std::fs::remove_file(&path).unwrap();
     assert_eq!(csv.lines().count(), 2, "{csv}");
     for line in csv.lines() {
-        let fields: Vec<&str> = line.split(',').collect();
-        assert_eq!(fields[0], "sleep");
-        assert_eq!(fields.len(), 4);
-        assert!(fields[1..].iter().all(|f| f.parse::<f64>().unwrap() >= 2e6), "{line}");
+        let numbers = line.strip_prefix("\"sleep, \"\"2 ms\"\"\",").expect("the quoted name comes first");
+        let numbers: Vec<&str> = numbers.split(',').collect();
+        assert_eq!(numbers.len(), 3);
+        assert!(numbers.iter().all(|f| f.parse::<f64>().unwrap() >= 2e6), "{line}");
     }
+}
+
+/// Reading the clock takes longer than this function, and must not count as part of it.
+#[test]
+fn a_very_short_function_gets_full_batches() {
+    let start = std::time::Instant::now();
+    let mut x = 1.0_f32;
+    testkit::bench("tiny", || x = std::hint::black_box(x + 0.5));
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_millis() >= 450, "50 batches of 10 ms and the warm-up took only {elapsed:?}");
 }

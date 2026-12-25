@@ -152,9 +152,15 @@ fn stage_time_left_is_zigzag() {
 fn an_empty_packet_is_rejected() {
     assert_eq!(vision::decode(&[]), Err(Error::Empty));
     assert_eq!(referee::decode(&[]), Err(Error::Empty));
-    assert_eq!(sim::decode_feedback(&[]), Err(Error::Empty));
     // What prost alone makes of it.
     assert_eq!(Referee::decode(&[][..]).unwrap().command(), Command::Halt);
+}
+
+#[test]
+fn a_simulator_reply_with_nothing_to_say_is_empty() {
+    let reply = RobotControlResponse::default();
+    assert_eq!(reply.encode_to_vec(), []);
+    assert_eq!(sim::decode_feedback(&[]), Ok(reply));
 }
 
 /// The top-level fields of a message as (number, first byte, end).
@@ -206,8 +212,10 @@ fn unknown_enum_values() {
     };
     assert_eq!(decode(|p| p.command = 18), Err(Error::Value("Referee.command")));
     assert_eq!(decode(|p| p.command = -1), Err(Error::Value("Referee.command")));
-    assert_eq!(decode(|p| p.stage = 14), Err(Error::Value("Referee.stage")));
-    // The packet still carries a good command, so an unknown optional value only drops itself.
+    // The packet still carries a good command: an unknown stage stays as it was sent, and an unknown
+    // optional value only drops itself.
+    let halt = decode(|p| (p.command, p.stage) = (Command::Halt.into(), 99)).unwrap();
+    assert_eq!((halt.command(), halt.stage), (Command::Halt, 99));
     assert_eq!(decode(|p| p.next_command = Some(18)).unwrap().next_command, None);
     assert_eq!(decode(|p| p.match_type = Some(99)).unwrap().match_type, None);
     assert_eq!(decode(|p| p.blue.hull_color = Some(99)).unwrap().blue.hull_color, None);

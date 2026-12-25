@@ -2,7 +2,8 @@
 //!
 //! A port of `sbplx.c` and `nldrmd.c` from NLopt 2.9.1, reduced to three unknowns, where
 //! the subspace search always yields a two-dimensional and then a one-dimensional
-//! Nelder-Mead run. It visits the same points as NLopt and returns the same bits. That
+//! Nelder-Mead run. It visits the same points as NLopt and returns the same bits, as long
+//! as the function never returns NaN: NLopt then orders its simplex by memory address. That
 //! matters: most fits stop at the evaluation cap, so the path decides the answer. Do not
 //! reorder the arithmetic.
 //!
@@ -55,7 +56,9 @@ pub struct Minimum {
 ///
 /// `step` is the first distance to try along every axis and must not be zero. `xtol_rel` is
 /// relative to the size of `x`. `f` is called at least once and at most `max_evals` times.
-/// It must be a number at `start`: nothing compares as better than NaN.
+/// `f` must not return NaN: where it has no value it must return `f64::INFINITY`. At `start`
+/// NaN would be the result, because nothing compares as better; later on it is never adopted
+/// but the path is no longer NLopt's.
 pub fn minimize(
     start: [f64; 3],
     step: f64,
