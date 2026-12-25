@@ -427,3 +427,145 @@ fn lost_packets_change_nothing() {
     assert_eq!(lossy(1.0, 0.0), (false, false), "no command, so no reply either");
     assert_eq!(lossy(0.0, 1.0), (true, false));
 }
+
+#[test]
+fn a_world_with_a_substep_of_no_length_does_not_hang() {
+    let config = SimConfig { substep: 0.0, ..config(11) };
+    let mut sim = Sim::new(World::new(config, Division::B), START);
+    let mut out = Output::default();
+    adapter::step(&mut sim, &Input { until: START + ms(10), commands: &[] }, &Link::default(), &mut out);
+    assert_eq!(out.time, START);
+}
+
+#[test]
+fn the_truth_turns_left_and_rises_as_the_stack_counts() {
+    let mut sim = empty(12);
+    sim.place_robot(BLUE_3.0, BLUE_3.1, Vec2::new(-1000.0, 0.0), Angle::ZERO);
+    let left = Angle::from_deg(90.0);
+    run(&mut sim, 20, |_| RobotCommand { halt: false, target_angle: left, ..RobotCommand::HALT });
+    let robot = *sim.truth().robots[TeamColor::Blue.index()].get(BLUE_3.1).unwrap();
+    assert!(robot.angular_velocity > 1.0 && robot.angle.rad() > 0.1, "{robot:?}");
+    assert_eq!(robot.last_seen, sim.time());
+
+    // A ball in the air, on its way up.
+    let radius = sim.world.config().ball.radius;
+    let ball = sim::types::TeleportBall {
+        position: Some(sim::types::Vec3::new(1.0, 0.0, 0.5 + radius)),
+        velocity: Some(sim::types::Vec3::new(0.0, 0.0, 2.0)),
+        ..Default::default()
+    };
+    sim.world.teleport_ball(ball).unwrap();
+    let before = sim.truth().ball;
+    assert_close!(before.position.z, 500.0, 0.01);
+    assert_close!(before.velocity.z, 2000.0, 0.01);
+    run(&mut sim, 5, |_| RobotCommand::HALT);
+    let after = sim.truth().ball;
+    assert!(after.position.z > 550.0 && after.velocity.z > 0.0, "{after:?}");
+}
+
+#[test]
+fn a_placed_ball_rolls() {
+    let mut sim = empty(13);
+    let straight = sim.geometry().ball.straight.unwrap();
+    sim.place_ball(Vec2::new(-2000.0, 1000.0), Vec2::new(2000.0, 0.0));
+    run(&mut sim, 10, |_| RobotCommand::HALT);
+    let lost = 2000.0 - sim.truth().ball.velocity.x;
+    // A ball that was only pushed would slide first, and lose speed several times as fast.
+    assert_close!(lost, straight.roll_deceleration * 0.1, straight.roll_deceleration * 0.03);
+    assert!(lost < 0.5 * straight.slide_deceleration * 0.1, "lost {lost} mm/s in 0.1 s");
+}
+
+#[test]
+fn a_robot_the_stack_has_no_id_for_is_left_out_and_counted() {
+    let mut sim = empty(14);
+    sim.place_robot(BLUE_3.0, BLUE_3.1, Vec2::new(-1000.0, 0.0), Angle::ZERO);
+    let stranger = sim::types::TeleportRobot {
+        id: sim::types::RobotId::new(sim::types::Team::Blue, 16),
+        position: Some(sim::types::Vec2::new(1.0, 1.0)),
+        orientation: Some(0.0),
+        velocity: None,
+        angular_velocity: None,
+        present: Some(true),
+        by_force: false,
+    };
+    sim.world.teleport_robot(stranger).unwrap();
+
+    let out = run(&mut sim, 30, |_| RobotCommand::HALT);
+    // Each camera sees its part of the field, so not every frame has both robots.
+    let (mut counted, mut seen) = (0, 0);
+    for frame in &out.frames {
+        counted += frame.dropped.invalid;
+        for robot in &frame.robots[TeamColor::Blue.index()] {
+            assert_eq!(robot.id, BLUE_3.1);
+            seen += 1;
+        }
+    }
+    assert!(counted > 5 && seen > 5, "{counted} frames with the stranger, {seen} with blue 3");
+    assert_eq!(sim.truth().robots[TeamColor::Blue.index()].ids().collect::<Vec<_>>(), [BLUE_3.1]);
+    assert_eq!(out.feedback[TeamColor::Blue.index()].robots.ids().collect::<Vec<_>>(), [BLUE_3.1]);
+}
+
+#[test]
+fn a_robot_that_left_the_field_stops_answering() {
+    let mut sim = empty(15);
+    let blue_4 = RobotId::from_index(4);
+    sim.place_robot(BLUE_3.0, BLUE_3.1, Vec2::new(-1000.0, 0.0), Angle::ZERO);
+    sim.place_robot(TeamColor::Blue, blue_4, Vec2::new(-1000.0, 1000.0), Angle::ZERO);
+    let answered = |out: &Output| out.feedback[TeamColor::Blue.index()].robots.ids().collect::<Vec<_>>();
+
+    let out = run(&mut sim, 2, |_| RobotCommand::HALT);
+    assert_eq!(answered(&out), [BLUE_3.1, blue_4]);
+
+    sim.remove_robot(TeamColor::Blue, blue_4);
+    let mut quiet = Output::default();
+    let until = sim.time() + ms(10);
+    adapter::step(&mut sim, &Input { until, commands: &[] }, &Link::default(), &mut quiet);
+    assert_eq!(answered(&quiet), [BLUE_3.1, blue_4], "nobody asked, so the last answers stand");
+
+    let out = run(&mut sim, 1, |_| RobotCommand::HALT);
+    assert_eq!(answered(&out), [BLUE_3.1]);
+}
+
+#[test]
+fn robots_that_run_into_each_other_are_an_event() {
+    let mut sim = empty(16);
+    let yellow_5 = (TeamColor::Yellow, RobotId::from_index(5));
+    sim.place_robot(BLUE_3.0, BLUE_3.1, Vec2::new(-1000.0, 1000.0), Angle::ZERO);
+    sim.place_robot(yellow_5.0, yellow_5.1, Vec2::new(-600.0, 1000.0), Angle::HALF_TURN);
+    let out = run(&mut sim, 80, |_| drive(Vec2::new(1500.0, 0.0), Angle::ZERO));
+    let collisions: Vec<_> = out
+        .events
+        .iter()
+        .filter_map(|event| match *event {
+            Event::Collision { a, b } => Some([a, b]),
+            _ => None,
+        })
+        .collect();
+    assert!(!collisions.is_empty(), "{:?}", out.events);
+    for mut pair in collisions {
+        pair.sort_by_key(|&(team, _)| team.index());
+        let mut expected = [BLUE_3, yellow_5];
+        expected.sort_by_key(|&(team, _)| team.index());
+        assert_eq!(pair, expected);
+    }
+}
+
+#[test]
+fn a_field_is_whole_millimetres_as_in_a_packet() {
+    let like = *World::new(config(17), Division::B).field();
+    let field = sim::field::FieldGeometry { length: 9.0004, width: 5.9996, goal_width: 1.00049, ..like };
+    let sim = Sim::new(World::with_field(config(17), Division::B, field), START);
+    let field = sim.geometry().field;
+    assert_eq!((field.length, field.width, field.goal_width), (9000.0, 6000.0, 1000.0));
+}
+
+#[test]
+fn a_ball_model_with_absurd_numbers_is_no_model() {
+    let mut config = config(18);
+    config.ball.chip_damping_z = 1.5;
+    config.ball.acc_slide = 2.0;
+    let sim = Sim::new(World::new(config, Division::B), START);
+    let ball = sim.geometry().ball;
+    assert_eq!((ball.straight, ball.chip), (None, None));
+    assert!(ball.radius.is_some());
+}

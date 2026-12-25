@@ -34,6 +34,7 @@ use base::msg::{Commands, Feedback, Kick, RobotFeedback, RobotState};
 use base::{Angle, Duration, RobotArray, TeamColor, Timestamp};
 
 use crate::field::FieldGeometry;
+use crate::params::BallParams;
 use crate::rng::chance;
 use crate::types::{
     Event as CoreEvent, MoveCommand, RobotCommand, RobotId, Team, TeleportBall, TeleportRobot,
@@ -98,12 +99,16 @@ impl Default for Link {
 pub struct Input<'a> {
     /// The stack time to advance to. The simulation moves in whole substeps and stops at the
     /// last one that does not pass this time, so it ends up to one substep short of it. A time
-    /// that is not ahead advances nothing.
+    /// that is not ahead advances nothing, and neither does a world whose substep is zero.
     pub until: Timestamp,
-    /// Commands that go on the radio at the start of the step, at most one per team. They
-    /// replace what the robots of that team were doing; a robot that is on the field and has
-    /// none in here is halted. A team that is not in here carries on, and its robots stop by
+    /// Commands that go on the radio at the start of the step, one per team. They replace
+    /// what the robots of that team were doing; a robot that is on the field and has none in
+    /// here is halted. A team that is not in here carries on, and its robots stop by
     /// themselves once the simulation's `command_timeout` has passed.
+    ///
+    /// They are sent in the order of the slice, and with packet loss that order decides
+    /// which random numbers a team gets: keep it the same from step to step. Nothing checks
+    /// that a team is in here once; of two for one team the later one counts.
     ///
     /// [`Commands::time`] is not looked at.
     pub commands: &'a [Commands],
@@ -123,6 +128,10 @@ pub struct Output {
     /// What the robots last reported, indexed by [`TeamColor::index`]. Robots answer commands,
     /// so a team's entry changes only in a step that has commands for it, and each
     /// [`RobotFeedback::time`] says when that was.
+    ///
+    /// Nothing in here gets old by itself: a team that stops sending, or whose replies get
+    /// lost, keeps its last entry. The caller drops what is too old, as it does for the real
+    /// link (`io::convert::expire`).
     pub feedback: [Feedback; 2],
     /// What happened during the step, in order.
     pub events: Vec<Event>,
@@ -131,6 +140,7 @@ pub struct Output {
 /// Something notable that happened in the simulation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {
+    /// A robot kicked the ball.
     Kick {
         team: TeamColor,
         robot: base::RobotId,
@@ -148,25 +158,22 @@ pub enum Event {
     /// The ball crossed a touch line, or a goal line outside the goal.
     BallLeftField,
     /// A robot lost the ball from its dribbler because it moved too hard.
-    DribblerSlip {
-        team: TeamColor,
-        robot: base::RobotId,
-    },
-    Collision {
-        a: (TeamColor, base::RobotId),
-        b: (TeamColor, base::RobotId),
-    },
+    DribblerSlip { team: TeamColor, robot: base::RobotId },
+    /// Two robots ran into each other. One event per contact, when it starts.
+    Collision { a: (TeamColor, base::RobotId), b: (TeamColor, base::RobotId) },
 }
 
-/// Where everything really is.
+/// Where everything really is, without the cameras' noise and delay.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Truth {
+    /// The stack time the simulation has reached, which is the time of everything in here.
     pub time: Timestamp,
     pub ball: BallTruth,
     /// Indexed by [`TeamColor::index`]. `last_seen` is `time` and `quality` is 1.
     pub robots: [RobotArray<RobotState>; 2],
 }
 
+/// The ball of a [`Truth`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BallTruth {
     /// Mm. `z` is the height above the ground, so a ball that lies on it has 0.
@@ -198,6 +205,8 @@ impl Sim {
         geometry(&self.world.vision().geometry(self.world.field(), &self.world.config().ball))
     }
 
+    /// Where the ball and the robots are right now. For tests and scoring: the stack itself
+    /// only ever sees what the cameras send.
     pub fn truth(&self) -> Truth {
         let time = self.time();
         let ball = self.world.ball().state;
@@ -319,8 +328,13 @@ fn advance(sim: &mut Sim, input: &Input<'_>, link: &Link, mut vision: impl FnMut
     };
     collect(sim);
     while sim.time() + substep <= input.until {
+        let before = sim.world.time();
         sim.world.step();
         collect(sim);
+        // A world whose configured substep has no length never gets there.
+        if sim.world.time() == before {
+            break;
+        }
     }
 }
 
@@ -374,8 +388,9 @@ const HALT: RobotCommand = RobotCommand {
 /// halts. Speeds, kick and dribbler are limited to what `link` allows.
 ///
 /// The arithmetic is `f32` and in the order of `io::convert::sim_control`, so that a robot
-/// gets the same numbers here as over the simulation protocol. A test in `sim-net` compares
-/// the two.
+/// gets the same numbers here as over the simulation protocol. This crate cannot call that
+/// function (`io` is shell code, and above it), so a change there has to be repeated here and
+/// in [`Link`]. A test in `sim-net` compares the two and fails until it is.
 pub fn robot_command(commands: &Commands, id: base::RobotId, link: &Link) -> RobotCommand {
     let Some(command) = commands.robots.get(id).filter(|command| !command.halt) else { return HALT };
     let dribbler = command.dribbler.unwrap_or_default();
@@ -444,6 +459,13 @@ fn clamp_abs(value: f32, max: f32) -> f32 {
 ///
 /// Detections beyond what a [`CameraFrame`] holds, and robots with an id that no robot can
 /// have, are left out and counted in `dropped`.
+///
+/// This is what `io` makes of the same frame sent as a packet, for everything a simulation
+/// produces by itself. It does not repeat the checks `io` runs on wire data (coordinates
+/// beyond 50 m, confidences outside 0 to 1, times before zero), which only a world set up
+/// with absurd numbers fails. One case is not absurd: with a `vision_delay` shorter than the
+/// `vision_processing_time`, the first frames are captured before the simulation's zero.
+/// `captured` is negative here; `io` refuses those frames.
 pub fn camera_frame(frame: &DetectionFrame, arrival: Timestamp) -> CameraFrame {
     let source_time = |seconds: f64| SourceTime::from_nanos(Timestamp::from_secs_f64(seconds).as_nanos());
     let mut out = CameraFrame {
@@ -478,34 +500,52 @@ pub fn camera_frame(frame: &DetectionFrame, arrival: Timestamp) -> CameraFrame {
 }
 
 /// The geometry packet as the stack receives it.
+///
+/// A ball model with numbers that `io` would not take from the wire is left out here too.
 pub fn geometry(data: &GeometryData) -> Geometry {
     let mut out = Geometry { field: field_to_stack(&data.field), ..Geometry::default() };
     for camera in &data.cameras {
         let calibration = CameraCalibration { camera: camera.camera_id, position: mm3(camera.position) };
         out.cameras_dropped += u32::from(!out.cameras.push(calibration));
     }
-    let ball = &data.ball;
-    out.ball = BallHints {
-        radius: Some((ball.radius * MM_PER_M) as f32),
-        // The wire has decelerations negative, and so has the simulator.
-        straight: Some(StraightModel {
-            slide_deceleration: (-ball.acc_slide * MM_PER_M) as f32,
-            roll_deceleration: (-ball.advertised_acc_roll() * MM_PER_M) as f32,
-            k_switch: ball.k_switch() as f32,
-        }),
-        chip: Some(ChipModel {
-            damping_xy_first_hop: ball.chip_damping_xy_first_hop as f32,
-            damping_xy_other_hops: ball.chip_damping_xy_other_hops as f32,
-            damping_z: ball.chip_damping_z as f32,
-        }),
-    };
+    out.ball = ball_hints(&data.ball);
     out
+}
+
+/// The limits are those of `io::convert::geometry`, which the same numbers pass through on
+/// their way from a packet.
+fn ball_hints(ball: &BallParams) -> BallHints {
+    // The wire has decelerations negative, and so has the simulator.
+    let deceleration = |acceleration: f64| {
+        let mm = (acceleration * -MM_PER_M) as f32;
+        (mm > 0.0 && mm < 1e6).then_some(mm)
+    };
+    let straight = (|| {
+        Some(StraightModel {
+            slide_deceleration: deceleration(ball.acc_slide)?,
+            roll_deceleration: deceleration(ball.advertised_acc_roll())?,
+            k_switch: Some(ball.k_switch() as f32).filter(|&k| k > 0.0 && k < 1.0)?,
+        })
+    })();
+    let kept = |fraction: f64| (0.0..=1.0).contains(&fraction).then_some(fraction as f32);
+    let chip = (|| {
+        Some(ChipModel {
+            damping_xy_first_hop: kept(ball.chip_damping_xy_first_hop)?,
+            damping_xy_other_hops: kept(ball.chip_damping_xy_other_hops)?,
+            damping_z: kept(ball.chip_damping_z)?,
+        })
+    })();
+    let radius = Some((ball.radius * MM_PER_M) as f32).filter(|&mm| mm > 0.0 && mm < 1000.0);
+    BallHints { radius, straight, chip }
 }
 
 /// The simulator's field in the stack's units. The stack's own fields that the simulator has
 /// no counterpart for keep their defaults.
+///
+/// Lengths are rounded to whole millimetres, which is all a geometry packet can carry, so
+/// that the field is the same in the process as over the network.
 pub fn field_to_stack(field: &FieldGeometry) -> base::field::FieldGeometry {
-    let mm = |m: f64| (m * MM_PER_M) as f32;
+    let mm = |m: f64| (m * MM_PER_M).round() as f32;
     base::field::FieldGeometry {
         length: mm(field.length),
         width: mm(field.width),
@@ -565,6 +605,7 @@ fn event(event: &CoreEvent) -> Option<Event> {
     })
 }
 
+/// The stack's colour as the simulator's.
 pub fn team_to_sim(team: TeamColor) -> Team {
     match team {
         TeamColor::Yellow => Team::Yellow,
@@ -572,6 +613,7 @@ pub fn team_to_sim(team: TeamColor) -> Team {
     }
 }
 
+/// The simulator's colour as the stack's.
 pub fn team_to_stack(team: Team) -> TeamColor {
     match team {
         Team::Yellow => TeamColor::Yellow,
@@ -579,6 +621,7 @@ pub fn team_to_stack(team: Team) -> TeamColor {
     }
 }
 
+/// The simulator's name for a robot of the stack.
 pub fn robot_to_sim(team: TeamColor, id: base::RobotId) -> RobotId {
     RobotId::new(team_to_sim(team), id.get())
 }

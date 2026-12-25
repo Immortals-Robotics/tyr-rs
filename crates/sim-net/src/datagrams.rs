@@ -20,15 +20,18 @@ pub struct Datagrams {
 }
 
 impl Datagrams {
+    /// Forgets the packets and keeps the memory. [`step`] does this itself.
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.ends.clear();
     }
 
+    /// The number of packets.
     pub fn len(&self) -> usize {
         self.ends.len()
     }
 
+    /// Whether the step sent no packet, as most steps shorter than a camera frame do.
     pub fn is_empty(&self) -> bool {
         self.ends.is_empty()
     }

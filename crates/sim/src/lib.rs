@@ -5,9 +5,9 @@
 //! [`vision::DetectionFrame`]s and ground-truth [`WorldSnapshot`]s. All units
 //! are SI (m, s, rad, kg). The design is in `docs/sim/design.md`.
 //!
-//! Two crates stand between this one and the outside. [`adapter`] is the stack's side: one
-//! step function in the stack's own types and units, for running a match in the stack's
-//! process. `sim-net` is the wire's side: the league's protocols over UDP.
+//! Two things stand between this and the outside. The module [`adapter`] is the stack's side:
+//! one step function in the stack's own types and units, for running a match in the stack's
+//! process. The crate `sim-net` is the wire's side: the league's protocols over UDP.
 
 #![forbid(unsafe_code)]
 

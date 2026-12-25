@@ -32,7 +32,6 @@ deny = [
   { crate = "tracing-subscriber", wrappers = ["sim-cli"] },
   { crate = "clap", wrappers = ["sim-cli", "sim-logtool"] },
   { crate = "crossbeam-channel", wrappers = ["sim-net"] },
-  { crate = "approx", wrappers = ["sim"] },
 ]
 
 [advisories]

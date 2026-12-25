@@ -6,8 +6,8 @@
 #![allow(clippy::unwrap_used)]
 
 use std::net::UdpSocket;
-use std::thread;
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use prost::Message as _;
 use proto::{grsim, sim as wire};
@@ -25,6 +25,7 @@ fn free_port() -> u16 {
 struct Harness {
     ports: EndpointPorts,
     client: UdpSocket,
+    runner: JoinHandle<()>,
 }
 
 impl Harness {
@@ -48,13 +49,32 @@ impl Harness {
         };
         let config =
             SimConfig { realism: Realism::none(), initial_robots_per_team: 6, ..SimConfig::default() };
-        thread::spawn(move || {
-            let _ = Runner::run(config, options);
-        });
+        // A panic here puts the runner's error into the output of the test.
+        let runner = thread::spawn(move || Runner::run(config, options).expect("the runner failed"));
 
         let client = UdpSocket::bind("127.0.0.1:0").expect("client bind");
         client.set_read_timeout(Some(Duration::from_millis(250))).expect("timeout");
-        Self { ports, client }
+        Self { ports, client, runner }
+    }
+
+    /// Send `bytes` to `port` until a reply arrives, and return its length.
+    ///
+    /// The runner binds its sockets on another thread. Until it has, a send
+    /// can fail, and on Windows the receive after a send to a closed port
+    /// fails at once instead of timing out, so every failed attempt waits
+    /// before the next one.
+    fn exchange(&self, port: u16, bytes: &[u8], buf: &mut [u8]) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if self.client.send_to(bytes, ("127.0.0.1", port)).is_ok()
+                && let Ok((n, _)) = self.client.recv_from(buf)
+            {
+                return n;
+            }
+            assert!(!self.runner.is_finished(), "the runner stopped before it answered on port {port}");
+            thread::sleep(Duration::from_millis(25));
+        }
+        panic!("no reply from port {port}");
     }
 
     /// Send `msg` to `port` and decode the first reply, retrying until the
@@ -64,18 +84,9 @@ impl Harness {
         Req: prost::Message,
         Res: prost::Message + Default,
     {
-        let bytes = msg.encode_to_vec();
         let mut buf = vec![0u8; 65_536];
-        for _ in 0..40 {
-            if self.client.send_to(&bytes, ("127.0.0.1", port)).is_err() {
-                thread::sleep(Duration::from_millis(25));
-                continue;
-            }
-            if let Ok((n, _)) = self.client.recv_from(&mut buf) {
-                return Res::decode(&buf[..n]).expect("decode reply");
-            }
-        }
-        panic!("no reply from port {port}");
+        let n = self.exchange(port, &msg.encode_to_vec(), &mut buf);
+        Res::decode(&buf[..n]).expect("decode reply")
     }
 }
 
@@ -101,18 +112,9 @@ fn unreadable_control_datagram_gets_unreadable() {
     let mut buf = vec![0u8; 4096];
     // 0xFF is not a valid protobuf tag byte start for these messages.
     let garbage = vec![0xFFu8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
-    for _ in 0..40 {
-        if h.client.send_to(&garbage, ("127.0.0.1", h.ports.control)).is_err() {
-            thread::sleep(Duration::from_millis(25));
-            continue;
-        }
-        if let Ok((n, _)) = h.client.recv_from(&mut buf) {
-            let response = wire::SimulatorResponse::decode(&buf[..n]).expect("decode");
-            assert_eq!(response.errors[0].code.as_deref(), Some("UNREADABLE"));
-            return;
-        }
-    }
-    panic!("no reply to the garbage datagram");
+    let n = h.exchange(h.ports.control, &garbage, &mut buf);
+    let response = wire::SimulatorResponse::decode(&buf[..n]).expect("decode");
+    assert_eq!(response.errors[0].code.as_deref(), Some("UNREADABLE"));
 }
 
 #[test]
@@ -192,13 +194,12 @@ fn legacy_grsim_packet_is_accepted_without_a_reply() {
     let legacy_port = h.ports.legacy.unwrap();
     // The legacy port answers only with Robots_Status, and only once vision
     // frames start flowing, so all we assert here is that the datagram is
-    // accepted and the runner keeps serving other ports afterwards.
-    for _ in 0..40 {
-        if h.client.send_to(&bytes, ("127.0.0.1", legacy_port)).is_ok() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
+    // accepted and the runner keeps serving other ports afterwards. A reply
+    // on the control port first shows that the legacy port is bound too: the
+    // runner binds all of them before it serves any.
+    let ping = wire::SimulatorCommand { control: Some(wire::SimulatorControl::default()), config: None };
+    let _: wire::SimulatorResponse = h.request(h.ports.control, &ping);
+    h.client.send_to(&bytes, ("127.0.0.1", legacy_port)).expect("send to the legacy port");
     let response: wire::SimulatorResponse = h.request(
         h.ports.control,
         &wire::SimulatorCommand { control: Some(wire::SimulatorControl::default()), config: None },

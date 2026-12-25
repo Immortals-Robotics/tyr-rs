@@ -38,12 +38,13 @@ let mut out = Output::default();               // reused: its buffers keep their
 adapter::step(&mut sim, &Input { until, commands: &commands }, &Link::default(), &mut out);
 ```
 
-- **In:** the stack time to advance to, and at most one `base::msg::Commands` per team. A
-  robot on the field without a command is halted; a team that is left out carries on until
-  the simulator's command timeout.
+- **In:** the stack time to advance to, and one `base::msg::Commands` per team, in the same
+  order every step. A robot on the field without a command is halted; a team that is left
+  out carries on until the simulator's command timeout.
 - **Out:** the camera frames that went out in the meantime, each with the time a receiver
   would have had it, the geometry when it was sent, the robots' feedback, and events (kick,
-  goal, ball out, dribbler slip, collision).
+  goal, ball out, dribbler slip, collision). Feedback is the last reply of each team and
+  does not get old by itself: the driver expires it as it does for the real link.
 - **For scenarios and tests:** `place_ball`, `place_robot`, `remove_robot`, `truth()` and
   `geometry()`, in the stack's units, and `sim.world` for everything else in SI.
 - `sim_net::datagrams::step` is the same step with the vision output as the bytes of league
@@ -53,8 +54,10 @@ A step is deterministic for a seed, and the size of the steps does not change th
 Ten milliseconds of a match with 22 robots take about 0.3 ms.
 
 A robot gets the same numbers from `adapter::robot_command` as from `io::convert::sim_control`
-over the wire, and the packets decode to the adapter's frames: `crates/sim-net/tests/stack.rs`
-holds the two together. The adapter is also where a model of our robots' own firmware belongs
+over the wire, the world then moves the same way with the same packets lost, and the packets
+decode to the adapter's frames: `crates/sim-net/tests/stack.rs` holds the two paths together.
+The adapter does not repeat the checks `io` runs on wire data; `adapter::camera_frame` says
+where that shows. The adapter is also where a model of our robots' own firmware belongs
 (they take a heading and turn by themselves; the league's protocol can only carry a turning
 rate), which is not done yet.
 
@@ -407,12 +410,19 @@ cargo bench -p sim                 # the cost of a step
   advertised ball model), the legacy grSim mapping, end-to-end UDP against a running
   simulator (`live.rs`), and the in-process step against the wire (`stack.rs`).
 - `sim-logtool` has no tests of its own. Its check is that it gives the same output as before
-  on the same log.
+  on the same well-formed log. On a damaged one it differs, because it now reads through the
+  stack's log reader and validating decoders: a message that fails validation (a referee
+  packet with a command the protocol does not have, for one) is counted as a decode error
+  and left out, and a log that ends inside a message is read up to there.
 
 ## What is still as it came
 
-The move changed names, formatting and the protobuf types, not behaviour: on the same inputs
-the `sim` binary answers byte for byte as the old `ssl-sim` did. Left for the follow-up:
+The move changed names, formatting and the protobuf types, not the physics or the protocol
+handling: on the same inputs the `sim` binary sends the same replies and the same detection
+packets, byte for byte, as the old `ssl-sim` did. The geometry packet is the one exception.
+It now carries five fields the old bindings did not have (centre circle radius, line
+thickness, goal height, ball radius, boundary width at the goal line), so it is 17 bytes
+longer. Left for the follow-up:
 
 - **Third-party crates the rest of the workspace does not use.** `serde`, `toml`, `rand`,
   `rand_xoshiro`, `thiserror`, `anyhow`, `tracing`, `clap`, `crossbeam-channel` and
@@ -423,6 +433,8 @@ the `sim` binary answers byte for byte as the old `ssl-sim` did. Left for the fo
 - **Its own ids and field.** `sim::Team`, `sim::RobotId` and `sim::FieldGeometry` exist beside
   those of `base`; the adapter converts.
 - **Allocation.** A step allocates: robots live in a map and camera frames in vectors.
+- **Doc comments.** The core writes units in square brackets (`[m]`, `[s]`), which rustdoc
+  reads as links and warns about, some 180 times in `sim` and `sim-logtool`.
 - **Maths functions.** The simulator calls `f64::sin` and friends directly, so its results
   are the same on one platform and not bit for bit across platforms.
 

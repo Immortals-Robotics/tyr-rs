@@ -1,9 +1,10 @@
 //! The simulator in the stack's process against the simulator behind the network: a robot
-//! gets the same command either way, and the stack gets the same camera frames.
+//! gets the same command either way, the world moves the same way, and the stack gets the same
+//! camera frames and robot feedback.
 
 #![allow(clippy::unwrap_used)]
 
-use base::msg::{Commands, Dribbler, Kick, RobotCommand};
+use base::msg::{Commands, Dribbler, Feedback, Kick, RobotCommand};
 use base::rng::Rng;
 use base::{Angle, Duration, RobotId, TeamColor, Timestamp, Vec2};
 use io::convert::LinkCfg;
@@ -156,4 +157,109 @@ fn the_packets_decode_to_the_frames_of_the_adapter() {
         assert!(seen > 150, "{seen} packets in 1.5 s");
         assert!(geometries >= 1, "the geometry goes out about once a second");
     }
+}
+
+/// As [`commands`], with kicks, halted robots and robots left out, each in turn.
+fn busy_commands(team: TeamColor, tick: i64) -> Commands {
+    let mut commands = commands(team, tick);
+    for id in RobotId::all().take(11) {
+        let turn = tick + id.index() as i64;
+        if turn % 7 == 0 {
+            commands.robots.remove(id);
+            continue;
+        }
+        let command = commands.robots.get_mut(id).expect("all eleven are in");
+        command.halt = turn % 13 == 0;
+        command.kick = match tick % 5 {
+            0 => Kick::Flat { speed: 3000.0 },
+            1 => Kick::Chip { distance: 2000.0 },
+            _ => Kick::None,
+        };
+    }
+    commands
+}
+
+/// The whole way round, against the path a live match takes: the packet `io` makes of the
+/// commands, what the simulator's endpoint does with it, the world's own step, and what `io`
+/// makes of the reply. With packets lost on both legs, so the random numbers are drawn in the
+/// same order too.
+#[test]
+fn the_world_moves_as_it_does_behind_the_network() {
+    let lossy = Realism { robot_command_loss: 0.3, robot_response_loss: 0.3, ..Realism::realistic() };
+    for (seed, realism) in [(1, Realism::none()), (2, Realism::realistic()), (3, lossy)] {
+        let mut direct = a_match(seed, realism.clone());
+        let mut behind = a_match(seed, realism).world;
+        let mut out = Output::default();
+        let cfg = LinkCfg::default();
+        let mut feedback = TeamColor::BOTH.map(|team| Feedback { team, ..Feedback::default() });
+        let (mut lost, mut frames_direct, mut frames_behind) = (0, 0, 0);
+        for tick in 1..=400 {
+            let commands = TeamColor::BOTH.map(|team| busy_commands(team, tick));
+            let input = Input { until: START + Duration::from_millis(10 * tick), commands: &commands };
+            adapter::step(&mut direct, &input, &link(&cfg), &mut out);
+            frames_direct += out.frames.len();
+
+            for commands in &commands {
+                let team = adapter::team_to_sim(commands.team);
+                let on_field = behind.robots().values().filter(|robot| robot.id.team == team);
+                let mask = on_field.fold(0u16, |mask, robot| mask | 1 << robot.id.number);
+                let mut packet = proto::sim::RobotControl::default();
+                io::convert::sim_control(commands, mask, &cfg, &mut packet);
+                let arrival = START + Duration::from_nanos(behind.time().as_nanos() as i64);
+                match sim_net::robot_control::apply_robot_control(&mut behind, team, &packet).response {
+                    Some(response) => {
+                        assert!(response.errors.is_empty(), "{:?}", response.errors);
+                        // A reply names every robot on the field, so it replaces the last one.
+                        let feedback = &mut feedback[commands.team.index()];
+                        feedback.robots.clear();
+                        assert_eq!(io::convert::sim_feedback(&response, arrival, feedback), 0);
+                    }
+                    None => lost += 1,
+                }
+            }
+            for _ in 0..10 {
+                behind.step();
+                frames_behind += behind.drain_vision().len();
+            }
+            assert_eq!(direct.world.state_hash(), behind.state_hash(), "seed {seed}, tick {tick}");
+            assert_eq!(out.feedback, feedback, "seed {seed}, tick {tick}");
+        }
+        assert_eq!(frames_direct, frames_behind);
+        // Of 800: none without realism, and with the heavy loss every second one or so
+        // (a lost command has no reply either).
+        match seed {
+            1 => assert_eq!(lost, 0),
+            3 => assert!(lost > 300, "{lost} packets lost"),
+            _ => {}
+        }
+    }
+}
+
+/// A field that is no whole number of millimetres, and a ball whose model `io` would refuse:
+/// the stack gets the same geometry from the adapter as from the packet.
+#[test]
+fn an_odd_geometry_is_the_same_in_process_and_in_a_packet() {
+    let mut config = SimConfig { seed: 4, realism: Realism::none(), ..SimConfig::default() };
+    config.ball.chip_damping_z = 1.5;
+    let like = *World::new(config.clone(), Division::A).field();
+    let field = sim::field::FieldGeometry {
+        length: 12.0004,
+        width: 8.9996,
+        goal_width: 1.80049,
+        penalty_area_depth: 1.7995,
+        center_circle_radius: 0.50051,
+        ..like
+    };
+    let sim = Sim::new(World::with_field(config, Division::A, field), START);
+
+    let data = sim.world.vision().geometry(sim.world.field(), &sim.world.config().ball);
+    let packet = sim_net::convert::geometry_to_proto(&data);
+    let bytes = prost::Message::encode_to_vec(&packet);
+    let decoded = <proto::vision::GeometryData as prost::Message>::decode(&bytes[..]).unwrap();
+    let over_the_network = io::convert::geometry(&decoded, base::field::Division::A).unwrap();
+
+    let in_process = sim.geometry();
+    assert_eq!(in_process, over_the_network);
+    assert_eq!((in_process.field.length, in_process.field.width), (12000.0, 9000.0));
+    assert!(in_process.ball.chip.is_none() && in_process.ball.straight.is_some());
 }

@@ -9,6 +9,8 @@ publish.workspace = true
 [[bin]]
 name = "sim"
 path = "src/main.rs"
+# The library crate `sim` documents under the same name.
+doc = false
 
 [dependencies]
 anyhow.workspace = true

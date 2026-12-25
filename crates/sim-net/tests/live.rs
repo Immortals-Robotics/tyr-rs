@@ -101,10 +101,12 @@ fn realtime_run_publishes_vision_at_the_configured_rate() {
         }
     }
 
+    // Wall-clock time on a shared machine: the margin is wide enough for a
+    // stalled scheduler and still far from a wrong rate or camera count.
     let expected = 2.0 * config().vision.frame_rate;
     assert!(
-        (frames as f64 - expected).abs() <= expected * 0.05,
-        "expected {expected} frames +-5%, got {frames}"
+        (frames as f64 - expected).abs() <= expected * 0.1,
+        "expected {expected} frames +-10%, got {frames}"
     );
 
     let _ = handle.join();

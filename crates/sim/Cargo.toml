@@ -15,7 +15,6 @@ serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-approx.workspace = true
 testkit.workspace = true
 
 [[bench]]
