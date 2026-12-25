@@ -877,6 +877,28 @@ fn the_command_reports_and_checks() {
     assert_eq!(code, Some(0), "differences are expected with another configuration: {text}");
     assert!(text.contains("outputs differ, the first is the Arbitrated of soccer yellow tick 1"), "{text}");
 
+    // The file of the machine goes on top of it, and need not be there.
+    let hash = |text: &str| {
+        let (_, rest) = text.split_once("output hash ").unwrap();
+        rest.lines().next().unwrap().to_string()
+    };
+    let with_70ms = hash(&text);
+    let user = root.0.join("me.toml");
+    let both = ["--config", config.to_str().unwrap(), "--user", user.to_str().unwrap()];
+    let (code, text) = tyr(&dir, &both);
+    assert_eq!((code, hash(&text)), (Some(0), with_70ms.clone()), "{text}");
+    fs::write(&config, "shell.safety.manual_timeout = '150ms'").unwrap();
+    assert_ne!(hash(&tyr(&dir, &both).1), with_70ms);
+    fs::write(&user, "shell.safety.manual_timeout = '70ms'").unwrap();
+    assert_eq!(hash(&tyr(&dir, &both).1), with_70ms);
+    // As for a stack that starts.
+    fs::write(&user, "shell.safety. = ").unwrap();
+    let (code, text) = tyr(&dir, &both);
+    assert!(code == Some(1) && text.contains("cannot be used"), "{text}");
+    fs::remove_file(&user).unwrap();
+    fs::remove_file(&config).unwrap();
+    assert_eq!(tyr(&dir, &both).0, Some(1));
+
     // Roles that are not there are missed, and in ticks that are not there nobody misses them.
     let options = Options { modules: Modules::Real, ..stand_ins() };
     let copy = root.0.join("roles");

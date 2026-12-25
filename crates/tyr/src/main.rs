@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use base::time::Timestamp;
-use config::{ProblemKind, Store};
+use config::{Problem, ProblemKind, Store};
 use jobs::Jobs;
 use playbook::Play;
 use record::log::Level;
@@ -141,12 +141,27 @@ fn read<T: config::Config + Default>(path: &Path, log: &Log) -> Option<T> {
         }
     };
     let (value, problems) = config::from_text::<T>(&text);
+    is_usable(&problems, format_args!("{}", path.display()), log).then_some(value)
+}
+
+/// The configuration that a stack started with these files has, or `None` when one cannot be used. As
+/// for playing live, `user` may be missing.
+fn read_both(project: &Path, user: &Path, log: &Log) -> Option<Cfg> {
+    let store = Store::<Cfg>::open(project, user);
+    let name = format_args!("{} with {} on top", project.display(), user.display());
+    is_usable(store.problems(), name, log).then(|| store.running())
+}
+
+/// Logs the problems of the configuration that is called `name`. Returns whether all of its text
+/// could be read.
+fn is_usable(problems: &[Problem], name: std::fmt::Arguments<'_>, log: &Log) -> bool {
     problems.iter().for_each(|problem| log.warn(format_args!("{problem}")));
-    if problems.iter().any(|problem| matches!(problem.kind, ProblemKind::File | ProblemKind::Syntax)) {
-        log.error(format_args!("{} cannot be used", path.display()));
-        return None;
+    let is_usable =
+        !problems.iter().any(|problem| matches!(problem.kind, ProblemKind::File | ProblemKind::Syntax));
+    if !is_usable {
+        log.error(format_args!("{name} cannot be used"));
     }
-    Some(value)
+    is_usable
 }
 
 /// For a run that nothing in real time depends on. The thread that asks is one more.
@@ -196,7 +211,12 @@ fn run_try(args: &TryArgs, now: Timestamp, log: &Log) -> bool {
 
 /// Returns whether the replay ran, and with `--check` whether it also passed.
 fn run_replay(args: &ReplayArgs, now: Timestamp, log: &Log, modules: Modules) -> bool {
-    let cfg = match args.config.as_deref().map(|path| read::<Cfg>(path, log)) {
+    let cfg = match (&args.config, &args.user) {
+        (None, _) => None,
+        (Some(project), None) => Some(read::<Cfg>(project, log)),
+        (Some(project), Some(user)) => Some(read_both(project, user, log)),
+    };
+    let cfg = match cfg {
         None => None,
         Some(Some(cfg)) => Some(cfg),
         Some(None) => return false,

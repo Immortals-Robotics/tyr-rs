@@ -6,6 +6,8 @@
 //! worked out per column of the strip by binary search, so its cost follows the width of the
 //! window and not the length of the session.
 
+use std::path::Path;
+
 use base::{Duration, TeamColor, Timestamp};
 use egui::{
     Align2, Button, Color32, ComboBox, CursorIcon, FontId, Painter, PointerButton, Pos2, Rect, RectAlign,
@@ -70,7 +72,8 @@ struct Cut {
     cursor: Timestamp,
 }
 
-pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, replay: &mut replay::State) {
+/// `config` is the configuration file that a replay can use.
+pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, replay: &mut replay::State, config: &Path) {
     let Some(session) = cx.session else {
         let size = vec2(ui.available_width(), CONTROLS + GAP + STRIP);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -90,7 +93,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, replay: &mut replay::
     let (row, _) = ui.allocate_exact_size(size, Sense::hover());
     let layout = egui::Layout::right_to_left(egui::Align::Center);
     let mut right = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(layout));
-    replay::ui(&mut right, cx, replay);
+    replay::ui(&mut right, cx, replay, config);
     let free = row.with_max_x(right.min_rect().left() - GAP);
     let layout = egui::Layout::left_to_right(egui::Align::Center);
     let mut left = ui.new_child(egui::UiBuilder::new().max_rect(free).layout(layout));

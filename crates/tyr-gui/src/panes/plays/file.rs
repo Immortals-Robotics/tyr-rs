@@ -16,7 +16,7 @@ const LIST: &str = "soccer.plays.list";
 const ENABLED: &str = "soccer.plays.enabled";
 const PLAYS: &str = "soccer.plays";
 /// The file of this machine, as the stack looks for it: in the directory it is started in.
-const USER: &str = "user.toml";
+pub const USER: &str = "user.toml";
 /// How often the file is looked at for changes from outside.
 const LOOK: std::time::Duration = std::time::Duration::from_millis(400);
 /// Between two looks at a file that is about to be written.

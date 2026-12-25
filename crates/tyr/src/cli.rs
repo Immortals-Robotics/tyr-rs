@@ -29,6 +29,7 @@ Runs a recording again and compares the results:
 
   RECORDING           the directory of a session, or a league log, gzipped or not
   --config <file>     use this configuration instead of the recorded one
+  --user <file>       with --config: the configuration of this machine, on top of it
   --team <team>       run only yellow or blue; for a league log, which teams play
   --from <seconds>    start with the last snapshot before this time in the session
   --to <seconds>      end at this time in the session
@@ -86,6 +87,8 @@ pub struct ReplayArgs {
     pub recording: PathBuf,
     /// Instead of the recorded configuration.
     pub config: Option<PathBuf>,
+    /// On top of `config`.
+    pub user: Option<PathBuf>,
     pub teams: Option<Teams>,
     /// Since the start of the session.
     pub from: Option<Duration>,
@@ -201,13 +204,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
 }
 
 fn parse_replay(mut args: impl Iterator<Item = OsString>) -> Result<Command, Error> {
-    let (mut recording, mut config, mut teams, mut record) = (None, None, None, None);
+    let (mut recording, mut config, mut user, mut teams, mut record) = (None, None, None, None, None);
     let (mut from, mut to, mut check, mut watch) = (None, None, None, None);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(Command::Help),
             Some("--version") => return Ok(Command::Version),
             Some("--config") => set(&mut config, "--config", value(&mut args, "--config")?.into())?,
+            Some("--user") => set(&mut user, "--user", value(&mut args, "--user")?.into())?,
             Some("--record") => set(&mut record, "--record", value(&mut args, "--record")?.into())?,
             Some("--team") => set(&mut teams, "--team", team(&value(&mut args, "--team")?)?)?,
             Some("--from") => set(&mut from, "--from", seconds(&value(&mut args, "--from")?)?)?,
@@ -223,6 +227,10 @@ fn parse_replay(mut args: impl Iterator<Item = OsString>) -> Result<Command, Err
         // With other values the results are meant to differ.
         return Err(Error::Conflict("--check"));
     }
+    if user.is_some() && config.is_none() {
+        // The recorded configuration has the values of its machine already.
+        return Err(Error::Conflict("--user"));
+    }
     if check.is_some() && watch.is_some() {
         // One answers with its exit code and the other does not end.
         return Err(Error::Conflict("--watch"));
@@ -232,7 +240,7 @@ fn parse_replay(mut args: impl Iterator<Item = OsString>) -> Result<Command, Err
     }
     let recording = recording.ok_or(Error::NoRecording)?;
     let (check, watch) = (check.is_some(), watch.is_some());
-    Ok(Command::Replay(ReplayArgs { recording, config, teams, from, to, record, check, watch }))
+    Ok(Command::Replay(ReplayArgs { recording, config, user, teams, from, to, record, check, watch }))
 }
 
 fn parse_try(mut args: impl Iterator<Item = OsString>) -> Result<Command, Error> {
@@ -409,6 +417,7 @@ mod tests {
         let mut expected = ReplayArgs {
             recording: "sessions/a".into(),
             config: None,
+            user: None,
             teams: None,
             from: None,
             to: None,
@@ -416,7 +425,7 @@ mod tests {
             check: false,
             watch: false,
         };
-        let replay = |line| parse_line(line).map_err(|error| panic!("{line}: {error}"));
+        let replay = |line: &str| parse_line(line).map_err(|error| panic!("{line}: {error}"));
         assert_eq!(replay("replay sessions/a"), Ok(Command::Replay(expected.clone())));
         expected.check = true;
         assert_eq!(replay("replay --check sessions/a"), Ok(Command::Replay(expected.clone())));
@@ -428,7 +437,9 @@ mod tests {
         expected.teams = Some(Teams::Blue);
         expected.record = Some("out".into());
         let line = "replay sessions/a --team blue --config my.toml --record out";
-        assert_eq!(replay(line), Ok(Command::Replay(expected)));
+        assert_eq!(replay(line), Ok(Command::Replay(expected.clone())));
+        expected.user = Some("me.toml".into());
+        assert_eq!(replay(&format!("{line} --user me.toml")), Ok(Command::Replay(expected)));
         let line = "replay sessions/a --from 63.000000001 --to 70";
         let Ok(Command::Replay(ReplayArgs { from: Some(from), to: Some(to), .. })) = parse_line(line) else {
             panic!("{line}");
@@ -480,6 +491,7 @@ mod tests {
             ("replay a --no-record", Error::UnknownOption("--no-record".into())),
             ("replay a --check --check", Error::Conflict("--check")),
             ("replay a --check --config b", Error::Conflict("--check")),
+            ("replay a --user b", Error::Conflict("--user")),
             ("replay a --check --watch", Error::Conflict("--watch")),
             ("try", Error::NoPlay),
             ("try --play a --play-file b", Error::Conflict("--play-file")),
