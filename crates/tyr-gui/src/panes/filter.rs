@@ -514,14 +514,15 @@ fn tree_row(row: &mut Row<'_>, line: &Line<'_>, filter: &SiteFilter, session: &S
                     click = Some(Click::ToggleFile(file.path.clone()));
                 }
             }
-            What::Site(file, leaf) => {
+            What::Site(_, leaf) => {
                 ui.add_space(42.0);
                 let layer = leaf.kind == SiteKind::Layer;
                 let mut visible = filter.is_visible(leaf.id);
-                let checkbox = ui.add_enabled(!layer, Checkbox::without_text(&mut visible));
-                if layer {
-                    checkbox.on_disabled_hover_text(IN_THE_STACK);
-                } else if checkbox.changed() {
+                let checkbox = ui.add_enabled(!layer, {
+                    // Whether the stack has it on is not known here.
+                    Checkbox::without_text(&mut visible).indeterminate(layer)
+                });
+                if checkbox.changed() {
                     click = Some(Click::Set(line.switchable(), visible));
                 }
                 let weak = leaf.count == 0 || layer || !visible;
@@ -530,18 +531,12 @@ fn tree_row(row: &mut Row<'_>, line: &Line<'_>, filter: &SiteFilter, session: &S
                 if weak {
                     text = text.weak();
                 }
-                ui.add(egui::Label::new(text).truncate().sense(Sense::hover()))
-                    .on_hover_ui(|ui| about(ui, file, leaf, session));
+                ui.add(egui::Label::new(text).truncate().show_tooltip_when_elided(false).selectable(false));
             }
         }
     });
     let count = if used == 0 { "-".to_string() } else { short(used) };
-    row.cell(|ui| {
-        let label = ui.weak(count);
-        if used > 0 {
-            label.on_hover_text(format!("{used} in the whole session"));
-        }
-    });
+    row.cell(|ui| _ = ui.weak(count));
     row.cell(|ui| {
         if !hovered {
             return;
@@ -557,6 +552,9 @@ fn tree_row(row: &mut Row<'_>, line: &Line<'_>, filter: &SiteFilter, session: &S
             }
         }
     });
+    if let What::Site(file, leaf) = line.what {
+        response.on_hover_ui_at_pointer(|ui| about(ui, file, leaf, session));
+    }
     click
 }
 
@@ -579,7 +577,7 @@ fn branch(ui: &mut Ui, line: &Line<'_>, indent: f32, name: RichText, filter: &Si
         _ => "Show or hide everything below that passes the search",
     };
     let set = tri_box(ui, tri, "", hover);
-    ui.add(egui::Label::new(name).truncate().selectable(false).sense(Sense::hover()));
+    ui.add(egui::Label::new(name).truncate().selectable(false));
     set.map(|visible| Click::Set(line.switchable(), visible))
 }
 
@@ -593,8 +591,13 @@ fn badge(ui: &mut Ui, kind: SiteKind, unused: bool) {
     };
     let color = if unused { color.gamma_multiply(0.5) } else { color };
     let (rect, _) = ui.allocate_exact_size(vec2(34.0, ui.spacing().interact_size.y), Sense::hover());
-    let font = TextStyle::Small.resolve(ui.style());
-    ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, kind_name(kind), font, color);
+    ui.painter().text(
+        rect.left_center(),
+        Align2::LEFT_CENTER,
+        kind_name(kind),
+        FontId::proportional(11.0),
+        color,
+    );
 }
 
 /// All there is to know about a site.
