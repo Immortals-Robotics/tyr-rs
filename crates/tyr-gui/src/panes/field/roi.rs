@@ -23,11 +23,13 @@ const AREA: &str = "vision.roi.area";
 /// The region is never made smaller than this, or there would be nothing left to take hold
 /// of, mm.
 const MIN_SIZE: f32 = 300.0;
+/// Beyond every field, and the end of the range that the stack allows, mm.
+const LIMIT: f32 = 20_000.0;
 /// Dragged sides stop at multiples of this, mm.
 const GRID: f32 = 10.0;
 
 /// In force.
-pub const COLOR: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);
+const COLOR: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);
 /// Switched off.
 const IDLE: Color32 = Color32::from_rgb(0x9c, 0xa3, 0xaf);
 /// Over what vision ignores.
@@ -70,8 +72,7 @@ const PARTS: [Part; 9] = [
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Roi {
     pub enabled: bool,
-    /// What of it is within the walls, beyond which vision looks at nothing anyway. `None`
-    /// when that is nothing.
+    /// What of it is within the walls. `None` when that is nothing.
     pub area: Option<Rect>,
 }
 
@@ -94,7 +95,18 @@ fn parse(value: &Value) -> Option<Rect> {
     Some(Rect::from_corners(numbers(corners.get(0)?)?, numbers(corners.get(1)?)?))
 }
 
-fn to_toml(area: Rect) -> Toml {
+/// The value for a region that is shown as `area`. A side at the wall is one without a limit: a
+/// ball that flies is seen beyond the walls, and the next field may be larger.
+fn to_toml(area: Rect, walls: Rect) -> Toml {
+    let mut area = area;
+    for axis in 0..2 {
+        if area.min[axis] < walls.min[axis] + 1.0 {
+            area.min[axis] = -LIMIT;
+        }
+        if area.max[axis] > walls.max[axis] - 1.0 {
+            area.max[axis] = LIMIT;
+        }
+    }
     // Adding zero turns -0 into 0.
     let corner = |at: Vec2| Array::from_iter((at.round() + Vec2::ZERO).to_array().map(f64::from));
     Toml::new(&Value::Array(Array::from_iter([corner(area.min), corner(area.max)])))
@@ -110,12 +122,11 @@ fn part_at(area: Rect, point: Vec2, reach: f32) -> Option<(Part, Vec2)> {
     let distance = |part: Part| {
         let at = place(area, part);
         let half = area.size() * 0.5;
-        let along = match part {
-            Part { x: 0, y: 0 } => Vec2::ZERO,
-            Part { x: 0, .. } => half.with_y(0.0),
-            Part { y: 0, .. } => half.with_x(0.0),
-            _ => Vec2::ZERO,
-        };
+        let mut along = Vec2::ZERO;
+        if part != WHOLE {
+            // A side lies along the axis on which it is neither end.
+            along = half * Vec2::new(f32::from(part.x == 0), f32::from(part.y == 0));
+        }
         Segment::new(at - along, at + along).distance(point)
     };
     let found = PARTS.into_iter().find(|part| distance(*part) <= reach);
@@ -160,7 +171,7 @@ pub fn update(
     state.hot = None;
     let area = roi.and_then(|roi| roi.area).filter(|_| state.open && live);
     let Some(area) = area else {
-        state.grab.cancel();
+        state.grab.cancel(response);
         return roi;
     };
     let find = |point, reach| part_at(area, point, reach);
@@ -180,7 +191,7 @@ pub fn update(
     // Only the place where it is dropped is sent: on the way there a side can pass over
     // robots, which must not vanish for that.
     if dropped {
-        edit(response, state, AREA, to_toml(area));
+        edit(&response.ctx, state, AREA, to_toml(area, walls));
     }
     if let Some(roi) = &mut roi {
         roi.area = Some(area);
@@ -197,8 +208,8 @@ pub fn is_held(state: &State) -> bool {
     state.grab.is_held()
 }
 
-fn edit(response: &Response, state: &mut State, path: &str, value: Toml) {
-    let now = response.ctx.input(|input| input.time);
+fn edit(ctx: &egui::Context, state: &mut State, path: &str, value: Toml) {
+    let now = ctx.input(|input| input.time);
     state.echoes.edit(path, Some(value), false, now);
 }
 
@@ -318,12 +329,11 @@ pub fn controls(
     field: &FieldGeometry,
 ) {
     let live = cx.stack.live;
-    let mut edits = Vec::new();
     ui.horizontal(|ui| {
         ui.add_enabled_ui(live, |ui| {
             let mut enabled = roi.enabled;
             if ui.checkbox(&mut enabled, "Ignore what is outside").changed() {
-                edits.push((ENABLED, Toml::new(&enabled.into())));
+                edit(ui.ctx(), state, ENABLED, Toml::new(&enabled.into()));
             }
             let walls = field.walled_area(0.0);
             let lower = Rect { max: walls.max.with_x(0.0), ..walls };
@@ -332,7 +342,7 @@ pub fn controls(
             let (left, right) = if camera.flip { (upper, lower) } else { (lower, upper) };
             for (name, area) in [("Whole field", walls), ("Left half", left), ("Right half", right)] {
                 if ui.button(name).clicked() {
-                    edits.push((AREA, to_toml(area)));
+                    edit(ui.ctx(), state, AREA, to_toml(area, walls));
                 }
             }
         });
@@ -351,10 +361,6 @@ pub fn controls(
         ui.weak("Not saved. The Config pane has the button to save.");
     } else {
         ui.weak("Drag a side, a corner or the middle.");
-    }
-    let now = ui.input(|input| input.time);
-    for (path, value) in edits {
-        state.echoes.edit(path, Some(value), false, now);
     }
 }
 
@@ -402,12 +408,21 @@ mod tests {
 
     #[test]
     fn a_region_survives_being_written() {
-        assert_eq!(parse(&to_toml(AREA_NOW).value), Some(AREA_NOW));
+        assert_eq!(parse(&to_toml(AREA_NOW, WALLS).value), Some(AREA_NOW));
         let half = Rect { min: V::new(-0.0, -0.4), max: V::new(10.4, 20.0) };
-        assert_eq!(to_toml(half).text, "[[0.0, 0.0], [10.0, 20.0]]");
+        assert_eq!(to_toml(half, WALLS).text, "[[0.0, 0.0], [10.0, 20.0]]");
         for text in ["3", "[]", "[[1, 2]]", "[[1, 2], [3]]", "[[1, 2], [3, nan]]", "[[1, 2], [3, 'x']]"] {
             assert_eq!(parse(&text.parse().unwrap()), None, "{text}");
         }
+    }
+
+    #[test]
+    fn a_side_at_the_wall_has_no_limit() {
+        let whole = to_toml(WALLS, WALLS);
+        assert_eq!(whole.text, "[[-20000.0, -20000.0], [20000.0, 20000.0]]");
+        assert_eq!(parse(&whole.value).unwrap().intersection(WALLS), Some(WALLS), "shown as before");
+        let left = Rect { max: WALLS.max.with_x(0.0), ..WALLS };
+        assert_eq!(to_toml(left, WALLS).text, "[[-20000.0, -20000.0], [0.0, 20000.0]]");
     }
 
     #[test]

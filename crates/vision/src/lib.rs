@@ -53,7 +53,7 @@ pub struct RoiCfg {
     pub enabled: bool,
     /// Two opposite corners of the region
     #[config(
-        default = [Vec2::new(-6700.0, -5200.0), Vec2::new(6700.0, 5200.0)],
+        default = [Vec2::splat(-20000.0), Vec2::splat(20000.0)],
         unit = "mm",
         range = -20000.0..=20000.0,
         user

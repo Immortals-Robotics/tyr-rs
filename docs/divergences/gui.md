@@ -202,8 +202,9 @@ tool, config edits and call-site switches.
   also in a recording and with the controls closed. It is dragged by its sides, corners and
   middle, only while the controls are open, so that moving the view cannot move it. A drag is
   sent where it ends and not on the way, where a side can pass over robots. It is a config
-  value like any other, saved from the config pane. Esc stays the emergency stop during a
-  drag.
+  value like any other, saved from the config pane. A side at the wall is written as one far
+  beyond it, because a ball in the air is seen past the walls. Esc stays the emergency stop
+  during a drag.
 - `panes::field::grab` does the dragging and knows nothing of regions.
 
 ### Controls act on what is shown only when that is now

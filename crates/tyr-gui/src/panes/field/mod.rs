@@ -590,9 +590,10 @@ fn toolbar(
     });
 }
 
-/// A box over the field. A drag or a click on it is not one on the field below.
+/// A box over the field. A drag or a click on it is not one on the field below. It never has the
+/// focus, which would take the first Esc.
 fn panel(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
-    ui.scope_builder(egui::UiBuilder::new().sense(Sense::click_and_drag()), |ui| {
+    ui.scope_builder(egui::UiBuilder::new().sense(Sense::CLICK | Sense::DRAG), |ui| {
         egui::Frame::new().fill(PANEL).corner_radius(4.0).inner_margin(4.0).show(ui, content);
     });
 }
