@@ -456,6 +456,14 @@ impl<T: Copy + Default, const N: usize> Ring<T, N> {
         let head = self.head as usize;
         (0..self.len()).map(move |i| &self.items[(head + i) % N])
     }
+
+    /// Oldest to newest.
+    pub fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut T> {
+        let (head, len) = (self.head as usize, self.len());
+        let (wrapped, straight) = self.items.split_at_mut(head);
+        let first = len.min(straight.len());
+        straight[..first].iter_mut().chain(wrapped[..len - first].iter_mut())
+    }
 }
 
 impl<T: Copy + Default, const N: usize> Default for Ring<T, N> {
@@ -562,5 +570,23 @@ mod tests {
         assert_eq!(r.pop_oldest(), Some(2));
         assert_eq!(r.len(), 2);
         assert_eq!(r.iter().rev().copied().collect::<Vec<_>>(), [4, 3]);
+    }
+
+    #[test]
+    fn ring_items_change_in_place() {
+        let mut r: Ring<u32, 3> = Ring::new();
+        for pushed in 1..=5 {
+            r.push(pushed);
+            let seen: Vec<u32> = r.iter().copied().collect();
+            assert_eq!(r.iter_mut().map(|item| *item).collect::<Vec<_>>(), seen);
+            assert_eq!(
+                r.iter_mut().rev().map(|item| *item).collect::<Vec<_>>(),
+                r.iter().rev().copied().collect::<Vec<_>>()
+            );
+        }
+        for item in r.iter_mut().rev().take(2) {
+            *item += 10;
+        }
+        assert_eq!(r.iter().copied().collect::<Vec<_>>(), [3, 14, 15]);
     }
 }
