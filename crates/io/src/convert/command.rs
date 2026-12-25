@@ -312,9 +312,12 @@ pub fn nrf_datagram(commands: &Commands, cfg: &LinkCfg, out: &mut [u8; nrf::MAX_
     len + nrf::Frame::Heartbeat.encode(&mut out[len..])
 }
 
-/// The messages for one of the newer robots, to be sent in this order. The capacitors charge
-/// while the robot plays. A halt says nothing about them, so they keep their charge and the
-/// robot can kick as soon as it plays on. Nothing here ever discharges them.
+/// The messages for one of the newer robots, to be sent in this order.
+///
+/// The capacitors charge while the robot plays and discharge when its halt says so
+/// ([`RobotCommand::discharge`]). Any other halt, and a robot without a command, says
+/// nothing about them, so they keep their charge and the robot can kick as soon as it plays
+/// on. When a halt discharges is the shell's rule, not this function's.
 pub fn zmq_commands(
     commands: &Commands,
     id: RobotId,
@@ -323,7 +326,9 @@ pub fn zmq_commands(
     /// The end of the slider in TyrSharp's bench tool. No limit is documented.
     const MAX_POWER: f32 = 16.0;
     let Some(command) = active(commands, id, cfg) else {
-        return (None, zmq::RobotCommand { halted: true, ..Default::default() });
+        let discharge = commands.robots.get(id).is_some_and(|command| command.halt && command.discharge);
+        let mikona = discharge.then(|| zmq::MikonaCommand { discharge: true, ..Default::default() });
+        return (mikona, zmq::RobotCommand { halted: true, ..Default::default() });
     };
     let velocity = command.velocity / MM_PER_M * cfg.zmq.velocity_gain;
     let (flat, chip) = cfg.zmq.kickers.powers(id, launch_speeds(command.kick, cfg), MAX_POWER);
@@ -364,6 +369,7 @@ mod tests {
     fn driving() -> RobotCommand {
         RobotCommand {
             halt: false,
+            discharge: false,
             velocity: Vec2::new(2200.0, -550.0),
             angle: Angle::from_deg(-45.0),
             target_angle: Angle::from_deg(90.0),
@@ -443,6 +449,8 @@ mod tests {
         assert!(halted_everywhere(&Commands::default()));
         assert!(halted_everywhere(&one(RobotCommand::HALT)));
         assert!(halted_everywhere(&one(RobotCommand { halt: true, ..driving() })));
+        // Without `halt` the flag means nothing.
+        assert!(!halted_everywhere(&one(RobotCommand { discharge: true, ..driving() })));
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             for command in [
                 RobotCommand { velocity: Vec2::new(bad, 0.0), ..driving() },
@@ -708,6 +716,27 @@ mod tests {
         for id in 0..16 {
             assert_eq!(power(id, chip_of_power(150.0)), (0, 100), "robot {id}");
         }
+    }
+
+    #[test]
+    fn only_a_halt_that_says_so_discharges() {
+        let mikona = |commands: &Commands| zmq_commands(commands, ID, &LinkCfg::default());
+        let discharge = Some(zmq::MikonaCommand { discharge: true, ..Default::default() });
+        let halt = zmq::RobotCommand { halted: true, ..Default::default() };
+        assert_eq!(mikona(&one(RobotCommand::HALT_DISCHARGE)), (discharge, halt));
+        assert_eq!(
+            mikona(&one(RobotCommand { halt: true, discharge: true, ..driving() })),
+            (discharge, halt)
+        );
+        // A robot that vision lost has no command, and one with a broken command halts: both
+        // keep their charge.
+        assert_eq!(mikona(&Commands::default()), (None, halt));
+        assert_eq!(mikona(&one(RobotCommand::HALT)), (None, halt));
+        let broken = RobotCommand { velocity: Vec2::new(f32::NAN, 0.0), discharge: true, ..driving() };
+        assert_eq!(mikona(&one(broken)), (None, halt));
+        // A robot that drives charges, whatever the flag says.
+        let charge = Some(zmq::MikonaCommand { charge: true, ..Default::default() });
+        assert_eq!(mikona(&one(RobotCommand { discharge: true, ..driving() })).0, charge);
     }
 
     /// Worked out by hand from `Sender/ZmqRobotSender.cs`.
