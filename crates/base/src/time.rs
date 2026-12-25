@@ -1,4 +1,7 @@
 //! Time as data. Only the shell reads a clock; everything else sees these two types.
+//!
+//! Arithmetic and conversions saturate at the ends of the `i64` range, so a wire value cannot
+//! panic a tick and `now + Duration::MAX` is a deadline that never passes.
 
 use core::fmt;
 use core::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
@@ -36,10 +39,11 @@ impl Timestamp {
 }
 
 /// Converts whole seconds and the fraction separately. A Unix time in nanoseconds needs 61
-/// bits and a double has 53, so `s * 1e9` alone is off by up to 128 ns.
+/// bits and a double has 53, so `s * 1e9` alone is off by up to 128 ns. NaN gives zero.
 fn secs_to_nanos(s: f64) -> i64 {
-    let whole = s.floor();
-    whole as i64 * 1_000_000_000 + ((s - whole) * 1e9).round() as i64
+    let whole = s.trunc();
+    // `as` saturates and turns NaN, here also the fraction of an infinity, into zero.
+    (whole as i64).saturating_mul(1_000_000_000).saturating_add(((s - whole) * 1e9).round() as i64)
 }
 
 impl Duration {
@@ -50,13 +54,13 @@ impl Duration {
         Self(ns)
     }
     pub const fn from_micros(us: i64) -> Self {
-        Self(us * 1_000)
+        Self(us.saturating_mul(1_000))
     }
     pub const fn from_millis(ms: i64) -> Self {
-        Self(ms * 1_000_000)
+        Self(ms.saturating_mul(1_000_000))
     }
     pub const fn from_secs(s: i64) -> Self {
-        Self(s * 1_000_000_000)
+        Self(s.saturating_mul(1_000_000_000))
     }
     pub fn from_secs_f64(s: f64) -> Self {
         Self(secs_to_nanos(s))
@@ -78,7 +82,7 @@ impl Duration {
         (self.0 as f64 * 1e-6) as f32
     }
     pub const fn abs(self) -> Self {
-        Self(self.0.abs())
+        Self(self.0.saturating_abs())
     }
     pub const fn is_negative(self) -> bool {
         self.0 < 0
@@ -139,58 +143,58 @@ impl fmt::Debug for Timestamp {
 impl Sub for Timestamp {
     type Output = Duration;
     fn sub(self, rhs: Self) -> Duration {
-        Duration(self.0 - rhs.0)
+        Duration(self.0.saturating_sub(rhs.0))
     }
 }
 impl Add<Duration> for Timestamp {
     type Output = Self;
     fn add(self, rhs: Duration) -> Self {
-        Self(self.0 + rhs.0)
+        Self(self.0.saturating_add(rhs.0))
     }
 }
 impl Sub<Duration> for Timestamp {
     type Output = Self;
     fn sub(self, rhs: Duration) -> Self {
-        Self(self.0 - rhs.0)
+        Self(self.0.saturating_sub(rhs.0))
     }
 }
 impl AddAssign<Duration> for Timestamp {
     fn add_assign(&mut self, rhs: Duration) {
-        self.0 += rhs.0;
+        *self = *self + rhs;
     }
 }
 impl SubAssign<Duration> for Timestamp {
     fn sub_assign(&mut self, rhs: Duration) {
-        self.0 -= rhs.0;
+        *self = *self - rhs;
     }
 }
 
 impl Add for Duration {
     type Output = Self;
     fn add(self, rhs: Self) -> Self {
-        Self(self.0 + rhs.0)
+        Self(self.0.saturating_add(rhs.0))
     }
 }
 impl Sub for Duration {
     type Output = Self;
     fn sub(self, rhs: Self) -> Self {
-        Self(self.0 - rhs.0)
+        Self(self.0.saturating_sub(rhs.0))
     }
 }
 impl AddAssign for Duration {
     fn add_assign(&mut self, rhs: Self) {
-        self.0 += rhs.0;
+        *self = *self + rhs;
     }
 }
 impl SubAssign for Duration {
     fn sub_assign(&mut self, rhs: Self) {
-        self.0 -= rhs.0;
+        *self = *self - rhs;
     }
 }
 impl Neg for Duration {
     type Output = Self;
     fn neg(self) -> Self {
-        Self(-self.0)
+        Self(self.0.saturating_neg())
     }
 }
 impl Mul<f64> for Duration {
@@ -202,7 +206,7 @@ impl Mul<f64> for Duration {
 impl Mul<i64> for Duration {
     type Output = Self;
     fn mul(self, rhs: i64) -> Self {
-        Self(self.0 * rhs)
+        Self(self.0.saturating_mul(rhs))
     }
 }
 impl Div<f64> for Duration {
@@ -240,6 +244,57 @@ mod tests {
         let t = Timestamp::from_secs_f64(1_700_000_000.25);
         assert_eq!(t.as_nanos(), 1_700_000_000_250_000_000);
         assert_eq!(Timestamp::from_secs_f64(t.as_secs_f64()), t);
+    }
+
+    #[test]
+    fn seconds_out_of_range_saturate() {
+        for (secs, nanos) in [
+            (1e10, i64::MAX),
+            (f64::MAX, i64::MAX),
+            (f64::INFINITY, i64::MAX),
+            (-1e10, i64::MIN),
+            (f64::NEG_INFINITY, i64::MIN),
+            (f64::NAN, 0),
+        ] {
+            assert_eq!(Timestamp::from_secs_f64(secs).as_nanos(), nanos, "{secs}");
+            assert_eq!(Duration::from_secs_f64(secs).as_nanos(), nanos, "{secs}");
+            assert_eq!(Duration::from_secs_f32(secs as f32).as_nanos(), nanos, "{secs}");
+        }
+        assert_eq!(Timestamp::from_secs_f64(-0.25).as_nanos(), -250_000_000);
+    }
+
+    #[test]
+    fn arithmetic_saturates() {
+        let now = Timestamp::from_nanos(1_700_000_000_000_000_000);
+        let (first, lowest) = (Timestamp::from_nanos(i64::MIN), Duration::from_nanos(i64::MIN));
+        assert_eq!(now + Duration::MAX, Timestamp::MAX);
+        assert_eq!(first - Duration::MAX, first);
+        assert_eq!(now - first, Duration::MAX);
+        assert_eq!(first - now, lowest);
+        let mut time = now;
+        time += Duration::MAX;
+        assert_eq!(time, Timestamp::MAX);
+        time = first;
+        time -= Duration::MAX;
+        assert_eq!(time, first);
+
+        assert_eq!(Duration::MAX + Duration::MAX, Duration::MAX);
+        assert_eq!(lowest - Duration::MAX, lowest);
+        let mut span = Duration::MAX;
+        span += Duration::MAX;
+        assert_eq!(span, Duration::MAX);
+        span = lowest;
+        span -= Duration::MAX;
+        assert_eq!(span, lowest);
+        assert_eq!(-lowest, Duration::MAX);
+        assert_eq!(lowest.abs(), Duration::MAX);
+        assert_eq!(Duration::MAX * 2_i64, Duration::MAX);
+        assert_eq!(Duration::MAX * -2.0, lowest);
+        assert_eq!(Duration::MAX / 0.5, Duration::MAX);
+        for make in [Duration::from_micros, Duration::from_millis, Duration::from_secs] {
+            assert_eq!(make(i64::MAX), Duration::MAX);
+            assert_eq!(make(i64::MIN), lowest);
+        }
     }
 
     #[test]
