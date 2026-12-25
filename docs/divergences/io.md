@@ -84,9 +84,30 @@
   beacons. C++ Tyr sets a send timeout, a short queue, `ZMQ_IMMEDIATE` and no linger
   (`source/sender/zmq_robot_sender.cpp:113`). Confirmed with libzmq 4.3.5, whose defaults NetMQ
   copies; not run with NetMQ itself.
-- What Rust does: sends now or fails, and throws away what the OS still holds when a send times out.
-- Test: `io::zmq::tests::a_dead_robot_fails_fast_and_nothing_queues`
+- What Rust does: keeps no queue of its own, and limits the one that the OS keeps for a robot that has
+  stopped acknowledging. Its size is 10 to 14 commands; the send that no longer fits closes the
+  connection, and closing one discards what it holds. When the sends stop, the OS drops the connection
+  after `max_age`, but Linux does not look before 200 ms. With libzmq as the robot and outages of 50 ms
+  to 1 s, the oldest command to arrive was 83 ms old while the sends went on at two per 10 ms, 219 ms
+  when they stopped, and 6 ms when the `Push` was dropped. Not covered: a robot whose program hangs
+  while its TCP stack still acknowledges collects commands in its own receive buffer. Not run on macOS
+  and Windows, which count `max_age` in whole seconds.
+- Test: `io::zmq::tests::{a_robot_that_is_off_fails_fast,
+  a_peer_that_stops_reading_ends_in_an_error_at_once, dropping_a_push_discards_the_queue,
+  an_idle_push_does_not_deliver_its_queue_late}`, and with a real outage
+  `libzmq::outage::an_outage_delivers_nothing_late` (ignored: needs pyzmq, root and iptables)
 - Parity: none.
+
+### Two robots with one id take turns
+- Kind: bug
+- TyrSharp: `Common/Network/RobotDiscovery.cs:60` at 568d84c
+- What C# does: the last beacon wins. Two robots set to the same id take the connection from each other
+  at every beacon, and each gets a part of the commands. Found by reading.
+- What Rust does: an address keeps its id until the robot expires. `on_datagram` reports a beacon with
+  that id from another address as `Sighting::Conflict`. A robot that really changes its address is
+  found again once the old one has expired.
+- Test: `io::discovery::tests::a_robot_is_new_once_and_keeps_its_id`
+- Parity: none with unique ids.
 
 ### A change of address can be lost
 - Kind: bug
@@ -97,6 +118,17 @@
 - What Rust does: nothing changes the address of an open socket. The thread that owns it opens
   another.
 - Test: none, there is no shared request to lose.
+- Parity: none.
+
+### Multicast on a card without a cable
+- Kind: design
+- TyrSharp: `Common/Network/UdpSocket.cs:288` and `:339` at 568d84c
+- What C# does: joins on the interfaces with a working link. Only when there is none, it joins on the
+  default one, so a simulator on the same machine is heard through an unplugged card, unless some other
+  interface is up.
+- What Rust does: on Linux and macOS joins on every interface that is switched on, and leaves and joins
+  again when its cable goes in or out. Windows reports only working links. There is no other fallback.
+- Test: `io::udp::tests::a_card_without_a_cable_is_joined_and_joined_again_when_it_gets_one`
 - Parity: none.
 
 ### Multicast on loopback
