@@ -22,8 +22,8 @@
 //!   value the tick used, also when it was recorded long before.
 //! - **The `world` of a perception tick** is the frame it published, and `None` when it panicked.
 //!   Of a team's tick it is the frame it used, and `None` before the first one.
-//! - **`Commands`** are missing for a tick in which the AI was switched off, had no world or
-//!   panicked. `Arbitrated` is there for every tick.
+//! - **`Commands`** are missing for a tick in which the AI had no world, panicked, or was switched
+//!   off with no order of a person to carry out. `Arbitrated` is there for every tick.
 //! - **The configuration values** are recorded in full under every version, so replay needs no
 //!   list of changes to know what a tick ran with. The changes are there for people.
 
@@ -52,7 +52,7 @@ impl Source {
 pub struct Operator {
     pub manual: Manual,
     pub latch: StopLatch,
-    /// The AI of this team is switched on.
+    /// The AI of this team is switched on. When it is not, it still carries out manual orders.
     pub run: bool,
 }
 

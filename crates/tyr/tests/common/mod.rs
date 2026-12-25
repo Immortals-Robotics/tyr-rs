@@ -89,8 +89,8 @@ pub fn detections(ms: i64) -> Vec<(TeamColor, RobotId, Vec2, Angle)> {
     (0..6).flat_map(|i| [robot(YELLOW, i), robot(BLUE, i)]).collect()
 }
 
-/// Two cameras, a referee with a script, two teams, a person who takes a robot, presses the
-/// stop and arms it again, two changes of the configuration, packets that make no sense, and one
+/// Two cameras, a referee with a script, two teams that are each switched off for a while, a person who
+/// takes a robot, presses the stop and arms it again, two changes of the configuration, packets that make no sense, and one
 /// panic each in perception and in an AI.
 pub fn play(h: &mut Headless) {
     guard::install_hook();
@@ -156,7 +156,9 @@ fn referee_at(ms: i64) -> Option<Vec<u8>> {
 
 fn operator_at(team: TeamColor, ms: i64) -> Operator {
     let mut operator = Operator::playing(team);
-    operator.run = !(team == BLUE && (4500..4800).contains(&ms));
+    // Yellow has a robot that a person holds by then, and blue has none.
+    let off = if team == YELLOW { 1500..1700 } else { 4500..4800 };
+    operator.run = !off.contains(&ms);
     if (2000..2200).contains(&ms) {
         operator.latch = StopLatch { stop: Some(Stop { reason: StopReason::Operator, time: at(2000) }) };
     }

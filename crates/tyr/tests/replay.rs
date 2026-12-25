@@ -29,7 +29,7 @@ use tyr::pipeline::{
     team_record, team_step,
 };
 use tyr::replay::{Error, Options, Report, run};
-use tyr::safety::Arbitrated;
+use tyr::safety::{Arbitrated, HaltCause};
 use tyr::shell_cfg::{Cfg, Teams};
 use tyr::streams::{HEADLESS_ROOM, Operator, Source};
 use tyr::{guard, session};
@@ -94,17 +94,20 @@ fn the_recorded_game_has_everything_in_it() {
 
     let ty = reader.type_of::<Arbitrated>().unwrap().number;
     let mut causes = BTreeSet::new();
-    let mut moved = 0;
+    let (mut moved, mut off) = (0, 0);
     for entry in messages(StreamId::message(Module::Shell as u8, Some(YELLOW), ty)) {
         let Body::Message(message) = entry.body else { panic!() };
         let out = message.read::<Arbitrated>().unwrap();
         causes.insert(format!("{:?}", out.overruled[1]));
-        moved += u64::from(!out.commands.robots.get(common::id(1)).unwrap().halt);
+        let moves = !out.commands.robots.get(common::id(1)).unwrap().halt;
+        moved += u64::from(moves);
+        off += u64::from(moves && out.overruled[0] == Some(HaltCause::Off));
     }
     let expected =
         ["InvalidOrder", "ManualTimeout", "Referee", "Stopped"].map(|cause| format!("Some({cause})"));
     assert_eq!(causes, expected.into_iter().chain(["None".to_owned()]).collect());
     assert!(moved > 100, "{moved}");
+    assert_eq!(off, 20, "a person drives while the team is switched off");
 
     // Every tick can be shown: its debug items and what describes them are there.
     for (module, team, count) in [

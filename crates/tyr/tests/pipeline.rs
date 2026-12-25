@@ -3,7 +3,7 @@
 
 mod common;
 
-use base::ids::TeamColor;
+use base::ids::{MAX_ROBOTS, TeamColor};
 use base::msg::{Facing, Feedback, GameState, Manual, ManualOrder, RobotCommand};
 use base::schema::to_bytes;
 use base::time::Duration;
@@ -213,12 +213,50 @@ fn the_ai_can_be_switched_off() {
 
     // It does not go on with its last commands until they are too old.
     operator.run = false;
-    let out = h.tick_team(BLUE, at(20), &operator, &feedback);
-    assert!(out.commands.is_none());
-    assert_eq!(halts(out), [(true, Some(HaltCause::StaleCommands)), (false, None)]);
+    let bench_only = |operator: &Operator| {
+        let mut operator = *operator;
+        operator.manual.orders.remove(id(2));
+        operator
+    };
+    let out = h.tick_team(BLUE, at(20), &bench_only(&operator), &feedback);
+    assert!(out.commands.is_none(), "the bench needs no AI");
+    assert_eq!(halts(out), [(true, Some(HaltCause::Off)), (false, None)]);
 
     operator.run = true;
     assert_eq!(halts(h.tick_team(BLUE, at(30), &operator, &feedback)), [(false, None); 2]);
+}
+
+/// A lab: a person sends one robot somewhere, and the team does not play.
+#[test]
+fn an_order_is_carried_out_while_the_ai_is_off() {
+    let mut h = headless();
+    show(&mut h, 0, YELLOW);
+    h.perceive(at(0)).unwrap();
+    let mut operator = go_to(BLUE, 0, 2, Vec2::ZERO);
+    let feedback = Feedback::default();
+    let playing =
+        *h.tick_team(BLUE, at(0), &operator, &feedback).arbitrated.commands.robots.get(id(2)).unwrap();
+    operator.run = false;
+    for ms in [10, 20] {
+        let out = h.tick_team(BLUE, at(ms), &operator, &feedback);
+        assert_eq!(out.commands.unwrap().robots.len(), 1, "nothing for the robots that nobody holds");
+        for (robot, command) in out.arbitrated.commands.robots.iter() {
+            let (expected, cause) = if robot == id(2) {
+                (playing, None)
+            } else {
+                (RobotCommand::HALT_DISCHARGE, Some(HaltCause::Off))
+            };
+            assert_eq!(*command, expected, "{robot}");
+            assert_eq!(out.arbitrated.overruled[robot.index()], cause, "{robot}");
+        }
+    }
+    assert!(!playing.halt);
+
+    // Orders for the other team do not start it.
+    operator.manual.team = YELLOW;
+    let out = h.tick_team(BLUE, at(30), &operator, &feedback);
+    assert!(out.commands.is_none());
+    assert_eq!(out.arbitrated.overruled, [Some(HaltCause::Off); MAX_ROBOTS]);
 }
 
 #[test]
@@ -300,6 +338,17 @@ fn the_ai_starts_afresh_after_a_panic_a_switch_and_a_change_of_sides() {
     assert_eq!(tick(&world, &playing), "tick 1 with 6 robots");
     assert_eq!(tick(&world, &playing), "tick 2 with 6 robots");
     assert_eq!(tick(&world, &Operator { run: false, ..playing }), "");
+    assert_eq!(tick(&world, &playing), "tick 1 with 6 robots");
+    // The switch does it also while a person's order keeps the AI running, and so does a pause.
+    let held = go_to(BLUE, 0, 1, Vec2::ZERO);
+    let off = Operator { run: false, ..held };
+    assert_eq!(tick(&world, &held), "tick 2 with 6 robots");
+    assert_eq!(tick(&world, &off), "tick 1 with 1 robots");
+    assert_eq!(tick(&world, &off), "tick 2 with 1 robots");
+    assert_eq!(tick(&world, &held), "tick 1 with 6 robots");
+    assert_eq!(tick(&world, &off), "tick 1 with 1 robots");
+    assert_eq!(tick(&world, &Operator { run: false, ..playing }), "");
+    assert_eq!(tick(&world, &off), "tick 1 with 1 robots");
     assert_eq!(tick(&world, &playing), "tick 1 with 6 robots");
     world.frame.referee.positive_half = BLUE;
     assert_eq!(tick(&world, &playing), "tick 1 with 6 robots");

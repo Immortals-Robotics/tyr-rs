@@ -235,13 +235,11 @@ impl Pilot {
         cfg: &SafetyCfg,
     ) -> Option<Commands> {
         let team = orders.commands.team;
-        if ending && (orders.playing || self.moving) {
-            Some(halt_all(team, now, true))
-        } else if orders.playing {
-            Some(check_at_link(&orders.commands, latch, now, cfg))
-        } else {
-            self.moving.then(|| halt_all(team, now, latch.is_set()))
+        if orders.playing && !ending {
+            return Some(check_at_link(&orders.commands, latch, now, cfg));
         }
+        // The run ends, or the team is switched off and nobody holds a robot. People may come.
+        (orders.playing || self.moving).then(|| halt_all(team, now, true))
     }
 
     /// Takes note of what became of them.
@@ -413,18 +411,18 @@ mod tests {
         pilot.sent(true, true, after(10), &cfg);
         pilot.sent(true, false, after(20), &cfg);
         for ms in (30..5000).step_by(10) {
-            assert_eq!(told(&pilot, &quiet, false, after(ms)), Some((true, false)), "{ms}");
+            assert_eq!(told(&pilot, &quiet, false, after(ms)), Some((true, true)), "{ms}");
             pilot.sent(true, false, after(ms), &cfg);
         }
         for ms in (5000..5300).step_by(10) {
-            assert_eq!(told(&pilot, &quiet, false, after(ms)), Some((true, false)), "{ms}");
+            assert_eq!(told(&pilot, &quiet, false, after(ms)), Some((true, true)), "{ms}");
             pilot.sent(true, true, after(ms), &cfg);
         }
         pilot.sent(true, true, after(5300), &cfg);
         assert_eq!(told(&pilot, &quiet, false, after(5310)), None);
         // A command that failed to leave may still have arrived.
         pilot.sent(false, false, after(5320), &cfg);
-        assert_eq!(told(&pilot, &quiet, false, after(5330)), Some((true, false)));
+        assert_eq!(told(&pilot, &quiet, false, after(5330)), Some((true, true)));
     }
 
     /// The team's thread delivers one command to move and then hangs.

@@ -46,7 +46,8 @@ pub enum Request {
     /// stamps `manual.time` itself on arrival. Send it at 20 Hz or more while any robot is
     /// held: when it stops coming, those robots halt.
     Manual { manual: Manual },
-    /// Starts or stops the AI of one team. A stopped team's robots halt.
+    /// Starts or stops the AI of one team. A stopped team's robots halt, except those that a person
+    /// holds: orders by hand are carried out either way.
     Team { team: TeamColor, run: bool },
     /// Applies a config value live, without saving it. `value` is TOML text.
     ConfigSet { path: FixedStr<PATH>, value: FixedStr<VALUE> },

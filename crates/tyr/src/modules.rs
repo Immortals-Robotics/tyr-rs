@@ -154,12 +154,17 @@ pub struct AiInput<'a> {
     pub world: &'a WorldFrame,
     /// Turned the same way.
     pub manual: &'a Manual,
+    /// Whether to play. When false the AI is switched off and only carries out the orders in
+    /// `manual`: it gives the robots without one neither a role nor a command, and the arbiter
+    /// halts them. `false` comes only with an order to carry out.
+    pub play: bool,
     pub feedback: &'a Feedback,
 }
 
 /// One tick. `commands` comes in empty. `arena` was reset and is only for this tick.
 ///
-/// Robots with a `GoTo` drive straight there and all others halt.
+/// Robots with a `GoTo` drive straight there and all others halt. Without `play` the robots that
+/// nobody holds get no command.
 ///
 /// # Panics
 /// On a `GoTo` to a place that is not finite, so that tests can see what a panic does. The real
@@ -180,7 +185,8 @@ pub fn think(
     }
     state.ticks += 1;
     let robots: &RobotArray<RobotState> = input.world.team(input.team);
-    let plans = robots.iter().map(|(id, &robot)| Plan { id, robot, command: RobotCommand::HALT });
+    let ours = robots.iter().filter(|(id, _)| input.play || input.manual.orders.get(*id).is_some());
+    let plans = ours.map(|(id, &robot)| Plan { id, robot, command: RobotCommand::HALT });
     let mut plans = bumpalo::collections::Vec::from_iter_in(plans, arena);
     jobs.for_each(&mut plans, |_, plan| {
         if let Some(ManualOrder::GoTo { target, facing }) = input.manual.orders.get(plan.id) {

@@ -517,8 +517,13 @@ fn a_team_that_is_switched_off_halts_and_goes_quiet() {
     assert_eq!(status(&mut client).teams, [false, true]);
 
     order(&mut client, Request::Team { team: BLUE, run: false });
-    // Still held, so the team is still played, but the AI that carries out the order is off.
-    rig.blue.wait_halted();
+    assert_eq!(status(&mut client).teams, [false, false]);
+    // Still held, so the order is still carried out.
+    let ticks = rig.blue.count() + 1;
+    wait_until("20 more ticks", || rig.blue.count() > ticks + 20);
+    let heard = rig.blue.heard.lock().unwrap()[ticks..].to_vec();
+    assert!(heard.iter().any(|packet| !velocity_is_halt(packet, 1)));
+    assert!(heard.iter().all(|packet| [0, 2, 3].iter().all(|&i| velocity_is_halt(packet, i))));
     drop(hand);
     // Orders for nobody give the robot back.
     order(&mut client, Request::Manual { manual: Manual { team: BLUE, ..Manual::default() } });
@@ -719,8 +724,12 @@ fn a_run_replays_without_a_difference() {
     order(&mut client, Request::Team { team: BLUE, run: false });
     // The ticks go on where they were.
     rig.blue.wait_quiet(500);
-    order(&mut client, Request::Team { team: BLUE, run: true });
+    // By hand first, and then with the AI, which starts afresh while the order goes on.
     let _hand = hold(&rig, holding(BLUE, 3, go_ahead(BLUE, 3)));
+    rig.blue.wait_moving(3);
+    order(&mut client, Request::Team { team: BLUE, run: true });
+    let ticks = rig.blue.count();
+    wait_until("it plays", || rig.blue.count() > ticks + 20);
     rig.blue.wait_moving(3);
 
     let (dir, stats) = rig.finish().session.unwrap();

@@ -137,6 +137,8 @@ pub struct Sources<'a> {
     pub team: TeamColor,
     pub now: Timestamp,
     pub latch: StopLatch,
+    /// The team's AI is switched on. When it is not, it still carries out manual orders.
+    pub run: bool,
     /// The AI's newest tick. `None` when it panicked or has not run yet.
     pub ai: Option<AiTick<'a>>,
     /// The newest there is, not the one the AI's tick used.
@@ -190,6 +192,8 @@ pub enum HaltCause {
     OwnerChanged,
     /// The person's order has a number that is not finite or far beyond what a robot can do.
     InvalidOrder,
+    /// The team's AI is switched off and nobody holds the robot.
+    Off,
 }
 
 /// Gives each robot the command of its one owner, or a halt.
@@ -222,14 +226,14 @@ pub fn arbitrate(from: &Sources<'_>, cfg: &SafetyCfg) -> Arbitrated {
 }
 
 /// Whether a robot that halts for `cause` also empties its kicker's capacitors. This is the
-/// one place that decides it; [`check_at_link`] and the final halt go by the same two reasons.
+/// one place that decides it; [`check_at_link`] and the final halt go by the same reasons.
 ///
-/// It discharges when people may walk up to the robots: the referee's halt and the emergency
-/// stop. It keeps the charge when the robot is only out of sight or out of reach for a
+/// It discharges when people may walk up to the robots: the referee's halt, the emergency stop and
+/// a team that is switched off. It keeps the charge when the robot is only out of sight or out of reach for a
 /// moment, since charging again takes seconds of play.
 pub const fn discharges(cause: HaltCause) -> bool {
     match cause {
-        HaltCause::Stopped | HaltCause::Referee => true,
+        HaltCause::Stopped | HaltCause::Referee | HaltCause::Off => true,
         HaltCause::ManualTimeout
         | HaltCause::StaleWorld
         | HaltCause::StaleCommands
@@ -257,6 +261,9 @@ fn command_for(
         return Err(HaltCause::Stopped);
     }
     let by_hand = owner != CommandOwner::Ai;
+    if !by_hand && !from.run {
+        return Err(HaltCause::Off);
+    }
     if by_hand && is_stale(from.manual.time, from.now, cfg.manual_timeout) {
         return Err(HaltCause::ManualTimeout);
     }
@@ -397,6 +404,7 @@ mod tests {
     /// A game in full swing: robots 0 to 7 are the AI's, 1 is manual and 2 is on the bench.
     struct Scene {
         latch: StopLatch,
+        run: bool,
         ai: Commands,
         /// What the AI's tick saw, if not `manual`.
         tick_manual: Option<Manual>,
@@ -422,7 +430,15 @@ mod tests {
         manual.orders.insert(BENCH, ManualOrder::Bench { command: moving(BENCH_SPEED) });
         let referee = RefereeState { game, ..Default::default() };
         let world = WorldFrame { time: NOW, referee, ..Default::default() };
-        Scene { latch: StopLatch::default(), ai, tick_manual: None, manual, world, cfg: SafetyCfg::default() }
+        Scene {
+            latch: StopLatch::default(),
+            run: true,
+            ai,
+            tick_manual: None,
+            manual,
+            world,
+            cfg: SafetyCfg::default(),
+        }
     }
 
     impl Scene {
@@ -431,6 +447,7 @@ mod tests {
                 team: TEAM,
                 now: NOW,
                 latch: self.latch,
+                run: self.run,
                 ai: Some(AiTick {
                     commands: &self.ai,
                     manual: self.tick_manual.as_ref().unwrap_or(&self.manual),
@@ -605,6 +622,31 @@ mod tests {
     fn a_lab_without_a_referee_allows_manual_control_only() {
         let scene = scene(GameState::Unknown);
         assert_eq!(scene.causes(), [Some(HaltCause::Referee), None, None]);
+    }
+
+    /// In the lab a person drives one robot of a team that does not play.
+    #[test]
+    fn a_team_that_is_switched_off_moves_only_the_robots_that_people_hold() {
+        let off = Some(HaltCause::Off);
+        for game in [GameState::Unknown, GameState::Stop, GameState::Running] {
+            let mut scene = scene(game);
+            scene.run = false;
+            assert_eq!(scene.causes(), [off, None, None], "{game:?}");
+            let out = scene.run();
+            assert_eq!(out.commands.robots.get(MANUAL).unwrap().velocity.x, AI_SPEED);
+            assert_eq!(out.overruled[3..], [off; MAX_ROBOTS - 3]);
+        }
+
+        // It says so whatever else is wrong, except for the emergency stop.
+        let mut scene = scene(GameState::Halt);
+        scene.run = false;
+        let referee = Some(HaltCause::Referee);
+        assert_eq!(scene.causes(), [off, referee, referee]);
+        let nothing = Sources { ai: None, world: None, ..scene.sources() };
+        let stale = Some(HaltCause::StaleWorld);
+        assert_eq!(checked(&nothing, &scene.cfg).overruled[..3], [off, stale, None]);
+        scene.latch.trip(StopReason::Operator, NOW);
+        assert_eq!(scene.causes(), [Some(HaltCause::Stopped); 3]);
     }
 
     #[test]
@@ -808,6 +850,7 @@ mod tests {
             let mut coin = || rng.below(3) == 0;
             let (stopped, override_halt) = (coin(), coin());
             let (old_manual, old_world, old_ai) = (coin(), coin(), coin());
+            scene.run = !coin();
             scene.cfg.manual_ignores_halt = override_halt;
             if stopped {
                 scene.latch.trip(StopReason::Operator, NOW);
@@ -826,7 +869,7 @@ mod tests {
             let allowed = game == GameState::Unknown || playing && !old_world || override_halt;
             let hand = !stopped && !old_manual && allowed;
             let sees = !old_world && !old_ai;
-            let expected = [!stopped && playing && sees, hand && sees, hand];
+            let expected = [scene.run && !stopped && playing && sees, hand && sees, hand];
             let out = scene.run();
             assert_eq!(ALL_KINDS.map(|id| !out.commands.robots.get(id).unwrap().halt), expected);
         });
@@ -894,6 +937,10 @@ mod tests {
         still.ai.robots.insert(AI, RobotCommand::HALT);
         let out = still.run();
         assert_eq!((out.overruled[AI.index()], robot(&out, AI)), (None, RobotCommand::HALT));
+        // A team that is switched off, although it said to move just before.
+        let mut off = scene(GameState::Running);
+        off.run = false;
+        assert_eq!(robot(&off.run(), AI), RobotCommand::HALT_DISCHARGE);
         for cause in [
             HaltCause::ManualTimeout,
             HaltCause::StaleWorld,
@@ -904,7 +951,9 @@ mod tests {
         ] {
             assert!(!discharges(cause), "{cause:?}");
         }
-        assert!(discharges(HaltCause::Stopped) && discharges(HaltCause::Referee));
+        for cause in [HaltCause::Stopped, HaltCause::Referee, HaltCause::Off] {
+            assert!(discharges(cause), "{cause:?}");
+        }
     }
 
     /// TyrSharp: one exception in a tick ended the process, without a halt.

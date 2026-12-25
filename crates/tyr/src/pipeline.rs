@@ -26,7 +26,7 @@ use base::Record;
 use base::field::Division;
 use base::ids::{Module, TeamColor};
 use base::msg::raw::{CameraFrame, Geometry, Referee};
-use base::msg::{Commands, Feedback, Manual, TickInfo, WorldFrame};
+use base::msg::{CommandOwner, Commands, Feedback, Manual, TickInfo, WorldFrame};
 use base::time::{Duration, Timestamp};
 use bumpalo::Bump;
 use jobs::Jobs;
@@ -315,6 +315,8 @@ pub struct Team {
     ai: modules::Ai,
     /// `ai` has not ticked yet.
     fresh: bool,
+    /// Whether the AI was switched on in the last tick.
+    run: bool,
     arena: Bump,
     /// Of the last tick. The driver may set the filter and read the items before it records.
     pub debug: Buffer,
@@ -340,6 +342,7 @@ impl Team {
             color,
             ai: modules::Ai::default(),
             fresh: true,
+            run: false,
             arena: Bump::with_capacity(ARENA_BYTES),
             debug: debug_buffer(TEAM_DEBUG, rec),
             view: WorldFrame::default(),
@@ -391,8 +394,10 @@ pub struct TeamOutput {
 /// One tick of one team, from the world to the commands for the link. Everything that goes in and
 /// comes out is in the world frame.
 ///
-/// The AI runs when it is switched on and there is a world. It starts from fresh state when it is
-/// switched on, when the teams change sides and after a panic.
+/// The AI runs when there is a world and it is switched on or has an order of a person to carry out.
+/// It starts from fresh state when it is switched on or off, when it had nothing to do while it was
+/// off, when the teams change sides and after a panic. So a person's order starts afresh too when the
+/// switch is used, and a team that begins to play knows nothing of what a person did before.
 pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &mut TeamOutput) {
     let TeamInput { start, now, world, operator, feedback, cfg, config_version } = *input;
     let color = team.color;
@@ -420,11 +425,16 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
     } else {
         Manual { team: color, ..Manual::default() }
     };
-    if !operator.run {
-        // Halts now, and not when the last commands are too old.
+    // The bench needs no AI.
+    let by_hand = manual.orders.iter().any(|(id, _)| manual.owner(id) == CommandOwner::Manual);
+    let runs = operator.run || by_hand;
+    if operator.run != team.run || !runs {
+        // Nothing of the AI outlasts the switch, neither its last commands nor its state.
         team.good = None;
         team.restart_ai();
-    } else if let Some(world) = world {
+    }
+    team.run = operator.run;
+    if runs && let Some(world) = world {
         let mirror = world.frame.referee.defends_positive_x(color);
         if mirror != team.mirror {
             team.mirror = mirror;
@@ -438,7 +448,14 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
         }
         // Reset on this side and not by the AI: a reloaded library must not do it.
         team.arena.reset();
-        let input = AiInput { tick, team: color, world: &team.view, manual: &team.manual, feedback };
+        let input = AiInput {
+            tick,
+            team: color,
+            world: &team.view,
+            manual: &team.manual,
+            play: operator.run,
+            feedback,
+        };
         let ctx = context(Module::Soccer, Some(color), &tick, mirror);
         let mut commands = Commands { team: color, time: now, ..Commands::default() };
         team.fresh = false;
@@ -469,6 +486,7 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
         team: color,
         now,
         latch: operator.latch,
+        run: operator.run,
         ai: team.good.as_ref().map(|(commands, manual)| AiTick { commands, manual }),
         manual: &operator.manual,
         world: world.map(|world| &world.frame),

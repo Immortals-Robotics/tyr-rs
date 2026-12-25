@@ -47,6 +47,7 @@ fn a_tick_of_the_shell_does_not_allocate() {
                 team: TeamColor::Yellow,
                 now,
                 latch,
+                run: true,
                 ai: ai.as_ref().map(|commands| AiTick { commands, manual: &manual }),
                 manual: &manual,
                 world: Some(&world),
