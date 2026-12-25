@@ -49,8 +49,8 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
   like a jump forward.
 - What Rust does: drops a frame whose number is up to 10 behind, like a repeated one. Further
   behind means the camera computer has started again, and the camera starts from nothing, as
-  in C#. A frame whose capture time is not after the one before is dropped too. A packet that
-  is dropped changes nothing at all: the same world is published again.
+  in C#. A frame whose capture time is not after the one before is dropped too. After a
+  packet that is dropped the same ball and robots are published again.
 - Test: `vision::camera::tests::frames_are_taken_once_and_in_order`,
   `vision::camera::tests::a_time_that_does_not_advance_is_not_a_frame`,
   `vision::world::repeated_and_late_packets_change_nothing`
@@ -68,17 +68,6 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
 - Test: `vision::camera::tests::frames_that_never_came_count_against_a_robot`,
   `vision::camera::tests::a_camera_that_starts_again_starts_from_nothing`
 - Parity: none unless packets are lost
-
-### Time does not go back
-- Kind: design
-- TyrSharp: `Vision/Vision.cs:68`
-- What C# does: the time of a frame is the newest capture time of any camera, whatever it was
-  before.
-- What Rust does: the same, but never earlier than the frame before. A camera whose clock was
-  estimated from a slow first packet and that then starts again would otherwise take the
-  world back in time.
-- Test: `vision::world::time_does_not_go_back_when_a_camera_starts_again`
-- Parity: none
 
 ### The ball model in force is published, not written into the config
 - Kind: design
@@ -202,7 +191,8 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
   camera sees is published at rest, which is no knowledge of how it moves: a tracker that
   starts near it is unsure too.
 - Test: `vision::camera::tests::a_ball_coming_into_view_is_followed_at_once_and_another_ball_is_not_given_its_speed`,
-  `vision::camera::tests::a_lost_ball_says_nothing_about_how_a_new_one_moves`
+  `vision::camera::tests::a_lost_ball_says_nothing_about_how_a_new_one_moves`,
+  `vision::world::a_ball_that_comes_back_is_not_taken_to_be_at_rest`
 - Parity: none for the ball itself
 
 ### A frame without the ball hands it to something else
@@ -511,9 +501,10 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
 - What C# does: counts the failed fits of the whole kick and gives up after 12, however far
   apart they were and however many cameras deliver them: twice as fast under two cameras as
   under one.
-- What Rust does: gives up when every fit has failed for `max_time_failing` (150 ms, which is
-  12 frames of one camera). A fit that works starts the time again.
-- Test: `vision::kick::chip::tests::done_when_the_fit_is_lost`
+- What Rust does: gives up when every fit has failed for `max_time_failing` (150 ms, some ten
+  frames of one camera). A fit that works starts the time again.
+- Test: `vision::kick::chip::tests::fits_that_keep_failing_end_the_kick_and_one_that_works_starts_the_wait_again`,
+  `vision::kick::chip::tests::done_when_the_fit_is_lost`
 - Parity: none while fits succeed
 
 ### A chip that does not hop is no chip
@@ -571,24 +562,28 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
   `vision::kick::tests::a_new_kick_found_by_the_fast_detector_ends_the_old_chip_estimator`
 - Parity: chips that follow another kick within about a second
 
-### A chip over a robot is never a chip
+### A chip over a robot is taken for a kick into it
 - Kind: bug
 - TyrSharp: `Vision/Estimators/KickEstimators.cs:81` with
   `Vision/Estimators/Direct/DirectKickEstimator.cs:126`
 - What C# does: when the estimator it believes is done, drops all of them. Every chip is
   first taken for a flat kick, because a chip fit needs eight detections, and a flat kick is
   done when its ball reaches a robot. With a robot 300 to 600 mm in front of the ball, as at
-  every free kick over a defender, that happens before the chip can be told, and the ball is
-  published on the ground for its whole flight.
+  a free kick over a defender, that can happen before the chip is told, and the ball is then
+  published on the ground for its whole flight: in about a quarter of simulated chips over a
+  defender (Rust with the C# rule).
 - What Rust does: until `settle_time` (0.5 s) after the kick, a flat estimator that is done
-  goes alone and the chip estimator is left to find out.
+  goes alone. The chip estimator has until then to come up with a fit, and that fit must be
+  better than the flat one was when it ended: what comes off a robot can always be fitted as
+  some chip, but not well. Flat kicks into a robot are published as a flight no more often
+  than with the C# rule (3 of 148 simulated, both ways).
 - Test: `vision::world::a_chip_over_a_defender_is_a_chip`,
   `vision::world::a_ball_kicked_into_a_robot_stays_on_the_ground`
 - Parity: chips over a robot near the kicker
 
 ### A kick without a fit is the same kick as any other
 - Kind: bug
-- TyrSharp: `Vision/Estimators/KickEstimators.cs:140`
+- TyrSharp: `Vision/Estimators/KickEstimators.cs:139` and `:142`
 - What C# does: a detected kick is compared with the one being followed only when that has a
   fit. Without one, any kick is taken for the same, and the estimators go on with the
   detections of the old kick.
@@ -676,6 +671,19 @@ Questions for whoever tunes vision on the field. None of them blocks the port.
   grows up is the ball, and stays it while it is seen. Confidence and motion are not looked
   at. The game controller's ball placement position would be a hint, but vision does not see
   the referee.
+- **A chip fit with nothing to compare it with.** When no flat fit is followed, any chip fit
+  under `chip.max_error` (100 mm) is believed, and a ball that comes off a robot, a wall or
+  the goal net gives such fits. The second review counted a flight in about half of simulated
+  flat shots across the goal line, as with the C# rule. While a false chip flies, new kicks
+  are ignored. A limit on what a chip can be (speed, angle, where it lands) is the next step,
+  and needs real kicks to set.
+- **The ball across cameras.** The penalty for an unseen tracker ranks the candidates of one
+  camera. A false ball that only another camera sees is taken as soon as the 15 m/s search
+  radius reaches it, and once the ball has been handed over, the real one is not taken back
+  while the false one is seen. Comparing the candidates of all cameras would fix the first.
+- **Two kicks within 100 ms**, with no fit for the first: the second is taken for the same
+  kick, and the chip estimator goes on with the old detections. It takes a pass of less than
+  half a metre that is chipped on at once.
 - **No real recording yet.** Everything above was measured on simulated detections, which
   follow the same ball model that the estimators fit. A league log, or one of ours, is the
   next thing to run through it.
