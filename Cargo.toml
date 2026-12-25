@@ -20,6 +20,7 @@ proto = { path = "crates/proto" }
 jobs = { path = "crates/jobs" }
 testkit = { path = "crates/testkit" }
 io = { path = "crates/io" }
+nav = { path = "crates/nav" }
 
 # stack
 glam = { version = "0.34.4", default-features = false, features = ["std", "f64"] }
