@@ -59,7 +59,11 @@ pub struct NetworkCfg {
 #[derive(Config, Clone, Debug)]
 pub struct SafetyCfg {
     /// A robot held by hand halts when nothing was heard from the person for this long
-    #[config(default = Duration::from_millis(200), range = Duration::from_millis(50)..=Duration::from_secs(2))]
+    #[config(
+        default = Duration::from_millis(200),
+        range = Duration::from_millis(50)..=Duration::from_secs(2),
+        restart = "process"
+    )]
     pub manual_timeout: Duration,
     /// Lets robots held by hand move while the referee says halt. For the lab only
     #[config(default = false, user)]
@@ -174,6 +178,8 @@ pub struct Stack {
     /// `None` for a demo that is written in one go, which nobody can talk to.
     server: Option<Server>,
     pub store: Store<Cfg>,
+    /// `shell.safety.manual_timeout` as it was at the start: a change of it waits for a restart.
+    manual_timeout: Duration,
     pub config_version: u64,
     /// The config changes since the last [`Stack::take_updates`].
     updates: Vec<Update>,
@@ -192,9 +198,11 @@ pub struct Stack {
 impl Stack {
     /// The configuration files are looked for in `dir`, and written there by a save.
     pub fn new(dir: &Path, listen: bool) -> Result<Self, io::net::Error> {
+        let store = Store::<Cfg>::open(dir.join("config.toml"), dir.join("user.toml"));
         Ok(Self {
             server: if listen { Some(Server::bind(0)?) } else { None },
-            store: Store::open(dir.join("config.toml"), dir.join("user.toml")),
+            manual_timeout: store.value().shell.safety.manual_timeout,
+            store,
             config_version: 1,
             updates: vec![],
             stop: None,
@@ -302,7 +310,7 @@ impl Stack {
     fn status(&self, now: Timestamp) -> Status {
         let holder = if self.manual.orders.is_empty() {
             Holder::Nobody
-        } else if now - self.manual.time > self.store.value().shell.safety.manual_timeout {
+        } else if now - self.manual.time > self.manual_timeout {
             Holder::Gone
         } else {
             Holder::You
@@ -340,7 +348,7 @@ impl Stack {
         let by_hand = owner != CommandOwner::Ai;
         let halt = if self.stop.is_some() {
             Some(HaltCause::Stopped)
-        } else if by_hand && now - self.manual.time > safety.manual_timeout {
+        } else if by_hand && now - self.manual.time > self.manual_timeout {
             Some(HaltCause::ManualTimeout)
         } else if by_hand && game == GameState::Halt && !safety.manual_ignores_halt {
             Some(HaltCause::Referee)

@@ -28,9 +28,9 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use base::Timestamp;
+use base::TeamColor;
 use base::msg::Manual;
-use base::msg::control::{Reply, Request, Status};
+use base::msg::control::{Holder, Reply, Request, Status};
 use io::control::{Client, MAX_UNANSWERED};
 use io::net::Error;
 
@@ -78,10 +78,18 @@ pub struct View {
     pub status: Option<Status>,
     /// A stop was asked for and no stack has answered it yet.
     pub stop_unanswered: bool,
-    /// The stack's time, to within a status period before, when it last gave every held
-    /// robot back to the AI because this window asked. Whatever a recording says of
-    /// robots held before then is out of date.
-    pub gave_back: Option<Timestamp>,
+    /// Who is held by hand. `None` until the stack has said it.
+    pub held: Option<HeldByHand>,
+}
+
+/// The robots that the stack has as held by hand, in this window or anywhere else: from its last
+/// status, or from its answer to this window's orders if that came later.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeldByHand {
+    pub team: TeamColor,
+    /// A bit for each.
+    pub robots: u16,
+    pub holder: Holder,
 }
 
 /// A request that was not carried out.
@@ -193,6 +201,10 @@ impl Link {
         if request == Request::Stop {
             return self.stopper().stop();
         }
+        if request == Request::Release {
+            // Repeated once more after it, they would take the robots back.
+            lock(&self.shared).held = None;
+        }
         // The thread ends only when the link is dropped.
         let _ = self.orders.send(Order::Request(Box::new(request)));
     }
@@ -264,12 +276,12 @@ const BY_HAND: &str = "orders by hand";
 enum Owed {
     /// What a pane asked for, as [`describe`] calls it.
     Asked(String),
-    /// [`Request::Release`], after which this window knows that nobody is held.
+    /// [`Request::Release`], after which nobody is held.
     GiveBack,
     Stop,
     Status,
-    /// The held orders, repeated.
-    Manual,
+    /// The held orders, repeated: the team, and a bit for each robot.
+    Manual(TeamColor, u16),
 }
 
 /// An open connection and what is owed on it.
@@ -399,7 +411,7 @@ fn run(port: u16, shared: &Mutex<Shared>, orders: &Receiver<Order>, changed: imp
                     problem: String::new(),
                     status: None,
                     stop_unanswered,
-                    gave_back: None,
+                    held: None,
                 };
                 // What was held for a stack before this one is not this one's business.
                 state.held = None;
@@ -419,7 +431,8 @@ fn run(port: u16, shared: &Mutex<Shared>, orders: &Receiver<Order>, changed: imp
                 let problem = error.to_string();
                 let mut state = lock(shared);
                 let new = state.view.problem != problem;
-                state.view = View { connected: false, problem, status: None, ..state.view.clone() };
+                state.view =
+                    View { connected: false, problem, status: None, held: None, ..state.view.clone() };
                 drop(state);
                 if new {
                     changed();
@@ -457,7 +470,7 @@ fn run(port: u16, shared: &Mutex<Shared>, orders: &Receiver<Order>, changed: imp
         };
         let why = format!("the connection ended: {problem}");
         let mut state = lock(shared);
-        state.view = View { connected: false, problem, status: None, ..state.view.clone() };
+        state.view = View { connected: false, problem, status: None, held: None, ..state.view.clone() };
         state.held = None;
         // The stack may have done these and not come to say so.
         let unsaid = format!("the connection ended before the stack answered: {}", state.view.problem);
@@ -465,7 +478,7 @@ fn run(port: u16, shared: &Mutex<Shared>, orders: &Receiver<Order>, changed: imp
             Owed::Asked(what) => Some(Refusal { what, why: unsaid.clone() }),
             Owed::GiveBack => Some(Refusal { what: GIVE_BACK.into(), why: unsaid.clone() }),
             // The stop is tried again; the others were the thread's own.
-            Owed::Stop | Owed::Status | Owed::Manual => None,
+            Owed::Stop | Owed::Status | Owed::Manual(..) => None,
         });
         state.refusals.extend(lost);
         drop(state);
@@ -538,6 +551,10 @@ fn step(
             lock(shared).refusals.push(Refusal { what, why });
             return Err(failed(error));
         }
+        if gives_back {
+            // Nobody is left to be given back by orders without robots.
+            conn.sent_mask = 0;
+        }
         if matches!(request, Request::Rearm { .. } | Request::Team { .. }) {
             // The top bar shows these from the status.
             conn.next_status = now;
@@ -552,7 +569,7 @@ fn step(
             // The first one with nobody in it gives the last robots back. After it there is
             // nothing to say.
             if mask | conn.sent_mask != 0 {
-                conn.send(&Request::Manual { manual }, Owed::Manual).map_err(failed)?;
+                conn.send(&Request::Manual { manual }, Owed::Manual(manual.team, mask)).map_err(failed)?;
                 conn.sent_mask = mask;
             }
         }
@@ -578,7 +595,7 @@ fn take_replies(
     if !replies.is_empty() {
         conn.waiting_since = Instant::now();
         let mut state = lock(shared);
-        let before = state.view.status;
+        let before = (state.view.status, state.view.held);
         for (owed, reply) in replies {
             match (owed, reply) {
                 (Owed::Stop, _) => {
@@ -588,17 +605,22 @@ fn take_replies(
                     state.view.stop_unanswered = false;
                     news = true;
                 }
-                (_, Reply::Status { status }) => state.view.status = Some(status),
-                (Owed::GiveBack, Reply::Done) => {
-                    state.view.gave_back = state.view.status.map(|status| status.time);
-                    news = true;
+                (_, Reply::Status { status }) => {
+                    let Status { held_team: team, held: robots, holder, .. } = status;
+                    state.view.held = Some(HeldByHand { team, robots, holder });
+                    state.view.status = Some(status);
+                }
+                (Owed::GiveBack, Reply::Done) => state.view.held = Some(HeldByHand::default()),
+                (Owed::Manual(team, robots), Reply::Done) => {
+                    let holder = if robots == 0 { Holder::Nobody } else { Holder::You };
+                    state.view.held = Some(HeldByHand { team, robots, holder });
                 }
                 (Owed::GiveBack, Reply::Refused { why }) => {
                     state.refusals.push(Refusal { what: GIVE_BACK.into(), why: why.as_str().into() });
                     news = true;
                 }
                 (_, Reply::Done) => {}
-                (Owed::Manual, Reply::Refused { why }) => {
+                (Owed::Manual(..), Reply::Refused { why }) => {
                     // Orders that reach the stack later than this are of the old epoch, and
                     // their refusals say nothing new.
                     if state.held.take().is_some() {
@@ -618,7 +640,7 @@ fn take_replies(
             (Some(a), Some(b)) => Status { time: b.time, ..a } == b,
             (a, b) => a.is_none() && b.is_none(),
         };
-        news |= !same(before, state.view.status);
+        news |= !same(before.0, state.view.status) || before.1 != state.view.held;
     }
     if news {
         changed();
@@ -631,7 +653,7 @@ mod tests {
     use super::*;
     use base::containers::FixedStr;
     use base::msg::ManualOrder;
-    use base::{RobotId, TeamColor, Timestamp};
+    use base::{RobotId, Timestamp};
     use io::control::Server;
 
     /// A stack's end of the socket, polled by the test, that notes what it is asked.
@@ -642,6 +664,8 @@ mod tests {
         on: Vec<u64>,
         /// Why a request is refused, if it is.
         refuse: fn(&Request) -> Option<&'static str>,
+        /// What its status says of robots held by hand.
+        held: (TeamColor, u16, Holder),
     }
 
     impl Stack {
@@ -650,7 +674,7 @@ mod tests {
         }
 
         fn on(server: Server) -> Self {
-            Self { server, asked: vec![], on: vec![], refuse: |_| None }
+            Self { server, asked: vec![], on: vec![], refuse: |_| None, held: Default::default() }
         }
 
         /// Answers for `time`, or until `done` says so.
@@ -658,6 +682,7 @@ mod tests {
             let until = Instant::now() + time;
             while Instant::now() < until {
                 let (asked, on, refuse) = (&mut self.asked, &mut self.on, self.refuse);
+                let (held_team, held, holder) = self.held;
                 self.server.poll(Timestamp::from_nanos(0), |arrived, request| {
                     if !matches!(request, Request::Status) {
                         asked.push(*request);
@@ -665,7 +690,9 @@ mod tests {
                     }
                     match (request, refuse(request)) {
                         (Request::Status, _) => {
-                            Reply::Status { status: Status { config_version: 7, ..Status::default() } }
+                            let status =
+                                Status { config_version: 7, held_team, held, holder, ..Status::default() };
+                            Reply::Status { status }
                         }
                         (_, Some(why)) => Reply::Refused { why: FixedStr::from_str_truncated(why) },
                         (_, None) => Reply::Done,
@@ -893,18 +920,31 @@ mod tests {
     }
 
     #[test]
-    fn the_window_learns_that_the_stack_gave_every_robot_back() {
+    fn the_window_knows_who_is_held_from_the_last_answer() {
         let mut stack = Stack::new();
+        stack.held = (TeamColor::Yellow, 0b110, Holder::Gone);
         let link = Link::start(stack.server.local_port(), || {}).unwrap();
-        assert!(stack.serve(LONG, |_| link.view().status.is_some()));
-        assert_eq!(link.view().gave_back, None);
+        assert_eq!(link.view().held, None);
+        assert!(stack.serve(LONG, |_| link.view().held.is_some()));
+        let left = HeldByHand { team: TeamColor::Yellow, robots: 0b110, holder: Holder::Gone };
+        assert_eq!(link.view().held, Some(left));
         link.send(Request::Release);
-        assert!(stack.serve(LONG, |_| link.view().gave_back.is_some()));
+        stack.held = (TeamColor::Yellow, 0, Holder::Nobody);
+        assert!(stack.serve(LONG, |_| link.view().held.is_some_and(|held| held.robots == 0)));
         assert_eq!(link.take_refusals(), []);
+
+        // Its own orders count as soon as they are answered, before the next status.
+        let epoch = link.view().epoch;
+        let mine = HeldByHand { team: TeamColor::Blue, robots: 1 << 4, holder: Holder::You };
+        assert!(stack.serve(STATUS_PERIOD, |_| {
+            link.hold(&holding(4), epoch);
+            link.view().held == Some(mine)
+        }));
 
         // A stack that still has a holder says no, and then nothing was given back.
         let mut stack = Stack::new();
         stack.refuse = |request| matches!(request, Request::Release).then_some("another holds");
+        stack.held = (TeamColor::Blue, 0b1, Holder::Other);
         let link = Link::start(stack.server.local_port(), || {}).unwrap();
         assert!(stack.serve(LONG, |_| link.view().status.is_some()));
         link.send(Request::Release);
@@ -915,7 +955,37 @@ mod tests {
         }));
         let what = "give the held robots back to the AI".into();
         assert_eq!(refusals, [Refusal { what, why: "another holds".into() }]);
-        assert_eq!(link.view().gave_back, None);
+        let other = HeldByHand { team: TeamColor::Blue, robots: 0b1, holder: Holder::Other };
+        assert_eq!(link.view().held, Some(other));
+
+        // Without a stack nobody knows.
+        drop(stack);
+        let until = Instant::now() + LONG;
+        while link.view().connected {
+            assert!(Instant::now() < until, "the link still takes the stack for there");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(link.view().held, None);
+    }
+
+    #[test]
+    fn robots_that_are_given_back_are_not_held_again_by_orders_from_before() {
+        let mut stack = Stack::new();
+        let link = Link::start(stack.server.local_port(), || {}).unwrap();
+        assert!(stack.serve(LONG, |_| link.view().connected));
+        let epoch = link.view().epoch;
+        for _ in 0..20 {
+            assert!(stack.serve(LONG, |asked| {
+                link.hold(&holding(3), epoch);
+                matches!(asked.last(), Some(Request::Manual { .. }))
+            }));
+            // The frame goes on for a while before it says that it holds nobody.
+            link.send(Request::Release);
+            stack.serve(MANUAL_PERIOD * 2, |_| false);
+            assert_eq!(link.hold(&Manual::default(), epoch), Hold::Taken);
+            stack.serve(MANUAL_PERIOD * 2, |_| false);
+            assert_eq!(stack.asked.last(), Some(&Request::Release), "nothing comes after it");
+        }
     }
 
     #[test]

@@ -112,4 +112,18 @@ mod tests {
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(cfg.profiles.fast, Profile { speed: 3500.0, accel: 4500.0 });
     }
+
+    /// The GUI does not link this crate: its editor for plays finds them, and the pace that a play
+    /// is drawn at, by these names and defaults, in `tyr_gui::panes::plays::file`.
+    #[test]
+    fn the_plays_are_where_the_gui_looks_for_them() {
+        let schema = config::schema::<Config>();
+        for name in ["plays.enabled", "plays.list"] {
+            assert!(schema.iter().any(|entry| entry.path == name), "{name}");
+        }
+        let text = "profiles.normal = { speed = 3300.0, accel = 4000.0 }\nscript.kicker_delay = \"250ms\"";
+        let (cfg, problems) = config::from_text::<Config>(text);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(cfg, Config::default());
+    }
 }

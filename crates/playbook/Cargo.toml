@@ -10,5 +10,8 @@ publish.workspace = true
 base.workspace = true
 config.workspace = true
 
+[dev-dependencies]
+testkit.workspace = true
+
 [lints]
 workspace = true

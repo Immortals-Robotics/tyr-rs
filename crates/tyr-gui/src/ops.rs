@@ -26,9 +26,6 @@ pub struct TeamOps {
     /// When the last commands of this team were recorded, which is how old the owners, halts
     /// and commands below are.
     pub commanded: Option<Timestamp>,
-    /// When what people told the stack was last recorded for this team, which is how old
-    /// the orders below are. Long ago, for a team that nobody plays any more.
-    pub ordered: Option<Timestamp>,
     /// By robot id.
     pub robots: [RobotOps; MAX_ROBOTS],
 }
@@ -273,8 +270,7 @@ impl Cache {
 fn decode(reader: &Reader, [operator, arbitrated, feedback]: Records) -> TeamOps {
     let message = |record: Option<u64>| message(reader, record);
     let mut ops = TeamOps::default();
-    if let Some((time, value)) = message(operator) {
-        ops.ordered = Some(time);
+    if let Some((_, value)) = message(operator) {
         add_operator(&mut ops, &value);
     }
     if let Some((time, value)) = message(arbitrated) {

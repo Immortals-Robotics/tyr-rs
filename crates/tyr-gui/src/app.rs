@@ -2,14 +2,13 @@
 //! panes between them. It owns the open session, the one time cursor and the connection to
 //! the running stack.
 
-use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
 use base::msg::Manual;
-use base::{Duration, TeamColor};
+use base::{Duration, RobotId, TeamColor};
 use eframe::glow;
 use egui::containers::menu::{MenuButton, MenuConfig};
 use egui::{Color32, Key, Modifiers, RichText, Ui};
@@ -21,8 +20,8 @@ use crate::cfg::Recorded;
 use crate::controls::{self, Notices};
 use crate::demo;
 use crate::gamepad::Gamepad;
-use crate::link::{Hold, Link, View};
-use crate::ops::{self, Owner, TeamOps};
+use crate::link::{HeldByHand, Hold, Link, View};
+use crate::ops;
 use crate::panes::{self, Action, Cx, Pane, Panes, Pick, Robot, STALE, Session, Stack, Want};
 use crate::sites::{SiteFilter, Switched};
 use crate::source::Source;
@@ -66,8 +65,6 @@ pub struct App {
     stack_session: String,
     /// The [`View::epoch`] that `held` was decided in.
     epoch: u64,
-    /// When the stack that is connected last gave every held robot back for this window.
-    gave_back: Option<base::Timestamp>,
     /// The point of the field that is asked for, and since when.
     pick_asked: Option<(Want, Instant)>,
     row: controls::Row,
@@ -84,8 +81,8 @@ const HOLD_FRAME: std::time::Duration = std::time::Duration::from_millis(30);
 /// A question for a point of the field is taken back after this long. While it is open Esc
 /// answers it and does not stop, which nobody remembers minutes later.
 const PICK_TIME: std::time::Duration = std::time::Duration::from_secs(20);
-/// For this long after this window let a robot go, the recording may still show it held.
-const RECORDING_LAG: std::time::Duration = std::time::Duration::from_millis(500);
+/// For this long after this window let a robot go, the stack may not have heard of it yet.
+const ANSWER_LAG: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// What to open at the start.
 pub enum Start {
@@ -119,6 +116,7 @@ impl App {
                 inspector: panes::inspector::load(&table(Pane::Inspector.key())),
                 sessions: panes::sessions::load(&table(Pane::Sessions.key())),
                 robots: panes::robots::load(&table(Pane::Robots.key())),
+                plays: panes::plays::load(&table(Pane::Plays.key())),
             },
             timeline: timeline::State::default(),
             actions: Vec::new(),
@@ -137,7 +135,6 @@ impl App {
             config: Recorded::default(),
             stack_session: String::new(),
             epoch: 0,
-            gave_back: None,
             pick_asked: None,
             row: controls::Row::default(),
             live_dir: SameDir::default(),
@@ -236,7 +233,6 @@ impl App {
             self.mine.lose();
             self.epoch = view.epoch;
         }
-        self.gave_back = self.gave_back.max(view.gave_back);
         let session = view.status.map(|status| status.session.as_str().to_string()).unwrap_or_default();
         if view.status.is_some() && session != self.stack_session {
             // The stack has begun a recording. It is shown unless the screen has a recording
@@ -250,8 +246,6 @@ impl App {
                 self.open(dir, ctx);
             }
             self.stack_session = session;
-            // Another run of the stack, with a clock of its own.
-            self.gave_back = None;
         }
         view
     }
@@ -375,13 +369,9 @@ impl eframe::App for App {
                     .value(panes::robots::IGNORES_HALT)
                     .is_some_and(|value| value.value.as_bool() == Some(true));
             if self.mine.released.update(&self.mine.held, Instant::now()) {
-                ctx.request_repaint_after(RECORDING_LAG);
+                ctx.request_repaint_after(ANSWER_LAG);
             }
-            let mut elsewhere = Vec::new();
-            if live {
-                elsewhere = held_elsewhere(ops, &self.mine.held, self.transport.cursor, self.gave_back);
-                elsewhere.retain(|robot| !self.mine.released.has(*robot));
-            }
+            let elsewhere = held_elsewhere(view.held, &self.mine);
             let stack = Stack {
                 link: self.link.as_ref(),
                 connected: view.connected,
@@ -390,6 +380,7 @@ impl eframe::App for App {
                 demo: self.demo.is_some(),
                 held: &mut self.mine.held,
                 elsewhere: &elsewhere,
+                holder: view.held.map(|held| held.holder),
             };
             let mut cx = Cx {
                 session,
@@ -500,6 +491,7 @@ impl eframe::App for App {
         put(&mut doc, Pane::Inspector.key(), |table| panes::inspector::save(&panes.inspector, table));
         put(&mut doc, Pane::Sessions.key(), |table| panes::sessions::save(&panes.sessions, table));
         put(&mut doc, Pane::Robots.key(), |table| panes::robots::save(&panes.robots, table));
+        put(&mut doc, Pane::Plays.key(), |table| panes::plays::save(&panes.plays, table));
         storage.set_string(settings::KEY, doc.to_string());
     }
 
@@ -533,8 +525,7 @@ impl Mine {
     /// Says to the stack what is held in this frame, and once more after the last robot was
     /// let go. Returns `false` when the orders before had lapsed: the window was not drawn
     /// for so long that the stack halted the robots. Then nothing is said and the robots are
-    /// lost. The window does not know what became of them meanwhile, nor whom somebody else
-    /// has taken, and orders for its own ones alone would hand those to the AI.
+    /// lost: a person who has not seen them for a while decides anew.
     fn renew(&mut self, link: &Link, epoch: u64) -> bool {
         let any = !self.held.orders.is_empty();
         if (any || self.holding) && link.hold(&self.held, epoch) == Hold::Lapsed {
@@ -578,54 +569,16 @@ impl SameDir {
     }
 }
 
-/// The robots the recording shows held by hand or on the bench at `cursor` that `held` does
-/// not have.
-///
-/// Two records say it. The orders of a person, as the team's last tick saw them: they stay
-/// what they were when the person went away, and so does the record, since a team that
-/// nobody plays does not tick. For the same reason nothing is recorded when such robots
-/// are given back, so orders from before `gave_back`, when the stack last did that for this
-/// window, do not count. And the owner of each robot in the team's last commands, which
-/// says nothing about now when it is older than [`STALE`].
-///
-/// The stack takes orders for one team at a time. When both teams seem to have held robots,
-/// the ones of the team that was given orders last are, and the others were let go unseen.
-fn held_elsewhere(
-    ops: &[TeamOps; 2],
-    held: &Manual,
-    cursor: base::Timestamp,
-    gave_back: Option<base::Timestamp>,
-) -> Vec<Robot> {
-    let mut teams = [0u16; 2];
-    for team in TeamColor::BOTH {
-        let fresh =
-            |time: base::Timestamp| cursor.as_nanos().saturating_sub(time.as_nanos()) <= STALE.as_nanos();
-        let commanded = ops[team.index()].commanded.is_some_and(fresh);
-        let ordered = ops[team.index()].ordered > gave_back;
-        for id in base::RobotId::all() {
-            let robot = &ops[team.index()].robots[id.index()];
-            let owned = commanded && matches!(robot.owner, Some(Owner::Manual | Owner::Bench));
-            let left = ordered && robot.order.is_some();
-            teams[team.index()] |= u16::from(owned || left) << id.index();
-        }
-    }
-    if teams.iter().all(|robots| *robots != 0) {
-        match ops[0].ordered.cmp(&ops[1].ordered) {
-            Ordering::Less => teams[0] = 0,
-            Ordering::Equal => {}
-            Ordering::Greater => teams[1] = 0,
-        }
-    }
-    teams[held.team.index()] &= !held.orders.mask();
-    let robots = |team: TeamColor| {
-        let robots = teams[team.index()];
-        base::RobotId::all().filter(move |id| robots & 1 << id.index() != 0).map(move |id| (team, id))
-    };
-    robots(TeamColor::Blue).chain(robots(TeamColor::Yellow)).collect()
+/// The robots that the stack has as held by hand and this window neither holds nor has just let go.
+fn held_elsewhere(stack: Option<HeldByHand>, mine: &Mine) -> Vec<Robot> {
+    let HeldByHand { team, robots, .. } = stack.unwrap_or_default();
+    let here = |id: RobotId| mine.held.team == team && mine.held.orders.get(id).is_some();
+    let all = RobotId::all().filter(|id| robots & 1 << id.index() != 0 && !here(*id)).map(|id| (team, id));
+    all.filter(|robot| !mine.released.has(*robot)).collect()
 }
 
-/// The robots this window gave back a moment ago. The recording may still show them held for
-/// [`RECORDING_LAG`], and that is no news.
+/// The robots this window gave back a moment ago. The stack may still say for [`ANSWER_LAG`] that
+/// they are held, and that is no news.
 #[derive(Default)]
 struct Released {
     /// The robots that were held in the frame before.
@@ -638,7 +591,7 @@ impl Released {
     /// Takes in what is held in this frame. Returns whether there are robots that were given
     /// back a moment ago.
     fn update(&mut self, held: &Manual, now: Instant) -> bool {
-        if self.at.is_some_and(|at| now.duration_since(at) >= RECORDING_LAG) {
+        if self.at.is_some_and(|at| now.duration_since(at) >= ANSWER_LAG) {
             (self.robots, self.at) = ((held.team, 0), None);
         }
         let (team, before) = self.before;
@@ -747,7 +700,12 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+O", "Open a session"),
     ("Esc", "Emergency stop of the connected stack. First it leaves a text, a menu or a pick on the field"),
     ("Gamepad Start", "Emergency stop too, whatever the window shows. Try it before you count on it"),
-    ("F", "Fit the field to its pane (pointer over the field)"),
+    ("F", "Fit the field to its pane (pointer over the field or the plays)"),
+    ("Ctrl+S", "Save the plays (this and the next ones: pointer over the plays)"),
+    ("Ctrl+Z Ctrl+Shift+Z", "Undo or redo an edit of the plays"),
+    ("Ctrl+D", "Duplicate the play"),
+    ("Delete", "Take the selected point out of the play"),
+    ("P", "Play or pause the playback of the play"),
 ];
 
 fn shortcuts(ctx: &egui::Context, cx: &mut Cx<'_>, menu: &mut Menu) {
@@ -902,6 +860,7 @@ impl egui_tiles::Behavior<Pane> for Dock<'_, '_> {
             Pane::Inspector => panes::inspector::ui(ui, self.cx, &mut self.panes.inspector),
             Pane::Sessions => panes::sessions::ui(ui, self.cx, &mut self.panes.sessions),
             Pane::Robots => panes::robots::ui(ui, self.cx, &mut self.panes.robots),
+            Pane::Plays => panes::plays::ui(ui, self.cx, &mut self.panes.plays),
         });
         UiResponse::None
     }
@@ -930,9 +889,8 @@ impl egui_tiles::Behavior<Pane> for Dock<'_, '_> {
 mod tests {
     use std::time::Duration as Wall;
 
-    use base::RobotId;
     use base::msg::ManualOrder;
-    use base::msg::control::{Reply, Request, Status};
+    use base::msg::control::{Holder, Reply, Request, Status};
     use io::control::Server;
 
     use super::*;
@@ -1007,7 +965,7 @@ mod tests {
         mine.held.orders.insert(THREE, ManualOrder::Hold);
         let now = Instant::now();
         mine.released.update(&mine.held, now);
-        // Given back, taken again and lost, all within the time the recording may be behind.
+        // Given back, taken again and lost, all within the time the stack may be behind.
         mine.held.orders.clear();
         mine.released.update(&mine.held, now);
         assert!(mine.released.has(robot));
@@ -1030,55 +988,37 @@ mod tests {
         assert!(released.update(&held, start));
         assert!(released.has(robot(2)) && !released.has(robot(5)) && !released.has(robot(3)));
         assert!(!released.has((TeamColor::Yellow, robot(2).1)));
-        // The second one goes a moment later. Each is forgotten when the recording has it.
+        // The second one goes a moment later. Each is forgotten when the stack has heard of it.
         held.orders.clear();
-        assert!(released.update(&held, start + RECORDING_LAG / 2));
+        assert!(released.update(&held, start + ANSWER_LAG / 2));
         assert!(released.has(robot(2)) && released.has(robot(5)));
-        assert!(!released.update(&held, start + RECORDING_LAG * 2));
+        assert!(!released.update(&held, start + ANSWER_LAG * 2));
         assert!(!released.has(robot(2)) && !released.has(robot(5)));
     }
 
     #[test]
-    fn robots_the_recording_shows_held_and_this_window_does_not_hold_are_held_elsewhere() {
-        let mut ops: [TeamOps; 2] = Default::default();
-        let now = base::Timestamp::from_nanos(5_000_000_000);
-        ops.iter_mut().for_each(|team| team.commanded = Some(now));
-        let blue = TeamColor::Blue.index();
-        ops[blue].robots[2].owner = Some(Owner::Manual);
-        ops[blue].robots[3].owner = Some(Owner::Bench);
-        ops[blue].robots[4].owner = Some(Owner::Ai);
-        ops[TeamColor::Yellow.index()].robots[3].owner = Some(Owner::Manual);
-        let mut held = Manual { team: TeamColor::Blue, ..Manual::default() };
-        held.orders.insert(THREE, ManualOrder::Hold);
-        let elsewhere = held_elsewhere(&ops, &held, now, None);
-        assert_eq!(elsewhere, [(TeamColor::Blue, RobotId::from_index(2)), (TeamColor::Yellow, THREE)]);
-        held.orders.insert(RobotId::from_index(2), ManualOrder::Hold);
-        assert_eq!(held_elsewhere(&ops, &held, now, None), [(TeamColor::Yellow, THREE)]);
-        // Yellow got its last commands a second ago: who had its robots then is not news.
-        let yellow = TeamColor::Yellow.index();
-        let long_ago = now - Duration::from_secs(1);
-        ops[yellow].commanded = Some(long_ago);
-        assert_eq!(held_elsewhere(&ops, &held, now, None), []);
-        // But an order that a person left is: nobody plays yellow, so nothing newer can be
-        // recorded, and the stack still has yellow 5 as held.
-        ops[yellow].ordered = Some(long_ago);
-        ops[yellow].robots[5].order = Some(ops::Order::default());
-        let five = [(TeamColor::Yellow, RobotId::from_index(5))];
-        assert_eq!(held_elsewhere(&ops, &held, now, None), five);
-        assert_eq!(held_elsewhere(&ops, &held, now, Some(long_ago - Duration::from_secs(1))), five);
-        // Until the stack gave every robot back: that is not recorded for such a team either.
-        assert_eq!(held_elsewhere(&ops, &held, now, Some(long_ago)), []);
-        // Orders that somebody gives after that are news again.
-        ops[yellow].ordered = Some(now);
-        assert_eq!(held_elsewhere(&ops, &held, now, Some(long_ago)), five);
-
-        // Blue got orders after yellow did, so yellow 5 was let go, unseen: the stack holds
-        // robots of one team at a time.
-        ops[blue].ordered = Some(now + Duration::from_millis(10));
-        assert_eq!(held_elsewhere(&ops, &held, now, None), []);
-        held.orders.clear();
-        let left = [2, 3].map(|id| (TeamColor::Blue, RobotId::from_index(id)));
-        assert_eq!(held_elsewhere(&ops, &held, now, None), left);
+    fn robots_that_the_stack_holds_and_this_window_does_not_are_held_elsewhere() {
+        let robot = |team, id| (team, RobotId::from_index(id));
+        let (blue, yellow) = (TeamColor::Blue, TeamColor::Yellow);
+        let stack = |team, robots| Some(HeldByHand { team, robots, holder: Holder::Gone });
+        let mut mine = Mine::default();
+        assert_eq!(held_elsewhere(None, &mine), []);
+        assert_eq!(held_elsewhere(stack(blue, 0b1100), &mine), [robot(blue, 2), robot(blue, 3)]);
+        mine.held.team = blue;
+        mine.held.orders.insert(THREE, ManualOrder::Hold);
+        mine.released.update(&mine.held, Instant::now());
+        assert_eq!(held_elsewhere(stack(blue, 0b1100), &mine), [robot(blue, 2)]);
+        assert_eq!(
+            held_elsewhere(stack(yellow, 0b1000), &mine),
+            [robot(yellow, 3)],
+            "yellow 3 is not blue 3"
+        );
+        // Given back here, it is no news. Lost, it is: the stack halts it, and nobody has it.
+        mine.held.orders.clear();
+        mine.released.update(&mine.held, Instant::now());
+        assert_eq!(held_elsewhere(stack(blue, 0b1000), &mine), []);
+        mine.lose();
+        assert_eq!(held_elsewhere(stack(blue, 0b1000), &mine), [robot(blue, 3)]);
     }
 
     #[test]
