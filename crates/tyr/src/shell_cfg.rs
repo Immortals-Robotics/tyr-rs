@@ -45,8 +45,9 @@ pub struct ShellCfg {
     pub workers: u32,
     /// Where the random numbers of the AI start. Runs with the same seed and the same inputs
     /// play the same. A change counts from the next time an AI starts afresh
+    // Not a `u64`: TOML has no integer for the upper half of those, so a recording could not hold it.
     #[config(default = 1)]
-    pub seed: u64,
+    pub seed: u32,
     pub safety: SafetyCfg,
     pub recording: RecordingCfg,
     pub network: NetworkCfg,

@@ -149,11 +149,11 @@ impl Ai {
     }
 }
 
-/// The seed of the AI of `team` when it starts afresh at tick `index` of a run with `run_seed`.
-/// All three are in the recording, so replay finds the same one.
-pub fn ai_seed(run_seed: u64, team: TeamColor, index: u64) -> u64 {
+/// The seed of the AI of `team` in a run with `run_seed`, the same each time it starts afresh.
+/// Both are in the recording, so replay finds the same one.
+pub fn ai_seed(run_seed: u32, team: TeamColor) -> u64 {
     let mut hash = Fnv::new();
-    for part in [run_seed, team.index() as u64, index] {
+    for part in [run_seed, team.index() as u32] {
         hash.write(&part.to_le_bytes());
     }
     hash.finish()
@@ -246,6 +246,16 @@ mod tests {
     use base::msg::Kick;
 
     use super::*;
+
+    /// Prevents: both teams draw the same random numbers, or a run always the same ones.
+    #[test]
+    fn every_team_of_every_run_has_its_own_seed() {
+        let runs = [0, 1, 2, u32::MAX];
+        let mut seeds = runs.map(|run| TeamColor::BOTH.map(|team| ai_seed(run, team))).concat();
+        seeds.sort_unstable();
+        seeds.dedup();
+        assert_eq!(seeds.len(), 2 * runs.len());
+    }
 
     #[test]
     fn the_places_in_the_roles_turn() {

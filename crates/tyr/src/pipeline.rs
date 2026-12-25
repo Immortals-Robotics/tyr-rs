@@ -521,7 +521,7 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
         let ctx = context(Module::Soccer, Some(color), &tick, mirror);
         let mut commands = Commands { team: color, time: now, ..Commands::default() };
         if std::mem::take(&mut team.fresh) {
-            team.ai.reset(modules::ai_seed(cfg.shell.seed, color, tick.index));
+            team.ai.reset(modules::ai_seed(cfg.shell.seed, color));
         }
         let result = guard::run(|| {
             let _sink = install(&mut team.debug, ctx);

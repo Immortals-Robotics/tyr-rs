@@ -165,7 +165,7 @@ fn operator(team: TeamColor, ms: i64) -> Operator {
 }
 
 /// Plays and records the game. Returns the session, the hash of its outputs and the game.
-fn play(root: &Path, seed: u64) -> (std::path::PathBuf, u64, Game) {
+fn play(root: &Path, seed: u32) -> (std::path::PathBuf, u64, Game) {
     let (mut h, recorder, dir) = recording(root, Jobs::inline(), Modules::Real);
     if seed != h.cfg().shell.seed {
         let mut cfg = *h.cfg();
@@ -231,9 +231,11 @@ fn a_game_of_the_real_modules_comes_out_the_same() {
     }
     assert_eq!(play(&root.0, seed).1, hash, "the same game from scratch");
 
-    let (other, other_hash, _) = play(&root.0, seed + 1);
+    // The largest seed there is, so that a recording can hold them all.
+    let (other, other_hash, _) = play(&root.0, u32::MAX);
     assert_ne!(other_hash, hash, "the seed reaches the planner");
     let report = replay::run(&other, &options, Jobs::inline()).unwrap();
+    assert_eq!(report.config_problems, Vec::<String>::new());
     assert!(report.passed() && report.hash == other_hash, "{report}");
     let stand_ins = Options { modules: Modules::StandIn, ..options };
     assert!(!replay::run(&dir, &stand_ins, Jobs::inline()).unwrap().passed());
