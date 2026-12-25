@@ -112,7 +112,7 @@ fn list_streams(reader: &Reader) -> Arc<[(StreamId, String)]> {
 
 pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     let Some(session) = cx.session else { return super::no_session(ui) };
-    let (reader, cursor, start) = (session.reader, cx.transport.cursor, session.range.0);
+    let (reader, cursor, start) = (session.reader, cx.transport.cursor, session.zero);
     let listed =
         Listed { session: session.serial, streams: reader.streams().count(), types: reader.types().len() };
     if state.listed != listed {

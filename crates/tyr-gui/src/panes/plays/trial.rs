@@ -3,11 +3,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use base::msg::{GameState, WorldFrame};
 use base::{RobotId, TeamColor, Timestamp, Vec2, Vec3};
@@ -15,12 +11,10 @@ use playbook::Play;
 use record::reader::{Body, Reader};
 use record::store::Kind;
 
+use crate::tyr::{self, STOPPED, Scratch, Task};
+
 /// Who takes the free kick in a try.
 pub const US: TeamColor = TeamColor::Blue;
-/// How often the process is asked whether it is done.
-const ASK: std::time::Duration = std::time::Duration::from_millis(30);
-
-const STOPPED: &str = "Stopped.";
 
 /// What to try.
 #[derive(Clone, PartialEq, Debug)]
@@ -78,128 +72,37 @@ impl Tried {
     }
 }
 
-type Outcome = Result<Box<Tried>, String>;
+/// A try that is going on.
+pub type Trial = Task<Box<Tried>>;
 
-/// A try that is going on. It ends with this.
-pub struct Trial {
-    stop: Arc<AtomicBool>,
-    outcome: Receiver<Outcome>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Trial {
-    /// Starts one in a new directory of `scratch`, while the pane shows the one that recorded
-    /// `shown`. `wake` is called when it is done.
-    pub fn start(
-        setup: Setup,
-        scratch: &mut Scratch,
-        shown: Option<&Path>,
-        wake: impl FnOnce() + Send + 'static,
-    ) -> io::Result<Self> {
-        let (dir, old) = scratch.next(shown);
-        let stop = Arc::new(AtomicBool::new(false));
-        let (sender, outcome) = channel();
-        let stopped = Arc::clone(&stop);
-        let thread = std::thread::Builder::new().name("play trial".into()).spawn(move || {
-            for old in old {
-                // A session takes 64 MB. What cannot be removed now goes at the end.
-                let _ = std::fs::remove_dir_all(old);
-            }
-            let outcome = run(setup, &dir, &stopped).map(Box::new);
-            // Nobody waits any more when it was stopped.
-            let _ = sender.send(outcome);
-            wake();
-        })?;
-        Ok(Self { stop, outcome, thread: Some(thread) })
-    }
-
-    /// The outcome, once.
-    pub fn poll(&self) -> Option<Outcome> {
-        match self.outcome.try_recv() {
-            Ok(outcome) => Some(outcome),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err("The try broke off.".into())),
-        }
-    }
-}
-
-impl Drop for Trial {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            // It kills the process and ends, at the latest after about ASK.
-            let _ = thread.join();
-        }
-    }
-}
-
-/// The stack's program, which is installed beside this one.
-fn program() -> Result<PathBuf, String> {
-    let name = format!("tyr{}", std::env::consts::EXE_SUFFIX);
-    let here = std::env::current_exe().map_err(|error| format!("Cannot find {name}: {error}"))?;
-    let program = here.with_file_name(&name);
-    if !program.is_file() {
-        let dir = here.parent().unwrap_or(&here).display();
-        return Err(format!("There is no {name} in {dir}. `cargo build -p tyr` makes it."));
-    }
-    Ok(program)
-}
-
-/// The process, which must not outlive whoever waits for it.
-struct Process(Child);
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        // Both fail when it is gone already, as it should be.
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+/// Starts one in a new directory of `scratch`, while the pane shows the one that recorded `shown`.
+/// `wake` is called when it is done.
+pub fn start(
+    setup: Setup,
+    scratch: &mut Scratch,
+    shown: Option<&Path>,
+    wake: impl FnOnce() + Send + 'static,
+) -> io::Result<Trial> {
+    let (dir, old) = scratch.next(shown);
+    let work = move |stop: &AtomicBool| {
+        tyr::remove(old);
+        run(setup, &dir, stop).map(Box::new)
+    };
+    Task::start("play trial", work, wake)
 }
 
 fn run(setup: Setup, dir: &Path, stop: &AtomicBool) -> Result<Tried, String> {
-    let program = program()?;
-    let (play, log, record) = (dir.join("play.toml"), dir.join("log.txt"), dir.join("sessions"));
-    let text = |what: &str| {
-        let what = format!("Cannot {what} in {}", dir.display());
-        move |error: io::Error| format!("{what}: {error}")
-    };
-    std::fs::create_dir_all(dir).map_err(text("make a directory"))?;
-    std::fs::write(&play, config::to_text(&setup.play)).map_err(text("write the play"))?;
-    // To a file and not to a pipe, which could fill up while nobody reads it.
-    let output = std::fs::File::create(&log).map_err(text("write a log"))?;
-    let errors = output.try_clone().map_err(text("write a log"))?;
-    let child = Command::new(&program)
-        .arg("try")
-        .arg(&setup.config)
-        .arg("--play-file")
-        .arg(&play)
-        .arg("--ball")
-        .arg(format!("{},{}", setup.ball.x, setup.ball.y))
-        .args(["--opponents", &setup.opponents.to_string(), "--seed", &setup.seed.to_string()])
-        .arg("--record")
-        .arg(&record)
-        .stdin(Stdio::null())
-        .stdout(output)
-        .stderr(errors)
-        .spawn();
-    let mut child =
-        child.map(Process).map_err(|error| format!("Cannot start {}: {error}", program.display()))?;
-    let status = loop {
-        if stop.load(Ordering::Relaxed) {
-            return Err(STOPPED.into());
-        }
-        match child.0.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(ASK),
-            Err(error) => return Err(format!("Lost {}: {error}", program.display())),
-        }
-    };
-    let said = std::fs::read_to_string(&log).unwrap_or_default();
-    if !status.success() {
-        return Err(format!("The try failed.\n{}", said.trim()));
-    }
-    let session = std::fs::read_dir(&record).map_err(text("find the recording"))?;
-    let session = session.flatten().next().ok_or("The try left no recording.")?.path();
+    let (play, record) = (dir.join("play.toml"), dir.join("sessions"));
+    let cannot = |error: io::Error| format!("Cannot write the play in {}: {error}", dir.display());
+    std::fs::create_dir_all(dir).map_err(cannot)?;
+    std::fs::write(&play, config::to_text(&setup.play)).map_err(cannot)?;
+    let said = tyr::run(dir, stop, |command| {
+        command.arg("try").arg(&setup.config).arg("--play-file").arg(&play);
+        command.arg("--ball").arg(format!("{},{}", setup.ball.x, setup.ball.y));
+        command.args(["--opponents", &setup.opponents.to_string(), "--seed", &setup.seed.to_string()]);
+        command.arg("--record").arg(&record);
+    })?;
+    let session = tyr::session_in(&record)?;
     let (frames, given, in_play) = read(&session, stop)?;
     Ok(Tried { setup, report: report(&said), session, frames, given, in_play })
 }
@@ -256,49 +159,6 @@ fn read(session: &Path, stop: &AtomicBool) -> Result<Read, String> {
     Ok((frames, given, in_play))
 }
 
-/// Where the tries of this window go. It is removed with everything in it at the end.
-pub struct Scratch {
-    dir: PathBuf,
-    count: u32,
-    /// The tries that nobody opened.
-    left: Vec<PathBuf>,
-}
-
-impl Default for Scratch {
-    fn default() -> Self {
-        static MADE: AtomicU64 = AtomicU64::new(0);
-        let number = MADE.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("tyr-gui-plays-{}-{number}", std::process::id()));
-        Self { dir, count: 0, left: vec![] }
-    }
-}
-
-impl Scratch {
-    /// A new directory for a try, and the ones that are to be removed: all but the one that recorded
-    /// `shown`.
-    fn next(&mut self, shown: Option<&Path>) -> (PathBuf, Vec<PathBuf>) {
-        self.count += 1;
-        let is_shown = |dir: &PathBuf| shown.is_some_and(|shown| shown.starts_with(dir));
-        let (kept, old) = self.left.drain(..).partition(is_shown);
-        self.left = kept;
-        let dir = self.dir.join(self.count.to_string());
-        self.left.push(dir.clone());
-        (dir, old)
-    }
-
-    /// Keeps the try that `session` is from: another pane shows it.
-    pub fn keep(&mut self, session: &Path) {
-        self.left.retain(|dir| !session.starts_with(dir));
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        // It is not there when nothing was tried, and what is left is in the directory for that.
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,27 +182,5 @@ mod tests {
         let last = |time| tried.until(time).last().unwrap().time;
         assert_eq!([last(-1.0), last(0.0), last(0.7), last(9.0)], [0.0, 0.0, 0.5, 1.0]);
         assert_eq!(tried.duration(), 1.0);
-    }
-
-    #[test]
-    fn only_the_tries_that_somebody_looks_at_are_kept() {
-        let mut scratch = Scratch::default();
-        let mut make = |shown: Option<&PathBuf>| {
-            let (dir, old) = scratch.next(shown.map(PathBuf::as_path));
-            old.iter().for_each(|dir| std::fs::remove_dir_all(dir).unwrap());
-            let session = dir.join("sessions/a");
-            std::fs::create_dir_all(&session).unwrap();
-            session
-        };
-        let first = make(None);
-        // Two that come to nothing: the first is still what the pane shows.
-        let nothing = [make(Some(&first)), make(Some(&first))];
-        assert!(first.exists() && !nothing[0].exists());
-        scratch.keep(&first);
-        let (_, old) = scratch.next(Some(&nothing[1]));
-        assert!(old.is_empty(), "the other pane still shows the first one");
-        let all = scratch.dir.clone();
-        drop(scratch);
-        assert!(!all.exists());
     }
 }

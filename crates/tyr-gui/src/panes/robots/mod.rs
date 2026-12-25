@@ -217,7 +217,7 @@ fn heading(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
             None => ui.weak("AI not recorded"),
         };
         if let Some(stop) = &ops.stop {
-            let start = cx.session.map(|session| session.range.0);
+            let start = cx.session.map(|session| session.zero);
             let since = stop.time.zip(start).map(|(time, start)| timefmt::session(time, start));
             let since = since.map_or(String::new(), |since| format!(" since {since}"));
             ui.colored_label(ui.visuals().error_fg_color, format!("EMERGENCY STOP{since}")).on_hover_text(

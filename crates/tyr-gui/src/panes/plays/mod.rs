@@ -28,13 +28,14 @@ use super::field::camera::Camera;
 use super::field::grab::{Did, Grab};
 use super::{Action, Cx, Pane};
 use crate::settings;
+use crate::tyr::Scratch;
 use bar::{Playback, Show};
 use canvas::{Look, View};
 use edit::Part;
 use file::File;
 use history::History;
 use side::Side;
-use trial::{Scratch, Setup, Trial, Tried};
+use trial::{Setup, Trial, Tried};
 
 pub mod bar;
 pub mod canvas;
@@ -128,7 +129,7 @@ impl Default for State {
             trial: None,
             tried: None,
             trial_problem: None,
-            scratch: Scratch::default(),
+            scratch: Scratch::new("plays"),
             in_use: InUse::default(),
         }
     }
@@ -528,7 +529,7 @@ fn start_trial(ctx: &egui::Context, state: &mut State) {
         Setup { config: state.path.clone(), play, ball, opponents: state.opponents, seed: state.seed };
     let ctx = ctx.clone();
     let shown = state.tried.as_ref().map(|tried| tried.session.as_path());
-    match Trial::start(setup, &mut state.scratch, shown, move || ctx.request_repaint()) {
+    match trial::start(setup, &mut state.scratch, shown, move || ctx.request_repaint()) {
         Ok(trial) => state.trial = Some(trial),
         Err(error) => state.trial_problem = Some(format!("Cannot start a thread: {error}")),
     }

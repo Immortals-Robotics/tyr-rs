@@ -488,7 +488,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
             mark: ui.visuals().selection.bg_fill.gamma_multiply(0.6),
             weak: ui.visuals().weak_text_color(),
             text: ui.visuals().text_color(),
-            start: session.range.0,
+            start: session.zero,
         };
         let row_height = ui.text_style_height(&TextStyle::Monospace) + 4.0;
         // The history is in time order, and only in time order.
@@ -731,7 +731,7 @@ fn menu(ui: &Ui, cx: &mut Cx<'_>, state: &mut State, session: &Session<'_>) {
         copy_item(ui, "Copy the line", || {
             format!(
                 "{} {} {} {} {text}",
-                timefmt::session(log.time, session.range.0),
+                timefmt::session(log.time, session.zero),
                 level_name(log.level),
                 Data::new(session, cx.sites).stream(&log),
                 place(session.reader, log.site),

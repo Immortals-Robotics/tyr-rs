@@ -117,8 +117,8 @@ tool, config edits and call-site switches.
   process is writing, and delete asks no confirmation.
 - What Rust does: the sessions pane lists and opens. Pruning old sessions is the stack's
   job (`shell.max_sessions`), which skips a session that is open for writing. The only
-  directories the viewer removes are the made-up sessions that its own `--demo` wrote into
-  the temp directory.
+  directories the viewer removes are those it had written into the temp directory itself: the
+  made-up sessions of `--demo`, tries of a play and replays.
 
 ## Controls of a running stack
 
@@ -258,6 +258,25 @@ tool, config edits and call-site switches.
 - The names and defaults of the values that the pane reads are guarded by a test in
   `soccer/src/cfg.rs`.
 
+### A replay with the changed AI starts at the cursor
+- Kind: design
+- TyrSharp: `Gui/Views/SslLogPlayerView.cs`
+- What C# does: a league log can be played into the running stack from any moment, but the AI
+  goes on with whatever state it had before, and nothing compares what it does with what it did.
+- What Rust does: "Replay from here" runs `tyr replay --from`, the program beside the GUI's own, so
+  after a change of the AI that program is built and the button pressed again. The original stays
+  open. The result is shown at the same moment and its times count from the start of the original,
+  so R goes back and forth between the two without anything else moving. A replay is short: a moment
+  or a zoom that it does not have is cut to what it has, and is back with the original. The bar says
+  how many outputs differ and goes to the first one.
+- Who went back to live while the replay was still running stays there, and gets to it with R.
+- The original can be a session that is still being recorded. A replay of a replay does not exist:
+  the button always takes the original.
+- The new AI runs from the last snapshot, up to 2 s before the cursor. So what it does at the cursor
+  can come from a decision that it made in those 2 s.
+  Vision and each team have snapshots of their own, so one of them can begin up to 2 s after another.
+  Until then its lane in the timeline is red, as for any stream that is silent.
+
 ### Controls act on what is shown only when that is now
 - Kind: design
 - What C# does: config edits, manual control and the bench act on the live stack while the
@@ -290,6 +309,11 @@ tool, config edits and call-site switches.
 - A try leaves a recording of 64 MB in the directory for temporary files. The one that is shown,
   and each that was opened in the field pane, stay until the window is closed, or for good when
   it is ended by a signal.
+- "Replay from here" uses the configuration that was recorded. A changed value in the file, or a new
+  default in the code, does not show in it; `tyr replay --config FILE` on the command line does
+  that. It also does not use `--watch`, so each change needs a press of the button.
+- A replay takes 64 MB or more in the directory for temporary files. The last one is kept until the
+  window is closed, or for good when it is ended by a signal.
 - The file with the plays is opened from the directory that the GUI was started in, not from the
   stack's. Its name is a button in the pane, which opens another file.
 - One gamepad is used at a time, the first one found. Its buttons cannot be assigned. On

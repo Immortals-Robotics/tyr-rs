@@ -722,11 +722,7 @@ fn about(ui: &mut Ui, file: &File, leaf: &Leaf, session: &Session<'_>) {
     } else if leaf.count == 0 {
         ui.label(NEVER_USED);
     } else {
-        ui.label(format!(
-            "{} times, the last at {}",
-            leaf.count,
-            timefmt::session(leaf.last, session.range.0)
-        ));
+        ui.label(format!("{} times, the last at {}", leaf.count, timefmt::session(leaf.last, session.zero)));
     }
 }
 

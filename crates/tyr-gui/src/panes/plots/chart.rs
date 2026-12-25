@@ -117,7 +117,7 @@ pub(super) fn ui(
 
 fn chart(ui: &mut Ui, frame: &Frame<'_>, plot: &mut Plot, last: bool, outcome: &mut Outcome) {
     let (from, to) = frame.window;
-    let start = frame.session.range.0;
+    let start = frame.session.zero;
     let values = plot.values.unwrap_or_else(|| {
         let shown = plot.series.iter().filter(|series| missing(frame, series).is_none());
         let lines = shown.flat_map(|series| series.lines.iter().zip(series.hidden));
@@ -494,7 +494,7 @@ pub(super) fn apply(outcome: &Outcome, window: &mut Window, session: &Session<'_
     if let Some((factor, around)) = outcome.zoom {
         window.zoom(factor, around, (end - start).as_secs_f64());
     }
-    let time = (start + Duration::from_secs_f64(outcome.seek?)).clamp(start, end);
+    let time = (session.zero + Duration::from_secs_f64(outcome.seek?)).clamp(start, end);
     window.hold(time);
     Some(time)
 }
@@ -509,6 +509,19 @@ mod tests {
         assert_eq!(axis_number(-1e-17, 0.1), "0.0");
         assert_eq!(axis_number(2500.0, 500.0), "2500");
         assert_eq!(axis_number(2e7, 1e7), "2.0e7");
+    }
+
+    #[test]
+    fn a_click_in_the_plot_of_a_replay_is_a_time_of_the_original() {
+        let recording = crate::testing::Recording::demo("plot-click", 2.0);
+        let index = recording.index();
+        let start = recording.reader.time_range().0;
+        // The original began 5 s before.
+        let zero = start - Duration::from_secs(5);
+        let session = Session { zero, ..recording.session(&index) };
+        let outcome = Outcome { seek: Some(6.0), ..Outcome::default() };
+        let time = apply(&outcome, &mut Window::new(10.0, true), &session);
+        assert_eq!(time, Some(start + Duration::from_secs(1)));
     }
 
     #[test]

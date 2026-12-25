@@ -30,6 +30,8 @@ pub struct Source {
     pub dir: PathBuf,
     /// The name of the session directory.
     pub name: String,
+    /// See [`crate::panes::Session::zero`].
+    pub zero: Timestamp,
     /// The reader of the UI thread. The worker has its own, so neither waits for the other.
     pub reader: Reader,
     /// As of the last [`Self::poll`].
@@ -62,6 +64,7 @@ impl Source {
             serial: OPENED.fetch_add(1, Ordering::Relaxed),
             dir: dir.to_path_buf(),
             name,
+            zero: reader.time_range().0,
             reader,
             state,
             problem: None,

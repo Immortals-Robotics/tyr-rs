@@ -15,6 +15,8 @@
 //! - [`gamepad`] reads the gamepad that drives a robot on the bench, and stops everything.
 //! - [`ops`] is what the shell recorded about people and robots: owners, halts, reports.
 //! - [`panes`] are the docked views; [`widgets`] is what they share.
+//! - [`tyr`] runs the stack's program; [`replay`] runs the recorded game again with it, from the
+//!   cursor on, and switches between the original and what came out.
 //! - [`demo`] writes a made-up session and plays a stack, for trying the GUI without one.
 //!
 //! Unlike the rest of the workspace this crate calls the maths functions of `f32` and `f64`
@@ -31,6 +33,7 @@ pub mod link;
 pub mod numfmt;
 pub mod ops;
 pub mod panes;
+pub mod replay;
 pub mod settings;
 pub mod sites;
 pub mod source;
@@ -39,6 +42,7 @@ mod testing;
 pub mod timefmt;
 pub mod timeline;
 pub mod transport;
+pub mod tyr;
 pub mod widgets;
 
 use std::io::Write as _;
