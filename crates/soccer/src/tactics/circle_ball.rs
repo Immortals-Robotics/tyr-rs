@@ -26,7 +26,8 @@ pub struct Cfg {
     /// Distance from the ball to the robot's centre while going round it
     #[config(default = 140.0, unit = "mm", range = 115.0..=1000.0, step = 5.0)]
     pub radius: f32,
-    /// The robot kicks once it is this well behind the ball
+    /// The robot kicks once it is this well behind the ball, and faces the kick's direction
+    /// this well
     #[config(default = Angle::from_deg(4.0), range = 0.5..=30.0, step = 0.5)]
     pub kick_angle: Angle,
     /// For how long the robot has to be that well behind it
@@ -86,11 +87,13 @@ pub fn tick(ctx: &Ctx<'_>, me: &Me, away_from: Angle, kick: Kick, state: &mut St
     let from_ball = me.position - ball;
     // Where the robot is round the ball, measured from where it should be.
     let offset = Angle::from_vec(from_ball) - away_from;
+    // How far it still has to turn to face the kick's direction.
+    let turn = me.angle.distance(away_from.opposite());
 
     // More than one phase can pass in a tick. The bound is there for a configuration whose
     // distances contradict each other.
     for _ in 0..4 {
-        if !advance(cfg, ctx.now, from_ball.length(), offset, kick, state) {
+        if !advance(cfg, ctx.now, from_ball.length(), offset, turn, kick, state) {
             break;
         }
     }
@@ -110,7 +113,10 @@ pub fn tick(ctx: &Ctx<'_>, me: &Me, away_from: Angle, kick: Kick, state: &mut St
         }
         Phase::Circle => {
             let target = ball + next_on_circle(cfg.radius, away_from, offset, &mut state.way);
-            order.go(target, profiles.normal);
+            order.go(target, profiles.slow);
+            if offset.abs_rad() < STEP {
+                order.face = away_from.opposite();
+            }
         }
         Phase::Kick => skills::kick::circle_kick(ctx, away_from, kick, order),
     }
@@ -123,12 +129,26 @@ pub fn tick(ctx: &Ctx<'_>, me: &Me, away_from: Angle, kick: Kick, state: &mut St
     );
 }
 
-/// A robot that drives in to kick goes back to circling when it is this many times the kick
-/// angle off the line: more than it wobbles on the way in, less than a change of target.
-const KICK_OFF_LINE: f32 = 3.0;
+/// A robot that drives in to kick goes back to circling when it is this far to the side of the
+/// line through the ball, mm. The ball would then miss the kicker.
+///
+/// Not an angle round the ball: close to it, the cameras' error alone makes a big one, and the
+/// kick would be called off just when the robot can no longer stop.
+const KICK_OFF_LINE: f32 = 35.0;
+/// It also does when it faces this many times farther away from the kick's direction than it
+/// may at the start.
+const KICK_TURNED_AWAY: f32 = 2.0;
 
 /// Goes to the next phase if it is time to. False when the phase stays.
-fn advance(cfg: &Cfg, now: Timestamp, distance: f32, offset: Angle, kick: Kick, state: &mut State) -> bool {
+fn advance(
+    cfg: &Cfg,
+    now: Timestamp,
+    distance: f32,
+    offset: Angle,
+    turn: f32,
+    kick: Kick,
+    state: &mut State,
+) -> bool {
     let left = |limit: f32| distance > limit * cfg.hysteresis;
     // What throws the robot back, what lets it go on, and how long that has to hold.
     let (back, ready, hold) = match state.phase {
@@ -140,15 +160,18 @@ fn advance(cfg: &Cfg, now: Timestamp, distance: f32, offset: Angle, kick: Kick, 
         ),
         Phase::Circle => (
             left(cfg.circle_distance).then_some(Phase::Close),
-            kick != Kick::None && offset.abs_rad() < cfg.kick_angle.abs_rad(),
+            // The ball leaves in the direction the robot faces, and a robot turns more slowly
+            // than it is told to.
+            kick != Kick::None && offset.abs_rad().max(turn) < cfg.kick_angle.abs_rad(),
             cfg.kick_hold,
         ),
         Phase::Kick if left(cfg.radius) => (Some(Phase::Close), false, Duration::ZERO),
         // The kick was called off, or is wanted in another direction now: driving on would
         // push the ball where nobody chose.
         Phase::Kick => {
-            let off_line = offset.abs_rad() > KICK_OFF_LINE * cfg.kick_angle.abs_rad();
-            ((kick == Kick::None || off_line).then_some(Phase::Circle), false, Duration::ZERO)
+            let off_line = offset.cos() < 0.0 || distance * offset.sin().abs() > KICK_OFF_LINE;
+            let turned_away = turn > KICK_TURNED_AWAY * cfg.kick_angle.abs_rad();
+            ((kick == Kick::None || off_line || turned_away).then_some(Phase::Circle), false, Duration::ZERO)
         }
     };
     let next = if back.is_some() {
@@ -324,6 +347,32 @@ mod tests {
     }
 
     #[test]
+    fn the_robot_faces_the_target_before_it_drives_in() {
+        // It is in its place, but has not turned yet.
+        let mut run = Run::new(Vec2::new(140.0, 0.0), Angle::ZERO, SHOT);
+        run.state.phase = Phase::Circle;
+        let allowed = run.scene.cfg.tactics.circle_ball.kick_angle.abs_rad();
+        let mut kicked = false;
+        for degrees in (0..=150).rev() {
+            run.scene.us(1, 140.0, 0.0).angle = Angle::from_deg(180.0 + degrees as f32);
+            for _ in 0..10 {
+                let order = run.tick();
+                assert_eq!(order.face, Angle::from_deg(180.0), "it turns to the target");
+                let still = Vec2::new(140.0, 0.0);
+                let facing = (degrees as f32).to_radians() < allowed;
+                assert!(facing || order.kick == Kick::None, "kicks {degrees} degrees off");
+                assert!(facing || order.target().unwrap().distance(still) < 1.0, "{degrees} degrees off");
+                kicked |= order.kick == SHOT;
+            }
+        }
+        assert!(kicked);
+
+        // Turned away by a push, it does not kick either.
+        run.scene.us(1, 130.0, 0.0).angle = Angle::from_deg(150.0);
+        assert_eq!(run.tick().kick, Kick::None);
+    }
+
+    #[test]
     fn a_kick_in_another_direction_starts_with_going_round_again() {
         // The target of a free kick is a team mate or a zone, and can change in the last
         // moment. The role stays the same, so nothing else restarts the circling.
@@ -345,8 +394,8 @@ mod tests {
         }
         let bearing = kicked_from.unwrap_or_default();
         // The kick is given up beyond this, so it is the most a kick can be off the line.
-        let off_line = KICK_OFF_LINE * run.scene.cfg.tactics.circle_ball.kick_angle.abs_rad();
-        assert!(bearing.distance(run.away_from) <= off_line, "kicking from {bearing}");
+        let off_line = run.position().length() * bearing.distance(run.away_from);
+        assert!(off_line <= KICK_OFF_LINE * 1.05, "kicking from {bearing}");
         assert!(kicked_from.is_some(), "the robot never got to kick: {:?}", run.state);
     }
 }

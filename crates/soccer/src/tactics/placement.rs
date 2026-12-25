@@ -119,6 +119,13 @@ enum Phase {
     Done,
 }
 
+impl State {
+    /// Slot 2 is to pass the ball to slot 1.
+    pub fn passing(&self) -> bool {
+        matches!(self.phase, Phase::Pass { .. })
+    }
+}
+
 impl Phase {
     fn name(&self) -> &'static str {
         match self {
@@ -134,10 +141,17 @@ impl Phase {
 }
 
 /// Where placer `slot` (1 or 2) starts from, for the cost of the role: one on each side of
-/// the ball on the line to the target.
+/// the ball on the line to the target, or slot 1 at the target to receive a pass.
+///
+/// This must be where the robot is sent. Were it next to the ball during a pass, the receiver
+/// would look worse the closer it came to the target, and another robot would take over again
+/// and again.
 pub fn start_position(ctx: &Ctx<'_>, slot: u8) -> Vec2 {
     let ball = ctx.ball_pos();
     let Some(target) = ctx.game.placement() else { return ball };
+    if slot == 1 && ctx.placement_pass {
+        return target;
+    }
     let to_target = target - ball;
     if to_target.length() < 10.0 {
         return ball;
@@ -755,6 +769,24 @@ mod tests {
             scene.world.time += Duration::from_millis(10);
         }
         assert_eq!(state.phase, Phase::Done);
+    }
+
+    #[test]
+    fn the_receiver_of_a_pass_is_judged_by_the_way_to_the_target() {
+        let (ball, target) = (Vec2::new(-2500.0, 0.0), Vec2::new(2500.0, 500.0));
+        let mut scene = scene(target, ball, [target, ball - Vec2::new(200.0, 0.0)]);
+        let mut state = State::default();
+        for passing in [false, true] {
+            if passing {
+                state = in_phase(Phase::Pass { circle: circle_ball::State::default() });
+            }
+            scene.placement_pass = state.passing();
+            assert_eq!(state.passing(), passing);
+            let [receiver, kicker] = [1, 2].map(|slot| start_position(&scene.ctx(), slot));
+            assert_eq!(receiver == target, passing, "{receiver}");
+            assert_eq!(receiver.distance(ball) < 300.0, !passing, "{receiver}");
+            assert!(kicker.distance(ball) < 300.0, "{kicker}");
+        }
     }
 
     #[test]

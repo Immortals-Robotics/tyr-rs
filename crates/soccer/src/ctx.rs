@@ -42,6 +42,9 @@ pub struct Ctx<'a> {
     /// The robot of ours that took the last kickoff or free kick, until another robot has
     /// touched the ball or the game stops. The rules forbid it to touch the ball again.
     pub restart_kicker: Option<RobotId>,
+    /// In our ball placement one robot is passing the ball to the other, which waits for it at
+    /// the target and not next to the ball.
+    pub placement_pass: bool,
 }
 
 /// The referee's state from our side: who "we" are is already decided.

@@ -3,6 +3,7 @@
 //! What is asserted is what must hold whatever the tuning: distances the rules ask for, who
 //! may kick when, and that the tick is a function of its inputs.
 
+use base::geom::Segment;
 use base::msg::raw::Command;
 use base::msg::{CommandOwner, Facing, GameState, Kick, ManualOrder, PenaltyPhase, RobotCommand};
 use base::{Duration, Vec2};
@@ -642,10 +643,68 @@ fn another_robot_at_the_ball_frees_the_kicker_of_a_restart() {
     sim.step(&mut jobs);
     assert_eq!(sim.state.restart_kicker, Some(kicker));
 
+    // The ball passes another robot, first beside it and then over it.
+    for (beside, height) in [(135.0, 0.0), (100.0, 300.0)] {
+        sim.put_ball(other + Vec2::new(beside, 0.0));
+        sim.world.ball.as_mut().expect("a ball").position.z = height;
+        sim.step(&mut jobs);
+        assert_eq!(sim.state.restart_kicker, Some(kicker), "{beside} mm beside, {height} mm up");
+    }
+
     // The ball at another robot's front.
     sim.put_ball(other + Vec2::new(110.0, 0.0));
     sim.step(&mut jobs);
     assert_eq!(sim.state.restart_kicker, None);
+}
+
+#[test]
+fn the_others_leave_room_at_the_ball() {
+    let target = Vec2::new(1500.0, -500.0);
+    testkit::for_seeds(10, |seed| {
+        for game in [
+            GameState::Kickoff { team: US, ready: false },
+            GameState::FreeKick { team: US },
+            GameState::BallPlacement { team: US, target },
+        ] {
+            let mut sim = Sim::new(seed, 8, 0);
+            sim.game(GameState::Stop);
+            sim.play(3.0, |_, _, _| {});
+            sim.game(game);
+            // The ball stays where it is: this simulator has no contact.
+            sim.play(4.0, |sim, out, time| {
+                // The way to the target of a placement is closed only now, with robots on it.
+                let placed = matches!(game, GameState::BallPlacement { .. }) && time > 2.0;
+                let closed = Segment::new(sim.ball(), if placed { target } else { sim.ball() });
+                for (id, robot) in sim.ours() {
+                    let role = out.roles[id.index()];
+                    let plays = matches!(role, Some(Role::CircleBall { .. } | Role::BallPlacer { .. }));
+                    let gap = closed.distance(robot.position) - sim.world.field.robot_radius;
+                    assert!(plays || gap > 200.0, "seed {seed}: {id} is {gap} mm away in {game:?}");
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn nobody_dribbles_further_than_the_rules_allow() {
+    let mut sim = Sim::new(8, 6, 0);
+    sim.game(GameState::Running);
+    let (dribbler, start) = sim.ours().map(|(id, robot)| (id, robot.position)).nth(3).expect("on the field");
+    let mut from = None;
+    let mut furthest = 0.0_f32;
+    let mut jobs = Jobs::inline();
+    for _ in 0..400 {
+        // The ball sticks to the robot, which is the worst that can happen.
+        let robot = *sim.world.team(US).get(dribbler).expect("on the field");
+        let velocity = robot.velocity.extend(0.0);
+        sim.put_ball(robot.position + robot.angle.to_vec() * 100.0);
+        sim.world.ball.as_mut().expect("a ball").velocity = velocity;
+        furthest = furthest.max(sim.ball().distance(*from.get_or_insert(sim.ball())));
+        sim.step(&mut jobs);
+    }
+    assert!(sim.ball().distance(start) > 300.0, "the robot did not move, so nothing was tested");
+    assert!(furthest < 1000.0, "the robot took the ball {furthest} mm far");
 }
 
 #[test]
