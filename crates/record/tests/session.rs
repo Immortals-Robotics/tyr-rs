@@ -7,11 +7,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration as StdDuration, Instant};
 
-use base::Vec2;
 use base::containers::RobotArray;
 use base::ids::{RobotId, TeamColor};
 use base::schema::to_bytes;
 use base::time::{Duration, Timestamp};
+use base::{Record, Vec2};
 use record::buffer::Buffer;
 use record::item::{Sites, decode};
 use record::reader::{Body, Reader, State, StreamId};
@@ -207,6 +207,8 @@ fn seek_and_streams_find_records_by_time_and_key() {
     assert_eq!(index(reader.at(yellow, at(9000))), Some(399), "the last one, long ago");
     assert_eq!(index(reader.with_key(blue, 499)), Some(499));
     assert_eq!(index(reader.with_key(blue, 500)), None);
+    let from = |key| reader.from_key(blue, key).len();
+    assert_eq!([from(0), from(500), from(5000)], [999, 499, 0], "500 itself is not there");
     assert_eq!(index(reader.with_key(blue, 1000)), None);
     assert_eq!(index(reader.with_key(StreamId::tick(2, None), 0)), None);
     let keys: Vec<_> =
@@ -434,7 +436,8 @@ fn a_session_never_writes_into_an_existing_directory() {
     assert_eq!(Reader::open(&dir).unwrap().state(), State::Closed);
 }
 
-const ROOM: Room = Room { records: 64, record_bytes: 256, debug: 4, debug_bytes: 1024 };
+const ROOM: Room =
+    Room { records: 64, record_bytes: 256, debug: 4, debug_bytes: 1024, states: 0, state_bytes: 0 };
 
 const CTX: Context = Context { module: 1, team: None, tick: 0, time: Timestamp::ZERO, mirror: false };
 
@@ -482,6 +485,41 @@ fn the_recorder_stores_what_producers_hand_it() {
     assert_eq!(ticks.len(), 4);
     let Body::Tick(last) = reader.get(ticks[3]).unwrap().body else { panic!() };
     assert_eq!((last.record, last.debug), (tick(1, None, 3, at(3)), debug_items(1020).as_bytes()));
+}
+
+/// Prevents: a snapshot takes the room of what replay cannot do without, or one that can never be
+/// recorded is tried at every tick and nobody hears of it.
+#[test]
+fn a_snapshot_has_its_own_room() {
+    let temp = TempDir::new();
+    let dir = temp.join("a");
+    let room = Room { records: 4, states: 2, state_bytes: 1000, ..ROOM };
+    static GO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    fn stall() {
+        while !GO.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+    }
+    let (recorder, [mut rec]) = recorder::start(create(&dir, SMALL), [room], stall).unwrap();
+    let mut state = |key| {
+        let value = [key as u32; 200];
+        rec.state(1, None, key, at(key as i64), <[u32; 200]>::DESC, |out| value.write(out))
+    };
+    assert_eq!([1, 2, 3].map(&mut state), [true, true, false]);
+    assert_eq!(recorder.stats().records_dropped, 0, "it can be tried again");
+    let large = [0_u64; 200];
+    assert!(rec.state(1, None, 4, at(4), <[u64; 200]>::DESC, |out| large.write(out)), "no use to try again");
+    for i in 0..4 {
+        rec.input(0, i, at(i as i64), &[0; 10]);
+    }
+    let stats = recorder.stats();
+    assert_eq!((stats.records_dropped, stats.records_too_large), (0, 1));
+    GO.store(true, Ordering::Release);
+    recorder.stop().1.unwrap();
+    let reader = Reader::open(&dir).unwrap();
+    let id = StreamId::message(1, None, reader.type_of::<[u32; 200]>().unwrap().number);
+    let Body::Message(last) = reader.get(reader.with_key(id, 2).unwrap()).unwrap().body else { panic!() };
+    assert_eq!((reader.stream(id).len(), last.read().ok()), (2, Some([2_u32; 200])));
 }
 
 #[test]

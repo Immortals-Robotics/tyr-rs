@@ -444,6 +444,12 @@ impl Reader {
         let number = *records.get(self.search(records, |row| row.key < key))?;
         self.locate(number).is_some_and(|(_, row)| row.key == key).then_some(number)
     }
+
+    /// The records of a stream from `key` on.
+    pub fn from_key(&self, id: StreamId, key: u64) -> &[u64] {
+        let records = self.stream(id);
+        &records[self.search(records, |row| row.key < key)..]
+    }
 }
 
 /// `None` when the row has an unknown kind or team.

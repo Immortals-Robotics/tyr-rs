@@ -27,11 +27,12 @@ use base::hash::Fnv;
 use base::ids::TeamColor;
 use base::msg::shell::Override;
 use base::msg::{Feedback, Manual, TickInfo, WorldFrame};
-use base::schema::{Record, state_hash};
+use base::schema::{Record, TypeDesc, layout_hash, state_hash};
 use base::time::Timestamp;
 use guard::Panic;
 use jobs::Jobs;
 use record::buffer::Buffer;
+use record::reader::Message;
 use record::sink::{Context, install};
 
 /// An AI to make a table of. There is one, and variants of it in tests.
@@ -95,6 +96,8 @@ fn interface() -> [u64; PARTS.len()] {
         // `state_hash` does not see the order of the fields in these.
         include_bytes!("../../base/src/containers.rs"),
         include_bytes!("../../base/src/rng.rs"),
+        // `TypeDesc`, which the host records the state by.
+        include_bytes!("../../base/src/schema.rs"),
     ] {
         shared.write(source);
     }
@@ -134,7 +137,13 @@ pub struct Table {
     state_align: usize,
     /// Makes a new state in memory of that size and alignment, unless it fails.
     start: unsafe fn(state: *mut u8, seed: u64) -> Option<Failure>,
-    /// Runs on a state that `start` has made.
+    /// What a state looks like in a recording.
+    state_desc: &'static TypeDesc,
+    /// Encodes a state that `start` or `restore` has made into `state_desc.size` bytes.
+    save: unsafe fn(state: *const u8, out: &mut [u8]),
+    /// Makes a state of such bytes in memory of that size and alignment, unless they are none.
+    restore: unsafe fn(state: *mut u8, bytes: &[u8]) -> bool,
+    /// Runs on a state that `start` or `restore` has made.
     tick: unsafe fn(state: *mut u8, call: &mut Call<'_>),
 }
 
@@ -186,6 +195,9 @@ impl Table {
             state_size: size_of::<C::State>(),
             state_align: align_of::<C::State>(),
             start: start::<C>,
+            state_desc: C::State::DESC,
+            save: save::<C>,
+            restore: restore::<C>,
             tick: tick::<C>,
         }
     }
@@ -231,6 +243,25 @@ unsafe fn start<C: Code>(state: *mut u8, seed: u64) -> Option<Failure> {
         // SAFETY: by contract.
         unsafe { state.cast::<C::State>().write(new) };
     })
+}
+
+/// # Safety
+/// `state` must point to a `C::State` that nothing changes meanwhile.
+unsafe fn save<C: Code>(state: *const u8, out: &mut [u8]) {
+    // SAFETY: by contract.
+    let state = unsafe { &*state.cast::<C::State>() };
+    // Derived code cannot fail, since `out` has the right size. A panic of any other must not get out,
+    // and leaves a damaged state in the recording.
+    let _ = caught(|| state.write(out));
+}
+
+/// # Safety
+/// `state` must be valid for writes of a `C::State`, and aligned for it.
+unsafe fn restore<C: Code>(state: *mut u8, bytes: &[u8]) -> bool {
+    let Ok(Some(read)) = guard::run(|| C::State::read(bytes)) else { return false };
+    // SAFETY: by contract.
+    unsafe { state.cast::<C::State>().write(read) };
+    true
 }
 
 /// # Safety
@@ -288,7 +319,7 @@ struct Chunk([MaybeUninit<u8>; ALIGN]);
 pub struct Ai {
     code: &'static Table,
     state: Box<[Chunk]>,
-    /// `state` is one that `code.start` or code with the same `state_hash` has made.
+    /// `state` is one that `code` or code with the same `state_hash` has made.
     started: bool,
 }
 
@@ -307,6 +338,30 @@ impl Ai {
         // `Table::new` compiles only for a state that needs no more.
         go_on(unsafe { (self.code.start)(self.state.as_mut_ptr().cast(), seed) });
         self.started = true;
+    }
+
+    /// What the state looks like in a recording.
+    pub fn desc(&self) -> &'static TypeDesc {
+        self.code.state_desc
+    }
+
+    /// Encodes the state into exactly as many bytes as [`desc`](Self::desc) says.
+    pub fn save(&self, out: &mut [u8]) {
+        assert!(self.started, "an AI has to be started before it has a state");
+        assert_eq!(out.len(), self.code.state_desc.size);
+        // SAFETY: it is started, so there is a state, and `&self` means that nothing changes it.
+        unsafe { (self.code.save)(self.state.as_ptr().cast(), out) };
+    }
+
+    /// Goes on with a state from a recording, which another build may have made. False when that is no
+    /// state of this code; then it has to be [started](Self::start).
+    pub fn restore(&mut self, message: &Message<'_>) -> bool {
+        let desc = self.code.state_desc;
+        self.started = message.ty.layout_hash == layout_hash(desc)
+            && message.bytes.len() == desc.size
+            // SAFETY: as in `start`.
+            && unsafe { (self.code.restore)(self.state.as_mut_ptr().cast(), message.bytes) };
+        self.started
     }
 
     pub fn code(&self) -> &'static Table {

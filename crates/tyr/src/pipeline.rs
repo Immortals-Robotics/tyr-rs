@@ -32,6 +32,7 @@ use base::time::{Duration, Timestamp};
 use jobs::Jobs;
 use record::buffer::Buffer;
 use record::log;
+use record::reader::Message;
 use record::recorder::Producer;
 use record::sink::{Context, install};
 use record::store::TickRecord;
@@ -41,7 +42,7 @@ use crate::modules::{self, Modules, PerceptionDebug, Roles, VisionInput};
 use crate::reload::Code;
 use crate::safety::{AiTick, Sources, arbitrate};
 use crate::shell_cfg::Cfg;
-use crate::streams::{PERCEPTION_DEBUG, Source, TEAM_DEBUG};
+use crate::streams::{PERCEPTION_DEBUG, SNAPSHOT_PERIOD, Source, TEAM_DEBUG};
 use guard::{self, Panic};
 
 /// The most camera frames one step takes. A step usually has one; this is 100 ms of eight cameras
@@ -83,6 +84,59 @@ impl Ticks {
     }
 }
 
+/// When the next snapshot goes into the recording.
+#[derive(Default)]
+struct Snapshots {
+    newest: Option<Timestamp>,
+}
+
+impl Snapshots {
+    /// Whether one is due after a tick at `now`. The start of a run needs none.
+    fn due(&mut self, now: Timestamp) -> bool {
+        now - *self.newest.get_or_insert(now) >= SNAPSHOT_PERIOD
+    }
+}
+
+/// What the shell remembers from one step of perception to the next, beside the states of the modules
+/// and what is in the tick records.
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct PerceptionMemory {
+    /// Whether the state of vision, and of the referee, is a new one that has not ticked yet: after a
+    /// panic in the last step. The good geometry or packet is among the inputs of the next step then.
+    pub fresh: [bool; 2],
+    /// The `id` of the newest world, 0 before the first.
+    pub world: u64,
+    /// The newest geometry that vision got through without a panic, and the newest packet of the referee.
+    pub good_geometry: Option<Geometry>,
+    pub good_packet: Option<Referee>,
+    /// See [`World`].
+    pub packet_arrival: Option<Timestamp>,
+    pub frame_arrival: Option<Timestamp>,
+}
+
+/// The same for the ticks of a team.
+#[derive(Record, Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct TeamMemory {
+    /// The AI has to be reset before it ticks.
+    pub fresh: bool,
+    /// Whether the AI was switched on in the last tick.
+    pub run: bool,
+    /// Whether the AI sees the world turned.
+    pub mirror: bool,
+    /// The newest tick of the AI that did not panic.
+    pub good: Option<GoodTick>,
+}
+
+/// The commands of the AI and the manual input it had, both in the world frame.
+#[derive(Record, Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct GoodTick {
+    pub commands: Commands,
+    pub manual: Manual,
+}
+
 /// A world frame with what the shell knows about it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct World {
@@ -119,25 +173,19 @@ pub struct Perception {
     frames: Vec<CameraFrame>,
     geometry: Option<Geometry>,
     packets: Vec<Referee>,
-    /// The newest of each that its module got through without a panic.
-    good_geometry: Option<Geometry>,
-    good_packet: Option<Referee>,
+    memory: PerceptionMemory,
     /// Where the modules write, so that a panic cannot leave half a frame in the caller's world.
     frame: WorldFrame,
     /// Of the last step. The driver may set the filters and read the items before it records.
     pub debug: PerceptionDebug,
     pub counts: PacketCounts,
     ticks: Ticks,
-    next_world: u64,
+    snapshots: Snapshots,
     next_input: u64,
     /// The number of the first input of the next step.
     first_input: u64,
-    packet_arrival: Option<Timestamp>,
-    frame_arrival: Option<Timestamp>,
     /// Of the last step.
     record: TickRecord,
-    /// Whether vision and the referee panicked in the last step.
-    pub(crate) panicked: [bool; 2],
 }
 
 impl Perception {
@@ -150,26 +198,65 @@ impl Perception {
             frames: Vec::with_capacity(MAX_FRAMES),
             geometry: None,
             packets: Vec::with_capacity(MAX_REFEREE),
-            good_geometry: None,
-            good_packet: None,
+            memory: PerceptionMemory::default(),
             frame: WorldFrame::default(),
             debug: PerceptionDebug { vision: buffer(), referee: buffer() },
             counts: PacketCounts::default(),
             ticks: Ticks::default(),
-            next_world: 1,
+            snapshots: Snapshots::default(),
             next_input: 0,
             first_input: 0,
-            packet_arrival: None,
-            frame_arrival: None,
             record: TickRecord::default(),
-            panicked: [false; 2],
         }
     }
 
     /// Makes the next step the recorded one, which matters only after a gap.
     pub(crate) fn resume(&mut self, tick: &TickRecord) {
         self.ticks.resume(tick);
-        self.next_world = tick.world.unwrap_or(self.next_world);
+        if let Some(world) = tick.world {
+            self.memory.world = world.saturating_sub(1);
+        }
+    }
+
+    /// Whether vision and the referee panicked in the last step.
+    pub(crate) fn panicked(&self) -> [bool; 2] {
+        self.memory.fresh
+    }
+
+    /// Goes on after a snapshot: with `memory` and with the states among the messages of vision and the
+    /// referee. Returns which of the two have what they had then. One that has another type of state now
+    /// starts afresh, but like after a panic it does not forget the field, the cameras and the game.
+    pub(crate) fn restore<'r>(
+        &mut self,
+        memory: &PerceptionMemory,
+        [mut vision, mut referee]: [impl Iterator<Item = Message<'r>>; 2],
+    ) -> [bool; 2] {
+        let [no_vision, no_referee] = memory.fresh;
+        let restored = [
+            no_vision || vision.any(|message| self.vision.restore(&message)),
+            no_referee || referee.any(|message| self.referee.restore(&message)),
+        ];
+        self.memory =
+            PerceptionMemory { fresh: [no_vision || !restored[0], no_referee || !restored[1]], ..*memory };
+        if self.memory.fresh[0] {
+            self.geometry = memory.good_geometry;
+        }
+        if self.memory.fresh[1] {
+            self.packets.extend(memory.good_packet);
+        }
+        restored
+    }
+
+    /// Records what it remembers after the step `key`, which was at `time`.
+    pub(crate) fn snapshot(&mut self, key: u64, time: Timestamp, rec: &mut Producer) {
+        let (memory, shell) = (&self.memory, Module::Shell as u8);
+        // The last part comes last, so that a snapshot that has it is complete.
+        let whole = (memory.fresh[0] || self.vision.save(rec, key, time))
+            && (memory.fresh[1] || self.referee.save(rec, key, time))
+            && rec.state(shell, None, key, time, PerceptionMemory::DESC, |out| memory.write(out));
+        if whole {
+            self.snapshots.newest = Some(time);
+        }
     }
 }
 
@@ -199,7 +286,7 @@ pub fn perception_packet(
         Source::Referee => take_referee(p, arrival, bytes),
     };
     match decoded {
-        Ok(()) => p.packet_arrival = p.packet_arrival.max(Some(arrival)),
+        Ok(()) => p.memory.packet_arrival = p.memory.packet_arrival.max(Some(arrival)),
         Err(_) => p.counts.undecodable[source as usize] += 1,
     }
 }
@@ -279,15 +366,15 @@ pub fn perception_step(
     // Where vision saw it before, when it panicked in this step.
     let ball = match &seen {
         Ok(()) => {
-            p.good_geometry = geometry.or(p.good_geometry);
-            p.frame_arrival = p.frame_arrival.max(newest);
+            p.memory.good_geometry = geometry.or(p.memory.good_geometry);
+            p.memory.frame_arrival = p.memory.frame_arrival.max(newest);
             p.frame.ball
         }
         Err(panic) => {
             // The fresh state must not forget the field and the cameras. It gets them the way it
             // always does, as input of the next step.
             p.vision.reset();
-            p.geometry = p.good_geometry;
+            p.geometry = p.memory.good_geometry;
             log_panic(&mut p.debug.vision, &ctx, panic);
             world.frame.ball
         }
@@ -302,11 +389,11 @@ pub fn perception_step(
     let packet = p.packets.last().copied();
     p.packets.clear();
     match &obeyed {
-        Ok(()) => p.good_packet = packet.or(p.good_packet),
+        Ok(()) => p.memory.good_packet = packet.or(p.memory.good_packet),
         Err(panic) => {
             // Nor a halt.
             p.referee.reset();
-            p.packets.extend(p.good_packet);
+            p.packets.extend(p.memory.good_packet);
             log_panic(&mut p.debug.referee, &ctx, panic);
         }
     }
@@ -316,25 +403,25 @@ pub fn perception_step(
         start,
         time: tick.time,
         dt: tick.dt,
-        packet_arrival: p.packet_arrival,
-        frame_arrival: p.frame_arrival,
+        packet_arrival: p.memory.packet_arrival,
+        frame_arrival: p.memory.frame_arrival,
         inputs: p.first_input..p.next_input,
         config_version,
         ..TickRecord::default()
     };
     p.first_input = p.next_input;
-    p.panicked = [seen.is_err(), obeyed.is_err()];
+    p.memory.fresh = [seen.is_err(), obeyed.is_err()];
     let result = seen.and(obeyed);
     if result.is_ok() {
-        p.frame.id = p.next_world;
-        p.next_world = p.next_world.saturating_add(1);
+        p.memory.world = p.memory.world.saturating_add(1);
+        p.frame.id = p.memory.world;
         // Only a step with fresh state after a panic can be behind.
         p.frame.time = p.frame.time.max(world.frame.time);
         p.record.world = Some(p.frame.id);
         *world = World {
             frame: p.frame,
-            packet_arrival: p.packet_arrival,
-            frame_arrival: p.frame_arrival,
+            packet_arrival: p.memory.packet_arrival,
+            frame_arrival: p.memory.frame_arrival,
             published: None,
         };
     }
@@ -350,10 +437,13 @@ pub fn perception_record(p: &mut Perception, end: Timestamp, rec: Option<&mut Pr
             rec.message(Module::Vision as u8, None, p.frame.id, p.record.time, &p.frame);
         }
         let modules = [(Module::Vision, &mut p.debug.vision), (Module::Referee, &mut p.debug.referee)];
-        for ((module, debug), panicked) in modules.into_iter().zip(p.panicked) {
+        for ((module, debug), panicked) in modules.into_iter().zip(p.memory.fresh) {
             p.record.module = module as u8;
             p.record.panicked = panicked;
             rec.tick(&p.record, debug);
+        }
+        if p.snapshots.due(p.record.time) {
+            p.snapshot(p.record.index, p.record.time, rec);
         }
     } else {
         p.debug.vision.forget_sites();
@@ -375,21 +465,14 @@ fn log_panic(debug: &mut Buffer, ctx: &Context, panic: &Panic) {
 pub struct Team {
     pub color: TeamColor,
     ai: modules::Ai,
-    /// `ai` has to be reset before it ticks.
-    fresh: bool,
-    /// Whether the AI was switched on in the last tick.
-    run: bool,
+    memory: TeamMemory,
     /// Of the last tick. The driver may set the filter and read the items before it records.
     pub debug: Buffer,
     /// The inputs as the AI sees them.
     view: WorldFrame,
     manual: Manual,
-    /// The newest tick of the AI that did not panic: its commands and the manual input it had,
-    /// both in the world frame.
-    good: Option<(Commands, Manual)>,
-    /// Whether the AI sees the world turned.
-    mirror: bool,
     ticks: Ticks,
+    snapshots: Snapshots,
     operators: Latest,
     feedbacks: Latest,
     /// Of the last tick.
@@ -402,14 +485,12 @@ impl Team {
         Self {
             color,
             ai: modules::Ai::new(modules),
-            fresh: true,
-            run: false,
+            memory: TeamMemory { fresh: true, run: false, mirror: false, good: None },
             debug: debug_buffer(TEAM_DEBUG, rec),
             view: WorldFrame::default(),
             manual: Manual::default(),
-            good: None,
-            mirror: false,
             ticks: Ticks::default(),
+            snapshots: Snapshots::default(),
             operators: Latest::new::<Operator>(),
             feedbacks: Latest::new::<Feedback>(),
             record: TickRecord::default(),
@@ -421,6 +502,31 @@ impl Team {
         self.ticks.resume(tick);
     }
 
+    /// Goes on after a snapshot: with `memory` and with the state among the `messages` of the AI.
+    /// Returns whether it has what it had then. An AI with another type of state starts afresh.
+    pub(crate) fn restore<'r>(
+        &mut self,
+        memory: &TeamMemory,
+        mut messages: impl Iterator<Item = Message<'r>>,
+    ) -> bool {
+        let restored = memory.fresh || messages.any(|message| self.ai.restore(&message));
+        self.memory = TeamMemory { fresh: memory.fresh || !restored, ..*memory };
+        restored
+    }
+
+    /// Records what it remembers after the tick `key`, which was at `time`.
+    pub(crate) fn snapshot(&mut self, key: u64, time: Timestamp, rec: &mut Producer) {
+        let (memory, color) = (&self.memory, self.color);
+        // As in perception.
+        let whole = (memory.fresh || self.ai.save(rec, color, key, time))
+            && rec.state(Module::Shell as u8, Some(color), key, time, TeamMemory::DESC, |out| {
+                memory.write(out)
+            });
+        if whole {
+            self.snapshots.newest = Some(time);
+        }
+    }
+
     /// Lets the AI go on with `code` from the next tick on. It keeps its state if that has the same
     /// type as before, and starts afresh otherwise. `None` if it has that code already.
     #[cfg(feature = "hot-reload")]
@@ -430,7 +536,7 @@ impl Team {
                 if ai.play_with(code.table()) {
                     return Some(Reloaded::StateKept);
                 }
-                self.fresh = true;
+                self.memory.fresh = true;
                 Some(Reloaded::Afresh)
             }
             _ => None,
@@ -510,17 +616,18 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
     // The bench needs no AI.
     let by_hand = manual.orders.iter().any(|(id, _)| manual.owner(id) == CommandOwner::Manual);
     let runs = operator.run || by_hand;
-    if operator.run != team.run || !runs {
+    let memory = &mut team.memory;
+    if operator.run != memory.run || !runs {
         // Nothing of the AI outlasts the switch, neither its last commands nor its state.
-        team.good = None;
-        team.fresh = true;
+        memory.good = None;
+        memory.fresh = true;
     }
-    team.run = operator.run;
+    memory.run = operator.run;
     if runs && let Some(world) = world {
         let mirror = world.frame.referee.defends_positive_x(color);
-        if mirror != team.mirror {
-            team.mirror = mirror;
-            team.fresh = true;
+        if mirror != memory.mirror {
+            memory.mirror = mirror;
+            memory.fresh = true;
         }
         team.view = world.frame;
         team.manual = manual;
@@ -539,7 +646,7 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
         };
         let ctx = context(Module::Soccer, Some(color), &tick, mirror);
         let mut commands = Commands { team: color, time: now, ..Commands::default() };
-        let fresh = std::mem::take(&mut team.fresh);
+        let fresh = std::mem::take(&mut memory.fresh);
         let result = guard::run(|| {
             if fresh {
                 team.ai.reset(modules::ai_seed(cfg.shell.seed, color));
@@ -556,12 +663,12 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
                         roles.mirror();
                     }
                 }
-                team.good = Some((commands, manual));
+                memory.good = Some(GoodTick { commands, manual });
                 out.commands = Some(commands);
                 out.roles = roles;
             }
             Err(panic) => {
-                team.fresh = true;
+                memory.fresh = true;
                 team.record.panicked = true;
                 log_panic(&mut team.debug, &ctx, &panic);
                 out.panic = Some(panic);
@@ -574,7 +681,7 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
         now,
         latch: operator.latch,
         run: operator.run,
-        ai: team.good.as_ref().map(|(commands, manual)| AiTick { commands, manual }),
+        ai: team.memory.good.as_ref().map(|good| AiTick { commands: &good.commands, manual: &good.manual }),
         manual: &operator.manual,
         world: world.map(|world| &world.frame),
     };
@@ -617,6 +724,9 @@ pub fn team_record(
     }
     rec.message(shell, color, tick.index, now, &out.arbitrated);
     rec.tick(tick, &mut team.debug);
+    if team.snapshots.due(now) {
+        team.snapshot(team.record.index, now, rec);
+    }
 }
 
 /// A shell message that is recorded only when it changes.

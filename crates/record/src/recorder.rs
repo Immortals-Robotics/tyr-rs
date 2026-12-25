@@ -1,12 +1,14 @@
 //! The thread that writes the session, and the handles real-time threads feed it through.
 //!
-//! Every producer has two rings of preallocated slots: one for records that replay needs
-//! (inputs, messages, tick records, config) and one for ticks with their debug items. It
-//! copies its data into a free slot and queues a ticket for the recorder. When the recorder
-//! falls behind, the ring of a producer fills up and what does not fit is dropped and
-//! counted. The debug ring holds large slots and fills first, and when it is full the tick
-//! record itself still goes through the other ring, so replay stays possible. Descriptions of
-//! call sites go through the ring for records and wait in their buffer until there is a slot.
+//! Every producer has three rings of preallocated slots: one for records that replay needs
+//! (inputs, messages, tick records, config), one for ticks with their debug items and one for
+//! snapshots of the state, which are large and rare. It copies its data into a free slot and
+//! queues a ticket for the recorder. When the recorder falls behind, the ring of a producer
+//! fills up and what does not fit is dropped and counted. The debug ring holds large slots and
+//! fills first, and when it is full the tick record itself still goes through the other ring,
+//! so replay stays possible. Descriptions of call sites go through the ring for records and
+//! wait in their buffer until there is a slot.
+//! A snapshot that finds no slot is not lost either: the producer tries again at its next tick.
 //!
 //! A producer never waits: it only tries its slot's lock, and the lock is contended only
 //! while the recorder is writing that very slot, which means the ring is full. It never
@@ -46,6 +48,10 @@ pub struct Room {
     pub debug: usize,
     /// The most debug bytes one tick can have.
     pub debug_bytes: usize,
+    /// Slots for the parts of a snapshot.
+    pub states: usize,
+    /// The largest of these.
+    pub state_bytes: usize,
 }
 
 struct Slot {
@@ -59,10 +65,15 @@ struct Slot {
 
 type Ring = Box<[Mutex<Slot>]>;
 
-struct Rings {
-    records: Ring,
-    debug: Ring,
+/// Which ring of a producer: the index in its [`Rings`].
+#[derive(Clone, Copy)]
+enum Use {
+    Records,
+    Debug,
+    States,
 }
+
+type Rings = [Ring; 3];
 
 struct Shared {
     rings: Vec<Rings>,
@@ -94,7 +105,7 @@ impl Shared {
 /// Where a filled slot is.
 struct Ticket {
     producer: usize,
-    debug: bool,
+    ring: Use,
     slot: usize,
 }
 
@@ -105,7 +116,8 @@ pub struct Stats {
     /// Inputs, messages, config and whole ticks that were lost. Anything but zero means that
     /// replay has a gap.
     pub records_dropped: u64,
-    /// The same for what is larger than [`Room::record_bytes`] and so can never be recorded.
+    /// The same for what is larger than [`Room::record_bytes`], or [`Room::state_bytes`] for a part of a
+    /// snapshot, and so can never be recorded.
     /// These are not in `records_dropped`.
     pub records_too_large: u64,
     /// Ticks that were recorded without their debug bytes, and how many bytes that was.
@@ -121,8 +133,9 @@ pub struct Producer {
     shared: Arc<Shared>,
     index: usize,
     record_bytes: usize,
-    next_record: usize,
-    next_debug: usize,
+    state_bytes: usize,
+    /// The next slot of each ring.
+    next: [usize; 3],
     tickets: SyncSender<Ticket>,
     recorder: Thread,
 }
@@ -142,7 +155,7 @@ pub fn start<const N: usize>(
     setup: fn(),
 ) -> Result<(Recorder, [Producer; N]), Error> {
     for room in &rooms {
-        let largest = room.record_bytes.max(room.debug_bytes + TICK_BYTES);
+        let largest = room.record_bytes.max(room.debug_bytes + TICK_BYTES).max(room.state_bytes);
         if largest > writer.max_payload() {
             return Err(Error::TooLarge(largest));
         }
@@ -166,9 +179,13 @@ pub fn start<const N: usize>(
         }
         ring
     };
-    let rings = rooms.iter().map(|room| Rings {
-        records: ring(room.records, record_bytes(room)),
-        debug: ring(room.debug, room.debug_bytes + TICK_BYTES),
+    // In the order of `Use`.
+    let rings = rooms.iter().map(|room| {
+        [
+            ring(room.records, record_bytes(room)),
+            ring(room.debug, room.debug_bytes + TICK_BYTES),
+            ring(room.states, room.state_bytes),
+        ]
     });
     let shared = Arc::new(Shared {
         rings: rings.collect(),
@@ -183,7 +200,7 @@ pub fn start<const N: usize>(
         debug_bytes_dropped: AtomicU64::new(0),
     });
     // A slot has at most one ticket, so with room for all slots the queue is never full.
-    let slots: usize = rooms.iter().map(|room| room.records + room.debug).sum();
+    let slots: usize = rooms.iter().map(|room| room.records + room.debug + room.states).sum();
     let (tickets, queue) = sync_channel(slots.max(1));
     let thread = thread::Builder::new().name("recorder".into()).spawn({
         let shared = shared.clone();
@@ -197,8 +214,8 @@ pub fn start<const N: usize>(
         shared: shared.clone(),
         index,
         record_bytes: record_bytes(&rooms[index]),
-        next_record: 0,
-        next_debug: 0,
+        state_bytes: rooms[index].state_bytes,
+        next: [0; 3],
         tickets: tickets.clone(),
         recorder: thread.thread().clone(),
     });
@@ -226,8 +243,7 @@ fn run(mut writer: Writer, shared: &Shared, queue: &Receiver<Ticket>) -> Result<
         let connected = loop {
             match queue.try_recv() {
                 Ok(ticket) => {
-                    let rings = &shared.rings[ticket.producer];
-                    let ring = if ticket.debug { &rings.debug } else { &rings.records };
+                    let ring = &shared.rings[ticket.producer][ticket.ring as usize];
                     let mut slot = ring[ticket.slot].lock().unwrap_or_else(PoisonError::into_inner);
                     if result.is_ok() {
                         result = write(&mut writer, &slot);
@@ -267,20 +283,17 @@ impl Producer {
     /// Fills the next slot of a ring with `len` bytes; false when it is taken or too small.
     fn push(
         &mut self,
-        debug: bool,
+        ring: Use,
         head: Head,
         desc: Option<&'static TypeDesc>,
         len: usize,
         fill: impl FnOnce(&mut Vec<u8>),
     ) -> bool {
-        let rings = &self.shared.rings[self.index];
-        let (ring, next) = match debug {
-            true => (&rings.debug, &mut self.next_debug),
-            false => (&rings.records, &mut self.next_record),
-        };
+        let next = &mut self.next[ring as usize];
+        let slots = &self.shared.rings[self.index][ring as usize];
         // The recorder empties slots in the order they were filled, so if this one is taken
         // they all are.
-        let Some(slot) = ring.get(*next) else { return false };
+        let Some(slot) = slots.get(*next) else { return false };
         {
             let Ok(mut slot) = slot.try_lock() else { return false };
             if slot.filled || slot.bytes.capacity() < len {
@@ -292,8 +305,8 @@ impl Producer {
             slot.bytes.clear();
             fill(&mut slot.bytes);
         }
-        let ticket = Ticket { producer: self.index, debug, slot: *next };
-        *next = (*next + 1) % ring.len();
+        let ticket = Ticket { producer: self.index, ring, slot: *next };
+        *next = (*next + 1) % slots.len();
         // Fails only when the recorder has stopped; the slot then stays filled for good.
         let sent = self.tickets.try_send(ticket).is_ok();
         self.recorder.unpark();
@@ -309,7 +322,7 @@ impl Producer {
     ) -> bool {
         let counter = if len > self.record_bytes {
             &self.shared.records_too_large
-        } else if self.push(false, head, desc, len, fill) {
+        } else if self.push(Use::Records, head, desc, len, fill) {
             return true;
         } else {
             &self.shared.records_dropped
@@ -329,7 +342,7 @@ impl Producer {
     /// at once when the recording has failed or was stopped.
     pub fn wait_for_room(&self) {
         let rings = &self.shared.rings[self.index];
-        for (ring, next) in [(&rings.records, self.next_record), (&rings.debug, self.next_debug)] {
+        for (ring, next) in rings.iter().zip(self.next) {
             if ring.is_empty() {
                 continue;
             }
@@ -369,6 +382,31 @@ impl Producer {
         })
     }
 
+    /// A part of a snapshot of the state after a tick: a message of type `desc`, which `write` encodes
+    /// into the bytes it is given. `key` rises with every snapshot of this module, team and type.
+    ///
+    /// Returns whether to go on. When there is no room now, a later tick can try again, so that is
+    /// not counted. What can never be recorded is.
+    pub fn state(
+        &mut self,
+        module: u8,
+        team: Option<TeamColor>,
+        key: u64,
+        time: Timestamp,
+        desc: &'static TypeDesc,
+        write: impl FnOnce(&mut [u8]),
+    ) -> bool {
+        if desc.size > self.state_bytes {
+            self.shared.records_too_large.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        let head = Head { source: module, team, ..Head::new(Kind::Message, time, key) };
+        self.push(Use::States, head, Some(desc), desc.size, |out| {
+            out.resize(desc.size, 0);
+            write(out);
+        })
+    }
+
     pub fn config(&mut self, part: ConfigPart, version: u64, time: Timestamp, bytes: &[u8]) {
         let head = Head::new(part.kind(), time, version);
         self.record(head, None, bytes.len(), |out| out.extend_from_slice(bytes));
@@ -382,7 +420,7 @@ impl Producer {
         let items = debug.as_bytes();
         let mut flags = if debug.dropped() == Dropped::default() { 0 } else { FLAG_DEBUG_CUT };
         let pushed = !items.is_empty()
-            && self.push(true, Head::of_tick(tick, flags), None, TICK_BYTES + items.len(), |out| {
+            && self.push(Use::Debug, Head::of_tick(tick, flags), None, TICK_BYTES + items.len(), |out| {
                 out.extend_from_slice(&record);
                 out.extend_from_slice(items);
             });
@@ -409,7 +447,7 @@ impl Producer {
             // It would block the others for good.
             self.shared.records_too_large.fetch_add(1, Ordering::Relaxed);
             len = first.bytes.len();
-        } else if !self.push(false, Head::of_sites(tick), None, len, |out| {
+        } else if !self.push(Use::Records, Head::of_sites(tick), None, len, |out| {
             out.extend_from_slice(&sites[..len]);
         }) {
             return;

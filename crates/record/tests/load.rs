@@ -38,8 +38,16 @@ fn paced() {
     let seconds = 10;
     let dir = session_dir("paced");
     let writer = Writer::create(&dir, Timestamp::ZERO, Timestamp::ZERO, "", SegmentSize::default()).unwrap();
-    let ai = Room { records: 64, record_bytes: 4096, debug: 32, debug_bytes: 256 << 10 };
-    let vision = Room { records: 256, record_bytes: 4096, debug: 0, debug_bytes: 0 };
+    let ai = Room {
+        records: 64,
+        record_bytes: 4096,
+        debug: 32,
+        debug_bytes: 256 << 10,
+        states: 0,
+        state_bytes: 0,
+    };
+    let vision =
+        Room { records: 256, record_bytes: 4096, debug: 0, debug_bytes: 0, states: 0, state_bytes: 0 };
     let (recorder, [mut yellow, mut blue, mut vision]) =
         recorder::start(writer, [ai, ai, vision], || {}).unwrap();
     let start = Instant::now();

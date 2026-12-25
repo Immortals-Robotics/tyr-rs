@@ -27,7 +27,8 @@ fn a_tick_goes_from_emit_to_disk_and_back() {
     let start = Timestamp::from_nanos(5_000_000_000);
 
     let writer = Writer::create(&dir, start, start, "end-to-end test", SegmentSize::default()).unwrap();
-    let room = Room { records: 16, record_bytes: 4096, debug: 4, debug_bytes: 1 << 16 };
+    let room =
+        Room { records: 16, record_bytes: 4096, debug: 4, debug_bytes: 1 << 16, states: 0, state_bytes: 0 };
     let (recorder, [mut producer]) = recorder::start(writer, [room], || {}).unwrap();
 
     // Perception publishes a world frame.
