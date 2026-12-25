@@ -926,6 +926,20 @@ mod tests {
         assert_eq!(check_at_link(&commands, stopped, NOW, cfg), halt_all(TEAM, NOW, true));
     }
 
+    /// Prevents: the thread that hears the stop button hangs in a file, and the robot drives on.
+    #[test]
+    fn a_robot_that_nobody_could_stop_halts() {
+        let mut commands = Commands { team: TEAM, time: NOW, ..Commands::default() };
+        commands.robots.insert(id(0), moving(1000.0));
+        commands.robots.insert(id(1), RobotCommand::HALT_DISCHARGE);
+        commands.robots.insert(id(2), RobotCommand::HALT);
+        let held = hold_still(&commands);
+        assert_eq!((held.team, held.time, held.robots.len()), (TEAM, NOW, 3));
+        assert_eq!(held.robots.get(id(0)), Some(&RobotCommand::HALT), "and keeps its charge");
+        assert_eq!(held.robots.get(id(1)), Some(&RobotCommand::HALT_DISCHARGE));
+        assert_eq!(held.robots.get(id(2)), Some(&RobotCommand::HALT));
+    }
+
     /// TyrSharp: closing the window ended the threads and sent nothing.
     #[test]
     fn the_final_halt_reaches_every_robot() {

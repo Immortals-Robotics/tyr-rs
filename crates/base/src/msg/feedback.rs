@@ -19,8 +19,8 @@ pub struct Feedback {
     pub robots: RobotArray<RobotFeedback>,
 }
 
-/// Readings arrive in separate packets; each is `None` until the first one. The simulator
-/// reports `ball_contact` only.
+/// One of our own robots reports every reading. A simulator reports `ball_contact` only, and
+/// the rest is `None`.
 #[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct RobotFeedback {
@@ -52,8 +52,8 @@ pub struct Imu {
     pub angular_velocity: Vec3,
 }
 
-/// In the motor controller's own unit, which the robot protocol does not state. For plotting
-/// one against the other only.
+/// rad/s. The first motor is the dribbler, the others are the wheels in the firmware's
+/// numbering. For plotting one against the other.
 #[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct Motor {

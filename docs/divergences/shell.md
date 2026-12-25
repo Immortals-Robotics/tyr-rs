@@ -20,9 +20,12 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
 - What C# does: the bench window and the AI's sender each have their own connection to the
   robot, so both command it and the last one wins.
 - What Rust does: the arbiter takes each robot's command from its one owner and records who
-  that is. A robot that changes hands during a tick of the AI halts for that tick.
+  that is. A robot that changes hands during a tick of the AI halts for that tick. All commands
+  for our own robots leave through one socket and carry the session of the run, and a robot obeys
+  one session at a time, so a second program cannot take it away either.
 - Test: `tyr::safety::tests::the_bench_and_the_ai_never_mix`,
-  `tyr::safety::tests::a_robot_that_changes_hands_halts_for_that_tick`
+  `tyr::safety::tests::a_robot_that_changes_hands_halts_for_that_tick`,
+  `tyr/tests/live.rs::a_stack_that_restarts_takes_its_robots_over`
 - Parity: none.
 
 ### Manual control obeys a referee halt
@@ -64,9 +67,12 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
 - What C# does: queues commands without a limit, sends each one however old it is, and sends
   nothing while the AI hangs.
 - What Rust does: the link sends halt when the newest commands are older than
-  `shell.safety.commands_timeout`.
+  `shell.safety.commands_timeout`. When the team's thread hangs, the housekeeping thread sends the
+  halts on every link. Our own robots also stop by themselves after 100 ms without a command.
 - Test: `tyr::safety::tests::the_link_halts_on_a_stop_or_on_silence`,
-  `tyr::safety::tests::robots_halt_when_the_ai_stops_ticking`
+  `tyr::safety::tests::robots_halt_when_the_ai_stops_ticking`,
+  `tyr::live::tests::a_team_whose_thread_hangs_is_halted`,
+  `tyr::live::tests::a_robot_whose_team_hangs_is_halted`
 - Parity: none.
 
 ### Robots halt when nobody could stop them
@@ -76,9 +82,10 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
   nothing can stop the robots, and nothing notices.
 - What Rust does: one thread takes the orders of the GUI and looks after the others. The threads that
   send commands watch it, and halt every robot that would move when it has not run for
-  `shell.safety.housekeeping_timeout`. They keep the kicker's charge. It ends by itself.
+  `shell.safety.housekeeping_timeout`. The halt says nothing about the kicker, so our own robots keep
+  their charge for a second. It ends by itself.
 - Test: `tyr::live::tests::robots_halt_while_housekeeping_hangs`,
-  `tyr::live::robots::tests::a_robot_that_nobody_could_stop_halts`,
+  `tyr::safety::tests::a_robot_that_nobody_could_stop_halts`,
   `tyr/tests/live.rs::orders_that_waited_while_the_driver_hung_move_nothing`
 - Parity: none.
 
@@ -87,8 +94,10 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
 - TyrSharp: `Soccer/Ai.cs:138`
 - What C# does: leaves a robot that vision does not see out of the commands, so it hears
   nothing and is left with its last command.
-- What Rust does: every robot id gets a command, and those the AI left out get a halt.
-- Test: `tyr::safety::tests::a_robot_the_ai_left_out_is_told_to_halt`
+- What Rust does: every robot id gets a command, and those the AI left out get a halt. Every one
+  of our own robots that is on the network is sent it, whether or not vision sees the robot.
+- Test: `tyr::safety::tests::a_robot_the_ai_left_out_is_told_to_halt`,
+  `tyr::live::link::tests::robots_that_are_there_are_commanded_and_no_others`
 - Parity: mask halts for robots that C# has no command for.
 
 ### Our robots obey one team
@@ -98,7 +107,8 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
   the colour. When both AIs run, robot 3 gets the commands for yellow 3 and for blue 3 in turn.
 - What Rust does: the robots play for `shell.network.robots.team`, and the commands of the other
   team never reach them.
-- Test: `tyr/tests/live.rs::a_real_robot`
+- Test: `tyr/tests/live.rs::a_real_robot`,
+  `tyr::live::link::tests::the_other_team_has_no_wire_to_the_robots`
 - Parity: none.
 
 ### A panic in a tick does not end the stack
@@ -128,12 +138,14 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
 - What C# does: closing the window disposes the sender, which closes its sockets. The robots
   are left with whatever they were last told.
 - What Rust does: Ctrl+C, a termination request and a closed terminal only set a flag, and
-  `halt_all` builds the commands that the driver repeats for `shell.safety.final_halt` before it
-  exits, also when a team's thread hangs. The third such signal ends the process without a halt,
-  for when it hangs.
+  `halt_all` builds the commands that the housekeeping thread repeats on every link for
+  `shell.safety.final_halt` before the process exits, also when a team's thread hangs. The third
+  such signal ends the process without a halt, for when it hangs.
 - Test: `tyr::safety::tests::the_final_halt_reaches_every_robot`,
   `tyr/tests/live.rs::the_last_thing_the_robots_hear_is_a_halt`,
+  `tyr/tests/live.rs::a_robot_behind_a_bad_network`,
   `tyr::live::tests::a_thread_that_hangs_does_not_stop_the_final_halt`,
+  `tyr::live::tests::the_last_thing_a_robot_hears_is_a_halt`,
   `tyr/tests/signals.rs`
 - Parity: none.
 

@@ -1,10 +1,9 @@
 //! The thread of one team.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use ::io::convert::expire;
-use base::ids::{MAX_ROBOTS, Module, RobotId, TeamColor};
+use base::ids::{MAX_ROBOTS, Module, TeamColor};
 use base::msg::shell::Operator;
 use base::msg::{Feedback, Manual};
 use base::time::{Duration, Timestamp};
@@ -15,7 +14,6 @@ use record::recorder::Producer;
 use record::sink::{Context, install};
 
 use super::link::{NotSent, Wire};
-use super::robots::{Orders, RobotLinks};
 use super::{Count, Shared};
 use crate::pipeline::{Team, TeamInput, TeamOutput, World, team_record, team_step};
 use crate::safety::{PanicCount, check_at_link, hold_still, is_stale};
@@ -23,20 +21,12 @@ use crate::shell_cfg::Cfg;
 use crate::ticker::{self, Ticker};
 
 /// A robot that has not reported for this long is left out of the feedback, so that an old ball
-/// contact does not linger. A simulator answers every command. How often each kind of status of a
-/// real robot comes is not documented; TyrSharp waits a second.
-const SILENT_IN_SIMULATION: Duration = Duration::from_millis(300);
-const SILENT: Duration = Duration::from_secs(1);
+/// contact does not linger. A simulator answers every command, and a real robot reports every
+/// 10 ms.
+const SILENT: Duration = Duration::from_millis(300);
 
-pub(super) fn run(
-    shared: &Shared,
-    color: TeamColor,
-    wire: Wire,
-    links: Option<Arc<RobotLinks>>,
-    jobs: Jobs,
-    rec: Option<Producer>,
-) {
-    let mut player = Player::new(shared, color, wire, links, jobs, rec);
+pub(super) fn run(shared: &Shared, color: TeamColor, wire: Wire, jobs: Jobs, rec: Option<Producer>) {
+    let mut player = Player::new(shared, color, wire, jobs, rec);
     // Fixed for the run, as its configuration value says.
     let mut ticker = Ticker::new(player.cfg.value.shell.tick_period(), shared.clock.now());
     let mut skipped = 0;
@@ -55,7 +45,6 @@ struct Player {
     jobs: Jobs,
     rec: Option<Producer>,
     wire: Wire,
-    links: Option<Arc<RobotLinks>>,
     cfg: Snapshot<Cfg>,
     out: TeamOutput,
     /// Ticks so far, which is the index of the next one.
@@ -67,7 +56,6 @@ struct Player {
     manual: Manual,
     manual_seen: u64,
     feedback: Feedback,
-    reports_seen: [u64; MAX_ROBOTS],
     filter_seen: u64,
     /// Nobody plays the team from then on, unless somebody still does.
     quiet_from: Timestamp,
@@ -76,14 +64,7 @@ struct Player {
 }
 
 impl Player {
-    fn new(
-        shared: &Shared,
-        color: TeamColor,
-        wire: Wire,
-        links: Option<Arc<RobotLinks>>,
-        jobs: Jobs,
-        rec: Option<Producer>,
-    ) -> Self {
+    fn new(shared: &Shared, color: TeamColor, wire: Wire, jobs: Jobs, rec: Option<Producer>) -> Self {
         const NEVER: Timestamp = Timestamp::ZERO;
         Self {
             color,
@@ -91,7 +72,6 @@ impl Player {
             jobs,
             rec,
             wire,
-            links,
             cfg: shared.cfg.snapshot(),
             out: TeamOutput::default(),
             ticks: 0,
@@ -101,7 +81,6 @@ impl Player {
             manual: Manual::default(),
             manual_seen: 0,
             feedback: Feedback { team: color, ..Feedback::default() },
-            reports_seen: [0; MAX_ROBOTS],
             filter_seen: 0,
             quiet_from: NEVER,
             due: [NEVER; MAX_ROBOTS],
@@ -134,11 +113,7 @@ impl Player {
             self.quiet_from = now + final_halt;
         }
         if now >= self.quiet_from {
-            if state.playing.swap(false, Ordering::AcqRel)
-                && let Some(links) = &self.links
-            {
-                links.orders.publish(&Orders { playing: false, commands: self.out.arbitrated.commands });
-            }
+            state.playing.store(false, Ordering::Release);
             return;
         }
 
@@ -184,14 +159,10 @@ impl Player {
         // From the stop on the final halt is the last word.
         if !shared.stopping() {
             let commands = &self.out.arbitrated.commands;
-            if let Some(links) = &self.links {
-                // Checked by the thread of each robot, when it sends them.
-                links.orders.publish(&Orders { playing: true, commands: *commands });
-                sent = Some(shared.clock.now());
-            }
             let commands = if alone { hold_still(commands) } else { *commands };
-            let checked = check_at_link(&commands, shared.latch.get(), shared.clock.now(), safety);
-            match self.wire.send(&checked, addressed, &cfg.link) {
+            let now = shared.clock.now();
+            let checked = check_at_link(&commands, shared.latch.get(), now, safety);
+            match self.wire.send(&checked, addressed, now, &cfg.link) {
                 Ok(true) => sent = Some(shared.clock.now()),
                 Ok(false) => {}
                 Err(NotSent) => shared.counts.add(Count::NotSent, 1),
@@ -206,55 +177,59 @@ impl Player {
     /// Brings the feedback up to date.
     fn receive(&mut self, shared: &Shared) {
         let now = shared.clock.now();
-        if let Wire::Simulator(simulator) = &mut self.wire {
-            let trouble = simulator.receive(now, &mut self.feedback, &shared.log);
-            shared.counts.add(Count::BadReplies, trouble.undecodable);
-            shared.counts.add(Count::SimulatorErrors, trouble.errors);
-        }
-        if let Some(links) = &self.links {
-            for id in RobotId::all() {
-                let mut report = Default::default();
-                if links.reports[id.index()].read(&mut self.reports_seen[id.index()], &mut report) {
-                    self.feedback.robots.insert(id, report);
-                }
+        match &mut self.wire {
+            Wire::None => {}
+            Wire::Simulator(simulator) => {
+                let trouble = simulator.receive(now, &mut self.feedback, &shared.log);
+                shared.counts.add(Count::BadReplies, trouble.undecodable);
+                shared.counts.add(Count::SimulatorErrors, trouble.errors);
+            }
+            Wire::Robots(robots) => {
+                let bad = robots.receive(now, &mut self.feedback, &self.cfg.value.link, &shared.log);
+                shared.counts.add(Count::BadStatus, bad);
             }
         }
-        let limit = if self.links.is_some() { SILENT } else { SILENT_IN_SIMULATION };
-        expire(&mut self.feedback, now, limit);
+        expire(&mut self.feedback, now, SILENT);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::net::{Ipv4Addr, UdpSocket};
+    use std::sync::Arc;
+
+    use base::ids::RobotId;
     use base::msg::{Facing, ManualOrder, WorldFrame};
     use base::{Angle, Vec2};
     use proto::Message as _;
+    use proto::robot::udp;
     use proto::sim::{RobotControl, RobotControlResponse, RobotFeedback};
     use record::store::SegmentSize;
 
-    use super::super::tests::{shared, simulator};
+    use super::super::robots::Addresses;
+    use super::super::tests::{shared, simulator, wait_until};
     use super::*;
     use crate::session;
+    use crate::shell_cfg::Link;
     use crate::streams::TEAM_ROOM;
 
     #[global_allocator]
     static ALLOC: testkit::CountingAlloc = testkit::CountingAlloc;
 
-    /// The whole tick of the team's thread, with a simulator that answers and with a recording.
-    #[test]
-    fn a_tick_does_not_allocate() {
+    /// The whole tick of the team's thread, with a recording. After each tick `answer` receives
+    /// what it sent to 11 robots, and answers for them.
+    fn check_ticks(name: &str, wire: Wire, mut answer: impl FnMut(u32)) {
         let shared = shared();
-        let dir = std::env::temp_dir().join(format!("tyr-live-alloc-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tyr-live-alloc-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let now = shared.clock.now();
         let size = SegmentSize { bytes: 32 << 20, rows: 4096 };
         let session =
             session::begin(&dir, &shared.cfg.snapshot().value, 1, now, now, [TEAM_ROOM], size).unwrap();
         let [rec] = session.producers;
-        let (socket, wire) = simulator();
         // With workers, as in a real run.
         let jobs = Jobs::new(1, "test-", None);
-        let mut player = Player::new(&shared, TeamColor::Yellow, wire, None, jobs, Some(rec));
+        let mut player = Player::new(&shared, TeamColor::Yellow, wire, jobs, Some(rec));
         shared.teams[0].run.store(true, Ordering::Relaxed);
 
         let mut moved = 0;
@@ -281,13 +256,28 @@ mod tests {
             } else {
                 testkit::assert_no_alloc(step)
             }
+            moved +=
+                u32::from(player.out.arbitrated.commands.robots.iter().any(|(_, command)| !command.halt));
+            answer(tick as u32);
+        }
+        assert!(moved > 90, "{moved}");
+        wait_until("the last answers arrive", || {
+            player.receive(&shared);
+            player.feedback.robots.len() == 11
+        });
+        assert_eq!(shared.counts.0[Count::BadStatus as usize].load(Ordering::Relaxed), 0);
+        assert!(session.recorder.stop().1.is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
+    #[test]
+    fn a_tick_does_not_allocate() {
+        let (socket, wire) = simulator();
+        check_ticks("simulator", wire, |_| {
             let mut buf = [0; 2048];
             let (len, from) = socket.recv_from(&mut buf).unwrap();
             let robots = RobotControl::decode(&buf[..len]).unwrap().robot_commands;
             assert_eq!(robots.len(), 11);
-            moved +=
-                u32::from(player.out.arbitrated.commands.robots.iter().any(|(_, command)| !command.halt));
             let feedback = robots.iter().map(|robot| RobotFeedback {
                 id: robot.id,
                 dribbler_ball_contact: Some(true),
@@ -295,10 +285,38 @@ mod tests {
             });
             let reply = RobotControlResponse { errors: vec![], feedback: feedback.collect() };
             socket.send_to(&reply.encode_to_vec(), from).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_tick_with_real_robots_does_not_allocate() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let mut shell = Cfg::default().shell;
+        shell.network.link = Link::Robots;
+        shell.network.robots.command_port = socket.local_addr().unwrap().port();
+        let addresses = Arc::new(Addresses::default());
+        for i in 0..11 {
+            addresses.set(RobotId::from_index(i), Some(Ipv4Addr::LOCALHOST));
         }
-        assert!(moved > 90, "{moved}");
-        assert_eq!(player.feedback.robots.len(), 11);
-        assert!(session.recorder.stop().1.is_ok());
-        std::fs::remove_dir_all(&dir).unwrap();
+        let wire = Wire::open(&shell.network, TeamColor::Yellow, &addresses, Timestamp::ZERO).unwrap();
+        check_ticks("robots", wire, |tick| {
+            for i in 0..11 {
+                let mut buf = [0; 2048];
+                let (len, from) = socket.recv_from(&mut buf).unwrap();
+                let command = udp::Command::decode(&buf[..len]).unwrap();
+                assert_eq!((command.robot, command.seq), (i, tick + 1));
+                // The last one starts to answer later, which is a line in the log.
+                if i < 10 || tick >= 50 {
+                    let session = command.session;
+                    let status =
+                        udp::Status { robot: i, session, seq: tick, ball: true, ..Default::default() };
+                    let len = status.encode(&mut buf);
+                    socket.send_to(&buf[..len], from).unwrap();
+                }
+            }
+            // A robot is sent no more than one command in this time.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        });
     }
 }

@@ -6,12 +6,11 @@
 //! | `vision`, `referee` | real-time | receive packets and stamp their arrival |
 //! | `perception` | real-time | makes a [`World`] of what has arrived and publishes it |
 //! | `yellow`, `blue` | real-time | a tick of the team at a fixed rate, from the world to its commands |
-//! | `discovery` | normal | knows which robots there are and starts the next two for each |
-//! | `robot-N` | real-time | sends to one robot, and halts it when nobody commands it |
-//! | `status-N` | normal | receives what one robot reports |
+//! | `discovery` | normal | knows which of our own robots there are, and where |
 //! | `config` | normal | waits for the recorder to take each version of the configuration |
 //!
-//! Every team has a worker pool besides. The recorder and the log printer are threads of
+//! A team's thread also sends its commands and receives what its robots report. No call on those
+//! sockets blocks. Every team has a worker pool besides. The recorder and the log printer are threads of
 //! [`crate::session`] and [`crate::logging`].
 //!
 //! The threads share `Shared`. The real-time ones only copy out of it and try its locks. What they
@@ -28,8 +27,7 @@
 //! more, because another program may command robots of that colour.
 //!
 //! **The end** comes with Ctrl+C, the caller's stop flag, or a thread that died. Then nobody ticks
-//! any more, and every robot that was played is told to halt for `safety.final_halt`. The threads
-//! of the robots do that for themselves, and this one does it for the simulator and the radio. So
+//! any more, and this thread tells every robot that was played to halt for `safety.final_halt`. So
 //! the halt goes out even when a team's thread hangs.
 
 mod control;
@@ -72,7 +70,7 @@ use crate::sync::{Slot, queue};
 
 use control::Housekeeper;
 use link::Wire;
-use robots::RobotLinks;
+use robots::Addresses;
 
 /// How a run ended.
 #[derive(Debug)]
@@ -111,8 +109,6 @@ struct Shared {
     log: Log,
     /// Everybody stops when it is set. The caller has it too.
     stop: Arc<AtomicBool>,
-    /// A thread of a robot died, which ends the run.
-    broken: AtomicBool,
     latch: SharedLatch,
     /// When the housekeeping thread last began a turn, in nanoseconds.
     housekeeping: AtomicI64,
@@ -135,7 +131,6 @@ impl Shared {
             clock,
             log,
             stop,
-            broken: AtomicBool::new(false),
             latch: SharedLatch::default(),
             housekeeping: AtomicI64::new(0),
             cfg,
@@ -221,11 +216,11 @@ const COUNTS: [(Count, &str); 13] = [
     (Count::VisionOverflow, "camera frames skipped, because there were too many at once"),
     (Count::RefereeOverflow, "referee packets skipped, because there were too many at once"),
     (Count::LateTicks, "ticks of a team skipped, because the one before took too long"),
-    (Count::NotSent, "datagrams with commands that could not be sent"),
+    (Count::NotSent, "times that the system did not take a datagram with commands"),
     (Count::BadReplies, "replies of the simulator that make no sense"),
     (Count::SimulatorErrors, "commands that the simulator complained about"),
     (Count::BadBeacons, "datagrams on the discovery port that are not from a robot"),
-    (Count::BadStatus, "status messages of robots that make no sense"),
+    (Count::BadStatus, "datagrams to the robots' link that are not a status of the robot they name"),
     (Count::ConfigNotRecorded, "changes of the configuration missing in the recording, whose disk hangs"),
 ];
 
@@ -370,10 +365,12 @@ fn run_with(
     // cannot begin. A client that connected now would wait until the start is done.
     drop(bind()?);
 
+    let addresses = Arc::new(Addresses::default());
     let mut wires = [Wire::None, Wire::None];
     let mut last_wires = [Wire::None, Wire::None];
     for team in TeamColor::BOTH {
-        let wire = Wire::open(network, team).map_err(|error| Error::Socket("the link", error))?;
+        let wire = Wire::open(&cfg.shell.network, team, &addresses, clock.now())
+            .map_err(|error| Error::Socket("the link", error))?;
         last_wires[team.index()] = wire.try_clone().map_err(|error| Error::Socket("the link", error))?;
         wires[team.index()] = wire;
     }
@@ -405,7 +402,7 @@ fn run_with(
 
     let mut threads = Threads { shared: shared.clone(), running: vec![] };
     shared.keep_alive(shared.clock.now());
-    let started = start_threads(&mut threads, &cfg, wires, for_perception, [for_yellow, for_blue]);
+    let started = start_threads(&mut threads, &cfg, wires, addresses, for_perception, [for_yellow, for_blue]);
     let mut failure = None;
     let mut config_thread = None;
     if started.is_ok() {
@@ -524,6 +521,7 @@ fn start_threads(
     threads: &mut Threads,
     cfg: &Cfg,
     wires: [Wire; 2],
+    addresses: Arc<Addresses>,
     for_perception: Option<Producer>,
     for_teams: [Option<Producer>; 2],
 ) -> Result<(), Error> {
@@ -540,17 +538,10 @@ fn start_threads(
         perception::run(shared, packets, for_perception);
     })?;
 
-    let mut links = None;
     if network.link == Link::Robots {
-        let new = Arc::new(RobotLinks::new(network.robots.team));
-        links = Some(new.clone());
-        threads.spawn("discovery", Priority::Normal, {
-            let shared = threads.shared.clone();
-            move |_| robots::discover(&shared, &new)
-        })?;
+        threads.spawn("discovery", Priority::Normal, move |shared| robots::discover(shared, &addresses))?;
     }
     for ((team, wire), rec) in TeamColor::BOTH.into_iter().zip(wires).zip(for_teams) {
-        let links = links.clone().filter(|_| network.robots.team == team);
         let workers = cfg.shell.workers as usize;
         let name = team.to_string();
         threads.spawn(&name, Priority::Realtime, move |shared| {
@@ -561,7 +552,7 @@ fn start_threads(
                 let _ = os::set_priority(Priority::Realtime);
             };
             let jobs = Jobs::new(workers, &format!("{team}-"), Some(init));
-            team::run(shared, team, wire, links, jobs, rec);
+            team::run(shared, team, wire, jobs, rec);
         })?;
     }
     Ok(())
@@ -603,9 +594,6 @@ fn keep_house(
         }
         if let Some(name) = threads.dead() {
             return Some(format!("the thread {name} died"));
-        }
-        if shared.broken.load(Ordering::Acquire) {
-            return Some("a thread of a robot died".into());
         }
         let now = shared.clock.now();
         server.poll(now, |arrived, request| housekeeper.handle(arrived, request));
@@ -674,8 +662,8 @@ fn report_recorder(now: &Stats, seen: &mut Stats, log: &Log) {
     *seen = *now;
 }
 
-/// Speaks for a team's thread that is stuck in a tick, on the links that have no thread of their
-/// own. Theirs come back from the last commands they sent only when somebody tells them to.
+/// Speaks for a team's thread that is stuck in a tick. Our own robots stop by themselves when they
+/// hear nothing, but a simulated robot and one on the radio go on with the last thing they heard.
 fn halt_the_hung(shared: &Shared, wires: &mut [Wire; 2], cfg: &Snapshot<Cfg>) {
     for team in TeamColor::BOTH {
         let state = &shared.teams[team.index()];
@@ -686,7 +674,7 @@ fn halt_the_hung(shared: &Shared, wires: &mut [Wire; 2], cfg: &Snapshot<Cfg>) {
         if playing && now - alive > cfg.value.shell.safety.commands_timeout {
             let commands = halt_all(team, now, shared.latch.get().is_set());
             let robots = state.addressed.load(Ordering::Relaxed);
-            let sent = wires[team.index()].send(&commands, robots, &cfg.value.link);
+            let sent = wires[team.index()].send(&commands, robots, now, &cfg.value.link);
             shared.counts.add(Count::NotSent, u64::from(sent == Err(link::NotSent)));
         }
     }
@@ -710,7 +698,7 @@ fn shut_down(threads: Threads, wires: &mut [Wire; 2]) -> Vec<String> {
             if state.playing.load(Ordering::Acquire) {
                 let robots = state.addressed.load(Ordering::Relaxed);
                 // There is nobody to tell and nothing else to try.
-                let _ = wires[team.index()].send(&halt_all(team, now, true), robots, &cfg.link);
+                let _ = wires[team.index()].send(&halt_all(team, now, true), robots, now, &cfg.link);
             }
         }
     };
@@ -720,7 +708,9 @@ fn shut_down(threads: Threads, wires: &mut [Wire; 2]) -> Vec<String> {
         thread::sleep(period);
     }
     let hung = threads.join(end + PATIENCE);
-    // A tick that was about to send when the stop came may have done so at any time until now.
+    // A tick that was about to send when the stop came may have done so at any time until now. This
+    // halt is the last word, so it must not come too soon after the one before to be sent.
+    os::sleep_until(&shared.clock, shared.clock.now() + link::SEND_PERIOD);
     halt(wires);
     hung
 }
@@ -737,11 +727,16 @@ fn retire(old: &mut VecDeque<Filter>, filter: Filter) {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/robot.rs"]
+mod fake;
+
+#[cfg(test)]
 #[path = "../tests/common/ports.rs"]
 mod ports;
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
     use std::net::UdpSocket;
     use std::time::Instant;
 
@@ -749,12 +744,14 @@ mod tests {
     use base::Vec2;
     use base::ids::{Module, RobotId};
     use base::msg::control::{Reply, Request};
-    use base::msg::{ManualOrder, RobotCommand};
+    use base::msg::{Commands, ManualOrder, RobotCommand};
     use proto::Message as _;
+    use proto::robot::udp::Capacitors;
     use proto::sim::RobotControl;
     use record::log::Level;
     use record::reader::{Body, Reader, State, StreamId};
 
+    use super::fake::{Accepted, FakeRobot};
     use super::*;
     use crate::logging;
 
@@ -811,9 +808,32 @@ mod tests {
     pub(super) fn simulator() -> (UdpSocket, Wire) {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
-        let mut network = Cfg::default().shell.network;
-        network.simulator.yellow.set_port(socket.local_addr().unwrap().port());
-        (socket, Wire::open(&network, TeamColor::Yellow).unwrap())
+        let mut shell = Cfg::default().shell;
+        shell.network.simulator.yellow.set_port(socket.local_addr().unwrap().port());
+        (socket, Wire::open(&shell.network, TeamColor::Yellow, &Arc::default(), Timestamp::ZERO).unwrap())
+    }
+
+    const ROBOT: RobotId = RobotId::from_index(4);
+
+    /// One of our own robots, and yellow's wire to it.
+    fn robot() -> (FakeRobot, Wire) {
+        let robot = FakeRobot::start(ROBOT.get());
+        let mut shell = Cfg::default().shell;
+        shell.network.link = Link::Robots;
+        shell.network.robots.command_port = robot.port;
+        let addresses = Arc::new(Addresses::default());
+        addresses.set(ROBOT, Some(Ipv4Addr::LOCALHOST));
+        let wire = Wire::open(&shell.network, TeamColor::Yellow, &addresses, Clock::start().now()).unwrap();
+        (robot, wire)
+    }
+
+    /// False when the command was left out: a robot gets at most 100 of them a second.
+    fn drive(shared: &Shared, wire: &mut Wire) -> bool {
+        let now = shared.clock.now();
+        let mut commands = Commands { team: TeamColor::Yellow, time: now, ..Commands::default() };
+        let velocity = Vec2::new(1000.0, 0.0);
+        commands.robots.insert(ROBOT, RobotCommand { halt: false, velocity, ..RobotCommand::HALT });
+        wire.send(&commands, 0, now, &Cfg::default().link).unwrap()
     }
 
     /// A tick that never returns must not leave a simulated robot, or one on the radio, with the
@@ -856,6 +876,56 @@ mod tests {
         }
     }
 
+    /// The robot is halted twice: by itself, and by this thread through its copy of the wire.
+    #[test]
+    fn a_robot_whose_team_hangs_is_halted() {
+        let shared = shared();
+        let cfg = shared.cfg.snapshot();
+        let (robot, mut wire) = robot();
+        let mut wires = [wire.try_clone().unwrap(), Wire::None];
+        wait_until("it moves", || {
+            drive(&shared, &mut wire);
+            robot.driven().is_some()
+        });
+        // Nothing comes any more, not even a halt.
+        wait_until("it stops by itself", || robot.driven().is_none());
+        assert!(!robot.newest().unwrap().halt);
+        wait_until("and empties its capacitors", || robot.capacitors() == Capacitors::Discharge);
+
+        wait_until("it moves again", || {
+            drive(&shared, &mut wire);
+            robot.driven().is_some()
+        });
+        let state = &shared.teams[TeamColor::Yellow.index()];
+        state.playing.store(true, Ordering::Relaxed);
+        let long_ago = shared.clock.now() - cfg.value.shell.safety.commands_timeout * 2.0;
+        state.alive.store(long_ago.as_nanos(), Ordering::Relaxed);
+        let mut halted = |what: &str, discharge: bool| {
+            let before = robot.count();
+            wait_until(what, || {
+                halt_the_hung(&shared, &mut wires, &cfg);
+                robot.count() > before + 30
+            });
+            // What was on its way before comes first.
+            let heard = robot.accepted().split_off(before);
+            let told = |accepted: &Accepted| {
+                accepted.command.halt && !accepted.command.charge && accepted.command.discharge == discharge
+            };
+            let after = heard.iter().skip_while(|accepted| !told(accepted));
+            assert!(after.clone().count() > 0 && after.clone().all(told), "{heard:?}");
+        };
+        halted("it is halted, and keeps its charge", false);
+        shared.latch.trip(StopReason::Operator, shared.clock.now());
+        halted("the emergency stop needs nothing from the team's thread", true);
+        assert_eq!(robot.capacitors(), Capacitors::Discharge);
+
+        // The team's thread comes back.
+        wait_until("it is commanded as before", || {
+            drive(&shared, &mut wire);
+            robot.driven().is_some()
+        });
+    }
+
     /// Prevents: a tick that never returns keeps the final halt from the robots, or the process
     /// from ending.
     #[test]
@@ -877,6 +947,32 @@ mod tests {
         socket.set_nonblocking(true).unwrap();
         let halts = std::iter::from_fn(|| socket.recv(&mut [0; 2048]).ok()).count();
         assert!(halts >= 10, "{halts}");
+    }
+
+    /// Prevents: the last halt comes so soon after what the wire sent before that the limit of 100
+    /// commands a second leaves it out, and the robot goes on with what it heard last.
+    #[test]
+    fn the_last_thing_a_robot_hears_is_a_halt() {
+        let shared = Arc::new(shared());
+        let mut cfg = test_cfg();
+        // No halts before the last one, which then follows the commands as closely as it ever can.
+        cfg.shell.safety.final_halt = Duration::ZERO;
+        shared.cfg.publish(cfg);
+        let (robot, mut wire) = robot();
+        shared.teams[TeamColor::Yellow.index()].playing.store(true, Ordering::Relaxed);
+        let threads = Threads { shared: shared.clone(), running: vec![] };
+        wait_until("it moves", || {
+            drive(&shared, &mut wire);
+            robot.driven().is_some()
+        });
+        // Until one is left out: now the wire has sent all that it may for the moment.
+        while drive(&shared, &mut wire) {}
+
+        assert!(shut_down(threads, &mut [wire, Wire::None]).is_empty());
+        wait_until("it hears the last halt", || {
+            robot.newest().is_some_and(|command| command.halt && command.discharge)
+        });
+        assert_eq!((robot.driven(), robot.capacitors()), (None, Capacitors::Discharge));
     }
 
     /// A run of the whole driver with a robot on the bench of yellow, which needs neither vision nor a
