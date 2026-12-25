@@ -80,6 +80,11 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
         }
     }
 
+    // The window and GL crates report through `log`; without this their complaints are lost.
+    // A second call cannot happen, and a logger that is already set is as good.
+    let _ = log::set_logger(&Stderr);
+    log::set_max_level(log::LevelFilter::Warn);
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title("Tyr").with_inner_size([1600.0, 900.0]),
         renderer: eframe::Renderer::Glow,
@@ -100,6 +105,24 @@ fn say(text: &str, code: ExitCode) -> ExitCode {
         let _ = writeln!(std::io::stderr(), "{text}");
     }
     code
+}
+
+/// Sends the warnings and errors of the libraries under the window to stderr.
+struct Stderr;
+
+impl log::Log for Stderr {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            let level = record.level().as_str().to_ascii_lowercase();
+            let _ = writeln!(std::io::stderr(), "tyr-gui: {level}: {}: {}", record.target(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
 }
 
 /// Runs a future to its end on this thread, sleeping while it waits.
