@@ -231,66 +231,47 @@ impl<T: Record> Record for Option<T> {
     }
 }
 
-impl<T: Record + Copy + Default, const N: usize> Record for FixedVec<T, N> {
-    const SIZE: usize = 4 + T::SIZE * N;
-    const DESC: &'static TypeDesc =
-        &TypeDesc { name: "FixedVec", size: 4 + T::SIZE * N, kind: Kind::Vec { elem: T::DESC, cap: N } };
-    fn write(&self, out: &mut [u8]) {
-        assert_eq!(out.len(), Self::SIZE);
-        let (count, slots) = out.split_at_mut(4);
-        count.copy_from_slice(&(self.len() as u32).to_le_bytes());
-        for (index, item) in self.iter().enumerate() {
-            item.write(&mut slots[slot::<T>(index)]);
+/// A count, then the items in order. A ring is written oldest first, so equal contents give
+/// equal bytes whatever the history.
+macro_rules! counted {
+    ($ty:ident) => {
+        impl<T: Record + Copy + Default, const N: usize> Record for $ty<T, N> {
+            const SIZE: usize = 4 + T::SIZE * N;
+            const DESC: &'static TypeDesc = &TypeDesc {
+                name: stringify!($ty),
+                size: 4 + T::SIZE * N,
+                kind: Kind::Vec { elem: T::DESC, cap: N },
+            };
+            fn write(&self, out: &mut [u8]) {
+                assert_eq!(out.len(), Self::SIZE);
+                let (count, slots) = out.split_at_mut(4);
+                count.copy_from_slice(&(self.len() as u32).to_le_bytes());
+                for (index, item) in self.iter().enumerate() {
+                    item.write(&mut slots[slot::<T>(index)]);
+                }
+                slots[self.len() * T::SIZE..].fill(0);
+            }
+            fn read(bytes: &[u8]) -> Option<Self> {
+                if bytes.len() != Self::SIZE {
+                    return None;
+                }
+                let (count, slots) = bytes.split_at(4);
+                let count = u32::read(count)? as usize;
+                if count > N {
+                    return None;
+                }
+                let mut out = Self::new();
+                for index in 0..count {
+                    // Cannot be full: `count` was checked.
+                    let _ = out.push(T::read(&slots[slot::<T>(index)])?);
+                }
+                Some(out)
+            }
         }
-        slots[self.len() * T::SIZE..].fill(0);
-    }
-    fn read(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != Self::SIZE {
-            return None;
-        }
-        let (count, slots) = bytes.split_at(4);
-        let count = u32::read(count)? as usize;
-        if count > N {
-            return None;
-        }
-        let mut out = Self::new();
-        for index in 0..count {
-            out.push(T::read(&slots[slot::<T>(index)])?);
-        }
-        Some(out)
-    }
+    };
 }
-
-/// Written oldest first, so equal contents give equal bytes whatever the history.
-impl<T: Record + Copy + Default, const N: usize> Record for Ring<T, N> {
-    const SIZE: usize = 4 + T::SIZE * N;
-    const DESC: &'static TypeDesc =
-        &TypeDesc { name: "Ring", size: 4 + T::SIZE * N, kind: Kind::Vec { elem: T::DESC, cap: N } };
-    fn write(&self, out: &mut [u8]) {
-        assert_eq!(out.len(), Self::SIZE);
-        let (count, slots) = out.split_at_mut(4);
-        count.copy_from_slice(&(self.len() as u32).to_le_bytes());
-        for (index, item) in self.iter().enumerate() {
-            item.write(&mut slots[slot::<T>(index)]);
-        }
-        slots[self.len() * T::SIZE..].fill(0);
-    }
-    fn read(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != Self::SIZE {
-            return None;
-        }
-        let (count, slots) = bytes.split_at(4);
-        let count = u32::read(count)? as usize;
-        if count > N {
-            return None;
-        }
-        let mut out = Self::new();
-        for index in 0..count {
-            out.push(T::read(&slots[slot::<T>(index)])?);
-        }
-        Some(out)
-    }
-}
+counted!(FixedVec);
+counted!(Ring);
 
 impl<const N: usize> Record for FixedStr<N> {
     const SIZE: usize = 2 + N;

@@ -12,6 +12,8 @@ extern crate self as base;
 pub mod angle;
 pub mod containers;
 pub mod field;
+// `geom` drops the results of pushes that cannot overflow.
+#[allow(unused_must_use)]
 pub mod geom;
 pub mod hash;
 pub mod ids;
