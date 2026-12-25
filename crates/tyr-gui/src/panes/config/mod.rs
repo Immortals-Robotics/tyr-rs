@@ -3,7 +3,7 @@
 //!
 //! The pane shows what the recording says. While that is what the stack runs with
 //! (`cx.stack.live`), the values can be edited: an edit goes to the stack at once and comes
-//! back as a change in the recording, and only [`save_dialog`] has anything written to a
+//! back as a change in the recording, and only `save_dialog` has anything written to a
 //! file. At any other time the pane is a viewer and sends nothing.
 //!
 //! `tree` has the rows of the values, `editors` the widgets for each kind, `echo` what a cell

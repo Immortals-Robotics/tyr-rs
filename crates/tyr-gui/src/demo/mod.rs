@@ -32,7 +32,8 @@ use record::sink::{Context, install};
 use record::store::{ConfigPart, Error, SegmentSize, TickRecord, Writer};
 use record::{Color, Style, layer, log, plot};
 
-use stack::{Arbitrated, Operator, Stack};
+use base::msg::shell::{self, Arbitrated, Operator};
+use stack::Stack;
 
 const ROBOTS: usize = 6;
 /// The game state schedule repeats after this long.
@@ -116,6 +117,8 @@ struct Demo {
     /// Every call site that was described so far. A site describes itself once per thread,
     /// to the module that reaches it first, so the modules share what they learn.
     known: Sites,
+    /// The [`Stack::sites_version`] that was recorded last, and how many records there are.
+    sites_recorded: (u64, u64),
     /// The cycle and entry of [`EDITS`] that is due next, while the demo edits its config
     /// by itself.
     next_edit: Option<(u32, usize)>,
@@ -148,6 +151,7 @@ impl Demo {
             moved: created,
             teams: Default::default(),
             known: Sites::default(),
+            sites_recorded: (0, 0),
             next_edit: Some((0, 0)),
         })
     }
@@ -164,6 +168,7 @@ impl Demo {
             }
             self.edit(time);
             self.record_config(time)?;
+            self.record_sites(time)?;
             let seconds = (time - self.start).as_secs_f64() as f32;
             match which {
                 0 => {
@@ -367,6 +372,19 @@ impl Demo {
         world
     }
 
+    /// Records every switched debug site, when the set is another than the one recorded last.
+    fn record_sites(&mut self, time: Timestamp) -> Result<(), Error> {
+        let (version, records) = self.sites_recorded;
+        if version != self.stack.sites_version {
+            let switch =
+                |site: &record::buffer::Override| shell::Override { site: site.site, enabled: site.enabled };
+            let sites = shell::Sites { switched: self.stack.sites.iter().map(switch).collect() };
+            self.writer.message(Module::Shell as u8, None, records, time, &sites)?;
+            self.sites_recorded = (self.stack.sites_version, records + 1);
+        }
+        Ok(())
+    }
+
     /// Records what the people said and what the robots reported, when either differs from
     /// what was recorded last. Returns the numbers of the two values this tick uses.
     fn people_and_robots(
@@ -425,7 +443,7 @@ impl Demo {
                 },
                 // Nobody thought of a robot that is not there.
                 (None, None, None) => {
-                    out.overruled[id.index()] = Some(stack::HaltCause::NoCommand);
+                    out.overruled[id.index()] = Some(shell::HaltCause::NoCommand);
                     RobotCommand::HALT
                 }
             };

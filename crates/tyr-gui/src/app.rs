@@ -358,6 +358,7 @@ impl eframe::App for App {
                     session.is_live() && !dir.as_os_str().is_empty() && self.live_dir.ask(session.dir, dir)
                 });
             let ops = self.ops.update(session.as_ref(), self.transport.cursor);
+            self.switched.update(session.as_ref(), self.transport.cursor);
             if let Some(session) = &session
                 && self.config.update(session.reader, session.serial, self.transport.cursor)
             {
@@ -402,7 +403,7 @@ impl eframe::App for App {
                 pick: &mut self.pick,
                 step_by: &mut self.step_by,
                 sites: &mut self.sites,
-                switched: &mut self.switched,
+                switched: &self.switched,
                 actions: &mut self.actions,
                 gl: self.gl.as_ref(),
                 root: &self.root,

@@ -1,12 +1,12 @@
 //! The plots: a browser of everything that is plotted, and the plots that are open, one
 //! above the other over the same stretch of time.
 //!
-//! - [`browser`] lists the series by stream, name and index.
-//! - [`window`] is the time window that all plots share, and how it goes with the cursor.
+//! - `browser` lists the series by stream, name and index.
+//! - `window` is the time window that all plots share, and how it goes with the cursor.
 //! - [`line`] turns the samples in the window into the few points worth drawing.
-//! - [`chart`] shows one plot with the list of its lines.
+//! - `chart` shows one plot with the list of its lines.
 //!
-//! An open plot refers to its series by [`SeriesId`], which means the same series in every
+//! An open plot refers to its series by `SeriesId`, which means the same series in every
 //! session. A series the session does not have (yet) waits in its plot until it appears.
 
 mod browser;

@@ -240,8 +240,8 @@ pub struct Cx<'a> {
     /// The stream whose ticks the step keys go by. `None` steps by the first stream.
     pub step_by: &'a mut Option<(u8, Option<TeamColor>)>,
     pub sites: &'a mut SiteFilter,
-    /// What the stack was told to record.
-    pub switched: &'a mut Switched,
+    /// Which debug sites the stack records against what their code declares, at the cursor.
+    pub switched: &'a Switched,
     pub actions: &'a mut Vec<Action>,
     /// For the field renderer.
     pub gl: Option<&'a Arc<glow::Context>>,

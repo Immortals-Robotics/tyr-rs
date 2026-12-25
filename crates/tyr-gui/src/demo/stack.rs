@@ -10,8 +10,9 @@ use std::path::Path;
 
 use base::containers::{FixedStr, FixedVec, RobotArray};
 use base::msg::control::{Reply, Request, Status};
-use base::msg::{CommandOwner, Commands, GameState, Manual, ManualOrder};
-use base::{Angle, Duration, MAX_ROBOTS, Record, RobotId, TeamColor, Timestamp, Vec2};
+use base::msg::shell::{HaltCause, Operator, Stop, StopLatch, StopReason};
+use base::msg::{CommandOwner, GameState, Manual, ManualOrder};
+use base::{Angle, Duration, RobotId, TeamColor, Timestamp, Vec2};
 use config::{Change, Config, SaveTo, Source, Store};
 use io::control::Server;
 use record::buffer::Override;
@@ -142,61 +143,6 @@ pub struct BallCfg {
     /// A ball faster than this is a wrong detection
     #[config(default = None, unit = "mm/s")]
     pub max_speed: Option<f32>,
-}
-
-/// What people have told the stack, as one tick of one team sees it. The stack records a
-/// message of this name and these fields.
-#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
-pub struct Operator {
-    pub manual: Manual,
-    pub latch: StopLatch,
-    pub run: bool,
-}
-
-#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
-pub struct StopLatch {
-    pub stop: Option<Stop>,
-}
-
-#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
-pub struct Stop {
-    pub reason: StopReason,
-    pub time: Timestamp,
-}
-
-#[derive(Record, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum StopReason {
-    #[default]
-    Operator,
-    Panics,
-}
-
-/// The commands for the link and why they are what they are, as the stack records them.
-#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
-pub struct Arbitrated {
-    pub commands: Commands,
-    pub owners: [CommandOwner; MAX_ROBOTS],
-    pub overruled: [Option<HaltCause>; MAX_ROBOTS],
-}
-
-#[derive(Record, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum HaltCause {
-    #[default]
-    Stopped,
-    ManualTimeout,
-    Referee,
-    StaleWorld,
-    StaleCommands,
-    NoCommand,
-    OwnerChanged,
-    InvalidOrder,
-    Off,
 }
 
 /// A change of the configuration that is in force and not recorded yet.

@@ -4,7 +4,7 @@
 //! is dimmed, because at that moment it had not happened yet. Two switches narrow it down:
 //! `at cursor` to the tick each module was in, `group` to one row per distinct line.
 //!
-//! Which lines pass the filter is worked out once per line and remembered ([`Lines`]), a few
+//! Which lines pass the filter is worked out once per line and remembered (`Lines`), a few
 //! milliseconds per frame, so the length of the session does not matter to the frame time.
 
 use std::borrow::Cow;

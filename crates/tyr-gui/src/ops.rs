@@ -214,14 +214,25 @@ const MESSAGES: [&str; 3] = ["Operator", "Arbitrated", "Feedback"];
 type Records = [Option<u64>; 3];
 
 fn records(reader: &Reader, team: TeamColor, at: Timestamp) -> Records {
-    MESSAGES.map(|name| {
-        let is_it = |id: &StreamId| {
-            id.kind == Kind::Message
-                && id.team == Some(team)
-                && reader.types().iter().any(|ty| ty.number == id.ty && ty.schema.name == name)
-        };
-        reader.at(reader.streams().find(is_it)?, at)
-    })
+    MESSAGES.map(|name| message_at(reader, Some(team), name, at))
+}
+
+/// The record of the message type called `name` that is current at `at`, of a team or of
+/// none.
+pub fn message_at(reader: &Reader, team: Option<TeamColor>, name: &str, at: Timestamp) -> Option<u64> {
+    let is_it = |id: &StreamId| {
+        id.kind == Kind::Message
+            && id.team == team
+            && reader.types().iter().any(|ty| ty.number == id.ty && ty.schema.name == name)
+    };
+    reader.at(reader.streams().find(is_it)?, at)
+}
+
+/// A message record, decoded by the schema in the recording, and its time.
+pub fn message(reader: &Reader, record: Option<u64>) -> Option<(Timestamp, Value<'_>)> {
+    let entry = reader.get(record?).ok()?;
+    let Body::Message(message) = entry.body else { return None };
+    Some((entry.time, message.decode().ok()?))
 }
 
 /// What is recorded of `team` at the moment `at`.
@@ -257,11 +268,7 @@ impl Cache {
 }
 
 fn decode(reader: &Reader, [operator, arbitrated, feedback]: Records) -> TeamOps {
-    let message = |record: Option<u64>| {
-        let entry = reader.get(record?).ok()?;
-        let Body::Message(message) = entry.body else { return None };
-        Some((entry.time, message.decode().ok()?))
-    };
+    let message = |record: Option<u64>| message(reader, record);
     let mut ops = TeamOps::default();
     if let Some((_, value)) = message(operator) {
         add_operator(&mut ops, &value);
@@ -418,7 +425,7 @@ pub fn held(team: &TeamOps) -> impl Iterator<Item = (RobotId, &Order)> {
     RobotId::all().filter_map(|id| Some((id, team.robots[id.index()].order.as_ref()?)))
 }
 
-fn boolean(value: &Value<'_>) -> Option<bool> {
+pub fn boolean(value: &Value<'_>) -> Option<bool> {
     match value {
         Value::Bool(value) => Some(*value),
         _ => None,

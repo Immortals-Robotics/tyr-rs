@@ -118,7 +118,7 @@ impl Desk {
                 pick: &mut self.pick,
                 step_by: &mut None,
                 sites: &mut SiteFilter::default(),
-                switched: &mut Default::default(),
+                switched: &Default::default(),
                 actions: &mut Vec::new(),
                 gl: None,
                 root: session.dir,

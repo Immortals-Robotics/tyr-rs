@@ -56,7 +56,7 @@ tool, config edits and call-site switches.
   recorder's site id (file relative to the workspace, kind and name), and it applies to
   drawings, plots and logs separately. Whether a site emits at all is the stack's setting
   and its declared default; a second column of the tree changes it over the control socket,
-  and shows what this window sent, because the stack does not report its switches.
+  and shows what the session recorded of it at the cursor, whoever switched it.
 
 ### A config edit is applied at once and saved only on request
 - Kind: design
@@ -193,9 +193,8 @@ tool, config edits and call-site switches.
 
 - The controls need a stack that records: without a recording the screen cannot show what
   the stack does, and only the stop and the AI switches are offered.
-- The stack does not record which config edits wait for a save, nor which call sites were
-  switched. The config pane works the first out from the recorded changes (a reset that
-  waits for a save is not seen), and the filter pane shows what this window sent.
+- The stack does not record which config edits wait for a save. The config pane works it
+  out from the recorded changes; a reset that waits for a save is not seen.
 - A robot counts as held elsewhere from what the recording shows, so only while the screen
   follows the running stack.
 - The stack reports its recording directory in 256 bytes. A longer path is cut, the screen

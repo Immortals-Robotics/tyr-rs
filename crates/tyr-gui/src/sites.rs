@@ -2,13 +2,16 @@
 //!
 //! That is the viewer's own choice of what to look at, and it works on any recording. It is
 //! not the switch that makes the stack emit a site or not. That one is in the stack, and
-//! [`Switched`] remembers how this window set it.
+//! [`Switched`] is how the session says it was set.
 
 use std::collections::{HashMap, HashSet};
 
-use base::msg::control::Request;
-use base::{Module, TeamColor};
+use base::{Module, TeamColor, Timestamp};
+use record::schema::Value;
 use toml_edit::{Array, Table, value};
+
+use crate::ops;
+use crate::panes::Session;
 
 /// The call sites hidden in the viewer. A site id is a hash of the file, kind and name of
 /// the site (see `record::sink`), so the choice survives edits to the code and carries over
@@ -54,43 +57,48 @@ impl SiteFilter {
     }
 }
 
-/// The call sites that this window told the stack to record or not, against what their
-/// emitters declare.
+/// The call sites that the stack records or leaves out against what their emitters declare,
+/// at the cursor.
 ///
-/// It is what was sent and not what is so, because the stack does not report its switches:
-/// one that somebody else set is not known here. The demo is such a case. Its stack switches
-/// on the sites that are off by default by itself, so that there is something to see, and
-/// they show as declared here until somebody switches them. Giving one back to what is
-/// declared then really switches it off.
+/// It is read from the session: the stack records the whole set whenever it changes, in a
+/// message called `Sites`. So the newest record says all, no record means that nothing is
+/// switched, and what another window or an earlier one switched is known here too.
 #[derive(Debug, Default)]
 pub struct Switched {
-    /// The directory of the stack's recording. Another one is another run, with no switches.
-    session: String,
+    /// The session's serial number and the record that `forced` was read from.
+    seen: Option<(u64, Option<u64>)>,
     forced: HashMap<u32, bool>,
 }
 
 impl Switched {
-    /// Forgets everything unless the stack is still recording the same session.
-    pub fn follow(&mut self, session: &str) {
-        if self.session != session {
-            self.session = session.to_string();
-            self.forced.clear();
+    /// Brings it up to date with `session` at the moment `at`.
+    pub fn update(&mut self, session: Option<&Session<'_>>, at: Timestamp) {
+        let Some(session) = session else {
+            *self = Self::default();
+            return;
+        };
+        let record = ops::message_at(session.reader, None, "Sites", at);
+        if self.seen == Some((session.serial, record)) {
+            return;
+        }
+        self.seen = Some((session.serial, record));
+        self.forced.clear();
+        let Some((_, value)) = ops::message(session.reader, record) else { return };
+        let Some(Value::List(switched)) = value.field("switched") else { return };
+        for entry in switched {
+            let site = match entry.field("site") {
+                Some(Value::Uint(site)) => u32::try_from(*site).ok(),
+                _ => None,
+            };
+            if let Some((site, enabled)) = site.zip(entry.field("enabled").and_then(ops::boolean)) {
+                self.forced.insert(site, enabled);
+            }
         }
     }
 
     /// Whether the site is forced on or off. `None` for one that is left as declared.
     pub fn forced(&self, site: u32) -> Option<bool> {
         self.forced.get(&site).copied()
-    }
-
-    /// Remembers a switch, and returns the request that makes it. `None` leaves the site as
-    /// its emitter declared it.
-    pub fn switch(&mut self, site: u32, on: Option<bool>) -> Request {
-        match on {
-            Some(on) => _ = self.forced.insert(site, on),
-            None => _ = self.forced.remove(&site),
-        }
-        Request::Site { id: site, on }
     }
 }
 
@@ -128,6 +136,8 @@ pub fn place(file: &str, line: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::demo;
+    use crate::testing::{Recording, TempDir, at};
 
     #[test]
     fn only_a_change_of_the_filter_counts_as_one() {
@@ -159,29 +169,36 @@ mod tests {
     }
 
     #[test]
-    fn a_switch_is_remembered_until_it_is_given_back() {
+    fn the_switched_sites_are_those_the_session_recorded_last_before_the_cursor() {
+        let dir = TempDir::new("switched");
+        // A stack in which somebody switches site 7 off after one second, then 8 on, then
+        // gives 7 back.
+        demo::write_with(dir.path(), at(0.0), 4.0, |stack, seconds, _| {
+            if seconds == 1.0 {
+                stack.switch_site(7, Some(false));
+            } else if seconds == 2.0 {
+                stack.switch_site(8, Some(true));
+            } else if seconds == 3.0 {
+                stack.switch_site(7, None);
+            }
+        })
+        .unwrap();
+        let recording = Recording::open(dir);
+        let index = recording.index();
+        let session = recording.session(&index);
         let mut switched = Switched::default();
-        switched.follow("a");
-        assert_eq!(switched.forced(7), None);
-        assert_eq!(switched.switch(7, Some(false)), Request::Site { id: 7, on: Some(false) });
-        switched.switch(8, Some(true));
-        switched.follow("a");
-        assert_eq!((switched.forced(7), switched.forced(8)), (Some(false), Some(true)));
-        // Also for a site that is not remembered: somebody else may have switched it.
-        assert_eq!(switched.switch(9, None), Request::Site { id: 9, on: None });
-        switched.switch(7, None);
-        assert_eq!((switched.forced(7), switched.forced(8)), (None, Some(true)));
-    }
-
-    #[test]
-    fn the_switches_of_one_run_of_the_stack_are_not_those_of_the_next() {
-        let mut switched = Switched::default();
-        switched.follow("a");
-        switched.switch(7, Some(true));
-        switched.follow("b");
-        assert_eq!(switched.forced(7), None);
-        switched.follow("a");
-        assert_eq!(switched.forced(7), None);
+        let mut forced = |seconds| {
+            switched.update(Some(&session), at(seconds));
+            [7, 8, 9].map(|site| switched.forced(site))
+        };
+        assert_eq!(forced(0.5), [None; 3], "before anybody switched one, every site is as declared");
+        assert_eq!(forced(1.5), [Some(false), None, None]);
+        assert_eq!(forced(2.5), [Some(false), Some(true), None]);
+        assert_eq!(forced(3.5), [None, Some(true), None]);
+        // And back, as a cursor that is dragged.
+        assert_eq!(forced(1.5), [Some(false), None, None]);
+        switched.update(None, at(1.5));
+        assert_eq!(switched.forced(7), None, "no session");
     }
 
     #[test]

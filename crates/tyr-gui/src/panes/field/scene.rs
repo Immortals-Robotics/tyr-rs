@@ -1,7 +1,7 @@
 //! What is on the field at one moment, as one list of shapes in paint order.
 //!
 //! [`Scene`] is built from the world frame and the ticks current at the cursor, and only
-//! when one of them changes. It is in field coordinates and knows no camera: [`instances`]
+//! when one of them changes. It is in field coordinates and knows no camera: `instances`
 //! turns it into what the GPU draws, [`Scene::hit`] finds the drawing under the pointer, and
 //! the pane paints its texts.
 

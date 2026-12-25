@@ -4,13 +4,15 @@
 //! separately. The checkboxes are the viewer's own ([`SiteFilter`]): they work on any
 //! recording and do not reach the stack.
 //!
-//! The column "Recorded" is something else: whether the stack that is running emits a site at
-//! all. What is not recorded is nowhere, whatever the checkboxes say. A layer is only that:
-//! the viewer has nothing of it to hide.
+//! The column "Recorded" is something else: whether the stack emits a site at all, as the
+//! session says it was switched at the cursor ([`Switched`]), and for the running stack the
+//! means to switch it. What is not recorded is nowhere, whatever the checkboxes say. A layer
+//! is only that: the viewer has nothing of it to hide.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use base::Timestamp;
+use base::msg::control::Request;
 use egui::containers::menu::MenuButton;
 use egui::{Align2, Checkbox, Color32, FontId, RichText, Sense, TextStyle, Ui, vec2};
 use record::item::SiteKind;
@@ -344,8 +346,6 @@ struct Recording<'a> {
     switched: &'a Switched,
     /// Why nothing can be switched now.
     locked: Option<&'static str>,
-    /// What is shown is a session of the stack whose switches are remembered.
-    known: bool,
 }
 
 /// What the stack was told about a site or about all sites of a branch.
@@ -421,17 +421,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     let mut table_state = TableState { widths: vec![names, RECORDED, USED, ONLY], sort: None };
     let id = ui.scope_id().with("tree");
     let mut click = None;
-    let stack_session = cx.stack.status.map(|status| status.session);
-    if let Some(stack_session) = &stack_session {
-        cx.switched.follow(stack_session.as_str());
-    }
-    let recording = Recording {
-        switched: cx.switched,
-        locked: cx.why_not_live(),
-        // A paused view is still of the stack's session, by the name the stack gave it.
-        known: cx.stack.live
-            || stack_session.is_some_and(|stack| std::path::Path::new(stack.as_str()) == session.dir),
-    };
+    let recording = Recording { switched: cx.switched, locked: cx.why_not_live() };
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let height = ui.spacing().interact_size.y + 1.0;
@@ -463,7 +453,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
         }
         Some(Click::Record(..)) if !cx.stack.live => {}
         Some(Click::Record(sites, on)) => {
-            sites.into_iter().for_each(|site| cx.stack.send(cx.switched.switch(site, on)));
+            sites.into_iter().for_each(|site| cx.stack.send(Request::Site { id: site, on }));
         }
     }
 }
@@ -546,9 +536,7 @@ fn tree_row(
     let response = row.response.clone();
     let hovered = response.contains_pointer();
     let mut click = None;
-    let told = Told::of(line.leaves.iter().copied(), |site| {
-        recording.switched.forced(site).filter(|_| recording.known)
-    });
+    let told = Told::of(line.leaves.iter().copied(), |site| recording.switched.forced(site));
     let used: u64 = line.leaves.iter().map(|leaf| leaf.count).sum();
 
     row.cell(|ui| {
@@ -641,7 +629,6 @@ fn why_no_data(leaf: &Leaf, told: Told) -> Option<&'static str> {
 /// The switch of the stack for the sites of a row: what they were told, and a menu to tell
 /// them something else. Returns what was chosen.
 fn record_menu(ui: &mut Ui, told: Told, locked: Option<&str>, sites: usize) -> Option<Option<bool>> {
-    // Not whether that is on or off: somebody else may have switched it.
     let (text, color) = match told {
         Told::Declared(_) => ("as declared", ui.visuals().text_color()),
         Told::Forced(true) => ("forced on", FORCED_ON),
@@ -665,7 +652,7 @@ fn record_menu(ui: &mut Ui, told: Told, locked: Option<&str>, sites: usize) -> O
                     Told::Forced(forced) => on == Some(forced),
                     Told::Mixed => false,
                 };
-                // Not left out when it is so already: somebody else may have switched it since.
+                // Not left out when it is so already: the recording is a moment behind.
                 if ui.selectable_label(now, label).clicked() {
                     chosen = Some(on);
                     ui.close();
@@ -673,11 +660,9 @@ fn record_menu(ui: &mut Ui, told: Told, locked: Option<&str>, sites: usize) -> O
             }
         });
         let state = match told {
-            Told::Declared(_) => {
-                "Whether the stack records it: as its code declares, as far as this window knows"
-            }
-            Told::Forced(_) => "Whether the stack records it: switched from this window",
-            Told::Mixed => "Whether the stack records them: some are switched from this window",
+            Told::Declared(_) => "Whether the stack records it: as its code declares",
+            Told::Forced(_) => "Whether the stack records it: switched, by this window or another",
+            Told::Mixed => "Whether the stack records them: some are switched",
         };
         response.on_hover_text(format!("{state}. Click to change it")).on_disabled_hover_text(format!(
             "{state}. It cannot be switched: {}",
@@ -878,20 +863,20 @@ mod tests {
     fn a_branch_says_what_the_stack_was_told_about_all_below() {
         let tree = small();
         let leaves = || tree.crates[1].files[0].leaves.iter();
-        let mut switched = Switched::default();
-        let told =
-            |switched: &Switched, leaf: usize| Told::of(leaves().skip(leaf), |site| switched.forced(site));
+        let mut switched = std::collections::HashMap::new();
+        let told = |switched: &std::collections::HashMap<u32, bool>, leaf: usize| {
+            Told::of(leaves().skip(leaf), |site| switched.get(&site).copied())
+        };
         assert_eq!(told(&switched, 0), Told::Declared(None), "the layer is off, the others on");
         assert_eq!(told(&switched, 3), Told::Declared(Some(false)));
         assert_eq!(Told::of([].iter(), |_| None), Told::Declared(None));
-        switched.switch(5, Some(true));
+        switched.insert(5, true);
         assert_eq!((told(&switched, 3), told(&switched, 0)), (Told::Forced(true), Told::Mixed));
 
-        // The menu of the branch switches every site below it, layers too.
-        leaves().for_each(|leaf| _ = switched.switch(leaf.id, Some(false)));
+        // As after the menu of the branch, which switches every site below it, layers too.
+        leaves().for_each(|leaf| _ = switched.insert(leaf.id, false));
         assert_eq!(told(&switched, 0), Told::Forced(false));
-        assert_eq!(switched.forced(6), None, "in another file");
-        leaves().for_each(|leaf| _ = switched.switch(leaf.id, None));
+        switched.clear();
         assert_eq!(told(&switched, 0), Told::Declared(None));
     }
 
