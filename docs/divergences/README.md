@@ -40,5 +40,7 @@ down as a bug.
 - [io.md](io.md): protocols, sockets, wire conversion
 - [shell.md](shell.md): stopping, command ownership, tick timing
 - [vision.md](vision.md): cameras and their clocks, trackers, kick detection and estimators
+- [nav.md](nav.md): trajectories, obstacles, path planning
+- [soccer.md](soccer.md): the AI: plays, roles, knowledge, tactics, skills
 
-Module ports add `referee.md`, `nav.md` and `soccer.md`.
+Module ports add `referee.md`.
