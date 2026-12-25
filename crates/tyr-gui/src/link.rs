@@ -944,6 +944,7 @@ mod tests {
         // A stack that still has a holder says no, and then nothing was given back.
         let mut stack = Stack::new();
         stack.refuse = |request| matches!(request, Request::Release).then_some("another holds");
+        stack.held = (TeamColor::Blue, 0b1, Holder::Other);
         let link = Link::start(stack.server.local_port(), || {}).unwrap();
         assert!(stack.serve(LONG, |_| link.view().status.is_some()));
         link.send(Request::Release);
@@ -954,6 +955,17 @@ mod tests {
         }));
         let what = "give the held robots back to the AI".into();
         assert_eq!(refusals, [Refusal { what, why: "another holds".into() }]);
+        let other = HeldByHand { team: TeamColor::Blue, robots: 0b1, holder: Holder::Other };
+        assert_eq!(link.view().held, Some(other));
+
+        // Without a stack nobody knows.
+        drop(stack);
+        let until = Instant::now() + LONG;
+        while link.view().connected {
+            assert!(Instant::now() < until, "the link still takes the stack for there");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(link.view().held, None);
     }
 
     #[test]

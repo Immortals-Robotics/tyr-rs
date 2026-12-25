@@ -243,20 +243,20 @@ tool, config edits and call-site switches.
 - What Rust does: a control that acts on what the screen shows (a point of the field, a
   displayed config value, a call site) is enabled only while the session on the screen is
   the one the connected stack records and the cursor follows it. Otherwise it is greyed out
-  and says why. The stop and the teams' AI switches work whatever is shown.
+  and says why. The stop, the teams' AI switches and Give all back work whatever is shown.
 
 ## Known limits
 
 - The controls need a stack that records: without a recording the screen cannot show what
-  the stack does, and only the stop and the AI switches are offered.
+  the stack does, and only the stop, the AI switches and Give all back are offered.
 - The stack does not record which config edits wait for a save. The config pane works it
   out from the recorded changes; a reset that waits for a save is not seen.
-
 - A machine that sleeps stops the stack with it. Robots that the AI plays go on when it
   wakes; only the ones held by hand are halted for it.
 - The directory a demo writes to stays behind when the viewer is ended by a signal.
 - The stack reports its recording directory in 256 bytes. A longer path is cut, the screen
-  is then never taken for the stack's session, and only the stop and the AI switches work.
+  is then never taken for the stack's session, and only the stop, the AI
+  switches and Give all back work.
 - A notice lies over the top right corner of the panes for 12 s or until it is closed, and
   covers what is under it. It stays while the pointer is on it.
 - In the dialog that lists what a save writes, the file column goes by where a value is

@@ -106,11 +106,18 @@ fn ownership(
             };
         // And whoever is held elsewhere comes first.
         let elsewhere = (!cx.stack.elsewhere.is_empty()).then(|| {
-            format!(
-                "Held by hand, and not by this window: {}. Take them over or give them back first, in the \
-                 top row.",
-                crate::controls::names(cx.stack.elsewhere.iter().copied())
-            )
+            let robots = crate::controls::names(cx.stack.elsewhere.iter().copied());
+            if cx.stack.holder == Some(Holder::Other) {
+                format!(
+                    "Another window commands {robots} by hand. No robot can be taken here until it gives \
+                     them back, is closed or stops answering."
+                )
+            } else {
+                format!(
+                    "Held by hand, and not by this window: {robots}. Take them over or give them back \
+                     first, in the top row."
+                )
+            }
         });
         let take = off.or(other.as_deref()).or(elsewhere.as_deref());
         let hint = "Take it from the AI. It stands still until it gets an order.";

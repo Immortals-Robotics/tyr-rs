@@ -12,7 +12,7 @@ use crate::gamepad::{self, Pad, Reading};
 use crate::index::Index;
 use crate::panes::{Pick, PointOf, Stack, Want};
 use crate::sites::SiteFilter;
-use crate::testing::{Recording, at};
+use crate::testing::{Recording, at, texts};
 use crate::transport::Transport;
 
 const THREE: Robot = (TeamColor::Blue, RobotId::from_index(3));
@@ -32,6 +32,7 @@ struct Desk {
     held: Manual,
     /// Robots that the stack has as held and this window does not.
     elsewhere: Vec<Robot>,
+    holder: Holder,
     /// "Take over" of the top row is clicked in the next frame.
     take_over: bool,
     selected: Option<Robot>,
@@ -62,6 +63,7 @@ impl Desk {
             config: Recorded::default(),
             held: Manual::default(),
             elsewhere: vec![],
+            holder: Holder::Gone,
             take_over: false,
             selected: Some(THREE),
             pick: Pick::default(),
@@ -120,7 +122,7 @@ impl Desk {
                     demo: false,
                     held: &mut self.held,
                     elsewhere: &self.elsewhere,
-                    holder: Some(Holder::Gone),
+                    holder: Some(self.holder),
                 },
                 transport: &mut self.transport,
                 ops: &ops,
@@ -145,10 +147,7 @@ impl Desk {
             settle(&mut cx, &mut self.state);
         });
         output.textures_delta.clear();
-        self.texts.clear();
-        for shape in &output.shapes {
-            note_texts(&shape.shape, &mut self.texts);
-        }
+        self.texts = texts(&output);
     }
 
     fn find(&self, text: &str) -> Pos2 {
@@ -209,17 +208,6 @@ impl Desk {
     }
 }
 
-fn note_texts(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
-    match shape {
-        egui::Shape::Text(text) => {
-            let rect = text.galley.rect.translate(text.pos.to_vec2());
-            out.push((text.galley.text().to_string(), rect));
-        }
-        egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| note_texts(shape, out)),
-        _ => {}
-    }
-}
-
 #[test]
 fn no_robot_is_taken_while_others_are_held_elsewhere() {
     let mut desk = Desk::new("elsewhere");
@@ -234,6 +222,10 @@ fn no_robot_is_taken_while_others_are_held_elsewhere() {
     desk.selected = Some(FOUR);
     desk.frame(&[]);
     assert!(desk.shows("held by hand, but not by this window"));
+    desk.holder = Holder::Other;
+    desk.frame(&[]);
+    assert!(desk.shows("another window commands it by hand"));
+    desk.holder = Holder::Gone;
     desk.click("Hold");
     assert!(desk.held.orders.is_empty(), "blue 4 was taken alone: {:?}", desk.held);
 

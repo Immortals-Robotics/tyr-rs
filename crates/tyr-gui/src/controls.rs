@@ -333,16 +333,17 @@ fn why_not_taken(stack: &Stack<'_>) -> Option<&'static str> {
         Some("This window holds robots of the other team: give all back")
     } else if !stack.live {
         Some(
-            "The screen does not show what happens now, so where the robots are is not known. Open the \
-             session of this stack and press L to follow it.",
+            "The screen does not show what this stack does now, so where the robots stand is not known. Open \
+             its session and press L to follow it. A stack that does not record cannot be followed, and \
+             then they can only be given back.",
         )
     } else {
         None
     }
 }
 
-const OTHER_HOLDS: &str = "Another window holds them. They can be taken over or given back here once it lets \
-                           go of them or is closed.";
+const OTHER_HOLDS: &str = "Another window commands them by hand. They can be taken over or given back here \
+                           once it is closed or stops answering.";
 
 /// The part for the robots held by hand. Returns the places of the button that gives them
 /// back and of the one that takes over, which are there, and first, whoever is held, and
@@ -391,15 +392,17 @@ fn held_part(ui: &mut Ui, stack: &mut Stack<'_>) -> (egui::Rect, egui::Rect, boo
     if !elsewhere.is_empty() {
         let robots = names(elsewhere.iter().copied());
         let (text, why) = if stack.holder == Some(Holder::Other) {
-            (format!("HELD BY ANOTHER WINDOW  {robots}"), "Another window commands these robots by hand.")
+            let why = "Another window commands these robots by hand. No robot can be taken here until it gives \
+                       them back, is closed or stops answering.";
+            (format!("HELD BY ANOTHER WINDOW  {robots}"), why)
         } else {
             let why = "The stack has these robots as held by hand, and nobody commands them, so they halt. \
                        The window that held them is gone, or was not drawn for a while.\nTake them over to \
-                       command them from here, or give all back to the AI.";
+                       command them from here, or give all back to the AI. Until then no other robot \
+                       can be taken by hand.";
             (format!("LEFT BY HAND  {robots}"), why)
         };
-        ui.label(RichText::new(text).strong().color(HELD))
-            .on_hover_text(format!("{why} Until then no other robot can be taken by hand."));
+        ui.label(RichText::new(text).strong().color(HELD)).on_hover_text(why);
     }
     if !mine && elsewhere.is_empty() && stack.connected {
         ui.weak(format!("{nobody}."));
@@ -486,8 +489,8 @@ mod tests {
         other: bool,
     }
 
-    /// Draws the row once and returns where its buttons are.
-    fn row(ctx: &egui::Context, row: &mut Row, case: Case, held: &mut Manual) -> Placed {
+    /// Draws the row once. Returns where its buttons are, and its texts.
+    fn row(ctx: &egui::Context, row: &mut Row, case: Case, held: &mut Manual) -> (Placed, Vec<String>) {
         held.orders.clear();
         for id in 0..case.held {
             held.orders.insert(RobotId::from_index(id), ManualOrder::Hold);
@@ -519,7 +522,27 @@ mod tests {
             placed = Some(state_row(ui, row, &mut stack, &told).0);
         });
         output.textures_delta.clear();
-        placed.unwrap()
+        let texts = crate::testing::texts(&output).into_iter().map(|(text, _)| text);
+        (placed.unwrap(), texts.collect())
+    }
+
+    #[test]
+    fn whoever_is_held_is_named_with_the_one_who_holds_them() {
+        let (ctx, mut state, mut held) = (egui::Context::default(), Row::default(), Manual::default());
+        let mut shown = |case| -> Vec<String> {
+            row(&ctx, &mut state, case, &mut held);
+            let texts = row(&ctx, &mut state, case, &mut held).1;
+            texts.into_iter().filter(|text| text.contains("HAND") || text.contains("ANOTHER")).collect()
+        };
+        let nobody = Case { connected: true, ..Case::default() };
+        assert_eq!(shown(nobody), Vec::<String>::new());
+        assert_eq!(shown(Case { elsewhere: 2, ..nobody }), ["LEFT BY HAND  yellow 0, yellow 1"]);
+        let other = Case { elsewhere: 2, other: true, ..nobody };
+        assert_eq!(shown(other), ["HELD BY ANOTHER WINDOW  yellow 0, yellow 1"]);
+        assert_eq!(
+            shown(Case { held: 1, elsewhere: 1, ..nobody }),
+            ["HELD BY HAND  yellow 0", "LEFT BY HAND  yellow 0"]
+        );
     }
 
     #[test]
@@ -527,7 +550,7 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut state, mut held) = (Row::default(), Manual::default());
         let calm = Case { connected: true, ..Case::default() };
-        let first = row(&ctx, &mut state, calm, &mut held);
+        let first = row(&ctx, &mut state, calm, &mut held).0;
         assert!(first.rearm.is_positive() && first.give_back.is_positive() && first.take_over.is_positive());
         assert!(!first.rearm.intersects(first.give_back), "{first:?}");
         assert!(!first.give_back.intersects(first.take_over), "{first:?}");
@@ -541,7 +564,7 @@ mod tests {
                             Case { connected, stop, held: held_robots, elsewhere, unanswered, demo, other };
                         // Twice: a text that came new may move what follows it one frame later.
                         row(&ctx, &mut state, case, &mut held);
-                        let placed = row(&ctx, &mut state, case, &mut held);
+                        let placed = row(&ctx, &mut state, case, &mut held).0;
                         let what =
                             format!("stop {stop}, {held_robots} held, {elsewhere} elsewhere, {connected}");
                         assert_eq!(placed, first, "{what}");
@@ -558,26 +581,34 @@ mod tests {
         const LONG: Duration = Duration::from_secs(5);
         let mut server = io::control::Server::bind(0).unwrap();
         let link = crate::link::Link::start(server.local_port(), || {}).unwrap();
-        let mut asked = Vec::new();
+        // Returns what was asked.
         let mut serve = |done: &mut dyn FnMut(&[Request]) -> bool| {
-            let until = Instant::now() + LONG;
-            while !done(&asked) && Instant::now() < until {
+            let (mut asked, until) = (Vec::new(), Instant::now() + LONG);
+            while !done(&asked) {
+                assert!(Instant::now() < until, "only {asked:?} came");
                 server.poll(Timestamp::from_nanos(0), |_, request| {
                     asked.push(*request);
                     base::msg::control::Reply::Done
                 });
                 std::thread::sleep(Duration::from_millis(1));
             }
-            done(&asked)
+            asked
         };
-        assert!(serve(&mut |_| link.view().connected));
+        serve(&mut |_| link.view().connected);
 
         // Also when the screen shows something else than what happens now, but not while another
         // window commands them: the stack would refuse it.
         let elsewhere = &[(TeamColor::Blue, RobotId::from_index(2))];
-        let cases = [(true, Holder::Gone, 1), (false, Holder::Gone, 2), (true, Holder::Other, 2)];
-        for (live, holder, releases) in cases {
-            let (ctx, mut state, mut held) = (egui::Context::default(), Row::default(), Manual::default());
+        let mut also_here = Manual { team: TeamColor::Blue, ..Manual::default() };
+        also_here.orders.insert(RobotId::from_index(3), ManualOrder::Hold);
+        let cases = [
+            (Manual::default(), true, Holder::Gone, true),
+            (Manual::default(), false, Holder::Gone, true),
+            (also_here, true, Holder::You, true),
+            (Manual::default(), true, Holder::Other, false),
+        ];
+        for (mut held, live, holder, released) in cases {
+            let (ctx, mut state) = (egui::Context::default(), Row::default());
             let mut frame = |events| {
                 let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 200.0));
                 let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
@@ -605,8 +636,12 @@ mod tests {
             frame(vec![egui::Event::PointerMoved(pos)]);
             frame(vec![button(true)]);
             frame(vec![button(false)]);
-            let released = |asked: &[Request]| asked.iter().filter(|r| **r == Request::Release).count();
-            assert!(serve(&mut |asked| released(asked) == releases), "live {live}, {holder:?}");
+            // Requests come in order, so with this one all that the click sent is there.
+            let last = Request::Team { team: TeamColor::Blue, run: true };
+            link.send(last);
+            let asked = serve(&mut |asked| asked.contains(&last));
+            assert_eq!(asked.contains(&Request::Release), released, "live {live}, {holder:?}: {asked:?}");
+            assert!(held.orders.is_empty());
         }
     }
 

@@ -26,7 +26,6 @@ pub struct TeamOps {
     /// When the last commands of this team were recorded, which is how old the owners, halts
     /// and commands below are.
     pub commanded: Option<Timestamp>,
-
     /// By robot id.
     pub robots: [RobotOps; MAX_ROBOTS],
 }
