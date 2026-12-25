@@ -948,18 +948,19 @@ impl Stats {
         for (at, lasted, height) in self.flights.iter().take(15) {
             line(format!("    at {at:8.2} s: {lasted:.2} s, up to {height:.0} mm"));
         }
-        let blips: Vec<String> = self
-            .flights
-            .iter()
-            .filter(|flight| flight.1 < 0.1)
-            .take(40)
-            .map(|(at, lasted, height)| format!("{at:.2} ({:.0} ms, {height:.0} mm)", lasted * 1e3))
-            .collect();
-        line(format!("    the short ones: {}", blips.join(", ")));
-        line("    fits in the first ticks of each flight, flat then chip: error/age/speed/climb".to_owned());
+        line(
+            "    the short ones, with the flat and the chip fit in their first ticks: error/age/speed/climb"
+                .to_owned(),
+        );
         self.flights.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for ((at, lines), (_, lasted, height)) in self.flight_fits.iter().zip(&self.flights) {
-            line(format!("    F {at:.2} {:.0}ms {height:.0}mm: {}", lasted * 1e3, lines.join(" | ")));
+        for ((at, fits), (_, lasted, height)) in self.flight_fits.iter().zip(&self.flights) {
+            if *lasted < 0.1 {
+                line(format!(
+                    "    at {at:.2} s: {:.0} ms, {height:.0} mm: {}",
+                    lasted * 1e3,
+                    fits.join(" | ")
+                ));
+            }
         }
 
         line(String::new());
@@ -1092,9 +1093,9 @@ impl Stats {
             ));
             let mut spells: Vec<&Spell> = reference.apart_spells.iter().collect();
             spells.sort_by_key(|spell| std::cmp::Reverse(spell.samples));
-            for spell in spells.iter().take(25) {
+            for spell in spells.iter().take(10) {
                 line(format!(
-                    "    A {:.2} s for {:.2} s, {} samples, ball seen at ours {} at theirs {}: ours {:.0} to {:.0}, the tracker's {:.0} to {:.0} ({})",
+                    "    from {:.2} s for {:.2} s: {} samples, a ball seen at ours {} at theirs {}: ours {:.0} to {:.0}, the tracker's {:.0} to {:.0} ({})",
                     spell.from,
                     spell.to - spell.from,
                     spell.samples,

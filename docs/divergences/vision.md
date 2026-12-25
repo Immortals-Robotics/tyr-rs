@@ -570,6 +570,22 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
 - Test: `vision::kick::chip::tests::a_flat_kick_fits_worse_as_a_chip`
 - Parity: chip fits to flat kicks.
 
+### The hop of a flat kick is not a chip
+- Kind: design
+- TyrSharp: `Vision/Estimators/KickEstimators.cs:180`
+- What C# does: believes whichever fit is closer to the detections. A hard flat kick leaves the
+  ground a little too, or looks like it, and a low chip fits that better than a kick along the
+  ground does: 1 against 6 mm. In one real match (Rust with the C# rule) the ball was
+  published in the air some 30 times that way, mostly for 10 to 80 ms and under 60 mm up.
+- What Rust does: takes a kick for a chip only when the fit rises by `kick.chip.min_height`
+  (75 mm), half the height of a robot, which stops such a ball either way. Nearly every real
+  chip in the logs starts above that. Four are noticed 20 to 50 ms later than without the
+  limit, three of them about 90 mm high, and two hops of 55 mm that TIGERs' tracker has off
+  the ground too are not published. A chip once believed is followed down whatever its height.
+- Test: `vision::kick::tests::the_hop_of_a_flat_kick_is_not_a_chip`,
+  `vision::kick::tests::a_low_chip_that_fits_worse_is_given_up_once_the_kick_has_settled`
+- Parity: chips under 75 mm are published on the ground, with the velocity of the flat fit.
+
 ### Choosing between known and estimated kick position
 - Kind: design
 - TyrSharp: `Vision/Estimators/Chip/ChipKickEstimator.cs:216`
@@ -767,9 +783,10 @@ RoboCup 2023 division A (TIGERs Mannheim against ZJUNlict) and RoboCup 2026 divi
 
 What they leave open:
 
-- **Flights shorter than 0.1 s.** 28 in the 2026 division A match and 13 in 2023: a chip fit
-  that is believed for a few frames of a flat kick, most of them under 60 mm high. TIGERs'
-  tracker has one of them too.
+- **Flights shorter than 0.1 s.** 2 in the 2026 division A match and 7 in 2023. Two or three
+  are pieces of a real chip whose fit fails for a frame. In the others the first fits, to
+  eight or nine detections, are of a chip of 100 to 200 mm, and the next detections take it
+  back. Waiting for those would show every real chip 20 to 30 ms later.
 - **The height of a chip in one camera** is a tenth to a fifth short of what two cameras
   give, and the ball lands 50 ms early (`clips::either_camera_alone_sees_the_same_chip`). The
   published ball is within 6 mm of its image in that camera, so it is what the camera's
@@ -780,11 +797,10 @@ What they leave open:
   a match, by 0.8 m at worst. Most are where a kick fit takes over from the trackers. Not
   looked at one by one.
 - **Another ball than the tracker's.** In 2023 the ball on the ground is more than 300 mm
-  from that of TIGERs' tracker in 1.0 % of the samples, and in 0.8 % with the capture times
-  as sent, which moves the 99th percentile of the distance from 168 to 381 mm. In most of
-  the 0.2 % a camera has a detection at our ball too, so we are likely on another ball than
-  the tracker for a while. Not looked at. The 2026 matches hardly show it.
-- **Slides the tracker has no kick at.** 5 of 404 in 2023 and 2 of 143 in division B, where
+  from that of TIGERs' tracker in 1.0 % of the samples. The seven longest spells, 88 % of
+  them, are in the penalty shootout, under HALT, with two real balls on the field that cameras
+  see at the same time. Nothing in the images says which one counts.
+- **Slides the tracker has no kick at.** 5 of 390 in 2023 and 2 of 141 in division B, where
   it was 2 and 0 before a frame was left out after a stamp a period late. Likely the frame
   before that one, which is given out a period late and looks like a ball that stops and
   starts. Not looked at.
