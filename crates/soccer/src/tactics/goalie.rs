@@ -10,7 +10,7 @@ use nav::{BallKeepOut, Move, Request};
 use record::{Color, Style, draw};
 
 use crate::ctx::{Ctx, Game, Me};
-use crate::know::{Know, intercept};
+use crate::know::{Know, defense, intercept};
 use crate::order::Order;
 use crate::skills;
 
@@ -148,14 +148,14 @@ fn wait_on_goal_line(ctx: &Ctx<'_>, know: &Know, me: &Me, order: &mut Order) {
 fn block_position(ctx: &Ctx<'_>, know: &Know) -> Vec2 {
     let cfg = &ctx.cfg.tactics.goalie;
     let field = ctx.field;
-    let ball = ball_from_goal(ctx, know);
+    let ball = know.defense.ball_from_goal(ctx);
     let direction = ball.normalize_or(Vec2::X);
 
     let depth = (field.penalty_area_depth - cfg.box_notch).max(0.0);
     let half_width = (field.penalty_area_width / 2.0 - cfg.box_notch).max(0.0);
     // The ball can be closer than the edge: the keeper stays on our side of it.
     let before_ball = (ball.length() - ctx.robot_radius() - ctx.ball_radius()).max(0.0);
-    let mut distance = reach_in_box(direction, depth, half_width).min(before_ball);
+    let mut distance = defense::reach_in_box(direction, depth, half_width).min(before_ball);
 
     distance *= 1.0 - (RETREAT_PER_SPEED * ctx.ball_speed()).clamp(0.0, MAX_RETREAT);
 
@@ -203,21 +203,6 @@ fn clear(ctx: &Ctx<'_>, know: &Know, me: &Me, order: &mut Order) {
     if let Request::Move(drive) = &mut order.drive {
         drive.enter_own_penalty_area = true;
     }
-}
-
-/// The predicted ball as seen from the middle of our goal. A ball on or behind the goal line
-/// counts as lying just in front of it, so this always points into the field and is never
-/// zero.
-pub(super) fn ball_from_goal(ctx: &Ctx<'_>, know: &Know) -> Vec2 {
-    let ball = know.defense.ball_predicted - ctx.field.own_goal();
-    ball.with_x(ball.x.max(ctx.ball_radius().max(1.0)))
-}
-
-/// How far a ray from the middle of our goal goes until it leaves the box that reaches
-/// `depth` into the field and `half_width` to both sides. `direction` is a unit vector.
-pub(super) fn reach_in_box(direction: Vec2, depth: f32, half_width: f32) -> f32 {
-    let along = |length: f32, part: f32| if part > 0.0 { length / part } else { f32::INFINITY };
-    along(depth, direction.x).min(along(half_width, direction.y.abs()))
 }
 
 #[cfg(test)]

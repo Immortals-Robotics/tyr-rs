@@ -7,9 +7,9 @@ use base::{Angle, Duration, Record, Timestamp, Vec2};
 use config::Config as ConfigDerive;
 use record::{Color, Style, draw};
 
-use super::goalie::{ball_from_goal, reach_in_box};
 use crate::ctx::{Ctx, Game, Me};
 use crate::know::Know;
+use crate::know::defense::reach_in_box;
 use crate::order::Order;
 use crate::role::Role;
 use crate::skills;
@@ -150,7 +150,7 @@ fn static_positions(ctx: &Ctx<'_>, know: &Know) -> [Vec2; 2] {
     let field = ctx.field;
     let radius = field.robot_radius;
     // From here on relative to the middle of our goal.
-    let ball = ball_from_goal(ctx, know);
+    let ball = know.defense.ball_from_goal(ctx);
     let direction = ball.normalize_or(Vec2::X);
 
     let extension = (ball.length() * cfg.ball_distance_share - field.penalty_area_depth)

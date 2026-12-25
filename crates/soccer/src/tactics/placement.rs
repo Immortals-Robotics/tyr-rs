@@ -40,8 +40,6 @@ const PASS_DONE: f32 = 1000.0;
 const RECEIVER_READY: f32 = 100.0;
 /// A ball closer than this to a wall leaves no room for a robot behind it, mm.
 const WALL_ROOM: f32 = 150.0;
-/// How far behind the ball a robot stands that is about to kick it, mm.
-const KICK_ROOM: f32 = 140.0;
 /// How much a ball that touches a wall may seem to be inside it, mm.
 const WALL_SLACK: f32 = 10.0;
 /// The angle between the wall's normal and the robot that kicks the ball off the wall. The
@@ -230,6 +228,11 @@ impl Scene<'_> {
         &self.ctx.cfg.tactics.placement
     }
 
+    /// How far behind the ball the robot that is about to kick it stands.
+    fn kick_room(&self) -> f32 {
+        self.ctx.cfg.tactics.circle_ball.radius
+    }
+
     fn ball_at_rest(&self) -> bool {
         self.ctx.ball_speed() <= REST_SPEED
     }
@@ -297,7 +300,7 @@ impl Scene<'_> {
         let distance = self.ball.distance(self.target);
         if distance > PLACED {
             let (wall_distance, _) = self.nearest_wall();
-            let stuck = wall_distance < WALL_ROOM || self.ball_in_goal();
+            let stuck = wall_distance < WALL_ROOM || crate::know::ball_in_goal(self.ctx);
             if !stuck && distance > PASS_OVER && self.can_pass() {
                 return Phase::Pass { circle: Default::default() };
             }
@@ -336,7 +339,7 @@ impl Scene<'_> {
 
     /// The kicker has room behind the ball, and no goal stands in the ball's way.
     fn can_pass(&self) -> bool {
-        let kicker = self.ball - self.way() * KICK_ROOM;
+        let kicker = self.ball - self.way() * self.kick_room();
         self.standable(kicker, 0.0)
             && self.clear_of_goals(Segment::new(kicker, self.target), self.ctx.ball_radius())
     }
@@ -402,7 +405,7 @@ impl Scene<'_> {
         let turn = Angle::from_deg(WALL_KICK_ANGLE);
         let sides = [normal + turn, normal - turn];
         let [left, right] = sides.map(|side| {
-            let place = self.ball + side.to_vec() * KICK_ROOM;
+            let place = self.ball + side.to_vec() * self.kick_room();
             // Free space on the far side of a wall is no use.
             self.standable(place, WALL_SLACK) && self.clear_of_goals(Segment::new(self.ball, place), 0.0)
         });
@@ -507,11 +510,6 @@ impl Scene<'_> {
             }
         }
         nearest
-    }
-
-    fn ball_in_goal(&self) -> bool {
-        self.ball.x.abs() > self.ctx.field.half_length()
-            && self.ball.y.abs() < self.ctx.field.goal_width / 2.0
     }
 }
 
@@ -701,7 +699,7 @@ mod tests {
             for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
                 let ball = Vec2::new(sx * x, sy * y);
                 let side = wall_kick(Vec2::new(sx * 3000.0, sy * 2500.0), ball).expect("the ball is stuck");
-                let place = ball + side.to_vec() * KICK_ROOM;
+                let place = ball + side.to_vec() * crate::Config::default().tactics.circle_ball.radius;
                 assert!(field.walled_area(field.robot_radius - 1.0).contains(place), "{ball}: {place}");
                 let inside_net = place.y.abs() < mouth && place.x.abs() > back - field.robot_radius + 1.0;
                 assert!(!inside_net, "{ball}: {place}");

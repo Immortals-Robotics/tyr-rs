@@ -2,7 +2,7 @@
 
 use base::{Angle, FixedVec, MAX_ROBOTS, Record, RobotId, Vec2};
 
-use crate::ctx::{Ctx, Me, reach_time};
+use crate::ctx::{Ctx, Me};
 use crate::tactics::toward;
 
 /// An opponent closer to the ball than this is on it: the attacker and the defenders deal
@@ -49,7 +49,7 @@ pub fn mark_cost(ctx: &Ctx<'_>, me: &Me, opponent: RobotId) -> Option<f32> {
     let robot = ctx.opp().get(opponent)?;
     let soon = robot.position + robot.velocity * MARK_LEAD;
     let target = toward(soon, ctx.field.own_goal(), ctx.cfg.tactics.mark_distance);
-    Some(reach_time(me.position, me.velocity, target, ctx.cfg.profiles.normal))
+    Some(me.reach_time(target, ctx.cfg.profiles.normal))
 }
 
 /// How good `from` is for a robot that is passed the ball there and shoots at the goal

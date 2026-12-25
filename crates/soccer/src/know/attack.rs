@@ -7,7 +7,7 @@ use base::{Angle, Duration, FixedVec, MAX_ROBOTS, Record, RobotId, Timestamp, Ve
 use config::Config as ConfigDerive;
 use record::{Color, draw};
 
-use crate::ctx::{Ctx, Me, reach_time};
+use crate::ctx::{Ctx, Me};
 use crate::know::open_angle::{self, CenterFilter, OpenAngle};
 use crate::know::{intercept, kicker_opp, zones};
 use crate::role::Role;
@@ -239,7 +239,7 @@ fn cost(ctx: &Ctx<'_>, me: &Me) -> f32 {
         let facing = if to_ball.length_squared() > 1.0 { Angle::from_vec(to_ball) } else { me.angle };
         intercept::find_plan(ctx, me, facing, normal, None)
     };
-    let time = plan.map_or_else(|| reach_time(me.position, me.velocity, ball, normal), |plan| plan.time);
+    let time = plan.map_or_else(|| me.reach_time(ball, normal), |plan| plan.time);
     time + penalty.as_secs_f32()
 }
 

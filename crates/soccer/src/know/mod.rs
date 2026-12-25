@@ -9,8 +9,7 @@ pub mod receive;
 pub mod threats;
 pub mod zones;
 
-use base::geom::Segment;
-use base::{FixedVec, MAX_ROBOTS, Record, RobotId, Vec2};
+use base::{FixedVec, MAX_ROBOTS, Record, RobotId};
 use config::Config as ConfigDerive;
 
 use crate::ctx::Ctx;
@@ -61,15 +60,6 @@ pub fn kicker_opp(ctx: &Ctx<'_>, max_distance: f32) -> Option<RobotId> {
     Some(id)
 }
 
-/// The opponent on the field closest to `position`.
-pub fn nearest_opp(ctx: &Ctx<'_>, position: Vec2) -> Option<RobotId> {
-    let on_field = ctx.opp().iter().filter(|(_, robot)| ctx.field.playing_area(0.0).contains(robot.position));
-    let (id, _) = on_field
-        .map(|(id, robot)| (id, robot.position.distance_squared(position)))
-        .min_by(|a, b| a.1.total_cmp(&b.1))?;
-    Some(id)
-}
-
 /// The ball is inside one of the goals.
 pub fn ball_in_goal(ctx: &Ctx<'_>) -> bool {
     let ball = ctx.ball_pos();
@@ -77,13 +67,4 @@ pub fn ball_in_goal(ctx: &Ctx<'_>) -> bool {
     let behind_goal_line = ball.x.abs() > field.half_length()
         && ball.x.abs() <= field.half_length() + field.boundary_width_goal_line;
     behind_goal_line && ball.y.abs() <= field.goal_width / 2.0
-}
-
-/// An opponent within `max_distance` of `from` stands closer than `radius` to the straight
-/// way from `from` to `to`.
-pub fn shot_blocked(ctx: &Ctx<'_>, from: Vec2, to: Vec2, max_distance: f32, radius: f32) -> bool {
-    let way = Segment::new(from, to);
-    ctx.opp().iter().any(|(_, robot)| {
-        robot.position.distance(from) <= max_distance && way.distance(robot.position) < radius
-    })
 }

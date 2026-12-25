@@ -225,14 +225,10 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// Seconds a robot at `position` moving with `velocity` needs to stop at `target`.
-pub fn reach_time(position: Vec2, velocity: Vec2, target: Vec2, profile: Profile) -> f32 {
-    bang_bang(position, velocity, target, profile).duration()
-}
-
 impl Me {
-    /// Seconds to stop at `target`, from what the robot is doing now.
+    /// Seconds to stop at `target`, starting with the velocity the robot was last told to
+    /// have, which is what navigation plans from.
     pub fn reach_time(&self, target: Vec2, profile: Profile) -> f32 {
-        reach_time(self.position, self.commanded, target, profile)
+        bang_bang(self.position, self.commanded, target, profile).duration()
     }
 }

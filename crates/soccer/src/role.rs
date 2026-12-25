@@ -7,7 +7,7 @@
 use base::msg::Kick;
 use base::{Record, RobotId, Vec2};
 
-use crate::ctx::{Ctx, Me, reach_time};
+use crate::ctx::{Ctx, Me};
 use crate::know::{Know, threats};
 use crate::tactics;
 
@@ -138,7 +138,7 @@ impl Role {
     /// where the role starts. `None` when the robot cannot take the role at all.
     pub fn cost(&self, ctx: &Ctx<'_>, know: &Know, me: &Me) -> Option<f32> {
         let normal = ctx.cfg.profiles.normal;
-        let time_to = |target: Vec2| reach_time(me.position, me.velocity, target, normal);
+        let time_to = |target: Vec2| me.reach_time(target, normal);
         Some(match *self {
             // Only the robot the referee names keeps the goal.
             Self::Goalie => {

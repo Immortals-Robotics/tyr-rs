@@ -1,9 +1,8 @@
 //! How dangerous the ball is to our goal, for the goalkeeper and the defenders.
 
 use base::ball;
-use base::geom::Line;
 use base::msg::{BallModel, BallState};
-use base::{Angle, Duration, Record, Vec2};
+use base::{Duration, Record, Vec2};
 use config::Config as ConfigDerive;
 use record::{Color, Style, draw};
 
@@ -54,17 +53,16 @@ pub struct Defense {
     /// The ball a little into the future, kept between the goal lines. Defence positions
     /// are built on this point.
     pub ball_predicted: Vec2,
-    /// `ball_predicted` is in our penalty area or just outside it.
-    pub ball_in_extended_area: bool,
-    /// From `ball_predicted` to the middle of our goal. `None` when the two coincide.
-    pub ball_to_goal: Option<Line>,
-    /// Along x, from `ball_predicted` to our goal line.
-    pub ball_goal_distance_x: f32,
-    /// From `ball_predicted` to the middle of our goal.
-    pub ball_goal_distance: f32,
-    /// The direction from the middle of our goal to `ball_predicted`: zero for a ball
-    /// straight in front of the goal, positive for one on the +y side.
-    pub ball_bearing: Angle,
+}
+
+impl Defense {
+    /// `ball_predicted` as seen from the middle of our goal. A ball on or behind the goal
+    /// line counts as lying just in front of it, so this always points into the field and
+    /// is never zero.
+    pub fn ball_from_goal(&self, ctx: &Ctx<'_>) -> Vec2 {
+        let ball = self.ball_predicted - ctx.field.own_goal();
+        ball.with_x(ball.x.max(ctx.ball_radius().max(1.0)))
+    }
 }
 
 /// What defence knowledge remembers between ticks.
@@ -112,12 +110,14 @@ pub fn update(memory: &mut Memory, ctx: &Ctx<'_>) -> Defense {
         keeper_should_dive,
         keeper_should_clear,
         ball_predicted,
-        ball_in_extended_area,
-        ball_to_goal: Line::through(ball_predicted, goal),
-        ball_goal_distance_x: (ball_predicted.x - goal.x).abs(),
-        ball_goal_distance: ball_predicted.distance(goal),
-        ball_bearing: Angle::from_vec(ball_predicted - goal),
     }
+}
+
+/// How far a ray from the middle of our goal goes until it leaves the box that reaches
+/// `depth` into the field and `half_width` to both sides. `direction` is a unit vector.
+pub fn reach_in_box(direction: Vec2, depth: f32, half_width: f32) -> f32 {
+    let along = |length: f32, part: f32| if part > 0.0 { length / part } else { f32::INFINITY };
+    along(depth, direction.x).min(along(half_width, direction.y.abs()))
 }
 
 /// The ball on our goal line.
@@ -250,9 +250,10 @@ mod tests {
             let (a, b) = (fresh(&scene), fresh(&mirrored));
             assert_eq!(a.ball_is_goaling, b.ball_is_goaling, "seed {seed}");
             assert_eq!(a.keeper_should_clear, b.keeper_should_clear, "seed {seed}");
-            assert_close!(a.ball_bearing.rad(), -b.ball_bearing.rad(), 1e-5);
+            let (from_a, from_b) = (a.ball_from_goal(&scene.ctx()), b.ball_from_goal(&mirrored.ctx()));
+            assert!(from_a.distance(Vec2::new(from_b.x, -from_b.y)) < 1e-3, "seed {seed}");
             assert!(a.ball_predicted.x.abs() < 6000.0, "seed {seed}");
-            assert_eq!(a.ball_predicted.y > 0.0, a.ball_bearing.rad() > 0.0, "seed {seed}");
+            assert!(from_a.x > 0.0, "seed {seed}");
         });
     }
 }

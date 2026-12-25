@@ -16,5 +16,9 @@ nav.workspace = true
 [dev-dependencies]
 testkit.workspace = true
 
+[[bench]]
+name = "tick"
+harness = false
+
 [lints]
 workspace = true
