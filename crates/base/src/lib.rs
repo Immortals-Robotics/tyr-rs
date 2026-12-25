@@ -26,7 +26,7 @@ pub use angle::Angle;
 pub use containers::{FixedStr, FixedVec, Ring, RobotArray};
 /// glam is named by this crate only, so one version bump touches one manifest.
 pub use glam::{DVec2, DVec3, Vec2, Vec3};
-pub use ids::{MAX_ROBOTS, RobotId, TeamColor};
+pub use ids::{MAX_ROBOTS, Module, RobotId, TeamColor};
 pub use macros::Record;
 pub use schema::Record;
 pub use time::{Duration, Timestamp};
