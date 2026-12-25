@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use base::containers::FixedStr;
 use base::msg::Manual;
-use base::msg::control::{Reply, Request, Status, VERSION};
+use base::msg::control::{Holder, Reply, Request, Status, VERSION};
 use base::rng::Rng;
 use base::schema::to_bytes;
 use base::{Duration, Record, TeamColor, Timestamp};
@@ -47,7 +47,10 @@ fn site(id: u32) -> Request {
 /// A reply that says which request it belongs to.
 fn answer(request: &Request) -> Reply {
     match request {
-        Request::Status => Reply::Status { status: Status { config_version: 77, ..Status::default() } },
+        Request::Status => {
+            let status = Status { held: 0b10_0100, holder: Holder::Gone, ..Status::default() };
+            Reply::Status { status: Status { held_team: TeamColor::Blue, config_version: 77, ..status } }
+        }
         Request::Site { id, .. } => Reply::Refused { why: FixedStr::from_str_truncated(&id.to_string()) },
         _ => Reply::Done,
     }
@@ -156,6 +159,7 @@ fn every_request_is_answered() {
         Request::Stop,
         Request::Rearm { stop: Timestamp::from_nanos(3) },
         Request::Manual { manual: Manual { team: TeamColor::Blue, ..Manual::default() } },
+        Request::Release,
         Request::Team { team: TeamColor::Blue, run: true },
         Request::ConfigSet { path, value },
         Request::ConfigReset { path, to_default: true },

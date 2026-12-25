@@ -241,7 +241,7 @@ pub fn describe(request: &Request) -> String {
         Request::Status => "status".into(),
         Request::Stop => STOP.into(),
         Request::Rearm { .. } => "re-arm".into(),
-        Request::Manual { manual } if manual.orders.is_empty() => GIVE_BACK.into(),
+        Request::Release => GIVE_BACK.into(),
         Request::Manual { .. } => BY_HAND.into(),
         Request::Team { team, run } => format!("switch the AI of {team} {}", if *run { "on" } else { "off" }),
         Request::ConfigSet { path, value } => format!("set {} = {}", path.as_str(), value.as_str()),
@@ -264,7 +264,7 @@ const BY_HAND: &str = "orders by hand";
 enum Owed {
     /// What a pane asked for, as [`describe`] calls it.
     Asked(String),
-    /// Orders by hand with nobody in them, asked for to give every robot back.
+    /// [`Request::Release`], after which this window knows that nobody is held.
     GiveBack,
     Stop,
     Status,
@@ -531,7 +531,7 @@ fn step(
         && let Some(request) = waiting.asked.pop_front()
     {
         let what = describe(&request);
-        let gives_back = matches!(request, Request::Manual { manual } if manual.orders.is_empty());
+        let gives_back = matches!(request, Request::Release);
         let owed = if gives_back { Owed::GiveBack } else { Owed::Asked(what.clone()) };
         if let Err(error) = conn.send(&request, owed) {
             let why = format!("the connection ended: {error}");
@@ -898,16 +898,16 @@ mod tests {
         let link = Link::start(stack.server.local_port(), || {}).unwrap();
         assert!(stack.serve(LONG, |_| link.view().status.is_some()));
         assert_eq!(link.view().gave_back, None);
-        link.send(Request::Manual { manual: Manual::default() });
+        link.send(Request::Release);
         assert!(stack.serve(LONG, |_| link.view().gave_back.is_some()));
         assert_eq!(link.take_refusals(), []);
 
         // A stack that still has a holder says no, and then nothing was given back.
         let mut stack = Stack::new();
-        stack.refuse = |request| matches!(request, Request::Manual { .. }).then_some("another holds");
+        stack.refuse = |request| matches!(request, Request::Release).then_some("another holds");
         let link = Link::start(stack.server.local_port(), || {}).unwrap();
         assert!(stack.serve(LONG, |_| link.view().status.is_some()));
-        link.send(Request::Manual { manual: Manual::default() });
+        link.send(Request::Release);
         let mut refusals = vec![];
         assert!(stack.serve(LONG, |_| {
             refusals.extend(link.take_refusals());

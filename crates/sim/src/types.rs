@@ -266,6 +266,11 @@ pub enum Event {
         /// Robot that lost the ball.
         robot: RobotId,
     },
+    /// A robot and the ball came into contact. Once per contact, see [`crate::robot::Robot::touching`].
+    BallTouch {
+        /// Robot that the ball touched.
+        robot: RobotId,
+    },
     /// Two robots collided.
     RobotCollision {
         /// First robot.

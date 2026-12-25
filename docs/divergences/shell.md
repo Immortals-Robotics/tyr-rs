@@ -48,7 +48,9 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
 - What Rust does: the robots a person holds halt when nothing is heard for
   `shell.safety.manual_timeout`. They do not go back to the AI. Orders that waited in the socket while
   the stack hung count from when they can have arrived.
-- Test: `tyr::safety::tests::a_silent_operator_halts_the_robots_they_hold`
+  Another client gets them only by taking over all of them, or releases all of them explicitly.
+- Test: `tyr::safety::tests::a_silent_operator_halts_the_robots_they_hold`,
+  `tyr::live::control::tests::the_robots_of_a_holder_that_is_gone_are_not_freed_by_the_way`
 - Parity: none.
 
 ### No vision means halt

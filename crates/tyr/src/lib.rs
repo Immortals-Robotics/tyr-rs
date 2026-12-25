@@ -16,6 +16,7 @@ pub mod replay;
 pub mod safety;
 pub mod session;
 pub mod shell_cfg;
+pub mod simdrive;
 pub mod streams;
 pub mod sync;
 pub mod ticker;

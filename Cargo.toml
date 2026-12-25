@@ -21,6 +21,9 @@ jobs = { path = "crates/jobs" }
 testkit = { path = "crates/testkit" }
 io = { path = "crates/io" }
 nav = { path = "crates/nav" }
+vision = { path = "crates/vision" }
+referee = { path = "crates/referee" }
+soccer = { path = "crates/soccer" }
 sim = { path = "crates/sim" }
 sim-net = { path = "crates/sim-net" }
 
@@ -31,7 +34,6 @@ prost-types = "0.14.6"
 toml_edit = { version = "0.25.22", default-features = false, features = ["parse", "display"] }
 memmap2 = "0.9.12"
 socket2 = "0.6.7"
-bumpalo = { version = "3.20.4", features = ["collections"] }
 flate2 = "1.1.11"
 libloading = "0.9.1"
 libc = "0.2.192"

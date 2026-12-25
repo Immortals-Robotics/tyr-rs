@@ -10,7 +10,7 @@ use std::path::Path;
 
 use base::containers::{FixedStr, FixedVec, RobotArray};
 use base::geom::Rect;
-use base::msg::control::{Reply, Request, Status};
+use base::msg::control::{Holder, Reply, Request, Status};
 use base::msg::shell::{HaltCause, Operator, Stop, StopLatch, StopReason};
 use base::msg::{CommandOwner, GameState, Manual, ManualOrder};
 use base::{Angle, Duration, RobotId, TeamColor, Timestamp, Vec2};
@@ -240,6 +240,10 @@ impl Stack {
                 self.manual = Manual { time: now, ..*manual };
                 vec![]
             }
+            Request::Release => {
+                self.manual = Manual::default();
+                vec![]
+            }
             Request::Team { team, run } => {
                 self.run[team.index()] = *run;
                 vec![]
@@ -294,12 +298,23 @@ impl Stack {
         }
     }
 
+    /// One window talks to it, so nobody else holds robots.
     fn status(&self, now: Timestamp) -> Status {
+        let holder = if self.manual.orders.is_empty() {
+            Holder::Nobody
+        } else if now - self.manual.time > self.store.value().shell.safety.manual_timeout {
+            Holder::Gone
+        } else {
+            Holder::You
+        };
         Status {
             time: now,
             session: FixedStr::from_str_truncated(&self.session),
             stop: self.stop.map(|stop| stop.time),
             teams: self.run,
+            held_team: self.manual.team,
+            held: self.manual.orders.mask(),
+            holder,
             config_version: self.config_version,
             config_pending: self.store.pending().len() as u32,
         }

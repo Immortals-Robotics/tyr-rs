@@ -18,7 +18,7 @@ pub const MAGIC: [u8; 4] = *b"TYRC";
 
 /// Changes whenever a frame's layout or meaning does. A side that reads another number
 /// closes the connection.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// Where the stack listens unless its config says otherwise. Loopback only.
 pub const PORT: u16 = 5680;
@@ -50,9 +50,20 @@ pub enum Request {
     /// 20 Hz or more while any robot is held: when it stops coming, those robots halt.
     ///
     /// One connection at a time holds robots. While it does, and is heard, a `Manual` from another
-    /// one is refused, whatever team it is for. The holder lets go with one that has no orders, or by
-    /// silence.
+    /// one is refused, whatever team it is for. The holder lets go with one that has no orders.
+    ///
+    /// A holder that falls silent makes room, but its robots stay halted: they go back to the AI only
+    /// when somebody decides it. From then on another connection has to take over all of them, with a
+    /// `Manual` for the same team that has an order for each and may have more, or to free all of them
+    /// with [`Request::Release`]. Any other is refused, also one without orders. [`Status::held`] says
+    /// which they are. The silent holder itself may go on with fewer, as before.
+    ///
+    /// One that would free a robot, and waited in the stack's socket for longer than the manual timeout
+    /// because the stack hung, is refused like a late [`Request::Rearm`]: give it again.
     Manual { manual: Manual },
+    /// Gives every robot that is held back to the AI, whoever held it. Refused while another connection
+    /// holds them and is heard, and when it waited in the stack's socket like a late [`Request::Rearm`].
+    Release,
     /// Starts or stops the AI of one team. A stopped team's robots halt, except those that a person
     /// holds: orders by hand are carried out either way. A start that waited in the stack's socket
     /// for longer than the manual timeout is refused, like a [`Request::Rearm`]; a stop never is.
@@ -107,10 +118,32 @@ pub struct Status {
     pub stop: Option<Timestamp>,
     /// Whether each team's AI runs. Indexed by [`TeamColor::index`].
     pub teams: [bool; 2],
+    /// The team of the robots in `held`. Means nothing when there are none.
+    pub held_team: TeamColor,
+    /// The robots that the last accepted [`Request::Manual`] has orders for, one bit for each id. They
+    /// stay in it, halted, when their holder is gone, until a [`Request::Release`].
+    pub held: u16,
+    pub holder: Holder,
     /// Counts up with every change of the config the modules see.
     pub config_version: u64,
     /// How many edits wait for a save.
     pub config_pending: u32,
+}
+
+/// Who holds the robots in [`Status::held`], as seen by the connection that asks.
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Holder {
+    /// No robot is held.
+    #[default]
+    Nobody,
+    /// The connection that asks.
+    You,
+    /// Another connection, which is still heard.
+    Other,
+    /// Nothing was heard from the holder for longer than the manual timeout, so the robots halt. The
+    /// connection that asks can be that holder itself.
+    Gone,
 }
 
 #[cfg(test)]
@@ -129,6 +162,7 @@ mod tests {
             Request::Stop,
             Request::Rearm { stop: Timestamp::from_nanos(5) },
             Request::Manual { manual: Manual { team: TeamColor::Blue, ..Manual::default() } },
+            Request::Release,
             Request::Team { team: TeamColor::Yellow, run: true },
             Request::ConfigSet { path, value },
             Request::ConfigReset { path, to_default: true },
@@ -144,5 +178,16 @@ mod tests {
         for reply in [Reply::Done, Reply::Status { status }, Reply::Refused { why: FixedStr::new() }] {
             assert_eq!(Reply::read(&to_bytes(&reply)), Some(reply));
         }
+        for holder in [Holder::Nobody, Holder::You, Holder::Other, Holder::Gone] {
+            let status = Status { held_team: TeamColor::Blue, held: 0x8024, holder, ..status };
+            let reply = Reply::Status { status };
+            assert_eq!(Reply::read(&to_bytes(&reply)), Some(reply));
+        }
+    }
+
+    /// The size of a frame is part of the protocol: whoever changes it has to raise [`VERSION`].
+    #[test]
+    fn a_change_of_the_frames_is_noticed() {
+        assert_eq!((VERSION, Request::SIZE, Reply::SIZE), (3, 540, 294));
     }
 }

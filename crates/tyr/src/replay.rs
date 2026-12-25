@@ -36,6 +36,7 @@ use record::recorder::{Recorder, Stats};
 use record::store::{self, ConfigPart, SegmentSize, TickRecord};
 
 use crate::headless::{Headless, Moments};
+use crate::modules::{Modules, Roles};
 use crate::pipeline::{PacketCounts, World};
 use crate::session;
 use crate::shell_cfg::{Cfg, Teams};
@@ -53,6 +54,8 @@ pub struct Options {
     pub record: Option<PathBuf>,
     /// The wall clock's time, which names that session.
     pub created: Timestamp,
+    /// Those that made the recording, or the outputs differ. A recording does not say which.
+    pub modules: Modules,
 }
 
 #[derive(Debug)]
@@ -289,13 +292,16 @@ impl Run {
         jobs: Jobs,
     ) -> Result<Self, Error> {
         let Some(root) = &options.record else {
-            return Ok(Self { headless: Headless::new(cfg, version, jobs, None), recorder: None });
+            return Ok(Self {
+                headless: Headless::new(cfg, version, jobs, None, options.modules),
+                recorder: None,
+            });
         };
         let size = SegmentSize::default();
         let new = session::begin(root, cfg, version, options.created, started, [HEADLESS_ROOM], size)?;
         let [rec] = new.producers;
         Ok(Self {
-            headless: Headless::new(cfg, version, jobs, Some(rec)),
+            headless: Headless::new(cfg, version, jobs, Some(rec), options.modules),
             recorder: Some((new.dir, new.recorder)),
         })
     }
@@ -510,6 +516,7 @@ impl<'r> Configs<'r> {
 struct TeamReplay<'r> {
     ticks: Ticks<'r>,
     commands: Messages<'r>,
+    roles: Messages<'r>,
     arbitrated: Messages<'r>,
     operators: Messages<'r>,
     feedbacks: Messages<'r>,
@@ -546,6 +553,7 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
             TeamReplay {
                 ticks: Ticks::new(reader, Module::Soccer, team, &mut report),
                 commands: Messages::new::<Commands>(reader, Module::Soccer, team),
+                roles: Messages::new::<Roles>(reader, Module::Soccer, team),
                 arbitrated: Messages::new::<Arbitrated>(reader, Module::Shell, team),
                 operators: Messages::new::<Operator>(reader, Module::Shell, team),
                 feedbacks: Messages::new::<Feedback>(reader, Module::Shell, team),
@@ -631,19 +639,20 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
             }
             let mut world = None;
             if let Some(id) = tick.world {
-                let published = tick.world_published;
-                world = Some(World { published, ..headless.world })
-                    .filter(|world| made == Some(id) && world.frame.id == id);
-                if world.is_none() {
+                let mut frame = Some(headless.world.frame).filter(|f| made == Some(id) && f.id == id);
+                if frame.is_none() {
                     // The step that made it is missing, or panicked in the replay, which is
                     // reported there. The recorded one is as good.
                     report.miss(u64::from(made != Some(id)), place("world"));
-                    world = recorded_worlds.read(id).map(|frame| World {
-                        frame,
-                        packet_arrival: tick.packet_arrival,
-                        published,
-                    });
+                    frame = recorded_worlds.read(id);
                 }
+                // The arrivals as recorded: after a gap the replay has not seen every packet.
+                world = frame.map(|frame| World {
+                    frame,
+                    packet_arrival: tick.packet_arrival,
+                    frame_arrival: tick.frame_arrival,
+                    published: tick.world_published,
+                });
             }
 
             headless.team(color).resume(&tick);
@@ -660,6 +669,7 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
             report.compare_panic(tick.panicked, out.panic.is_some(), place("tick"));
             if tick.panicked == out.panic.is_some() {
                 report.compare(team.commands.get(tick.index), out.commands.as_ref(), place("Commands"));
+                report.compare(team.roles.get(tick.index), out.roles.as_ref(), place("Roles"));
             }
             report.compare(team.arbitrated.get(tick.index), Some(&out.arbitrated), place("Arbitrated"));
         }
@@ -799,7 +809,7 @@ mod tests {
         // The next segment cannot be created over this one.
         std::fs::write(new.dir.join("000001.seg"), b"in the way").unwrap();
         let [rec] = new.producers;
-        let mut headless = Headless::new(&cfg, 1, Jobs::inline(), Some(rec));
+        let mut headless = Headless::new(&cfg, 1, Jobs::inline(), Some(rec), Modules::StandIn);
         for i in 0..100 {
             headless.perceive(zero + Duration::from_millis(i)).unwrap();
         }

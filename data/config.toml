@@ -11,6 +11,10 @@ tick_rate = 100
 # Threads that help each AI thread with planning. 0 plans on the AI thread alone. From 0 to 32
 workers = 2
 
+# Where the random numbers of the AI start. Runs with the same seed and the same inputs play the
+# same. A change counts from the next time an AI starts afresh
+seed = 1
+
 [shell.safety]
 
 # A robot under manual or bench control halts when nothing was heard from the person for this
@@ -196,3 +200,817 @@ gain = 1.0
 
 # At no speed, in the same unit
 offset = 0.0
+
+[vision]
+
+# A camera that has sent nothing for this long is forgotten with all it tracks. From "50ms" to
+# "60s"
+camera_timeout = "1s"
+
+[vision.roi]
+
+# Ignore every detection outside the region
+enabled = false
+
+# Two opposite corners of the region. In mm. From -20000.0 to 20000.0
+area = [[-20000.0, -20000.0], [20000.0, 20000.0]]
+
+[vision.clock]
+
+# How fast the clock of a camera computer may run away from ours, in seconds per second. The
+# estimated offset rises no faster than this. From 0.0 to 0.01
+max_drift = 0.0005
+
+# A packet that seems to have taken longer than this was not delayed: the sender's clock was set
+# back. From "1ms" to "10s"
+max_delay = "100ms"
+
+# When every packet has seemed that late for this long, the offset is estimated anew. From "0s" to
+# "10s"
+resync_after = "500ms"
+
+# Put the capture times of a camera that takes its frames at a fixed rate back on that beat. Off,
+# they are taken as sent, late frames included: for a simulator that steps by the wall clock,
+# whose times are right as they are
+regular_frames = true
+
+[vision.robot]
+
+# Variance of the position in a new tracker, and of the velocity when that is taken from a robot
+# already known. From 0.001 to 1000000000.0
+initial_variance = 100.0
+
+# Variance of the velocity in a new tracker for a robot not known before, which may be driving at
+# any speed. In mm²/s². From 0.001 to 1000000000.0
+initial_velocity_variance = 1000000.0
+
+# Position variance that unmodelled acceleration adds from one frame to the next. In mm². From
+# 0.0 to 1000000.0
+step_variance = 0.1
+
+# Variance of a detected position. In mm². From 0.001 to 1000000.0
+measurement_variance = 20.0
+
+# Variance of heading and of turn rate in a new tracker. From 0.001 to 1000000000.0
+initial_variance_heading = 100.0
+
+# Heading variance that unmodelled turning adds from one frame to the next. In rad². From 0.0 to
+# 1000.0
+step_variance_heading = 0.1
+
+# Variance of a detected heading. In rad². From 0.001 to 1000.0
+measurement_variance_heading = 2.0
+
+# A detection further from the tracker than a robot at this speed can get is not this robot. In
+# mm/s. From 0.0 to 20000.0
+max_speed = 6000.0
+
+# A detected heading further from the tracker than a robot turning this fast can get is a misread
+# pattern. In rad/s. From 0.0 to 200.0
+max_turn_rate = 29.67
+
+# A tracker gains two points of health with each detection and loses one with each frame, up to
+# this. The less health, the less it counts in the merge. From 1 to 200
+max_health = 20
+
+# A tracker that has had no detection for this long is dropped. From "0s" to "60s"
+invisible_lifetime = "2s"
+
+# A tracker for a robot that is already known from another camera starts from its filtered state
+# when the detection is this close to it. In mm. From 0.0 to 5000.0
+copy_max_distance = 200.0
+
+# How strongly the more certain tracker wins when cameras are merged. Between 1 and 2; more gives
+# more jitter. From 0.0 to 8.0
+merge_power = 1.5
+
+[vision.ball]
+
+# Variance of the position in a new tracker, and of the velocity when that is taken from the ball
+# already known. From 0.001 to 1000000000.0
+initial_variance = 1000.0
+
+# Variance of the velocity in a new tracker that is not the ball already known: it may be moving
+# at any speed. In mm²/s². From 0.001 to 1000000000.0
+initial_velocity_variance = 4000000.0
+
+# Position variance that unmodelled acceleration adds from one frame to the next. In mm². From
+# 0.0 to 1000000.0
+step_variance = 0.1
+
+# Variance of a detected position. In mm². From 0.001 to 1000000.0
+measurement_variance = 100.0
+
+# Variance of the velocity after the ball has hit a robot: how little is known about the bounce.
+# In mm²/s². From 0.001 to 1000000000.0
+bounce_velocity_variance = 1000000.0
+
+# A detection further from the tracker than a ball at this speed can get is another ball. In mm/s.
+# From 0.0 to 50000.0
+max_speed = 15000.0
+
+# A tracker gains two points of health with each detection and loses one with each frame, up to
+# this. The less health, the less it counts in the merge. From 1 to 200
+max_health = 20
+
+# Detections that a tracker needs before it counts as a ball. From 1 to 200
+grown_up_age = 3
+
+# A tracker that has had no detection, or none within the walls, for this long is dropped. From
+# "0s" to "60s"
+invisible_lifetime = "1s"
+
+# The ball is looked for at least this far around where it last was. The distance grows with the
+# time since it was seen. In mm. From 0.0 to 20000.0
+min_search_radius = 300.0
+
+# When a camera has several candidates for the ball, the nearest to where the ball was is taken,
+# and one counts as this much further away for every second since its last detection. In mm/s.
+# From 0.0 to 50000.0
+unseen_penalty = 3000.0
+
+# How strongly the more certain tracker wins when cameras are merged. Between 1 and 2; more gives
+# more jitter. From 0.0 to 8.0
+merge_power = 1.5
+
+[vision.ball.collision]
+
+# Distance from the centre of a robot to its flat front. In mm. From 0.0 to 90.0
+center_to_front = 75.0
+
+# The part of its speed towards the robot that a ball loses against the round hull. From 0.0 to
+# 1.0
+max_hull_loss = 0.6
+
+# The part of its speed towards the robot that a ball loses against the flat front. From 0.0 to
+# 1.0
+max_front_loss = 1.0
+
+# A ball higher than this flies over the robots. In mm. From 0.0 to 1000.0
+max_height = 130.0
+
+[vision.ball_model]
+
+# Take from the vision geometry what it says about the ball, in place of the values below
+use_vision = false
+
+# Radius of the ball. In mm. From 10.0 to 50.0
+radius = 21.0
+
+# How fast a sliding ball slows down. In mm/s². From 1.0 to 20000.0
+slide_deceleration = 3000.0
+
+# How fast a rolling ball slows down. In mm/s². From 1.0 to 5000.0
+roll_deceleration = 260.0
+
+# Moment of inertia of the ball over mass times radius squared: 0.4 for a solid ball, 0.67 for a
+# hollow one. From 0.1 to 1.0
+inertia_factor = 0.5
+
+# Part of its horizontal speed a chipped ball keeps over its first bounce. From 0.0 to 1.0
+chip_damping_xy_first_hop = 0.8
+
+# Part of its horizontal speed a chipped ball keeps over every later bounce. From 0.0 to 1.0
+chip_damping_xy_other_hops = 0.85
+
+# Part of its vertical speed a chipped ball keeps over a bounce. From 0.0 to 1.0
+chip_damping_z = 0.47
+
+# A bounce that would not reach this height ends the flight. In mm. From 0.0 to 100.0
+min_hop_height = 10.0
+
+[vision.kick]
+
+# The fit of the other estimator takes over when its error is smaller by this part. From 0.0 to
+# 1.0
+switch_margin = 0.2
+
+# A detected kick whose direction differs by more than this from the kick being followed is a new
+# kick. In degrees. From 0.0 to 180.0
+new_kick_angle = 20.0
+
+# A detected kick further than this from where the kick being followed started is a new kick. In
+# mm. From 0.0 to 5000.0
+new_kick_distance = 500.0
+
+# This long after a kick, the estimator that fits it worse is given up. Until then a flat kick
+# that ends, at a robot say, leaves the chip estimator to show that the ball went over. From "0s"
+# to "10s"
+settle_time = "500ms"
+
+[vision.kick.detect]
+
+# A camera that has not seen the ball for longer than this starts looking for a kick afresh. From
+# "10ms" to "1s"
+max_gap = "100ms"
+
+[vision.kick.detect.slow]
+
+# Two kicks this close in time are one. From "0s" to "1s"
+min_interval = "100ms"
+
+# The ball leaves a robot when it is closer than this to the robot's centre in the first frame and
+# further away in all others. In mm. From 0.0 to 500.0
+leave_dist = 130.0
+
+# A second distance that the ball can leave across instead, for a kick that the first one misses.
+# In mm. From 0.0 to 500.0
+leave_dist_far = 170.0
+
+# The ball must get further than this from the robot's centre. In mm. From 0.0 to 500.0
+reach_dist = 160.0
+
+# The ball must be faster than this between at least two pairs of frames. In mm/s. From 0.0 to
+# 10000.0
+min_speed = 600.0
+
+# The ball must be at least this far in front of the robot's centre. In mm. From 0.0 to 200.0
+min_in_front = 70.0
+
+# How far to the side the ball can be where it is only just far enough in front. It can be one
+# more to the side for each millimetre further in front. In mm. From 0.0 to 200.0
+max_beside = 40.0
+
+# The kick's position and time are traced back to the kicker when the ball leaves within this
+# angle of where the robot faces. In degrees. From 0.0 to 80.0
+max_angle_diff = 45.0
+
+# From the robot's centre to the centre of a ball that touches the kicker. In mm. From 0.0 to
+# 200.0
+kicker_dist = 105.0
+
+[vision.kick.detect.fast]
+
+# The ball must start closer than this to a robot's centre. In mm. From 0.0 to 1000.0
+max_robot_dist = 150.0
+
+# A kick makes the ball faster by more than this. In mm/s. From 0.0 to 10000.0
+min_speed_jump = 1000.0
+
+# Or it turns the ball by more than this. In degrees. From 0.0 to 179.0
+min_turn = 20.0
+
+# A turn counts only when the ball is faster than this before and after. A slow ball seems to turn
+# because of the noise. In mm/s. From 0.0 to 10000.0
+min_turn_speed = 2000.0
+
+# No ball is faster than this, so one that seems to be is a false detection. In mm/s. From 0.0 to
+# 50000.0
+max_speed = 10000.0
+
+[vision.kick.flat]
+
+# A fit that is further than this from the detections, on average, is given up. In mm. From 0.0 to
+# 1000.0
+max_error = 100.0
+
+# A fit is given up when the ball moves in a direction that differs by more than this from the one
+# the fit predicts. In degrees. From 0.0 to 180.0
+max_direction_error = 20.0
+
+# How much of its spin a redirected ball is assumed to keep, before detections show it. From 0.0
+# to 1.0
+redirect_spin_factor = 0.8
+
+[vision.kick.chip]
+
+# Detections needed for the first fit. From 4 to 50
+min_records = 8
+
+# The estimator is dropped when no fit has worked for this long. From "0s" to "10s"
+max_time_failing = "150ms"
+
+# The estimator is dropped when the detections are further than this from the fit, on average over
+# all of them or over the newest ten. In mm. From 1.0 to 1000.0
+max_error = 100.0
+
+# A fit that rises less than this is not taken for a chip: a hard flat kick hops too, a chip fits
+# a hop better than a flat kick does, and a robot stops either. A chip already believed is
+# followed to the ground whatever its height. In mm. From 0.0 to 1000.0
+min_height = 75.0
+
+# Also estimate where the ball was kicked from while two cameras see it
+fit_position = false
+
+[referee]
+
+# A kickoff, free kick or penalty is taken once the ball is this far from where it lay. The rules
+# say 50 mm; keep it well above the noise of the ball's position. In mm. From 20.0 to 500.0
+ball_moved_distance = 50.0
+
+# The ball has to be seen that far away for this long, so that a bad vision frame does not start
+# the game. From "0s" to "1s"
+ball_moved_hold = "50ms"
+
+# How long a kickoff or free kick may take when the game controller sends no countdown. From "1s"
+# to "60s"
+kick_timeout = "10s"
+
+# With nothing heard from the game controller for this long the referee is lost, and the robots
+# halt. It sends every 25 ms. From "100ms" to "2s"
+silence_timeout = "500ms"
+
+[soccer]
+
+# How far ahead of the newest vision frame the AI plans: the time from a camera frame to the
+# moment a command made from it moves the robot. From "0s" to "500ms"
+prediction = "125ms"
+
+# What leaving a required role empty costs in the role assignment, per unit of the role's
+# importance. From "0s" to "600s"
+unfilled_penalty = "30s"
+
+# How much cheaper a robot's current role is for it than the same role is for another robot, so
+# that two robots do not swap for a small gain. From "0s" to "5s"
+stickiness = "200ms"
+
+# The same for the two ball placers, where a swap restarts the placement. From "0s" to "5s"
+placer_stickiness = "1s"
+
+# Mark opponents while the game is stopped and the ball is in our half
+mark_in_stop = true
+
+# What each robot has, by pattern id
+robots = [{ dribbler = true, flat_kick = true, chip_kick = true, printed = false, center_to_dribbler = 75.0 }, { dribbler = true, flat_kick = true, chip_kick = true, printed = false, center_to_dribbler = 75.0 }, { dribbler = true, flat_kick = true, chip_kick = true, printed = false, center_to_dribbler = 75.0 }, { dribbler = true, flat_kick = true, chip_kick = true, printed = false, center_to_dribbler = 75.0 }, { dribbler = true, flat_kick = true, chip_kick = true, printed = false, center_to_dribbler = 75.0 }, { dribbler = true, flat_kick = true, chip_kick = true, printed = false, center_to_dribbler = 75.0 }, { dribbler = true, flat_kick = true, chip_kick = true, printed = false, center_to_dribbler = 75.0 }, { dribbler = true, flat_kick = true, chip_kick = true, printed = false, center_to_dribbler = 75.0 }, { dribbler = true, flat_kick = true, chip_kick = true, printed = false, center_to_dribbler = 75.0 }, { dribbler = true, flat_kick = true, chip_kick = true, printed = false, center_to_dribbler = 75.0 }, { dribbler = true, flat_kick = true, chip_kick = true, printed = false, center_to_dribbler = 75.0 }, { dribbler = true, flat_kick = true, chip_kick = true, printed = false, center_to_dribbler = 75.0 }, { dribbler = true, flat_kick = true, chip_kick = true, printed = false, center_to_dribbler = 75.0 }, { dribbler = true, flat_kick = true, chip_kick = true, printed = false, center_to_dribbler = 75.0 }, { dribbler = true, flat_kick = true, chip_kick = true, printed = false, center_to_dribbler = 75.0 }, { dribbler = true, flat_kick = true, chip_kick = true, printed = false, center_to_dribbler = 75.0 }]
+
+[soccer.nav]
+
+# Top speed while the referee wants slow robots: during stop and timeouts. In mm/s. From 0.0 to
+# 1500.0
+slow_speed = 900.0
+
+# The longest tick the commanded velocity is advanced by, so that a stalled tick is not followed
+# by a jump in speed. From "1ms" to "200ms"
+max_tick = "30ms"
+
+[soccer.nav.planner]
+
+# How far ahead a path is checked. From "100ms" to "10s"
+lookahead = "3s"
+
+# Number of rings of detour points around the robot. From 1 to 8
+rings = 3
+
+# Detour points on each ring. From 4 to 32
+points_per_ring = 16
+
+# Radius of the innermost ring, before the random offset. In mm. From 0.0 to 2000.0
+min_radius = 50.0
+
+# Distance from one ring to the next, and the size of the random offset of all rings. In mm. From
+# 10.0 to 5000.0
+ring_step = 1000.0
+
+# Time between the points along the way to a detour point from which the rest of the way to the
+# target is tried. From "50ms" to "2s"
+chain_step = "200ms"
+
+# Room to leave to the obstacles when a robot that starts inside one picks where to get out. In
+# mm. From 0.0 to 1000.0
+escape_margin = 100.0
+
+[soccer.nav.planner.nearest_free]
+
+# A free point this close to the blocked one ends the search. In mm. From 0.0 to 1000.0
+accept_distance = 50.0
+
+# Distance between the rings that are searched. In mm. From 10.0 to 1000.0
+ring_spacing = 120.0
+
+# Random points tried after the rings to find a closer one. From 0 to 10000
+random_samples = 1000
+
+[soccer.nav.trace]
+
+# A path is checked in straight pieces no longer than this. In mm. From 10.0 to 1000.0
+max_segment = 125.0
+
+# Shortest time step along a path, which limits the work on a fast one. From "1ms" to "1s"
+min_step = "10ms"
+
+# Longest time step along a path, which keeps a slow one from being skipped over. From "1ms" to
+# "1s"
+max_step = "100ms"
+
+[soccer.nav.obstacles]
+
+# Distance to keep from the ball while the rules forbid being near it. The rules say 500 mm; the
+# rest is slack. In mm. From 0.0 to 2000.0
+ball_keep_out = 550.0
+
+# How far the closed penalty areas reach behind the goal lines. In mm. From 0.0 to 2000.0
+penalty_area_behind = 300.0
+
+# Distance to keep from the opponent's penalty area during stop and free kicks. The rules say 200
+# mm; the rest is slack. In mm. From 0.0 to 2000.0
+penalty_area_margin = 220.0
+
+# Distance to keep from the line between the ball and the target of a ball placement. The rules
+# say 500 mm; the rest is slack. In mm. From 0.0 to 2000.0
+placement_keep_out = 1100.0
+
+# The most that another robot's circle grows because the two approach each other: all of it from
+# 1800 mm/s, none below 300 mm/s. Zero keeps every robot at its true size. In mm. From 0.0 to
+# 500.0
+closing_growth = 150.0
+
+[soccer.nav.brake]
+
+# Brake when the planned trajectory hits a robot, the ball or a goal wall
+enabled = false
+
+# A collision below this speed is accepted: the robot brakes only above it and only down to it. In
+# mm/s. From 0.0 to 4000.0
+above_speed = 500.0
+
+# How hard it brakes. In mm/s². From 500.0 to 20000.0
+accel = 8000.0
+
+# How far ahead a collision counts, in times of what it takes to brake down to `above_speed`. From
+# 1.0 to 10.0
+lookahead = 3.0
+
+[soccer.profiles.slow]
+
+# Top speed. In mm/s. From 0.0 to 8000.0
+speed = 500.0
+
+# Top acceleration, also used for braking. In mm/s². From 0.0 to 20000.0
+accel = 1800.0
+
+[soccer.profiles.calm]
+
+# Top speed. In mm/s. From 0.0 to 8000.0
+speed = 1000.0
+
+# Top acceleration, also used for braking. In mm/s². From 0.0 to 20000.0
+accel = 2400.0
+
+[soccer.profiles.normal]
+
+# Top speed. In mm/s. From 0.0 to 8000.0
+speed = 3300.0
+
+# Top acceleration, also used for braking. In mm/s². From 0.0 to 20000.0
+accel = 4000.0
+
+[soccer.profiles.fast]
+
+# Top speed. In mm/s. From 0.0 to 8000.0
+speed = 4000.0
+
+# Top acceleration, also used for braking. In mm/s². From 0.0 to 20000.0
+accel = 4500.0
+
+[soccer.know.zones]
+
+# Zones from goal line to goal line. From 1 to 8
+columns = 6
+
+# Zones from touch line to touch line. From 1 to 8
+rows = 4
+
+[soccer.know.defense]
+
+# How far ahead of the ball the defence positions itself. From "0s" to "1s"
+prediction = "150ms"
+
+# The goalkeeper dives when the ball reaches the goal within this time. From "0s" to "10s"
+dive_time = "3s"
+
+# The goalkeeper clears a ball in or near the penalty area that is slower than this. In mm/s. From
+# 0.0 to 8000.0
+clear_max_speed = 1000.0
+
+# How far outside the penalty area the goalkeeper still clears a ball. In mm. From 0.0 to 1000.0
+clear_margin = 200.0
+
+# A ball that crosses the goal line this far beside a post still counts as a shot at the goal. In
+# mm. From 0.0 to 1000.0
+goal_margin = 100.0
+
+# For how long we stay in defence after the other team took a kickoff or a free kick, wherever the
+# ball is: it still has it then. From "0s" to "10s"
+after_their_restart = "2s"
+
+[soccer.know.intercept]
+
+# A moving ball counts as at rest once it is slower than this. In mm/s. From 0.0 to 1000.0
+stop_speed = 100.0
+
+# A ball at rest counts as moving once it is faster than this. In mm/s. From 0.0 to 1000.0
+start_speed = 250.0
+
+# How far ahead a meeting with the ball is searched. From "500ms" to "10s"
+horizon = "5s"
+
+# Step of that search. From "10ms" to "500ms"
+step = "50ms"
+
+# A ball higher than this passes over a robot. In mm. From 0.0 to 150.0
+max_height = 120.0
+
+# A robot that would be there earlier than this before the ball could meet it sooner, so such a
+# plan is worth less. From "0s" to "2s"
+spare_time = "300ms"
+
+# The goalkeeper wants to be there this long before the ball. From "0s" to "3s"
+keeper_spare_time = "1s"
+
+# What meeting the ball at once is worth, in seconds of slack. In s. From 0.0 to 10.0
+early_bonus = 2.0
+
+# The bonus shrinks to nothing for a meeting this far ahead. From "0s" to "10s"
+early_window = "2s"
+
+# What keeping to the previous plan is worth, in seconds of slack. In s. From 0.0 to 2.0
+keep_bonus = 0.15
+
+# A plan this close to the previous one counts as the same. In mm. From 0.0 to 1000.0
+keep_distance = 150.0
+
+[soccer.know.receive]
+
+# Distance to keep between the centre of a receiving robot and a penalty area. In mm. From 0.0 to
+# 500.0
+penalty_area_margin = 110.0
+
+# A ball slower than this does not say which way to face to receive it. In mm/s. From 0.0 to 500.0
+min_facing_speed = 50.0
+
+[soccer.know.attack]
+
+# A ball slower than this costs the time to drive to it, a faster one the time until it can be
+# met. In mm/s. From 0.0 to 2000.0
+static_ball_speed = 300.0
+
+# What it costs to make a robot the attacker that lacks the flat or the chip kicker. From "0s" to
+# "20s"
+no_kick_penalty = "5s"
+
+# What it costs to make a robot without a dribbler the attacker. From "0s" to "5s"
+no_dribbler_penalty = "100ms"
+
+# Speed of a shot at the goal. The rules allow 6500. In mm/s. From 0.0 to 6500.0
+shot_speed = 6000.0
+
+# Speed of a flat pass. In mm/s. From 0.0 to 6500.0
+pass_speed = 4000.0
+
+# How far a pass is chipped to its first touchdown when an opponent blocks its way. In mm. From
+# 0.0 to 6000.0
+pass_chip_distance = 312.0
+
+# How far the ball is chipped out of our half when an opponent is in its way. In mm. From 0.0 to
+# 6000.0
+clear_chip_distance = 1631.0
+
+# Pass rather than shoot when the goal is less open than this. In degrees. From 0.0 to 60.0
+pass_below_open_angle = 4.0
+
+# Aim at the middle of the gap when it is wider than this, else at the middle of the goal. In
+# degrees. From 0.0 to 20.0
+aim_at_open_angle = 1.0
+
+# Shoot rather than pass when an opponent is closer to the ball than this. In mm. From 0.0 to
+# 2000.0
+pressure_distance = 150.0
+
+# A team mate can receive when it is closer than this to where it is going. In mm. From 0.0 to
+# 5000.0
+receiver_reached_distance = 1000.0
+
+# A pass goes at least this far. In mm. From 0.0 to 5000.0
+min_pass_distance = 1000.0
+
+# No pass goes towards our own goal: the most the cosine of the angle between the two directions
+# may be. From -1.0 to 1.0
+max_own_goal_cos = 0.85
+
+# How long passing has to look better than shooting, or the other way round, before the attacker
+# changes its mind. From "0s" to "3s"
+hold = "480ms"
+
+# An opponent closer than this to the way of a pass blocks it. In mm. From 0.0 to 500.0
+pass_blocker_radius = 150.0
+
+# An opponent closer than this to the way to the goal blocks a clearance. In mm. From 0.0 to 500.0
+shot_blocker_radius = 90.0
+
+# The kicker is armed for a shot only when the robot is closer to the ball than this. In mm. From
+# 100.0 to 3000.0
+arm_distance = 400.0
+
+[soccer.skills.kick]
+
+# How far ahead of the plan the robot aims for the ball when it goes to kick it. From "0s" to "1s"
+prediction = "200ms"
+
+# The kick is armed when the robot faces the kick's direction at least this well. In degrees. From
+# 0.5 to 30.0
+max_angle_error = 3.0
+
+# The dribbler runs while the ball is closer to the kicker than this. In mm. From 0.0 to 1000.0
+dribble_distance = 200.0
+
+# Surface speed of the dribbler near the ball. In mm/s. From 0.0 to 10000.0
+dribble_speed = 2000.0
+
+# Force of the dribbler near the ball. In N. From 0.0 to 10.0
+dribble_force = 1.0
+
+# One-touch: the share of the ball's sideways speed that friction at the kicker leaves. From 0.0
+# to 1.0
+one_touch_friction = 0.4
+
+# One-touch: the share of the ball's speed that it keeps by bouncing off the kicker. From 0.0 to
+# 1.0
+one_touch_bounce = 0.14
+
+# One-touch: the speed the kicker adds when the kick itself has none, as for a chip. In mm/s. From
+# 500.0 to 8000.0
+one_touch_kick_speed = 4000.0
+
+[soccer.skills.receive]
+
+# Surface speed of the dribbler while receiving a moving ball. In mm/s. From 0.0 to 10000.0
+dribbler_speed = 2000.0
+
+# Force of the dribbler while receiving a moving ball. In N. From 0.0 to 10.0
+dribbler_force = 1.0
+
+# The dribbler starts this long before the ball arrives. From "0s" to "1s"
+dribbler_lead = "200ms"
+
+# A ball that arrives sooner than this is blocked where it comes, without planning. From "0s" to
+# "1s"
+impact_time = "300ms"
+
+# How far from the kicker the ball's path may pass for that. In mm. From 0.0 to 500.0
+impact_distance = 150.0
+
+# With no way to intercept, the distance from the ball towards our goal at which the robot goes to
+# stand. In mm. From 100.0 to 3000.0
+fallback_distance = 500.0
+
+[soccer.skills.receive.capture]
+
+# Surface speed of the dribbler. In mm/s. From 0.0 to 10000.0
+dribbler_speed = 2000.0
+
+# Force of the dribbler. In N. From 0.0 to 10.0
+dribbler_force = 2.0
+
+# The robot drives into the ball once it faces it to within this. In degrees. From 1.0 to 90.0
+facing_tolerance = 15.0
+
+# Until then it stays this far from touching the ball, to have room to turn. In mm. From 0.0 to
+# 500.0
+approach_gap = 100.0
+
+# How far past touching the ball it aims when it drives in. In mm. From 0.0 to 200.0
+push = 20.0
+
+[soccer.skills.defend]
+
+# Distance from the ball to the edge of the robot that stands in the way of their free kick or
+# kickoff. The rules ask for 500 mm. In mm. From 520.0 to 2000.0
+wall_distance = 700.0
+
+# How far ahead a marking robot looks at the opponent it marks. From "0s" to "1s"
+mark_prediction = "150ms"
+
+# Guard the goal at the edge of our penalty area, wherever the opponent is. Off, the robot stands
+# next to the opponent
+mark_at_penalty_area = true
+
+# How far from our penalty area the centre of a robot stays that marks or stands in the wall. In
+# mm. From 90.0 to 1000.0
+penalty_area_margin = 100.0
+
+[soccer.tactics]
+
+# Distance from the ball of the robot that stands between it and our goal while the game is
+# stopped. The rules ask for 500 mm between the ball and the robot's edge. In mm. From 590.0 to
+# 2000.0
+stop_distance = 650.0
+
+# How far a marking robot stands from its opponent, centre to centre. In mm. From 180.0 to 1000.0
+mark_distance = 220.0
+
+# A marking robot guards the goal, not the pass, while its opponent is closer to our goal than
+# this. In mm. From 0.0 to 9000.0
+mark_goal_distance = 2500.0
+
+# How far behind the ball the robots that are not part of a penalty kick wait. The rules ask for 1
+# m. In mm. From 1090.0 to 4000.0
+penalty_wait_behind = 1200.0
+
+# The most the waiting robots are apart during a penalty kick. In mm. From 200.0 to 2000.0
+penalty_wait_spacing = 800.0
+
+[soccer.tactics.goalie]
+
+# From this far before a ball right beside the goal, the keeper pulls in from its usual distance
+# to the post that is closer to the ball. In degrees. From 1.0 to 90.0
+tight_start_angle = 25.0
+
+# How far the edge of the keeper's own area is inside the edge of our penalty area. In mm. From
+# 0.0 to 1800.0
+box_notch = 900.0
+
+# How far a cleared or saved ball is chipped, to its first touchdown. In mm. From 300.0 to 10000.0
+clear_distance = 5734.0
+
+# Acceleration of a dive, in times of the fast profile's: overshooting costs nothing. From 1.0 to
+# 5.0
+dive_accel_factor = 3.0
+
+# The keeper keeps diving this long after the ball has stopped rolling at the goal. From "0s" to
+# "2s"
+dive_hold = "100ms"
+
+# The keeper keeps clearing this long after the ball has stopped asking for it. From "0s" to "2s"
+clear_hold = "300ms"
+
+[soccer.tactics.defender]
+
+# From this far before a ball right beside the goal, the defender on the far side no longer
+# follows it round and keeps the middle covered. In degrees. From 0.0 to 90.0
+tight_start_angle = 40.0
+
+# The furthest the defenders stand from our penalty area. In mm. From 90.0 to 3000.0
+max_extension = 1100.0
+
+# How far from the goal the defenders stand, as a share of the ball's distance. From 0.0 to 1.0
+ball_distance_share = 0.7
+
+# How far a saved ball is chipped, to its first touchdown. In mm. From 300.0 to 10000.0
+clear_distance = 5734.0
+
+# The defenders keep diving this long after the ball has stopped rolling at the goal. From "0s" to
+# "2s"
+dive_hold = "100ms"
+
+# The other defender has to be closer to the ball's path for this long to take over the dive. From
+# "0s" to "2s"
+diver_hold = "160ms"
+
+[soccer.tactics.circle_ball]
+
+# Closer to the ball than this the robot slows down. In mm. From 200.0 to 3000.0
+slow_distance = 600.0
+
+# Closer to the ball than this the robot starts going round it. In mm. From 120.0 to 1000.0
+circle_distance = 160.0
+
+# For how long the robot has to be that close. From "0s" to "1s"
+circle_hold = "50ms"
+
+# Distance from the ball to the robot's centre while going round it. In mm. From 115.0 to 1000.0
+radius = 140.0
+
+# The robot kicks once it is this well behind the ball. In degrees. From 0.5 to 30.0
+kick_angle = 4.0
+
+# For how long the robot has to be that well behind it. From "0s" to "1s"
+kick_hold = "30ms"
+
+# The robot goes back a step when it is this many times farther away than the step allows. From
+# 1.0 to 3.0
+hysteresis = 1.2
+
+[soccer.tactics.placement]
+
+# How long the robots must be in place before the next step. From "0s" to "2s"
+settle = "333ms"
+
+# Distance from the ball at which the two robots line up before they carry it. In mm. From 170.0
+# to 500.0
+line_up_distance = 250.0
+
+# The most the pass to the robot at the target is kicked with. In mm/s. From 0.0 to 6500.0
+pass_speed = 5000.0
+
+# How far behind the target a pass would roll if nobody received it. More makes the ball arrive
+# faster. In mm. From 0.0 to 3000.0
+pass_beyond = 800.0
+
+# Speed of the kick that brings the ball off a wall or out of a goal. In mm/s. From 0.0 to 6500.0
+wall_kick_speed = 3000.0
+
+[soccer.tactics.penalty_kick]
+
+# How far behind the ball the kicker waits for the referee, from centre to centre. In mm. From
+# 155.0 to 1000.0
+wait_distance = 160.0
+
+# Speed of the kicks that take the ball closer to the goal. In mm/s. From 500.0 to 6500.0
+advance_speed = 1800.0
+
+# Speed of the shot at the goal. In mm/s. From 1000.0 to 6500.0
+shot_speed = 5000.0
+
+# The kicker shoots once the ball is this close to the opponent's goal. In mm. From 1000.0 to
+# 12000.0
+shot_distance = 5500.0
