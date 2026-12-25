@@ -22,7 +22,7 @@ const SPEED: f32 = 3000.0;
 const TURN: f32 = 90.0;
 
 /// The path of the switch that lets held robots move during a halt.
-const IGNORES_HALT: &str = "shell.safety.manual_ignores_halt";
+pub const IGNORES_HALT: &str = "shell.safety.manual_ignores_halt";
 
 /// `pane` is where the whole pane is on the screen.
 pub(super) fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, pane: Rect) {
@@ -87,39 +87,48 @@ fn ownership(
     let on_bench = orders::is_on_bench(cx.stack.held, robot);
     row(ui, robot, "who", |ui| {
         ui.label(RichText::new(format!("{team} {id}")).color(team_color(team)).strong());
-        let enabled = off.is_none();
-        let button = |ui: &mut Ui, on: bool, text: &str, color: Color32, hint: &str| {
-            let text = if on { RichText::new(text).color(color).strong() } else { RichText::new(text) };
-            let response = ui.add_enabled(enabled, Button::new(text).selected(on)).on_hover_text(hint);
-            response.on_disabled_hover_text(off.unwrap_or_default()).clicked() && !closes_list
-        };
-        let elsewhere = !cx.stack.held.orders.is_empty() && cx.stack.held.team != team;
-        let releases = if elsewhere {
-            format!("\nThis gives the {} robots that are held back to the AI.", cx.stack.held.team)
-        } else {
-            String::new()
-        };
-        let hint = format!("Take it from the AI. It stands still until it gets an order.{releases}");
-        if button(ui, held.is_some() && !on_bench, "Hold", HAND, &hint) && (held.is_none() || on_bench) {
+        // Taking a robot of the other team would give those that are held back to the AI
+        // without a word.
+        let other = orders::other_team_held(cx.stack.held, team).map(|other| {
+            format!(
+                "Give the {other} robots back first: the stack takes orders by hand for one team at a time."
+            )
+        });
+        let button =
+            |ui: &mut Ui, on: bool, text: &str, color: Color32, hint: &str, why_not: Option<&str>| {
+                let text = if on { RichText::new(text).color(color).strong() } else { RichText::new(text) };
+                let response =
+                    ui.add_enabled(why_not.is_none(), Button::new(text).selected(on)).on_hover_text(hint);
+                response.on_disabled_hover_text(why_not.unwrap_or_default()).clicked() && !closes_list
+            };
+        let take = off.or(other.as_deref());
+        let hint = "Take it from the AI. It stands still until it gets an order.";
+        if button(ui, held.is_some() && !on_bench, "Hold", HAND, hint, take) && (held.is_none() || on_bench) {
             let seen = state.world.iter().flat_map(|world| &world.robots);
             let pose = seen.into_iter().find(|at| (at.team, at.id) == robot);
             let pose = pose.map(|at| (at.position, at.angle));
             state.hands.hold(cx.stack.held, robot, pose);
         }
-        let hint =
-            format!("Command it directly, without the AI and without vision. It starts halted.{releases}");
-        if button(ui, on_bench, "Bench", BENCH, &hint) && !on_bench {
+        let hint = "Command it directly, without the AI and without vision. It starts halted.";
+        if button(ui, on_bench, "Bench", BENCH, hint, take) && !on_bench {
             state.hands.put_on_bench(cx.stack.held, robot);
         }
-        if held.is_some() && button(ui, false, "Give back to the AI", HAND, "The AI commands it again") {
+        if held.is_some() && button(ui, false, "Give back to the AI", HAND, "The AI commands it again", off) {
             state.hands.give_back(cx.stack.held, robot);
         }
         // On this line and cut to it, so that the buttons below stay where they are.
-        let halted = cx.ops[team.index()].robots[id.index()].halted_by.as_ref().filter(|_| held.is_some());
+        let recorded = &cx.ops[team.index()].robots[id.index()];
+        let halted = recorded.halted_by.as_ref().filter(|_| held.is_some());
+        let elsewhere =
+            held.is_none() && matches!(recorded.owner, Some(ops::Owner::Manual | ops::Owner::Bench));
         let note = match (off, halted) {
             (Some(why), _) => RichText::new(why).color(ui.visuals().warn_fg_color),
             (None, Some(cause)) => RichText::new(format!("does not move: {}", ops::halt_reason(cause)))
                 .color(ui.visuals().error_fg_color),
+            (None, None) if elsewhere => {
+                RichText::new("held by hand, but not by this window: Hold takes it over")
+                    .color(ui.visuals().warn_fg_color)
+            }
             (None, None) => return,
         };
         ui.add(egui::Label::new(note).truncate());
@@ -313,20 +322,22 @@ fn bench(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, robot: Robot, pane: Re
     }
 }
 
+/// The halt and its release, each at its own place whichever of them can be used. A second
+/// click that follows the first too fast finds the same button, which does nothing then.
 fn halt_buttons(ui: &mut Ui, controls: &mut Bench) {
-    if controls.halt {
-        let release = ui.button("Release the halt").on_hover_text(
-            "Lets the controls below move it. It halts again when another robot is chosen, the pane is \
-             hidden, the view is not live or the window loses the focus.",
-        );
-        if release.clicked() {
-            controls.release();
-        }
-        ui.checkbox(&mut controls.discharge, "Discharge the kicker")
-            .on_hover_text("Also empties the kicker's capacitors, while the robot is halted");
-    } else if ui.add(Button::new(RichText::new("HALT").strong()).fill(BENCH.gamma_multiply(0.6))).clicked() {
+    let halt = Button::new(RichText::new("HALT").strong()).fill(BENCH.gamma_multiply(0.6));
+    if ui.add_enabled(!controls.halt, halt).on_disabled_hover_text("It is halted").clicked() {
         controls.stop();
     }
+    let release = ui.add_enabled(controls.halt, Button::new("Release the halt")).on_hover_text(
+        "Lets the controls below move it. It halts again when another robot is chosen, the pane is \
+         hidden, the view is not live or the window loses the focus.",
+    );
+    if release.clicked() {
+        controls.release();
+    }
+    ui.add_enabled(controls.halt, egui::Checkbox::new(&mut controls.discharge, "Discharge the kicker"))
+        .on_hover_text("Also empties the kicker's capacitors, while the robot is halted");
 }
 
 fn drive_row(ui: &mut Ui, robot: Robot, controls: &mut Bench, input: &mut Input) {
@@ -399,9 +410,9 @@ fn keys_down(ui: &Ui) -> Keys {
 /// The switch that lets robots held by hand move while the referee says halt. It is a value
 /// of the stack's config, shown as it is recorded. It has a place that never changes: below the
 /// controls it would slide under a pointer that is about to press one of them.
-pub(super) fn halt_override(ui: &mut Ui, cx: &Cx<'_>, state: &State) {
+pub(super) fn halt_override(ui: &mut Ui, cx: &Cx<'_>) {
     let (off, closes_list) = (cx.why_not_live(), closes_list(ui));
-    let config = &state.config;
+    let config = cx.config;
     let Some(index) = config.entries.iter().position(|entry| entry.path == IGNORES_HALT) else { return };
     let recorded = config.values.get(index).and_then(Option::as_ref);
     let Some(on) = recorded.and_then(|value| value.value.as_bool()) else { return };

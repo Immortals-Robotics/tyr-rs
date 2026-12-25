@@ -340,8 +340,14 @@ pub fn is_on_bench(held: &Manual, robot: Robot) -> bool {
     matches!(order_of(held, robot), Some(ManualOrder::Bench { .. }))
 }
 
+/// The team whose robots are held, when that is not `team`. The stack takes orders by hand
+/// for one team at a time.
+pub fn other_team_held(held: &Manual, team: base::TeamColor) -> Option<base::TeamColor> {
+    (!held.orders.is_empty() && held.team != team).then_some(held.team)
+}
+
 /// Gives a held robot another order. One of the other team than the robots held so far gives
-/// those back first, since the stack takes orders for one team at a time.
+/// those back first; the controls do not offer that ([`other_team_held`]).
 fn put(held: &mut Manual, (team, id): Robot, order: ManualOrder) {
     if held.team != team {
         held.orders.clear();
@@ -424,6 +430,25 @@ impl Hands {
         self.tended = Some(robot);
     }
 
+    /// What becomes of the held robots when the window was not drawn for so long that the
+    /// stack halted them: each stands still, and those on the bench are halted, until a
+    /// person says again what they do. What was being put together stays, to be sent again.
+    pub fn let_go(&mut self, held: &mut Manual) {
+        let team = held.team;
+        for (id, order) in held.orders.iter_mut() {
+            let hand = &mut self.robots[team.index()][id.index()];
+            if let ManualOrder::Bench { command } = order {
+                hand.bench.stop();
+                *command = hand.bench.command(Input::default());
+            } else {
+                *order = ManualOrder::Hold;
+                // Not taken for an order that was given elsewhere and is to be shown.
+                hand.synced = Some(ManualOrder::Hold);
+            }
+        }
+        self.driving = None;
+    }
+
     /// Ends a frame. Every robot on the bench that nobody tended in it is halted, and stays so
     /// until it is released again. That covers a pane that is hidden, another robot chosen,
     /// a view that is paused, a window without the focus and the emergency stop alike.
@@ -463,6 +488,38 @@ mod tests {
             Some(ManualOrder::Bench { command }) => command,
             other => panic!("not on the bench: {other:?}"),
         }
+    }
+
+    #[test]
+    fn robots_that_were_let_go_stand_still_until_they_are_told_again() {
+        let (mut hands, mut held) = driven_ahead();
+        hands.hold(&mut held, FOUR, None);
+        hands.of(FOUR).draft =
+            Draft { kind: Kind::GoTo, target: Some(Vec2::new(1000.0, 0.0)), ..Draft::default() };
+        hands.send(&mut held, FOUR);
+        assert!(matches!(order_of(&held, FOUR), Some(ManualOrder::GoTo { .. })));
+
+        hands.let_go(&mut held);
+        assert_eq!(order_of(&held, FOUR), Some(ManualOrder::Hold));
+        assert_eq!(command(&held, THREE), RobotCommand::HALT);
+        assert_eq!(hands.driving, None);
+        // Tending the bench as before does not move it: the halt has to be released.
+        hands.tend(&mut held, THREE, AHEAD);
+        assert_eq!(command(&held, THREE), RobotCommand::HALT);
+        // What was put together is still there, and one Send away.
+        hands.sync(&held, FOUR);
+        assert_eq!(hands.of(FOUR).draft.kind, Kind::GoTo);
+        hands.send(&mut held, FOUR);
+        assert!(matches!(order_of(&held, FOUR), Some(ManualOrder::GoTo { .. })));
+    }
+
+    #[test]
+    fn robots_of_two_teams_are_not_held_at_once() {
+        let (mut hands, mut held) = (Hands::default(), Manual::default());
+        assert_eq!(other_team_held(&held, TeamColor::Yellow), None);
+        hands.hold(&mut held, THREE, None);
+        assert_eq!(other_team_held(&held, TeamColor::Yellow), Some(TeamColor::Blue));
+        assert_eq!(other_team_held(&held, TeamColor::Blue), None);
     }
 
     /// Blue 3 on the bench, released and driven ahead with the keys.

@@ -29,7 +29,7 @@ pub(super) fn lines(recorded: &Recorded) -> Vec<Line<'_>> {
     recorded.entries.iter().enumerate().filter_map(line).collect()
 }
 
-pub(super) fn show(ui: &Ui, state: &mut State, requests: &mut Vec<Request>) {
+pub(super) fn show(ui: &Ui, state: &mut State, recorded: &Recorded, requests: &mut Vec<Request>) {
     if !state.saving {
         return;
     }
@@ -38,7 +38,7 @@ pub(super) fn show(ui: &Ui, state: &mut State, requests: &mut Vec<Request>) {
         state.saving = false;
         return;
     }
-    let lines = lines(&state.recorded);
+    let lines = lines(recorded);
     let mut open = true;
     let mut done = false;
     let window = Window::new("Save the configuration")

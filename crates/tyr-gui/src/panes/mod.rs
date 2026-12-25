@@ -14,6 +14,7 @@ use base::{RobotId, TeamColor, Timestamp, Vec2};
 use eframe::glow;
 use record::reader::{Reader, State as SessionState, StreamId};
 
+use crate::cfg::Recorded;
 use crate::index::Index;
 use crate::link::Link;
 use crate::ops::TeamOps;
@@ -163,6 +164,8 @@ pub struct Stack<'a> {
     /// it, so what is shown is what is happening. A control that acts on what is shown, such
     /// as sending a robot to a point of the field, is offered only then.
     pub live: bool,
+    /// The stack is the one a demo plays inside this window: no robot hears it.
+    pub demo: bool,
     /// The robots held by hand and their orders. A pane changes it; the window repeats it to
     /// the stack for as long as it is drawn, and shows it whichever pane is in front.
     pub held: &'a mut Manual,
@@ -171,7 +174,7 @@ pub struct Stack<'a> {
 impl<'a> Stack<'a> {
     /// No stack: what a pane sees of a recording that nobody is writing.
     pub fn none(held: &'a mut Manual) -> Self {
-        Self { link: None, connected: false, status: None, live: false, held }
+        Self { link: None, connected: false, status: None, live: false, demo: false, held }
     }
 
     /// Sends `request` at once. A refusal is shown by the window.
@@ -229,6 +232,8 @@ pub struct Cx<'a> {
     pub transport: &'a mut Transport,
     /// What the shell recorded about people and robots at the cursor, by [`TeamColor::index`].
     pub ops: &'a [TeamOps; 2],
+    /// The configuration the session recorded, as it was at the cursor.
+    pub config: &'a Recorded,
     /// The one robot that is chosen in the whole window.
     pub selected: &'a mut Option<Robot>,
     pub pick: &'a mut Pick,

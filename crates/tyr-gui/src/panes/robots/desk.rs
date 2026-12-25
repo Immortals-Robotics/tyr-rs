@@ -7,6 +7,7 @@ use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 
 use super::orders::{is_on_bench, order_of};
 use super::*;
+use crate::cfg::Recorded;
 use crate::index::Index;
 use crate::panes::{Pick, PointOf, Stack, Want};
 use crate::sites::SiteFilter;
@@ -26,6 +27,7 @@ struct Desk {
     index: Index,
     transport: Transport,
     state: State,
+    config: Recorded,
     held: Manual,
     selected: Option<Robot>,
     pick: Pick,
@@ -51,6 +53,7 @@ impl Desk {
             index,
             transport: Transport { cursor: at(2.9), ..Transport::default() },
             state: State::default(),
+            config: Recorded::default(),
             held: Manual::default(),
             selected: Some(THREE),
             pick: Pick::default(),
@@ -87,6 +90,7 @@ impl Desk {
         };
         let mut output = self.ctx.clone().run_ui(input, |ui| {
             let session = self.recording.session(&self.index);
+            self.config.update(session.reader, session.serial, self.transport.cursor);
             let mut ops = TeamColor::BOTH.map(|team| ops::read(&session, team, self.transport.cursor));
             ops[THREE.0.index()].robots[THREE.1.index()].halted_by = self.halted_by.map(String::from);
             if self.lost_four {
@@ -104,10 +108,12 @@ impl Desk {
                     connected: true,
                     status: Some(status),
                     live: self.live,
+                    demo: false,
                     held: &mut self.held,
                 },
                 transport: &mut self.transport,
                 ops: &ops,
+                config: &self.config,
                 selected: &mut self.selected,
                 pick: &mut self.pick,
                 step_by: &mut None,

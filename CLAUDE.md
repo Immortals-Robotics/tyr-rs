@@ -65,7 +65,7 @@ recording, recorded time) and the in-process simulator (virtual time).
 | `io` | sockets, wire-to-internal conversion, robot link, log reader | base, proto, config, record |
 | `tyr` | drivers, thread wiring, CLI | all of the above |
 | module crates | `vision`, `referee`, `nav`, `soccer` | base, config, record, jobs (soccer also nav) |
-| `tyr-gui` | the viewer and the controls of a running stack | base, config, record, proto, io, the egui crates |
+| `tyr-gui` | the viewer and the controls of a running stack | base, config, record, io, the egui crates |
 
 `tyr-gui` never links a module crate or `tyr`; `io` is for `io::control`, its socket to the
 stack. It is not part of the deterministic stack, so it uses std maths, threads and clocks

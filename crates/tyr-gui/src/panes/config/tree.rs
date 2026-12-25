@@ -210,8 +210,14 @@ struct Editing<'a> {
     edited: bool,
 }
 
-pub(super) fn show(ui: &mut Ui, session: &Session<'_>, state: &mut State, requests: &mut Vec<Request>) {
-    let State { rows, recorded, closed, opened, values_table, echoes, trouble, .. } = state;
+pub(super) fn show(
+    ui: &mut Ui,
+    session: &Session<'_>,
+    state: &mut State,
+    recorded: &Recorded,
+    requests: &mut Vec<Request>,
+) {
+    let State { rows, closed, opened, values_table, echoes, trouble, .. } = state;
     if rows.is_empty() {
         ui.weak("No value passes the search and the filters.");
         return;

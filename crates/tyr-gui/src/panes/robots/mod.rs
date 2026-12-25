@@ -14,13 +14,13 @@ use toml_edit::{Table, value};
 use super::field::scene::Freshness;
 use super::field::world::{self, World, age};
 use super::{Cx, Robot, Session};
-use crate::cfg::Recorded;
 use crate::ops::{self, Feedback, Owner, RobotOps, TeamOps};
 use crate::widgets::table::{self, Column, Row, Spec, TableState};
 use crate::widgets::team_color;
 use crate::{settings, timefmt};
 
 mod controls;
+pub use controls::IGNORES_HALT;
 pub mod orders;
 
 use orders::Hands;
@@ -49,7 +49,6 @@ pub struct State {
     world: Option<World>,
     /// The session and the record that `world` was read from.
     world_from: Option<(u64, u64)>,
-    config: Recorded,
 }
 
 impl Default for State {
@@ -64,7 +63,6 @@ impl Default for State {
             rows: [0; 2],
             world: None,
             world_from: None,
-            config: Recorded::default(),
         }
     }
 }
@@ -92,9 +90,6 @@ pub fn load(table: &Table) -> State {
 pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     state.shown = true;
     let Some(session) = cx.session else { return super::no_session(ui) };
-    if state.config.update(session.reader, session.serial, cx.transport.cursor) {
-        ui.request_repaint();
-    }
     read_world(state, &session, cx);
     if state.selected != *cx.selected {
         // Chosen on the field: show it.
@@ -106,7 +101,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
 
     let pane = ui.max_rect();
     heading(ui, cx, state);
-    controls::halt_override(ui, cx, state);
+    controls::halt_override(ui, cx);
     let team = &cx.ops[state.team.index()];
     let there = listed(team, state.world.as_ref(), state.team, cx.stack.held);
     if !cx.stack.live {
@@ -128,6 +123,11 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     egui::ScrollArea::vertical().id_salt("controls").auto_shrink(false).show(ui, |ui| {
         controls::ui(ui, cx, state, pane);
     });
+}
+
+/// Makes every held robot stand still, after a time in which the window was not drawn.
+pub fn let_go(state: &mut State, held: &mut Manual) {
+    state.hands.let_go(held);
 }
 
 /// Ends the pane's part of a frame, also of one in which it was not drawn: whatever moves only
@@ -234,15 +234,16 @@ fn heading(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
 const LOW_BATTERY: std::ops::RangeInclusive<f32> = 5.0..=60.0;
 
 const COLUMNS: [Column; 9] = [
-    Column { title: "Id", width: 26.0 },
-    Column { title: "By", width: 48.0 },
-    Column { title: "State", width: 168.0 },
-    Column { title: "Order", width: 100.0 },
-    Column { title: "Battery", width: 54.0 },
+    Column { title: "Id", width: 24.0 },
+    Column { title: "By", width: 44.0 },
+    Column { title: "State", width: 164.0 },
+    // Wide enough for `go to -10000, -10000`: a coordinate that is cut reads as another one.
+    Column { title: "Order", width: 130.0 },
+    Column { title: "Battery", width: 50.0 },
     Column { title: "Kicker", width: 94.0 },
     Column { title: "Ball", width: 34.0 },
-    Column { title: "Temp", width: 44.0 },
-    Column { title: "Heard", width: 60.0 },
+    Column { title: "Temp", width: 40.0 },
+    Column { title: "Heard", width: 52.0 },
 ];
 
 fn robot_table(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, robots: &[RobotId], there: u16) {

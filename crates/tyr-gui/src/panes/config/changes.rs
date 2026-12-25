@@ -49,7 +49,8 @@ pub(super) fn change_rows(recorded: &Recorded, query: &Query, sort: Option<(usiz
 }
 
 pub(super) fn show(ui: &mut Ui, cx: &mut Cx<'_>, session: &Session<'_>, state: &mut State) {
-    let State { changes, recorded, changes_table, .. } = state;
+    let State { changes, changes_table, .. } = state;
+    let recorded = cx.config;
     if recorded.changes.is_empty() {
         ui.weak("Nothing was changed while this session was recorded.");
         return;

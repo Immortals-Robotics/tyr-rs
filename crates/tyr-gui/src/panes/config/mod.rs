@@ -48,7 +48,6 @@ pub struct State {
     values_table: TableState,
     changes_table: TableState,
 
-    recorded: Recorded,
     /// What is shown is what the stack runs with, so it can be edited.
     live: bool,
     /// How many edits wait for a save, as the stack says.
@@ -97,11 +96,9 @@ const UNSAVED: Color32 = Color32::from_rgb(0xf4, 0x72, 0xb6);
 
 pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     let Some(session) = cx.session else { return super::no_session(ui) };
-    if state.recorded.update(session.reader, session.serial, cx.transport.cursor) {
-        ui.ctx().request_repaint();
-    }
-    if state.recorded.entries.is_empty() && state.recorded.changes.is_empty() {
-        let problems: Vec<_> = state.recorded.problems().collect();
+    let recorded = cx.config;
+    if recorded.entries.is_empty() && recorded.changes.is_empty() {
+        let problems: Vec<_> = recorded.problems().collect();
         if problems.is_empty() {
             ui.weak("This session has no configuration recorded.");
         } else {
@@ -114,22 +111,21 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
 
     let mut requests = Vec::new();
     heading(ui, cx, &session, state, &mut requests);
-    controls(ui, state);
-    if state.stale || state.generation != state.recorded.generation {
-        rebuild(state);
+    controls(ui, state, recorded);
+    if state.stale || state.generation != recorded.generation {
+        rebuild(state, recorded);
     }
     if state.show_changes {
         changes::show(ui, cx, &session, state);
     } else {
-        tree::show(ui, &session, state, &mut requests);
+        tree::show(ui, &session, state, recorded, &mut requests);
     }
-    save_dialog::show(ui, state, &mut requests);
+    save_dialog::show(ui, state, recorded, &mut requests);
 
     if !state.live {
         return;
     }
     requests.into_iter().for_each(|request| cx.stack.send(request));
-    let recorded = &state.recorded;
     let before = state.echoes.len();
     for (path, text) in state.echoes.end_frame(now, |path| recorded.value(path)) {
         // A value that cannot be sent was not taken for an edit in the first place.
@@ -160,9 +156,6 @@ fn follow_stack(cx: &Cx<'_>, state: &mut State, now: f64) {
     state.drawn = now;
     state.trouble.take_if(|trouble| now - trouble.since > TROUBLE_TIME);
     state.pending = cx.stack.status.map_or(0, |status| status.config_pending);
-    if let Some(status) = cx.stack.status.filter(|_| state.live) {
-        state.recorded.note_status(status.config_pending, status.config_version);
-    }
 }
 
 /// A text that must fit as a whole: a path that is cut is another path.
@@ -207,7 +200,7 @@ fn take_back(path: &str, back: Back) -> Option<Request> {
 fn heading(ui: &mut Ui, cx: &Cx<'_>, session: &Session<'_>, state: &mut State, requests: &mut Vec<Request>) {
     ui.horizontal_wrapped(|ui| {
         let time = timefmt::session(cx.transport.cursor, session.range.0);
-        match state.recorded.version {
+        match cx.config.version {
             Some(version) if state.live => {
                 ui.weak(format!("The running configuration, version {version}. Edits apply at once."));
             }
@@ -217,7 +210,7 @@ fn heading(ui: &mut Ui, cx: &Cx<'_>, session: &Session<'_>, state: &mut State, r
             }
             None => _ = ui.weak(format!("No configuration recorded yet at {time}.")),
         }
-        let problems: Vec<_> = state.recorded.problems().collect();
+        let problems: Vec<_> = cx.config.problems().collect();
         if !problems.is_empty() {
             let text = count(problems.len(), "problem");
             // A damaged record can yield thousands.
@@ -228,16 +221,10 @@ fn heading(ui: &mut Ui, cx: &Cx<'_>, session: &Session<'_>, state: &mut State, r
     if !state.live {
         return;
     }
-    // Always there, so that the tree does not move when the first edit is made.
+    // Always there, so that the tree does not move when the first edit is made, and the
+    // buttons before the text, so that they do not move when the number in it grows.
     ui.horizontal(|ui| {
         let waiting = state.pending > 0;
-        let edits = match state.pending {
-            0 => "Everything is saved".to_string(),
-            1 => "1 edit is not saved".to_string(),
-            n => format!("{n} edits are not saved"),
-        };
-        let color = if waiting { UNSAVED } else { ui.visuals().weak_text_color() };
-        ui.colored_label(color, edits);
         let save = ui.add_enabled(waiting, egui::Button::new("Save..."));
         if save.on_hover_text("Shows what would be written, and asks").clicked() {
             state.saving = true;
@@ -251,14 +238,21 @@ fn heading(ui: &mut Ui, cx: &Cx<'_>, session: &Session<'_>, state: &mut State, r
                 }
             });
         });
+        let edits = match state.pending {
+            0 => "Everything is saved".to_string(),
+            1 => "1 edit is not saved".to_string(),
+            n => format!("{n} edits are not saved"),
+        };
+        let color = if waiting { UNSAVED } else { ui.visuals().weak_text_color() };
+        ui.colored_label(color, edits);
     });
 }
 
-fn controls(ui: &mut Ui, state: &mut State) {
+fn controls(ui: &mut Ui, state: &mut State, recorded: &Recorded) {
     let mut stale = false;
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(&mut state.show_changes, false, "Values");
-        let changes = format!("Changes ({})", state.recorded.changes.len());
+        let changes = format!("Changes ({})", recorded.changes.len());
         ui.selectable_value(&mut state.show_changes, true, changes);
         if state.show_changes {
             return;
@@ -287,7 +281,7 @@ fn controls(ui: &mut Ui, state: &mut State) {
             stale = true;
         }
         if ui.small_button("Close all").clicked() {
-            for entry in &state.recorded.entries {
+            for entry in &recorded.entries {
                 let groups = entry.path.match_indices('.').map(|(end, _)| entry.path[..end].to_string());
                 state.closed.extend(groups);
             }
@@ -295,17 +289,17 @@ fn controls(ui: &mut Ui, state: &mut State) {
         }
     });
     let shown = if state.show_changes {
-        (state.changes.len(), state.recorded.changes.len())
+        (state.changes.len(), recorded.changes.len())
     } else {
-        (state.passing, state.recorded.entries.len())
+        (state.passing, recorded.entries.len())
     };
     let hint = "Search names, descriptions, values";
     stale |= search::bar(ui, &mut state.search, hint, Some(shown)).changed();
     state.stale |= stale;
 }
 
-fn rebuild(state: &mut State) {
-    let State { recorded, echoes, live, .. } = &*state;
+fn rebuild(state: &mut State, recorded: &Recorded) {
+    let State { echoes, live, .. } = &*state;
     let live = *live;
     let query = Query::parse(&state.search);
     let all = 0..recorded.entries.len();
@@ -389,21 +383,21 @@ mod tests {
     use crate::testing::{Recording, at};
 
     /// The state of the pane over a demo session, `seconds` into it.
-    fn demo(name: &str, seconds: f64) -> State {
+    fn demo(name: &str, seconds: f64) -> (State, Recorded) {
         let recording = Recording::demo(name, 30.0);
-        let mut state = State::default();
-        state.recorded.update(&recording.reader, 1, at(seconds));
-        rebuild(&mut state);
-        state
+        let (mut state, mut recorded) = (State::default(), Recorded::default());
+        recorded.update(&recording.reader, 1, at(seconds));
+        rebuild(&mut state, &recorded);
+        (state, recorded)
     }
 
-    fn names(state: &State) -> Vec<String> {
+    fn names(state: &State, recorded: &Recorded) -> Vec<String> {
         let name = |row: &Row| match row {
             Row::Group { path, depth, open, .. } => {
                 format!("{}{} {}", "  ".repeat(*depth), if *open { "-" } else { "+" }, last_step(path))
             }
             Row::Entry { index, depth, .. } => {
-                format!("{}{}", "  ".repeat(*depth), last_step(&state.recorded.entries[*index].path))
+                format!("{}{}", "  ".repeat(*depth), last_step(&recorded.entries[*index].path))
             }
             Row::Part { depth, part, .. } => format!("{}{}", "  ".repeat(*depth), part.name),
         };
@@ -412,16 +406,16 @@ mod tests {
 
     #[test]
     fn the_tree_puts_the_values_of_a_group_before_its_groups() {
-        let mut state = demo("config-tree", 1.0);
-        let rows = names(&state);
+        let (mut state, recorded) = demo("config-tree", 1.0);
+        let rows = names(&state, &recorded);
         assert_eq!(rows[..5], ["- shell", "  tick_rate", "  teams", "  - network", "    vision"]);
         assert_eq!(rows[5..8], ["  - safety", "    manual_timeout", "    manual_ignores_halt"]);
         assert_eq!(rows[8..10], ["- soccer", "  name"], "declared after the groups of soccer");
         assert_eq!(rows.len(), 14 + 10);
 
         state.closed.extend(["soccer".to_string(), "vision.ball".to_string()]);
-        rebuild(&mut state);
-        let rows = names(&state);
+        rebuild(&mut state, &recorded);
+        let rows = names(&state, &recorded);
         assert_eq!(rows[8..], ["+ soccer", "- vision", "  merge_distance", "  + ball"]);
         assert!(
             matches!(state.rows[8], Row::Group { inside: Counts { values: 7, modified: 0, .. }, .. }),
@@ -433,16 +427,16 @@ mod tests {
 
     #[test]
     fn filters_leave_what_was_asked_for() {
-        let mut state = demo("config-filter", 10.0);
+        let (mut state, recorded) = demo("config-filter", 10.0);
         assert_eq!((state.passing, state.modified, state.changed), (14, 2, 3));
         state.only_modified = true;
-        rebuild(&mut state);
+        rebuild(&mut state, &recorded);
         assert_eq!(
-            names(&state),
+            names(&state, &recorded),
             ["- soccer", "  - goalie", "    box_notch", "- vision", "  merge_distance"]
         );
         (state.only_modified, state.only_changed) = (false, true);
-        rebuild(&mut state);
+        rebuild(&mut state, &recorded);
         assert_eq!(state.passing, 3, "also those that change after the cursor");
         state.only_changed = false;
 
@@ -454,45 +448,45 @@ mod tests {
             ("multicast", vec!["- shell", "  - network", "    vision"]),
         ] {
             state.search = search.to_string();
-            rebuild(&mut state);
-            assert_eq!(names(&state), found, "{search}");
+            rebuild(&mut state, &recorded);
+            assert_eq!(names(&state, &recorded), found, "{search}");
         }
     }
 
     #[test]
     fn the_parts_of_an_open_value_are_rows_while_it_can_be_edited() {
-        let mut state = demo("config-parts", 1.0);
+        let (mut state, recorded) = demo("config-parts", 1.0);
         state.opened.insert("soccer.kickoff.positions".to_string());
-        rebuild(&mut state);
+        rebuild(&mut state, &recorded);
         assert_eq!(state.rows.len(), 14 + 10, "a recording is only shown");
         state.live = true;
-        rebuild(&mut state);
-        let at = names(&state).iter().position(|name| name.ends_with("positions")).unwrap();
-        assert_eq!(names(&state)[at..at + 3], ["    positions", "      [0]", "      [1]"]);
+        rebuild(&mut state, &recorded);
+        let at = names(&state, &recorded).iter().position(|name| name.ends_with("positions")).unwrap();
+        assert_eq!(names(&state, &recorded)[at..at + 3], ["    positions", "      [0]", "      [1]"]);
 
         // An edit that is on its way has the parts it will have.
         let one = Toml::new(&"[[1.0, 2.0]]".parse().unwrap());
         state.echoes.edit("soccer.kickoff.positions", Some(one), false, 0.0);
-        rebuild(&mut state);
+        rebuild(&mut state, &recorded);
         assert_eq!(state.rows.len(), 14 + 10 + 1);
     }
 
     #[test]
     fn edits_that_are_not_saved_are_marked_and_filtered_while_live() {
-        let mut state = demo("config-unsaved", 10.0);
+        let (mut state, mut recorded) = demo("config-unsaved", 10.0);
         assert_eq!(state.unsaved, 0, "nobody knows of a recording what was saved later");
         (state.live, state.only_unsaved) = (true, true);
-        rebuild(&mut state);
+        rebuild(&mut state, &recorded);
         assert_eq!((state.unsaved, state.passing), (1, 1));
-        assert_eq!(names(&state), ["- soccer", "  - goalie", "    box_notch"]);
+        assert_eq!(names(&state, &recorded), ["- soccer", "  - goalie", "    box_notch"]);
         assert!(matches!(state.rows[0], Row::Group { inside: Counts { unsaved: 1, .. }, .. }));
-        let listed: Vec<_> = save_dialog::lines(&state.recorded)
+        let listed: Vec<_> = save_dialog::lines(&recorded)
             .iter()
             .map(|line| (line.entry.path.clone(), line.before.text.clone(), line.now.unwrap().text.clone()))
             .collect();
         assert_eq!(listed, [("soccer.goalie.box_notch".into(), "600.0".into(), "900.0".into())]);
-        state.recorded.note_status(0, 2);
-        rebuild(&mut state);
+        recorded.note_status(0, 2);
+        rebuild(&mut state, &recorded);
         assert_eq!((state.unsaved, state.passing), (0, 0));
     }
 
@@ -510,16 +504,16 @@ mod tests {
 
     #[test]
     fn changes_can_be_searched_and_sorted() {
-        let mut state = demo("config-changes", 10.0);
+        let (mut state, recorded) = demo("config-changes", 10.0);
         assert_eq!(state.changes, [0, 1, 2]);
         state.changes_table.sort = Some((1, false));
-        rebuild(&mut state);
+        rebuild(&mut state, &recorded);
         assert_eq!(state.changes, [1, 2, 0], "by path");
         state.changes_table.sort = Some((0, true));
-        rebuild(&mut state);
+        rebuild(&mut state, &recorded);
         assert_eq!(state.changes, [2, 1, 0]);
         state.search = "cone".into();
-        rebuild(&mut state);
+        rebuild(&mut state, &recorded);
         assert_eq!(state.changes, [2]);
     }
 

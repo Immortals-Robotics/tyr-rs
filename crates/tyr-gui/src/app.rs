@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
+use std::time::Instant;
 
 use base::msg::Manual;
 use base::{Duration, TeamColor};
@@ -14,11 +15,12 @@ use egui_tiles::{Tile, TileId, Tiles, Tree, UiResponse};
 use record::reader::State as SessionState;
 use toml_edit::{DocumentMut, Item, Table};
 
+use crate::cfg::Recorded;
 use crate::controls::{self, Notices};
 use crate::demo;
-use crate::link::{Link, View};
-use crate::ops;
-use crate::panes::{self, Action, Cx, Pane, Panes, Pick, Robot, STALE, Session, Stack};
+use crate::link::{Hold, Link, View};
+use crate::ops::{self, Owner, TeamOps};
+use crate::panes::{self, Action, Cx, Pane, Panes, Pick, Robot, STALE, Session, Stack, Want};
 use crate::sites::{SiteFilter, Switched};
 use crate::source::Source;
 use crate::transport::{Mode, Transport};
@@ -41,9 +43,11 @@ pub struct App {
     root: PathBuf,
     /// The folder dialog that is open, if any; it answers from its own thread.
     picking: Option<Receiver<Option<PathBuf>>>,
-    /// A demo session that is being written.
+    /// A demo session that is being written, by a made-up stack that the link is to then.
     demo: Option<demo::Live>,
     gl: Option<Arc<glow::Context>>,
+    /// The port a real stack is looked for on.
+    port: u16,
     /// `None` when its thread could not be started.
     link: Option<Link>,
     /// The robots held by hand, repeated to the stack in every frame.
@@ -56,10 +60,20 @@ pub struct App {
     /// A point of the field that the robots pane asks for.
     pick: Pick,
     ops: ops::Cache,
+    /// The configuration of the open session at the cursor, for every pane.
+    config: Recorded,
     /// The recording directory the stack last reported, to notice when it starts another.
     stack_session: String,
-    /// The [`View::connection`] that `held` was said to.
-    connection: u64,
+    /// The [`View::epoch`] that `held` was decided in.
+    epoch: u64,
+    /// The robots `held` had in the frame before, and when that last became another set.
+    /// What the recording says about who holds a robot is behind by a few frames then.
+    held_before: (TeamColor, u16),
+    held_changed: Instant,
+    /// The point of the field that is asked for, and since when.
+    pick_asked: Option<(Want, Instant)>,
+    row: controls::Row,
+    live_dir: SameDir,
     /// A text was being typed or a menu was open at the end of the last frame. egui lets go
     /// of both before the frame in which Esc reaches the window, and that Esc is not ours.
     busy: bool,
@@ -69,6 +83,11 @@ pub struct App {
 /// How often the window is drawn at least while it holds robots: often enough that the
 /// link never finds the orders stale.
 const HOLD_FRAME: std::time::Duration = std::time::Duration::from_millis(30);
+/// A question for a point of the field is taken back after this long. While it is open Esc
+/// answers it and does not stop, which nobody remembers minutes later.
+const PICK_TIME: std::time::Duration = std::time::Duration::from_secs(20);
+/// For this long after this window let a robot go, the recording may still show it held.
+const RECORDING_LAG: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// What to open at the start.
 pub enum Start {
@@ -110,14 +129,21 @@ impl App {
             picking: None,
             demo: None,
             gl: cc.gl.clone(),
+            port,
             link: None,
             held: Manual::default(),
             holding: false,
             selected: None,
             pick: Pick::default(),
             ops: ops::Cache::default(),
+            config: Recorded::default(),
             stack_session: String::new(),
-            connection: 0,
+            epoch: 0,
+            held_before: (TeamColor::default(), 0),
+            held_changed: Instant::now(),
+            pick_asked: None,
+            row: controls::Row::default(),
+            live_dir: SameDir::default(),
             busy: false,
             notices: Notices::default(),
         };
@@ -154,6 +180,9 @@ impl App {
         }
     }
 
+    /// Starts a demo, which plays the stack too, on a port of its own. From then on the
+    /// stop and every other control go to that one, and the top bar says so. The menu does
+    /// not offer this while a real stack is connected.
     fn open_demo(&mut self, ctx: &egui::Context) {
         // The session being shown goes first: on Windows its files cannot be replaced
         // while they are mapped.
@@ -162,12 +191,18 @@ impl App {
         match demo::start_live() {
             Ok(live) => {
                 self.open(&live.dir.clone(), ctx);
-                // The demo plays the stack too, on a port of its own.
                 self.connect(live.port, ctx);
                 self.demo = Some(live);
             }
             Err(error) => self.problem = Some(format!("Cannot write a demo session: {error}")),
         }
+    }
+
+    /// Ends the demo and looks for a real stack again.
+    fn close_demo(&mut self, ctx: &egui::Context) {
+        self.source = None;
+        self.demo = None;
+        self.connect(self.port, ctx);
     }
 
     /// Looks for a stack on `port` from now on, and forgets the one before.
@@ -191,12 +226,13 @@ impl App {
         if let Some(due) = self.notices.expire() {
             ctx.request_repaint_after(due);
         }
-        if !view.connected || view.connection != self.connection {
+        if !view.connected || view.epoch != self.epoch {
             // A stack that comes back is not handed robots it never heard of, also when this
-            // window was not drawn while it was away.
+            // window was not drawn while it was away. And one that refused the orders is not
+            // asked again until somebody takes a robot anew.
             self.held.orders.clear();
             self.holding = false;
-            self.connection = view.connection;
+            self.epoch = view.epoch;
         }
         let session = view.status.map(|status| status.session.as_str().to_string()).unwrap_or_default();
         if view.status.is_some() && session != self.stack_session {
@@ -218,13 +254,28 @@ impl App {
     /// Repeats the held robots to the stack. Once per frame, after the panes had their say.
     fn hold(&mut self, ctx: &egui::Context) {
         let Some(link) = &self.link else { return };
-        let held = !self.held.orders.is_empty();
-        if held || self.holding {
-            link.hold(&self.held, self.connection);
+        if renew(link, &mut self.held, &mut self.holding, self.epoch, &mut self.panes.robots) {
+            self.notices.say(
+                "This window was not drawn for a moment, so the robots held by hand were halted. \
+                 They stand still now until they get an order again."
+                    .into(),
+            );
         }
-        self.holding = held;
-        if held {
+        if self.holding {
             ctx.request_repaint_after(HOLD_FRAME);
+        }
+    }
+
+    /// Takes back a question for a point of the field that nobody answered for [`PICK_TIME`].
+    fn expire_pick(&mut self, ctx: &egui::Context) {
+        let want = self.pick.want;
+        if want != self.pick_asked.map(|(want, _)| want) {
+            self.pick_asked = want.map(|want| (want, Instant::now()));
+        }
+        let Some((_, since)) = self.pick_asked else { return };
+        match PICK_TIME.checked_sub(since.elapsed()) {
+            Some(left) => ctx.request_repaint_after(left),
+            None => (self.pick.want, self.pick_asked) = (None, None),
         }
     }
 
@@ -304,21 +355,49 @@ impl eframe::App for App {
             let live = view.connected
                 && self.transport.mode == Mode::Follow
                 && session.zip(stack_dir).is_some_and(|(session, dir)| {
-                    session.is_live() && !dir.as_os_str().is_empty() && same_dir(session.dir, dir)
+                    session.is_live() && !dir.as_os_str().is_empty() && self.live_dir.ask(session.dir, dir)
                 });
+            let ops = self.ops.update(session.as_ref(), self.transport.cursor);
+            if let Some(session) = &session
+                && self.config.update(session.reader, session.serial, self.transport.cursor)
+            {
+                ctx.request_repaint();
+            }
+            if let Some(status) = view.status.filter(|_| live) {
+                self.config.note_status(status.config_pending, status.config_version);
+            }
+            let ignores_halt = live
+                && self
+                    .config
+                    .value(panes::robots::IGNORES_HALT)
+                    .is_some_and(|value| value.value.as_bool() == Some(true));
+            let now_held = (self.held.team, self.held.orders.mask());
+            if now_held != self.held_before {
+                (self.held_before, self.held_changed) = (now_held, Instant::now());
+            }
+            let settled = self.held_changed.elapsed() >= RECORDING_LAG;
+            let elsewhere = if live && settled {
+                held_elsewhere(ops, &self.held, self.transport.cursor)
+            } else {
+                Vec::new()
+            };
+            if live && !settled {
+                ctx.request_repaint_after(RECORDING_LAG);
+            }
             let stack = Stack {
                 link: self.link.as_ref(),
                 connected: view.connected,
                 status: view.status,
                 live,
+                demo: self.demo.is_some(),
                 held: &mut self.held,
             };
-            let ops = self.ops.update(session.as_ref(), self.transport.cursor);
             let mut cx = Cx {
                 session,
                 stack,
                 transport: &mut self.transport,
                 ops,
+                config: &self.config,
                 selected: &mut self.selected,
                 pick: &mut self.pick,
                 step_by: &mut self.step_by,
@@ -338,10 +417,15 @@ impl eframe::App for App {
             if controls::stop_key(&ctx, cx.stack.connected, self.busy) {
                 cx.stack.send(base::msg::control::Request::Stop);
             }
-            let mut refusals_top = 0.0;
+            let mut notices_top = 0.0;
             egui::Panel::top("top").show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
-                    menu_bar(ui, &mut self.tree, &mut menu);
+                    let demo = match (cx.stack.demo, cx.stack.connected) {
+                        (true, _) => Demo::Running,
+                        (false, true) => Demo::Barred,
+                        (false, false) => Demo::Offered,
+                    };
+                    menu_bar(ui, &mut self.tree, &mut menu, demo);
                     ui.separator();
                     // The stack's controls keep their place at the right end; the status
                     // takes what is left.
@@ -355,10 +439,17 @@ impl eframe::App for App {
                         });
                     });
                 });
-                controls::state_row(ui, &mut cx.stack, self.problem.as_deref());
-                refusals_top = ui.max_rect().bottom();
+                let told = controls::Told {
+                    problem: self.problem.as_deref(),
+                    esc: controls::esc_now(&ctx, self.busy, cx.pick.want.is_some()),
+                    elsewhere: &elsewhere,
+                    ignores_halt,
+                    stop_unanswered: view.stop_unanswered,
+                };
+                controls::state_row(ui, &mut self.row, &mut cx.stack, &told);
+                notices_top = ui.max_rect().bottom();
             });
-            controls::refusals(&ctx, refusals_top, &mut self.notices);
+            controls::notices(&ctx, notices_top, &mut self.notices);
             egui::Panel::bottom("timeline")
                 .resizable(false)
                 .show(ui, |ui| timeline::ui(ui, &mut cx, &mut self.timeline));
@@ -374,8 +465,12 @@ impl eframe::App for App {
             self.pick_folder(&ctx);
         }
         self.hold(&ctx);
+        self.expire_pick(&ctx);
         if menu.demo {
             self.open_demo(&ctx);
+        }
+        if menu.close_demo {
+            self.close_demo(&ctx);
         }
         if menu.close {
             self.source = None;
@@ -413,11 +508,79 @@ impl eframe::App for App {
     }
 }
 
+/// Says to the stack what is held by hand in this frame, and once more after the last robot
+/// was let go. Returns whether the orders had lapsed: the window was not drawn for so long
+/// that the stack halted the robots. What they were doing is not taken up again behind the
+/// back of whoever sits here now; they are held standing still instead.
+fn renew(
+    link: &Link,
+    held: &mut Manual,
+    holding: &mut bool,
+    epoch: u64,
+    robots: &mut panes::robots::State,
+) -> bool {
+    let any = !held.orders.is_empty();
+    let lapsed = (any || *holding) && link.hold(held, epoch) == Hold::Lapsed;
+    if lapsed {
+        panes::robots::let_go(robots, held);
+        link.hold(held, epoch);
+    }
+    *holding = any;
+    lapsed && any
+}
+
 /// Whether two paths name one directory. Paths that cannot be resolved are compared as they
 /// are written.
 fn same_dir(a: &Path, b: &Path) -> bool {
     let resolved = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     a == b || resolved(a) == resolved(b)
+}
+
+/// [`same_dir`] for the pair that is asked about in every frame. It asks the file system
+/// about once a second, because a path on a network drive can take long to resolve.
+struct SameDir {
+    a: PathBuf,
+    b: PathBuf,
+    same: bool,
+    asked: Instant,
+}
+
+impl Default for SameDir {
+    fn default() -> Self {
+        Self { a: PathBuf::new(), b: PathBuf::new(), same: false, asked: Instant::now() }
+    }
+}
+
+impl SameDir {
+    fn ask(&mut self, a: &Path, b: &Path) -> bool {
+        if self.a != a || self.b != b || self.asked.elapsed() > std::time::Duration::from_secs(1) {
+            *self =
+                Self { a: a.to_path_buf(), b: b.to_path_buf(), same: same_dir(a, b), asked: Instant::now() };
+        }
+        self.same
+    }
+}
+
+/// The robots the recording shows held by hand or on the bench at `cursor` that `held` does
+/// not have. A team whose last commands are older than [`STALE`] says nothing about now:
+/// the stack records none for a team that nobody plays and nobody holds.
+fn held_elsewhere(ops: &[TeamOps; 2], held: &Manual, cursor: base::Timestamp) -> Vec<Robot> {
+    let mut robots = Vec::new();
+    for team in [TeamColor::Blue, TeamColor::Yellow] {
+        let fresh =
+            |time: base::Timestamp| cursor.as_nanos().saturating_sub(time.as_nanos()) <= STALE.as_nanos();
+        if !ops[team.index()].commanded.is_some_and(fresh) {
+            continue;
+        }
+        for id in base::RobotId::all() {
+            let by_hand =
+                matches!(ops[team.index()].robots[id.index()].owner, Some(Owner::Manual | Owner::Bench));
+            if by_hand && !(held.team == team && held.orders.get(id).is_some()) {
+                robots.push((team, id));
+            }
+        }
+    }
+    robots
 }
 
 /// Adds the table `name` to the settings, filled by `fill`.
@@ -433,15 +596,41 @@ fn put(doc: &mut DocumentMut, name: &str, fill: impl FnOnce(&mut Table)) {
 struct Menu {
     open: bool,
     demo: bool,
+    close_demo: bool,
     close: bool,
     reset_layout: bool,
 }
 
-fn menu_bar(ui: &mut Ui, tree: &mut Tree<Pane>, menu: &mut Menu) {
+/// What the File menu has for the demo.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Demo {
+    Offered,
+    /// A real stack is connected. A demo would take the stop and every other control away
+    /// from it, to a stack that no robot hears.
+    Barred,
+    Running,
+}
+
+fn menu_bar(ui: &mut Ui, tree: &mut Tree<Pane>, menu: &mut Menu, demo: Demo) {
     ui.menu_button("File", |ui| {
         menu.open |= ui.add(egui::Button::new("Open…").shortcut_text("Ctrl+O")).clicked();
-        menu.demo |= ui.button("Open a demo session").clicked();
         menu.close |= ui.button("Close the session").clicked();
+        ui.separator();
+        if demo == Demo::Running {
+            menu.close_demo |= ui
+                .button("Close the demo")
+                .on_hover_text("Ends the made-up stack and looks for a real one again")
+                .clicked();
+        } else {
+            let start = ui.add_enabled(demo == Demo::Offered, egui::Button::new("Start a demo"));
+            let start = start.on_hover_text(
+                "A made-up session with a made-up stack. STOP and every other control go to that \
+                 stack and reach no robot until the demo is closed.",
+            );
+            let barred = "A stack is connected, and a demo would take STOP away from it. Start \
+                          another viewer with --demo instead.";
+            menu.demo |= start.on_disabled_hover_text(barred).clicked();
+        }
         ui.separator();
         if ui.button("Quit").clicked() {
             ui.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -476,7 +665,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Home End", "The start or the end of the session"),
     ("[ ]", "Play slower or faster"),
     ("Ctrl+O", "Open a session"),
-    ("Esc", "Emergency stop of the connected stack (first takes back a pick on the field)"),
+    ("Esc", "Emergency stop of the connected stack. First it leaves a text, a menu or a pick on the field"),
     ("F", "Fit the field to its pane (pointer over the field)"),
 ];
 
@@ -635,5 +824,107 @@ impl egui_tiles::Behavior<Pane> for Dock<'_, '_> {
     fn simplification_options(&self) -> egui_tiles::SimplificationOptions {
         // Every pane keeps a tab, so that it always has a title and a way to close it.
         egui_tiles::SimplificationOptions { all_panes_must_have_tabs: true, ..Default::default() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration as Wall;
+
+    use base::RobotId;
+    use base::msg::ManualOrder;
+    use base::msg::control::{Reply, Request, Status};
+    use io::control::Server;
+
+    use super::*;
+    use crate::link::HELD_FRESH;
+
+    /// Plays the stack for `time`, or until `done`. Returns the orders by hand that came.
+    fn serve(server: &mut Server, time: Wall, mut done: impl FnMut() -> bool) -> Vec<Manual> {
+        let (until, mut orders) = (Instant::now() + time, Vec::new());
+        while Instant::now() < until && !done() {
+            server.poll(base::Timestamp::from_nanos(0), |_, request| match request {
+                Request::Status => Reply::Status { status: Status::default() },
+                Request::Manual { manual } => {
+                    orders.push(*manual);
+                    Reply::Done
+                }
+                _ => Reply::Done,
+            });
+            std::thread::sleep(Wall::from_millis(1));
+        }
+        orders
+    }
+
+    const THREE: RobotId = RobotId::from_index(3);
+
+    #[test]
+    fn a_window_that_stalled_does_not_take_up_what_its_robots_were_doing() {
+        let mut server = Server::bind(0).unwrap();
+        let link = Link::start(server.local_port(), || {}).unwrap();
+        serve(&mut server, Wall::from_secs(5), || link.view().connected);
+        let epoch = link.view().epoch;
+        let mut robots = panes::robots::State::default();
+        let mut held = Manual { team: TeamColor::Blue, ..Manual::default() };
+        held.orders.insert(THREE, ManualOrder::Intercept);
+        let mut holding = false;
+
+        // Frames as a window draws them while it holds a robot.
+        let mut orders = Vec::new();
+        for _ in 0..8 {
+            assert!(!renew(&link, &mut held, &mut holding, epoch, &mut robots));
+            orders.extend(serve(&mut server, Wall::from_millis(20), || false));
+        }
+        assert!(!orders.is_empty());
+        assert!(orders.iter().all(|manual| manual.orders.get(THREE) == Some(&ManualOrder::Intercept)));
+
+        // No frame for a while: the link says nothing on the window's behalf.
+        serve(&mut server, HELD_FRESH * 2, || false);
+        let silent = serve(&mut server, HELD_FRESH, || false);
+        assert_eq!(silent, [], "orders went on without the window");
+
+        // The first frame after it. The robot is still this window's, and stands still.
+        assert!(renew(&link, &mut held, &mut holding, epoch, &mut robots), "the stall went unnoticed");
+        assert_eq!(held.orders.get(THREE), Some(&ManualOrder::Hold));
+        let mut after = Vec::new();
+        for _ in 0..8 {
+            assert!(!renew(&link, &mut held, &mut holding, epoch, &mut robots));
+            after.extend(serve(&mut server, Wall::from_millis(20), || false));
+        }
+        assert!(!after.is_empty());
+        assert!(
+            after.iter().all(|manual| manual.orders.get(THREE) == Some(&ManualOrder::Hold)),
+            "the robot was sent on its way again: {after:?}"
+        );
+    }
+
+    #[test]
+    fn robots_the_recording_shows_held_and_this_window_does_not_hold_are_held_elsewhere() {
+        let mut ops: [TeamOps; 2] = Default::default();
+        let now = base::Timestamp::from_nanos(5_000_000_000);
+        ops.iter_mut().for_each(|team| team.commanded = Some(now));
+        let blue = TeamColor::Blue.index();
+        ops[blue].robots[2].owner = Some(Owner::Manual);
+        ops[blue].robots[3].owner = Some(Owner::Bench);
+        ops[blue].robots[4].owner = Some(Owner::Ai);
+        ops[TeamColor::Yellow.index()].robots[3].owner = Some(Owner::Manual);
+        let mut held = Manual { team: TeamColor::Blue, ..Manual::default() };
+        held.orders.insert(THREE, ManualOrder::Hold);
+        let elsewhere = held_elsewhere(&ops, &held, now);
+        assert_eq!(elsewhere, [(TeamColor::Blue, RobotId::from_index(2)), (TeamColor::Yellow, THREE)]);
+        held.orders.insert(RobotId::from_index(2), ManualOrder::Hold);
+        assert_eq!(held_elsewhere(&ops, &held, now), [(TeamColor::Yellow, THREE)]);
+        // Yellow got its last commands a second ago: who had its robots then is not news.
+        ops[TeamColor::Yellow.index()].commanded = Some(now - Duration::from_secs(1));
+        assert_eq!(held_elsewhere(&ops, &held, now), []);
+    }
+
+    #[test]
+    fn two_spellings_of_a_directory_are_one() {
+        let dir = std::env::temp_dir();
+        let mut same = SameDir::default();
+        assert!(same.ask(&dir, &dir.join(".")));
+        assert!(!same.ask(&dir, &dir.join("no such directory")));
+        assert!(same.ask(&dir, &dir.join(".")), "it answered for the pair before");
     }
 }

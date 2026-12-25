@@ -508,7 +508,28 @@ mod tests {
     }
 
     #[test]
-    fn every_halt_has_its_reason() {
+    fn every_halt_cause_of_the_stack_is_said_in_words() {
+        // The variants of `HaltCause` in the stack, by their recorded names.
+        let causes = [
+            "Stopped",
+            "ManualTimeout",
+            "Referee",
+            "StaleWorld",
+            "StaleCommands",
+            "NoCommand",
+            "OwnerChanged",
+            "InvalidOrder",
+            "Off",
+        ];
+        for cause in causes {
+            let words = halt_reason(cause);
+            assert!(words != cause && words.contains(' '), "{cause} is shown as {words}");
+        }
+        assert_eq!(halt_reason("SomethingNew"), "SomethingNew");
+    }
+
+    #[test]
+    fn a_halted_robot_says_why() {
         let recording = session();
         let index = recording.index();
         let session = recording.session(&index);

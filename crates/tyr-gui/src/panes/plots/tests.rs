@@ -24,6 +24,7 @@ fn show(state: &mut State, sites: &mut SiteFilter, session: Session<'_>) {
                 stack: Stack::none(&mut held),
                 transport: &mut transport,
                 ops: &Default::default(),
+                config: &Default::default(),
                 selected: &mut None,
                 pick: &mut Default::default(),
                 step_by: &mut None,

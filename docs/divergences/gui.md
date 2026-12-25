@@ -127,11 +127,22 @@ tool, config edits and call-site switches.
 - TyrSharp: `Gui/Views/RobotDebugView.cs:412-422`
 - What C# does: the halt of the bench window is undone by the next stick movement, and the
   AI's next command replaces it. Manual mode never looks at the referee.
-- What Rust does: STOP is always on the screen and on Esc, acts on the stack that runs now
-  whatever the screen shows, and stays set until the Re-arm button names that very stop.
-  No pane can lift it. Esc that leaves a text field or a menu is not a stop. The stop, the
-  held robots and the refusals have places that are always there or lie over the panes, so
-  that none of them moves a control under a click.
+- What Rust does: STOP is always on the screen and on Esc, acts on the stack the window is
+  connected to whatever the screen shows, and stays set until the Re-arm button names that
+  very stop. No pane can lift it. Re-arm has a place of its own in the row below the menu,
+  where nothing else ever is, and does nothing for the first second after a stop came up, so
+  a click that was aimed at another button when the stop was set lifts nothing. Every other
+  part of that row has its place too, and what the window has to say besides lies over the
+  panes, so nothing moves a control under a click.
+- Esc is not the stop while it has something to leave first: a text field, an open menu or a
+  pick on the field (which is taken back after 20 s without an answer). The row says which
+  it is at that moment; the STOP button always stops.
+- A stop is the one request that is not given up when the connection fails: it goes ahead of
+  everything that waits, and to the next connection for up to 5 s. Until a stack has
+  answered it the row says that it is not confirmed.
+- A demo plays a stack of its own inside the window, and STOP then stops only that. The menu
+  does not start a demo while a real stack is connected, the top bar says DEMO STACK for as
+  long as it runs, and closing it looks for a real stack again.
 
 ### One owner per robot, shown
 - Kind: design
@@ -151,13 +162,23 @@ tool, config edits and call-site switches.
 - What C# does: commands are sent from the window's draw code, so hiding the tab stops them
   with no final halt, and selecting another robot hands it the current velocity.
 - What Rust does: the window says in every frame what it holds, a thread repeats that to the
-  stack, and orders that were not renewed for 150 ms are not repeated. A window that hangs,
-  is hidden or is closed lets go, and the stack halts those robots; they do not return to
-  the AI by themselves. Orders belong to one connection: a stack that restarts is not handed
-  what the one before held. An edited order does nothing until Send. The bench command is
-  built from the input of the frame: keys and the kick button act only while they are held
-  down and the pane has the focus, and a bench robot that is not tended is halted until that
-  halt is released. Command state is per robot.
+  stack, and orders that were not renewed for 100 ms are not repeated. A window that hangs,
+  is hidden or is closed lets go, and the stack halts those robots. From the last frame to
+  the halt it takes at most those 100 ms, then the stack's `shell.safety.manual_timeout`
+  (200 ms by default, 2 s at most), then one tick: 310 ms by default.
+- Nothing comes back by itself. Robots that were let go stay with the hand and halted; they
+  do not return to the AI. When the window is drawn again it holds them standing still (on
+  the bench: halted) and says so, and what they were doing has to be sent again. A window
+  that was closed leaves its robots halted, and any window shows them as held elsewhere and
+  can take them or give them back.
+- Orders belong to one connection: a stack that restarts is not handed what the one before
+  held, and orders the stack refuses, because another window holds robots, are dropped and
+  not tried again.
+- An edited order does nothing until Send. The bench command is built from the input of the
+  frame: keys and the kick button act only while they are held down and the pane has the
+  focus, and a bench robot that is not tended is halted until that halt is released. HALT
+  and its release are two buttons at two places. Command state is per robot, and robots of
+  one team are held at a time.
 
 ### Controls act on what is shown only when that is now
 - Kind: design
@@ -175,8 +196,18 @@ tool, config edits and call-site switches.
 - The stack does not record which config edits wait for a save, nor which call sites were
   switched. The config pane works the first out from the recorded changes (a reset that
   waits for a save is not seen), and the filter pane shows what this window sent.
+- A robot counts as held elsewhere from what the recording shows, so only while the screen
+  follows the running stack.
+- The stack reports its recording directory in 256 bytes. A longer path is cut, the screen
+  is then never taken for the stack's session, and only the stop and the AI switches work.
+- A notice lies over the top right corner of the panes for 12 s or until it is closed, and
+  covers what is under it.
+- In the dialog that lists what a save writes, the file column goes by where a value is
+  declared to belong; the stack writes a value that the per-machine file overrides to that
+  file.
 - No gamepad yet, and the game controller and the simulator are not started from the GUI.
-- Not tried with real robots, a radio, real vision or a real referee.
+- Not tried with real robots, a radio, real vision or a real referee, nor on Windows or
+  macOS, nor with two windows on one stack (a second client was a test program).
 
 - The index of plots and logs is built by walking every tick once and is kept in memory, so
   it grows with the session: about 300 MB for an hour of the demo's four streams (1.35
