@@ -111,8 +111,12 @@ fn load_copy(copy: &Path) -> Result<Code, Error> {
     let table = unsafe { library.get::<hot::Symbol>(hot::SYMBOL) }.map(|function| function()).map_err(fail);
     // Also after an error: the function may have run, and has installed a panic hook in there.
     std::mem::forget(library);
+    let table = table?;
+    if table.is_null() {
+        return Err(Error::Load("it panics before it can play".into()));
+    }
     // SAFETY: that function has returned it, and the library stays loaded.
-    unsafe { Table::check(table?) }.map(Code).map_err(Error::Interface)
+    unsafe { Table::check(table) }.map(Code).map_err(Error::Interface)
 }
 
 /// Resolves every symbol now, because later would be in the middle of a tick.
@@ -139,8 +143,11 @@ unsafe fn open(path: &Path) -> Result<Library, libloading::Error> {
 /// When a file was written and how long it is.
 type Stamp = (SystemTime, u64);
 
-/// Loads a library when it changes. What lies there at the start does not count: the program was
-/// built with the same or with a newer AI.
+/// Loads a library when it changes. What lies there at the start does not count: `cargo run` has just
+/// built the program with an AI that is at least as new.
+///
+/// Whoever writes the library should put it there in one go, as cargo does. Nothing can tell that a
+/// file which stopped growing for a moment is not complete, and the system may load it all the same.
 pub struct Watcher {
     library: PathBuf,
     /// Loaded or given up.

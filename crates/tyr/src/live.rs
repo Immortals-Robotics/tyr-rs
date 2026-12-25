@@ -579,13 +579,20 @@ fn start_threads(
 /// Lets the teams go on with the AI in `library` each time that it is built again.
 #[cfg(feature = "hot-reload")]
 fn watch_library(threads: &mut Threads, library: &Path) -> Result<(), Error> {
-    let mut watcher = crate::reload::Watcher::new(library);
+    use crate::reload::{Code, Watcher};
+    let mut watcher = Watcher::new(library);
     threads.spawn("reload", Priority::Normal, move |shared| {
         shared.log.info(format_args!("the AI is reloaded when {} is built", watcher.library().display()));
         while !shared.stopping() {
             match watcher.poll() {
                 Some(Ok(code)) => {
-                    shared.log.info(format_args!("the AI was built again: the teams go on with the new one"));
+                    let old = shared.code.newest().map_or(hot::linked(), Code::table);
+                    let how = if code.table().has_state_of(old) {
+                        "with the state they have"
+                    } else {
+                        "afresh, because its state has another type"
+                    };
+                    shared.log.info(format_args!("the AI was built again: the teams go on with it {how}"));
                     shared.code.publish(code);
                 }
                 Some(Err(error)) => {

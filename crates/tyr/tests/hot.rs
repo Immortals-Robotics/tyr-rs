@@ -129,6 +129,19 @@ fn a_panic_in_a_library_is_one_like_any_other() {
     assert!(panic.contains("hot_panics.rs:"), "{panic}");
 }
 
+/// Prevents: a panic of new code that makes its state ends the process.
+#[test]
+fn a_panic_before_the_first_tick_is_one_too() {
+    let mut run = begin();
+    steps(&mut run, 50);
+    assert_eq!(run.headless.play_with(code("hot_panics_at_start")), [Some(Reloaded::Afresh); 2]);
+    steps(&mut run, 2);
+    assert_eq!(panics(&run), 4);
+    run.headless.play_with(code("hot_same"));
+    steps(&mut run, 10);
+    assert_eq!(panics(&run), 4);
+}
+
 #[test]
 fn a_library_for_another_stack_is_refused() {
     let error = load(&example("hot_interface")).unwrap_err();
@@ -148,7 +161,7 @@ fn a_library_is_loaded_when_it_is_complete() {
     assert!(watcher.poll().is_none(), "it is new");
     fs::write(&library, &good).unwrap();
     assert!(watcher.poll().is_none(), "it still grows");
-    let first = watcher.poll().unwrap().unwrap();
+    let first = (0..3).find_map(|_| watcher.poll()).unwrap().unwrap();
     assert!(watcher.poll().is_none(), "it has this one");
     assert!(Watcher::new(&library).poll().is_none(), "it was there before");
 

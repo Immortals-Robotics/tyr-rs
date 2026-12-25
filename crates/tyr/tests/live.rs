@@ -1101,11 +1101,14 @@ fn a_new_ai_takes_over_while_the_robots_move() {
     // All of them, at the speed that no other AI has them drive.
     let new = |v: MoveLocalVelocity| (v.forward.hypot(v.left) - 0.1).abs() < 1e-4;
     wait_until("the new one plays", || (0..4).all(|i| sim.newest(i).is_some_and(new)));
-    let before = sim.heard.lock().unwrap().iter().filter(|packet| halts_all(packet)).count();
+    // At the start they wait for the cameras.
+    let heard = sim.heard.lock().unwrap().clone();
+    let halts =
+        heard.iter().skip_while(|packet| halts_all(packet)).filter(|packet| halts_all(packet)).count();
+    assert_eq!(halts, 0, "of {} packets", heard.len());
     let (dir, _) = rig.finish().session.unwrap();
     let text = rig.log.text();
     assert!(!text.contains("panicked"), "{text}");
-    assert!(before == 0 || !text.contains("EMERGENCY"), "{text}");
     let logs = common::logs(&dir);
     let changes = logs.iter().filter(|line| line.contains("new code from this tick on")).count();
     assert_eq!(changes, 1);

@@ -46,6 +46,11 @@ crate-type = ["cdylib"]
 required-features = ["hot-reload"]
 
 [[example]]
+name = "hot_panics_at_start"
+crate-type = ["cdylib"]
+required-features = ["hot-reload"]
+
+[[example]]
 name = "hot_interface"
 crate-type = ["cdylib"]
 required-features = ["hot-reload"]

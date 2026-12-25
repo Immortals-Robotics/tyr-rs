@@ -7,8 +7,8 @@
 //! calls `soccer::tick`.
 //!
 //! What both sides have to agree on is the *interface*: the compiler, the types of everything that
-//! goes in and out, and the code that works on the same memory on both sides (the job pool and the
-//! debug buffer). Each table has hashes of that, and a library with another interface is
+//! goes in and out, and the code that works on the same memory on both sides (the job pool, the debug
+//! buffer and the containers). Each table has hashes of that, and a library with another interface is
 //! [refused](Table::check): the stack has to be restarted for it. The AI's state is not part of the
 //! interface. The host owns its memory without knowing the type, and when the type is another one
 //! than before, the AI starts afresh, as it does when the teams change sides.
@@ -87,8 +87,14 @@ fn interface() -> [u64; PARTS.len()] {
     for source in [
         &include_bytes!("lib.rs")[..],
         include_bytes!("../../jobs/src/pool.rs"),
+        // The host records what the library has written into the buffer.
         include_bytes!("../../record/src/buffer.rs"),
+        include_bytes!("../../record/src/color.rs"),
+        include_bytes!("../../record/src/item.rs"),
         include_bytes!("../../record/src/sink.rs"),
+        // `state_hash` does not see the order of the fields in these.
+        include_bytes!("../../base/src/containers.rs"),
+        include_bytes!("../../base/src/rng.rs"),
     ] {
         shared.write(source);
     }
@@ -126,8 +132,8 @@ pub struct Table {
     state_hash: u64,
     state_size: usize,
     state_align: usize,
-    /// Makes a new state in memory of that size and alignment.
-    start: unsafe fn(state: *mut u8, seed: u64),
+    /// Makes a new state in memory of that size and alignment, unless it fails.
+    start: unsafe fn(state: *mut u8, seed: u64) -> Option<Failure>,
     /// Runs on a state that `start` has made.
     tick: unsafe fn(state: *mut u8, call: &mut Call<'_>),
 }
@@ -147,15 +153,33 @@ struct Call<'a> {
     debug: &'a mut Buffer,
     ctx: Context,
     out: &'a mut soccer::Output,
-    /// Neither the payload of a panic nor a `String` can go to the host, which has another
-    /// allocator and another std.
-    panicked: bool,
+    failure: Option<Failure>,
+}
+
+/// A panic on its way to the host. Neither its payload nor a `String` can go there, because the host
+/// has another allocator and another std.
+#[repr(C)]
+struct Failure {
     message: FixedStr<400>,
     location: FixedStr<200>,
 }
 
+/// Lets no panic out.
+fn caught(code: impl FnOnce()) -> Option<Failure> {
+    let panic = guard::run(code).err()?;
+    Some(Failure { message: panic.message.as_str().into(), location: panic.location.as_str().into() })
+}
+
+/// The other end of [`caught`]: the panic goes on in the host.
+fn go_on(failure: Option<Failure>) {
+    if let Some(Failure { message, location }) = failure {
+        guard::resume(Panic { message: message.to_string(), location: location.to_string() });
+    }
+}
+
 impl Table {
     pub fn new<C: Code>() -> Self {
+        const { assert!(align_of::<C::State>() <= ALIGN, "no state needs more than a cache line") };
         Self {
             interface: interface(),
             state_hash: state_hash::<C::State>(),
@@ -185,6 +209,12 @@ impl Table {
         // table is a static of a library that stays.
         Ok(unsafe { &*table })
     }
+
+    /// Whether this code can go on with a state of the `other`.
+    pub fn has_state_of(&self, other: &Self) -> bool {
+        // The size and the alignment are part of the hash.
+        self.state_hash == other.state_hash
+    }
 }
 
 /// The code that this program or library was built with.
@@ -195,14 +225,14 @@ pub fn linked() -> &'static Table {
 
 /// # Safety
 /// `state` must be valid for writes of a `C::State`, and aligned for it.
-unsafe fn start<C: Code>(state: *mut u8, seed: u64) {
-    let new = C::start(seed);
-    // SAFETY: by contract.
-    unsafe { state.cast::<C::State>().write(new) };
+unsafe fn start<C: Code>(state: *mut u8, seed: u64) -> Option<Failure> {
+    caught(|| {
+        let new = C::start(seed);
+        // SAFETY: by contract.
+        unsafe { state.cast::<C::State>().write(new) };
+    })
 }
 
-/// Lets no panic out, because the host may have another copy of std.
-///
 /// # Safety
 /// `state` must point to a `C::State` that nothing else uses.
 unsafe fn tick<C: Code>(state: *mut u8, call: &mut Call<'_>) {
@@ -217,27 +247,21 @@ unsafe fn tick<C: Code>(state: *mut u8, call: &mut Call<'_>) {
         manual: call.manual,
         play: call.play,
     };
-    let result = guard::run(|| {
+    call.failure = caught(|| {
         let _sink = install(call.debug, call.ctx);
         C::tick(state, &input, call.cfg, call.jobs, call.out);
     });
-    if let Err(panic) = result {
-        call.panicked = true;
-        call.message = panic.message.as_str().into();
-        call.location = panic.location.as_str().into();
-    }
 }
 
 /// Exports the function that a host looks for in a library.
 #[macro_export]
 macro_rules! export {
     ($code:ty) => {
-        /// The host calls it once, before anything else in here.
+        /// The host calls it once, before anything else in here. Null if that panics.
         #[unsafe(no_mangle)]
         pub extern "C" fn tyr_ai() -> *const $crate::Table {
             static TABLE: ::std::sync::OnceLock<$crate::Table> = ::std::sync::OnceLock::new();
-            $crate::prepare_library();
-            TABLE.get_or_init($crate::Table::new::<$code>)
+            $crate::first_call(|| TABLE.get_or_init($crate::Table::new::<$code>))
         }
     };
 }
@@ -248,8 +272,9 @@ pub const SYMBOL: &[u8] = b"tyr_ai";
 pub type Symbol = extern "C" fn() -> *const Table;
 
 #[doc(hidden)]
-pub fn prepare_library() {
+pub fn first_call(table: impl FnOnce() -> &'static Table) -> *const Table {
     guard::remember_every_panic();
+    guard::run(table).map_or(std::ptr::null(), std::ptr::from_ref)
 }
 
 /// The most that a state may be aligned to.
@@ -262,24 +287,26 @@ struct Chunk([MaybeUninit<u8>; ALIGN]);
 /// The AI of one team: the code that it runs now, and its state.
 pub struct Ai {
     code: &'static Table,
-    /// Always a state that `code.start` or code with the same `state_hash` has made.
     state: Box<[Chunk]>,
+    /// `state` is one that `code.start` or code with the same `state_hash` has made.
+    started: bool,
 }
 
 impl Ai {
-    /// It has random numbers from the seed 0: [`start`](Self::start) it before its first tick.
+    /// [`start`](Self::start) it before its first tick.
     pub fn new(code: &'static Table) -> Self {
-        assert!(code.state_align <= ALIGN, "no state needs more than a cache line");
         let empty = Chunk([MaybeUninit::uninit(); ALIGN]);
-        let mut ai = Self { code, state: vec![empty; code.state_size.div_ceil(ALIGN)].into() };
-        ai.start(0);
-        ai
+        Self { code, state: vec![empty; code.state_size.div_ceil(ALIGN)].into(), started: false }
     }
 
-    /// Forgets everything, whatever a panic left of it, and draws its random numbers from `seed`.
+    /// Forgets everything, whatever a panic left of it, and draws its random numbers from `seed`. A
+    /// panic in the code comes out as in [`tick`](Self::tick).
     pub fn start(&mut self, seed: u64) {
-        // SAFETY: `new` made the memory large enough for this code, and it is aligned to `ALIGN`.
-        unsafe { (self.code.start)(self.state.as_mut_ptr().cast(), seed) };
+        self.started = false;
+        // SAFETY: `new` made the memory large enough for this code. It is aligned to `ALIGN`, and
+        // `Table::new` compiles only for a state that needs no more.
+        go_on(unsafe { (self.code.start)(self.state.as_mut_ptr().cast(), seed) });
+        self.started = true;
     }
 
     pub fn code(&self) -> &'static Table {
@@ -287,10 +314,10 @@ impl Ai {
     }
 
     /// Goes on with other code. Returns whether it kept its state, which it does if that has the
-    /// same type; otherwise it is as [`new`](Self::new). Only then does this allocate.
+    /// same type; otherwise it is as [`new`](Self::new), which allocates. So does the first tick on
+    /// each thread, for the library's own thread-locals.
     pub fn play_with(&mut self, code: &'static Table) -> bool {
-        // The size and the alignment are part of the hash.
-        let same = code.state_hash == self.code.state_hash;
+        let same = code.has_state_of(self.code);
         if same {
             self.code = code;
         } else {
@@ -310,6 +337,7 @@ impl Ai {
         ctx: Context,
         out: &mut soccer::Output,
     ) {
+        assert!(self.started, "an AI has to be started before it ticks");
         let mut call = Call {
             tick: input.tick,
             world: input.world,
@@ -323,15 +351,11 @@ impl Ai {
             debug,
             ctx,
             out,
-            panicked: false,
-            message: FixedStr::new(),
-            location: FixedStr::new(),
+            failure: None,
         };
-        // SAFETY: the state is one of this code or of code with the same type of state, and
-        // `&mut self` means that nothing else uses it.
+        // SAFETY: it is started, so the state is one of this code or of code with the same type of
+        // state, and `&mut self` means that nothing else uses it.
         unsafe { (self.code.tick)(self.state.as_mut_ptr().cast(), &mut call) };
-        if call.panicked {
-            guard::resume(Panic { message: call.message.to_string(), location: call.location.to_string() });
-        }
+        go_on(call.failure);
     }
 }
