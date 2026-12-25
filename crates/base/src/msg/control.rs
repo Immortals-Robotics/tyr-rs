@@ -48,14 +48,16 @@ pub enum Request {
     Team { team: TeamColor, run: bool },
     /// Applies a config value live, without saving it. `value` is TOML text.
     ConfigSet { path: FixedStr<PATH>, value: FixedStr<VALUE> },
-    /// Drops an override. With `to_default` the value goes back to its default, otherwise
-    /// to the project file's value. An empty path means every value.
+    /// Takes the values at or below `path` back: with `to_default` to their defaults,
+    /// otherwise to what the project file says. An empty path means every value. Live at
+    /// once; a save then removes the keys from the files.
     ConfigReset { path: FixedStr<PATH>, to_default: bool },
-    /// Drops every edit that was not saved.
-    ConfigRevert,
-    /// Writes the pending edits. With `per_machine` every one goes to the user file,
-    /// otherwise each goes to the file its value lives in.
-    ConfigSave { per_machine: bool },
+    /// Drops the edits at or below `path` that were not saved. An empty path means all.
+    ConfigRevert { path: FixedStr<PATH> },
+    /// Writes the pending edits at or below `path`; an empty path means all. With
+    /// `per_machine` every one goes to the user file, otherwise each goes to the file its
+    /// value lives in.
+    ConfigSave { path: FixedStr<PATH>, per_machine: bool },
     /// Switches one debug site (a log, plot or draw call) on or off, for every thread.
     /// `None` gives it back to the default its emitter declared.
     Site { id: u32, on: Option<bool> },
@@ -117,7 +119,8 @@ mod tests {
             Request::Team { team: TeamColor::Yellow, run: true },
             Request::ConfigSet { path, value },
             Request::ConfigReset { path, to_default: true },
-            Request::ConfigSave { per_machine: true },
+            Request::ConfigRevert { path: FixedStr::new() },
+            Request::ConfigSave { path, per_machine: true },
             Request::Site { id: 7, on: Some(false) },
             Request::Site { id: 7, on: None },
         ] {
