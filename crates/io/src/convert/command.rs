@@ -16,6 +16,21 @@ const GRAVITY: f32 = base::ball::GRAVITY / MM_PER_M;
 /// sent; they are not measurements.
 #[derive(Config, Clone, PartialEq, Debug)]
 pub struct LinkCfg {
+    /// Limit for the speed of a robot, on every link
+    #[config(default = 6000.0, unit = "mm/s", range = 0.0..=10000.0, step = 100.0)]
+    pub max_speed: f32,
+    /// Limit for the turning rate, where the link takes one: in simulation. A real robot is sent
+    /// the heading and turns by its own controller
+    #[config(default = 20.0, unit = "rad/s", range = 0.0..=100.0, step = 1.0)]
+    pub max_angular_speed: f32,
+    /// Limit for the surface speed of the dribbler, in both directions, on every link. The
+    /// default is the end of the slider in TyrSharp's bench tool
+    #[config(default = 10000.0, unit = "mm/s", range = 0.0..=10000.0, step = 100.0)]
+    pub max_dribbler_speed: f32,
+    /// Limit for the force of the dribbler, on every link. The default is the end of the slider
+    /// in TyrSharp's bench tool
+    #[config(default = 20.0, unit = "N", range = 0.0..=20.0, step = 0.5)]
+    pub max_dribbler_force: f32,
     /// Limit for the speed at which the ball leaves a robot, flat or chipped, on every link.
     /// The rules allow 6500
     #[config(default = 6500.0, unit = "mm/s", range = 0.0..=10000.0, step = 100.0)]
@@ -148,9 +163,10 @@ fn nrf_kickers() -> KickerCfg {
     }
 }
 
-/// The command to act on, or `None` when the robot has to halt.
-fn active(commands: &Commands, id: RobotId) -> Option<&RobotCommand> {
-    let command = commands.robots.get(id).filter(|command| !command.halt)?;
+/// The command to act on, within the limits for motion and dribbler, or `None` when the robot
+/// has to halt.
+fn active(commands: &Commands, id: RobotId, cfg: &LinkCfg) -> Option<RobotCommand> {
+    let mut command = *commands.robots.get(id).filter(|command| !command.halt)?;
     let kick = match command.kick {
         Kick::None => 0.0,
         Kick::Flat { speed } => speed,
@@ -158,7 +174,23 @@ fn active(commands: &Commands, id: RobotId) -> Option<&RobotCommand> {
     };
     let dribbler = command.dribbler.unwrap_or_default();
     let numbers = [command.velocity.x, command.velocity.y, kick, dribbler.speed, dribbler.force];
-    numbers.iter().all(|v| v.is_finite()).then_some(command)
+    if !numbers.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    // In `f64`, where the square of no `f32` overflows.
+    let max_speed = f64::from(cfg.max_speed.max(0.0));
+    command.velocity = command.velocity.as_dvec2().clamp_length_max(max_speed).as_vec2();
+    if let Some(dribbler) = &mut command.dribbler {
+        dribbler.speed = clamp_abs(dribbler.speed, cfg.max_dribbler_speed);
+        dribbler.force = dribbler.force.clamp(0.0, cfg.max_dribbler_force.max(0.0));
+    }
+    Some(command)
+}
+
+/// Limits the size of `value` and keeps its sign.
+fn clamp_abs(value: f32, max: f32) -> f32 {
+    let max = max.max(0.0);
+    value.clamp(-max, max)
 }
 
 /// The speed at which the ball should leave the robot, in m/s, as (flat, chip). At least one
@@ -206,19 +238,23 @@ struct SimCommand {
 }
 
 fn sim_command(commands: &Commands, id: RobotId, cfg: &LinkCfg) -> SimCommand {
-    let Some(command) = active(commands, id) else { return SimCommand::default() };
+    let Some(command) = active(commands, id, cfg) else { return SimCommand::default() };
     let facing = command.angle.to_vec();
     let velocity = command.velocity / MM_PER_M;
     let (flat, chip) = launch_speeds(command.kick, cfg);
     let bar = core::f32::consts::TAU * cfg.sim.dribbler_radius;
-    SimCommand {
+    let turn = (command.target_angle - command.angle).rad() * cfg.sim.turn_gain;
+    let sim = SimCommand {
         forward: velocity.dot(facing),
         left: velocity.dot(facing.perp()),
-        turn: (command.target_angle - command.angle).rad() * cfg.sim.turn_gain,
+        turn: clamp_abs(turn, cfg.max_angular_speed),
         kick_speed: flat + chip,
         kick_angle: if chip > 0.0 { cfg.chip_angle } else { Angle::ZERO },
         dribbler_rpm: command.dribbler.map_or(0.0, |dribbler| dribbler.speed / bar * 60.0),
-    }
+    };
+    // The encoders of the robots' links check this themselves; prost sends what it is given.
+    let numbers = [sim.forward, sim.left, sim.turn, sim.kick_speed, sim.dribbler_rpm];
+    if numbers.iter().all(|v| v.is_finite()) { sim } else { SimCommand::default() }
 }
 
 /// Fills `out` with the commands for a simulator with the league's simulation protocol. The
@@ -251,7 +287,7 @@ pub fn sim_control(commands: &Commands, robots: u16, cfg: &LinkCfg, out: &mut si
 pub fn nrf_datagram(commands: &Commands, cfg: &LinkCfg, out: &mut [u8; nrf::MAX_DATAGRAM]) -> usize {
     let mut len = 0;
     for id in RobotId::all() {
-        let frame = match active(commands, id) {
+        let frame = match active(commands, id, cfg) {
             None => nrf::Frame::Halt { robot: id.get() },
             Some(command) => {
                 let velocity = command.velocity / cfg.nrf.velocity_unit;
@@ -283,7 +319,7 @@ pub fn zmq_commands(
 ) -> (zmq::MikonaCommand, zmq::RobotCommand) {
     /// The end of the slider in TyrSharp's bench tool. No limit is documented.
     const MAX_POWER: f32 = 16.0;
-    let Some(command) = active(commands, id) else {
+    let Some(command) = active(commands, id, cfg) else {
         return (
             zmq::MikonaCommand { discharge: true, ..Default::default() },
             zmq::RobotCommand { halted: true, ..Default::default() },
@@ -418,6 +454,98 @@ mod tests {
                 assert!(halted_everywhere(&one(command)), "{command:?}");
             }
         }
+    }
+
+    #[test]
+    fn huge_commands_are_limited_on_every_link() {
+        // 6000 mm/s at 45° is 4242.64 along each axis: 192.847 in the radio's unit of 22 mm/s,
+        // and 5.091 169 m/s with the ZeroMQ gain of 1.2. Half precision has steps of 0.125 there.
+        for huge in [5000.0, 1e7, 3e38] {
+            let commands = one(RobotCommand {
+                velocity: Vec2::new(huge, huge),
+                angle: Angle::ZERO,
+                dribbler: Some(Dribbler { speed: huge.max(2e4), force: huge }),
+                ..driving()
+            });
+            let sim = sim_wire(&commands)[3];
+            assert_close!(local(&sim).forward, 4.242_641, 1e-5);
+            assert_close!(local(&sim).left, 4.242_641, 1e-5);
+            // 10 m/s over a circumference of 43.9823 mm.
+            assert_close!(sim.dribbler_speed.unwrap(), 13_641.85, 0.05);
+            let nrf = nrf_move(&commands);
+            assert_close!(nrf.vx, 192.847, 0.07);
+            assert_close!(nrf.vy, 192.847, 0.07);
+            let zmq = zmq_wire(&commands);
+            assert!(!zmq.halted);
+            assert_close!(zmq.vx, 5.091_169, 1e-5);
+            assert_close!(zmq.vy, 5.091_169, 1e-5);
+            assert_eq!((zmq.dribbler_speed, zmq.dribbler_force), (10.0, 20.0));
+        }
+        // Along one axis, backwards, with the dribbler pushing.
+        let dribbler = Some(Dribbler { speed: -3e38, force: -3e38 });
+        let commands = one(RobotCommand { velocity: Vec2::new(-1e7, 0.0), dribbler, ..driving() });
+        let zmq = zmq_wire(&commands);
+        assert_close!(zmq.vx, -7.2, 1e-5);
+        assert_eq!((zmq.vy, zmq.dribbler_speed, zmq.dribbler_force), (0.0, -10.0, 0.0));
+    }
+
+    #[test]
+    fn the_limits_can_be_lowered() {
+        let cfg = LinkCfg {
+            max_speed: 1500.0,
+            max_angular_speed: 2.0,
+            max_dribbler_speed: 500.0,
+            max_dribbler_force: 1.0,
+            ..Default::default()
+        };
+        let command = RobotCommand {
+            velocity: Vec2::new(3000.0, -4000.0),
+            angle: Angle::ZERO,
+            target_angle: Angle::from_deg(-90.0),
+            dribbler: Some(Dribbler { speed: 2000.0, force: 5.0 }),
+            ..driving()
+        };
+        let mut sim = sim::RobotControl::default();
+        sim_control(&one(command), u16::MAX, &cfg, &mut sim);
+        // 3-4-5: 1500 mm/s is 900 and -1200. The turn would be 5.73 * -1.57 = -9 rad/s.
+        let velocity = local(&sim.robot_commands[3]);
+        assert_close!(velocity.forward, 0.9, 1e-6);
+        assert_close!(velocity.left, -1.2, 1e-6);
+        assert_eq!(velocity.angular, -2.0);
+        let zmq = zmq_commands(&one(command), ID, &cfg).1;
+        assert_close!(zmq.vx, 1.08, 1e-6);
+        assert_close!(zmq.vy, -1.44, 1e-6);
+        assert_eq!((zmq.dribbler_speed, zmq.dribbler_force), (0.5, 1.0));
+        // Below the limit nothing changes, to the bit.
+        let slow = RobotCommand { velocity: Vec2::new(123.456, -7.89), ..command };
+        assert_eq!(active(&one(slow), ID, &cfg).unwrap().velocity, slow.velocity);
+    }
+
+    /// Only a calibration built in code can do this: the config file has ranges.
+    #[test]
+    fn a_number_that_overflows_on_the_way_out_is_a_halt() {
+        let mut cfg = LinkCfg::default();
+        cfg.sim.dribbler_radius = 0.0;
+        cfg.nrf.velocity_unit = 0.0;
+        cfg.zmq.velocity_gain = f32::INFINITY;
+        let dribbler = Some(Dribbler { speed: 1000.0, force: 1.0 });
+        let commands = one(RobotCommand { dribbler, ..driving() });
+
+        let mut sim = sim::RobotControl::default();
+        sim_control(&commands, 1 << 3, &cfg, &mut sim);
+        let halt = sim::MoveLocalVelocity { forward: 0.0, left: 0.0, angular: 0.0 };
+        assert_eq!((local(&sim.robot_commands[0]), sim.robot_commands[0].dribbler_speed), (halt, Some(0.0)));
+
+        let mut datagram = [0; nrf::MAX_DATAGRAM];
+        let len = nrf_datagram(&commands, &cfg, &mut datagram);
+        let mut halts = [0; nrf::MAX_DATAGRAM];
+        let halts_len = nrf_datagram(&Commands::default(), &cfg, &mut halts);
+        assert_eq!(datagram[..len], halts[..halts_len]);
+
+        let mut out = [0; zmq::RobotCommand::MAX_LEN];
+        let len = zmq_commands(&commands, ID, &cfg).1.encode(&mut out);
+        let halt = zmq::RobotCommand { halted: true, ..Default::default() };
+        assert_eq!(zmq::RobotCommand::decode(&out[..len]), Ok(halt));
     }
 
     #[test]

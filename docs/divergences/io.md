@@ -226,6 +226,19 @@ calibration (`LinkCfg`) whose defaults send what TyrSharp sent.
 - Test: `io::convert::command::tests::{simulated_kicks, radio_frames_match_tyrsharp}`
 - Parity: none, the AI asks for 6500 at most.
 
+### Speed and dribbler are limited
+- Kind: design
+- TyrSharp: `Sender/Nrf.cs:77`, `Sender/ZmqRobotSender.cs:88,94`, `Sender/Simulator.cs:48,70,77` at
+  568d84c
+- What C# does: sends any speed the AI asks for.
+- What Rust does: `max_speed` (6000 mm/s, by the length of the velocity, before the 1.2 of the ZeroMQ
+  link), `max_dribbler_speed` (10 m/s) and `max_dribbler_force` (20 N) hold on every link. A turning
+  rate is only sent to simulators and is limited by `max_angular_speed` (20 rad/s; half a turn of
+  error asks for 18). A dribbler force below 0 is sent as 0.
+- Test: `io::convert::command::tests::{huge_commands_are_limited_on_every_link,
+  the_limits_can_be_lowered}`
+- Parity: none while the AI asks for less than 6 m/s.
+
 ### A robot without a good command is told to halt
 - Kind: design
 - TyrSharp: `Soccer/Ai.cs:138`, `Sender/Simulator.cs:45` at 568d84c

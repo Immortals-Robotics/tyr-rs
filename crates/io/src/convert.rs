@@ -22,7 +22,8 @@
 //!
 //! Out: one function per link turns [`Commands`](base::msg::Commands) into what that link
 //! sends. On all of them a robot that is not in the array, is halted, or has a command with a
-//! number that is not finite gets a halt.
+//! number that is not finite gets a halt. So does one whose numbers stop being finite on the
+//! way to the wire. Speeds, dribbler and kick are limited to what [`LinkCfg`] allows.
 //!
 //! None of these functions allocates, except that [`sim_control`] grows the caller's vector
 //! the first time.
