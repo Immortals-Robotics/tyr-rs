@@ -1,8 +1,11 @@
 //! Runs vision over a league game log and reports what it made of it.
 //!
 //! ```sh
-//! cargo run --release -p vision --example gamelog -- match.log.gz [a|b] [seconds]
+//! cargo run --release -p vision --example gamelog -- match.log.gz [a|b] [trace=FROM-TO]...
 //! ```
+//!
+//! `trace=937.5-938.5` adds every tick between those seconds of the log to the report: the
+//! published ball, the raw ball detections and the trackers' balls.
 //!
 //! There is no ground truth in a log. The report has what can be judged without one (how
 //! often the ball is lost, jumps, flights, speeds no ball has) and, where the log holds the
@@ -39,14 +42,18 @@ const FLICKER: f64 = 0.3;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(path) = args.first() else {
-        fail("usage: gamelog <file.log[.gz]> [a|b] [seconds]");
+        fail("usage: gamelog <file.log[.gz]> [a|b] [trace=FROM-TO]...");
     };
     let division = match args.get(1).map(String::as_str) {
         Some("a" | "A") => Division::A,
         _ => Division::B,
     };
-    let limit = args.get(2).and_then(|text| text.parse::<f64>().ok());
-    let report = match run(Path::new(path), division, limit) {
+    let traces: Vec<(f64, f64)> = args
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("trace=")?.split_once('-'))
+        .filter_map(|(from, to)| Some((from.parse().ok()?, to.parse().ok()?)))
+        .collect();
+    let report = match run(Path::new(path), division, traces) {
         Ok(report) => report,
         Err(error) => fail(&format!("{path}: {error}")),
     };
@@ -73,6 +80,52 @@ struct Pair {
     their_time: f64,
     theirs: Vec2,
     their_velocity: Option<Vec2>,
+    /// Heading, turn rate and the tracker's heading, for robots.
+    turn: Option<(f32, f32, f32)>,
+}
+
+/// One tracker in the log, and how vision compares with it.
+#[derive(Default)]
+struct Reference {
+    uuid: String,
+    name: String,
+    frames: u64,
+    /// The least of receive time minus the tracker's own time, in this window of the log
+    /// and in the one before. The two clocks drift, so the least of a whole match is off.
+    offsets: [f64; 2],
+    window: f64,
+    has_height: bool,
+    /// Receive times of the first report of each kick, seconds from the start of the log.
+    kicks: Vec<f64>,
+    kick: Option<f64>,
+    ball_pairs: Vec<Pair>,
+    robot_pairs: Vec<Pair>,
+    ball_only_ours: u64,
+    robots_only_ours: u64,
+    robots_only_theirs: u64,
+    robots_both: u64,
+    /// While we have lost the ball and the tracker has not: how far our ball is from its
+    /// ball, whether its ball is at a robot, whether a camera has just detected a ball there.
+    lost_distance: Vec<f32>,
+    lost_at_robot: u64,
+    lost_but_detected: u64,
+    /// While both have a ball more than 300 mm apart: a camera has just detected one at the
+    /// tracker's ball, at ours.
+    apart: u64,
+    apart_detected_theirs: u64,
+    apart_detected_ours: u64,
+    /// The tracker's flights: start, end, greatest height, whether ours flew during it.
+    flights: Vec<(f64, f64, f32, bool)>,
+    flight: Option<(f64, f64, f32, bool)>,
+    /// Our flights as the tracker's frames sample them: start, end, whether its ball flew.
+    our_flights: Vec<(f64, f64, bool)>,
+    our_flight: Option<(f64, f64, bool)>,
+}
+
+impl Reference {
+    fn offset(&self) -> f64 {
+        self.offsets[0].min(self.offsets[1])
+    }
 }
 
 #[derive(Default)]
@@ -127,39 +180,26 @@ struct Stats {
     robot_jumps: Vec<(f64, TeamColor, usize, f32)>,
     last_robots: [[Option<(Timestamp, RobotState)>; 16]; 2],
 
-    // Against the tracker.
-    tracker_frames: u64,
-    tracker_source: Option<String>,
-    /// The least of receive time minus the tracker's own time.
-    tracker_offset: f64,
-    their_kicks: u64,
-    their_kick: Option<f64>,
-    ball_pairs: Vec<Pair>,
-    robot_pairs: Vec<Pair>,
-    angle_errors: Vec<f32>,
-    ball_only_ours: u64,
-    ball_only_theirs: u64,
-    robots_only_ours: u64,
-    robots_only_theirs: u64,
-    robots_both: u64,
-    fly_both: u64,
-    fly_only_ours: u64,
-    fly_only_theirs: u64,
+    /// When we were sliding after a flat kick: start and end, seconds from the start.
+    slide_times: Vec<(f64, f64)>,
+    slide: Option<(f64, f64)>,
+    /// The ball detections of each camera's newest frame, with its arrival.
+    raw: BTreeMap<u32, (Timestamp, Vec<Vec2>)>,
+    traces: Vec<(f64, f64)>,
+    trace: Vec<String>,
+    references: Vec<Reference>,
 }
 
-fn run(path: &Path, division: Division, limit: Option<f64>) -> Result<String, gamelog::Error> {
+fn run(path: &Path, division: Division, traces: Vec<(f64, f64)>) -> Result<String, gamelog::Error> {
     let mut log = gamelog::open(path)?;
     let mut state = Box::<State>::default();
     let cfg = Config::default();
     let mut world = WorldFrame::default();
-    let mut stats = Stats { tracker_offset: f64::INFINITY, ..Stats::default() };
+    let mut stats = Stats { traces, ..Stats::default() };
 
     while let Some(message) = log.next()? {
         let start = *stats.start.get_or_insert(message.time);
         stats.end = message.time;
-        if limit.is_some_and(|limit| (message.time - start).as_secs_f64() > limit) {
-            break;
-        }
         match message.kind {
             MessageType::Vision => {
                 *stats.packets.entry("vision").or_default() += 1;
@@ -193,7 +233,7 @@ fn run(path: &Path, division: Division, limit: Option<f64>) -> Result<String, ga
             MessageType::Tracker => {
                 *stats.packets.entry("tracker").or_default() += 1;
                 match TrackerWrapperPacket::decode(message.bytes) {
-                    Ok(packet) => stats.tracker(&packet, message.time, &world),
+                    Ok(packet) => stats.tracker(&packet, message.time, start, &world),
                     Err(_) => stats.bad_packets += 1,
                 }
             }
@@ -236,6 +276,21 @@ impl Stats {
         camera.number = Some(frame.number);
         camera.robots += frame.robots.iter().map(|team| team.len() as u64).sum::<u64>();
         camera.balls += frame.balls.len() as u64;
+        let balls = frame.balls.iter().map(|ball| ball.position).collect();
+        self.raw.insert(frame.camera, (frame.arrival, balls));
+    }
+
+    fn traced(&self, at: f64) -> bool {
+        self.traces.iter().any(|(from, to)| (*from..=*to).contains(&at))
+    }
+
+    /// Whether a camera detected a ball within 150 mm of `position` in its newest frame, if
+    /// that is no older than 50 ms.
+    fn detected(&self, position: Vec2, now: Timestamp) -> bool {
+        self.raw.values().any(|(arrival, balls)| {
+            (now - *arrival).abs() < Duration::from_millis(50)
+                && balls.iter().any(|ball| ball.distance(position) < 150.0)
+        })
     }
 
     /// Takes in the world published after one camera frame.
@@ -243,6 +298,24 @@ impl Stats {
         let at = seconds(start, world.time);
         self.ticks += 1;
         self.ball(world, start, at);
+        if self.traced(at) {
+            let ball = world.ball.map_or("no ball".to_owned(), |ball| {
+                format!(
+                    "{:.0} v {:.0} spin {:.0} seen {:.3} s ago",
+                    ball.position,
+                    ball.velocity,
+                    ball.spin * world.ball_model.radius,
+                    seconds(ball.last_seen, world.time)
+                )
+            });
+            let raw: Vec<String> = self
+                .raw
+                .iter()
+                .filter(|(_, (arrival, _))| (world.time - *arrival).abs() < Duration::from_millis(40))
+                .map(|(camera, (_, balls))| format!("cam {camera}: {balls:.0?}"))
+                .collect();
+            self.trace.push(format!("{at:9.3} ball {ball} | {}", raw.join(" ")));
+        }
 
         for team in TeamColor::BOTH {
             let robots = world.team(team);
@@ -327,57 +400,137 @@ impl Stats {
         self.sliding += u64::from(sliding);
         self.slides += u64::from(sliding && !self.was_sliding);
         self.was_sliding = sliding;
+        if sliding {
+            self.slide.get_or_insert((at, at)).1 = at;
+        } else if let Some(slide) = self.slide.take() {
+            self.slide_times.push(slide);
+        }
     }
 
-    fn tracker(&mut self, packet: &TrackerWrapperPacket, received: Timestamp, world: &WorldFrame) {
-        // Logs can hold the trackers of several teams. The first one seen is the reference.
-        let source = self.tracker_source.get_or_insert_with(|| packet.uuid.clone());
-        let Some(frame) = packet.tracked_frame.as_ref().filter(|_| *source == packet.uuid) else {
+    fn tracker(
+        &mut self,
+        packet: &TrackerWrapperPacket,
+        received: Timestamp,
+        start: Timestamp,
+        world: &WorldFrame,
+    ) {
+        let Some(frame) = packet.tracked_frame.as_ref().filter(|frame| frame.timestamp.is_finite()) else {
             return;
         };
-        if !frame.timestamp.is_finite() || self.ticks == 0 {
+        if self.ticks == 0 {
             return;
         }
-        self.tracker_frames += 1;
-        let received = received.as_nanos() as f64 * 1e-9;
-        self.tracker_offset = self.tracker_offset.min(received - frame.timestamp);
+        // Logs hold the trackers of several teams and of the league's own software.
+        let which = match self.references.iter().position(|reference| reference.uuid == packet.uuid) {
+            Some(which) => which,
+            None => {
+                self.references.push(Reference {
+                    uuid: packet.uuid.clone(),
+                    name: packet.source_name.clone().unwrap_or_default(),
+                    offsets: [f64::INFINITY; 2],
+                    ..Reference::default()
+                });
+                self.references.len() - 1
+            }
+        };
+        let at = seconds(start, received);
+        let now = received.as_nanos() as f64 * 1e-9;
         let our_time = world.time.as_nanos() as f64 * 1e-9;
-
-        if let Some(kick) = &frame.kicked_ball
-            && self.their_kick != Some(kick.start_timestamp)
-        {
-            self.their_kick = Some(kick.start_timestamp);
-            self.their_kicks += 1;
+        let theirs = frame.balls.first().filter(|ball| ball.visibility.is_none_or(|v| v > 0.5));
+        let their_ball = theirs
+            .map(|ball| Vec3::new(ball.pos.x, ball.pos.y, ball.pos.z) * 1000.0)
+            .filter(|ball| ball.is_finite());
+        let ours = world.ball.filter(|ball| world.time - ball.last_seen <= SEEN);
+        let detected_theirs = their_ball.is_some_and(|ball| self.detected(ball.truncate(), received));
+        let detected_ours = world.ball.is_some_and(|ball| self.detected(ball.position.truncate(), received));
+        if self.traced(at) {
+            let kick = frame.kicked_ball.map(|kick| format!(" kick v {:.2?}", kick.vel));
+            self.trace.push(format!(
+                "{at:9.3}     tracker {which}: {} {}",
+                their_ball.map_or("no ball".to_owned(), |ball| format!("{ball:.0}")),
+                kick.unwrap_or_default()
+            ));
         }
 
-        let theirs = frame.balls.first().filter(|ball| ball.visibility.is_none_or(|v| v > 0.5));
-        let ours = world.ball.filter(|ball| world.time - ball.last_seen <= SEEN);
-        match (ours, theirs) {
+        let reference = &mut self.references[which];
+        reference.frames += 1;
+        if at - reference.window > 5.0 {
+            reference.window = at;
+            reference.offsets = [reference.offsets[1], f64::INFINITY];
+        }
+        reference.offsets[1] = reference.offsets[1].min(now - frame.timestamp);
+        let their_time = frame.timestamp + reference.offset();
+
+        if let Some(kick) = &frame.kicked_ball
+            && reference.kick != Some(kick.start_timestamp)
+        {
+            reference.kick = Some(kick.start_timestamp);
+            reference.kicks.push(at);
+        }
+
+        // Flights, theirs and ours, each with whether the other agrees at any time.
+        let our_height = world.ball.map_or(0.0, |ball| ball.position.z);
+        let their_height = their_ball.map_or(0.0, |ball| ball.z);
+        reference.has_height |= their_height > 30.0;
+        if their_height > 150.0 {
+            let flight = reference.flight.get_or_insert((at, at, 0.0, false));
+            *flight = (flight.0, at, flight.2.max(their_height), flight.3 || our_height > 0.0);
+        } else if let Some(flight) = reference.flight.take() {
+            reference.flights.push(flight);
+        }
+        if our_height > 0.0 {
+            let flight = reference.our_flight.get_or_insert((at, at, false));
+            *flight = (flight.0, at, flight.2 || their_height > 30.0);
+        } else if let Some(flight) = reference.our_flight.take() {
+            reference.our_flights.push(flight);
+        }
+
+        match (ours, their_ball) {
             (Some(ours), Some(theirs)) => {
-                let position = Vec3::new(theirs.pos.x, theirs.pos.y, theirs.pos.z) * 1000.0;
-                if position.is_finite() {
-                    self.ball_pairs.push(Pair {
-                        our_time,
-                        ours: ours.position.truncate(),
-                        our_velocity: ours.velocity.truncate(),
-                        their_time: frame.timestamp,
-                        theirs: position.truncate(),
-                        their_velocity: theirs.vel.map(|v| Vec2::new(v.x, v.y) * 1000.0),
-                    });
-                    match (ours.position.z > 0.0, position.z > 30.0) {
-                        (true, true) => self.fly_both += 1,
-                        (true, false) => self.fly_only_ours += 1,
-                        (false, true) => self.fly_only_theirs += 1,
-                        (false, false) => {}
-                    }
+                reference.ball_pairs.push(Pair {
+                    our_time,
+                    ours: ours.position.truncate(),
+                    our_velocity: ours.velocity.truncate(),
+                    their_time,
+                    theirs: theirs.truncate(),
+                    their_velocity: frame
+                        .balls
+                        .first()
+                        .and_then(|ball| ball.vel)
+                        .map(|v| Vec2::new(v.x, v.y) * 1000.0),
+                    turn: None,
+                });
+                // On the ground only: in the air the two need not mean the same point.
+                if our_height == 0.0
+                    && their_height < 30.0
+                    && ours.position.truncate().distance(theirs.truncate()) > 300.0
+                {
+                    reference.apart += 1;
+                    reference.apart_detected_theirs += u64::from(detected_theirs);
+                    reference.apart_detected_ours += u64::from(detected_ours);
                 }
             }
-            (Some(_), None) => self.ball_only_ours += 1,
-            (None, Some(_)) => self.ball_only_theirs += 1,
+            (Some(_), None) => reference.ball_only_ours += 1,
+            (None, Some(theirs)) => {
+                if let Some(published) = world.ball {
+                    let distance = published.position.truncate().distance(theirs.truncate());
+                    reference.lost_distance.push(distance);
+                }
+                let at_robot = TeamColor::BOTH.into_iter().any(|team| {
+                    world
+                        .team(team)
+                        .iter()
+                        .any(|(_, robot)| robot.position.distance(theirs.truncate()) < 200.0)
+                });
+                reference.lost_at_robot += u64::from(at_robot);
+                reference.lost_but_detected += u64::from(detected_theirs);
+            }
             (None, None) => {}
         }
 
         let mut matched = [[false; 16]; 2];
+        // Every fifth frame is enough for robots, and keeps a whole match in memory.
+        let sample = reference.frames.is_multiple_of(5);
         for robot in frame.robots.iter().filter(|robot| robot.visibility.is_none_or(|v| v > 0.5)) {
             let team = match robot.robot_id.team {
                 Some(1) => TeamColor::Yellow,
@@ -387,27 +540,27 @@ impl Stats {
             let Some(id) = robot.robot_id.id.map(|id| id as usize).filter(|id| *id < 16) else {
                 continue;
             };
-            let theirs = Vec2::new(robot.pos.x, robot.pos.y) * 1000.0;
             let Some(ours) = world.team(team).get(RobotId::from_index(id)) else {
-                self.robots_only_theirs += 1;
+                reference.robots_only_theirs += 1;
                 continue;
             };
             matched[index(team)][id] = true;
-            self.robots_both += 1;
-            self.robot_pairs.push(Pair {
-                our_time,
-                ours: ours.position,
-                our_velocity: ours.velocity,
-                their_time: frame.timestamp,
-                theirs,
-                their_velocity: robot.vel.map(|v| Vec2::new(v.x, v.y) * 1000.0),
-            });
-            let turn = (ours.angle.rad() - robot.orientation).rem_euclid(std::f32::consts::TAU);
-            self.angle_errors.push(turn.min(std::f32::consts::TAU - turn).to_degrees());
+            reference.robots_both += 1;
+            if sample {
+                reference.robot_pairs.push(Pair {
+                    our_time,
+                    ours: ours.position,
+                    our_velocity: ours.velocity,
+                    their_time,
+                    theirs: Vec2::new(robot.pos.x, robot.pos.y) * 1000.0,
+                    their_velocity: robot.vel.map(|v| Vec2::new(v.x, v.y) * 1000.0),
+                    turn: Some((ours.angle.rad(), ours.angular_velocity, robot.orientation)),
+                });
+            }
         }
         for team in TeamColor::BOTH {
             for (id, _) in world.team(team).iter() {
-                self.robots_only_ours += u64::from(!matched[index(team)][id.index()]);
+                reference.robots_only_ours += u64::from(!matched[index(team)][id.index()]);
             }
         }
     }
@@ -496,6 +649,14 @@ impl Stats {
         for (at, lasted, height) in self.flights.iter().take(15) {
             line(format!("    at {at:8.2} s: {lasted:.2} s, up to {height:.0} mm"));
         }
+        let blips: Vec<String> = self
+            .flights
+            .iter()
+            .filter(|flight| flight.1 < 0.1)
+            .take(40)
+            .map(|(at, lasted, height)| format!("{at:.2} ({:.0} ms, {height:.0} mm)", lasted * 1e3))
+            .collect();
+        line(format!("    the short ones: {}", blips.join(", ")));
 
         line(String::new());
         for team in TeamColor::BOTH {
@@ -517,45 +678,16 @@ impl Stats {
             line(format!("    at {at:8.2} s: {team} {id} jumped {off:.0} mm"));
         }
 
-        line(String::new());
-        if self.tracker_frames == 0 {
-            line("tracker: the log has no tracker packets to compare with".into());
-            return out;
-        }
-        line(format!(
-            "tracker: {} frames of source {}, {} kicks reported",
-            self.tracker_frames,
-            self.tracker_source.as_deref().unwrap_or("?"),
-            self.their_kicks
-        ));
-        // The tracker's clock is not ours, and its state is from some time before it was
-        // sent. The shift that makes moving robots agree best is taken to be that time.
-        let moving: Vec<Pair> =
-            self.robot_pairs.iter().copied().filter(|pair| pair.our_velocity.length() > 500.0).collect();
-        let offset = self.tracker_offset;
-        let errors = |pairs: &[Pair], shift: f64| -> Vec<f32> {
-            pairs
-                .iter()
-                .map(|pair| {
-                    let dt = (pair.their_time + offset + shift - pair.our_time) as f32;
-                    (pair.ours + pair.our_velocity * dt).distance(pair.theirs)
-                })
-                .collect()
-        };
+        // What we took for a kick: a slide or a flight.
+        let mut ours: Vec<(f64, f64)> = self.slide_times.clone();
+        ours.extend(self.flights.iter().map(|(at, lasted, _)| (*at, at + lasted)));
+        ours.sort_by(|a, b| a.0.total_cmp(&b.0));
+
         let median = |mut values: Vec<f32>, share: f32| {
             values.sort_by(f32::total_cmp);
             let at = ((values.len() as f32 - 1.0) * share).max(0.0) as usize;
             values.get(at).copied().unwrap_or(f32::NAN)
         };
-        let shift = (-150..=50)
-            .map(|ms| f64::from(ms) * 1e-3)
-            .min_by(|a, b| median(errors(&moving, *a), 0.5).total_cmp(&median(errors(&moving, *b), 0.5)))
-            .unwrap_or(0.0);
-        line(format!(
-            "tracker: its state is taken to be {:.0} ms older than its arrival (best fit over {} samples of moving robots)",
-            -shift * 1e3,
-            moving.len()
-        ));
         let spread = |name: &str, values: Vec<f32>, unit: &str| {
             format!(
                 "{name}: median {:.1} {unit}, 90% {:.1}, 99% {:.1}, worst {:.1} over {} samples",
@@ -566,33 +698,134 @@ impl Stats {
                 values.len()
             )
         };
-        let velocity_errors = |pairs: &[Pair]| -> Vec<f32> {
-            pairs
+        if self.references.is_empty() {
+            line(String::new());
+            line("tracker: the log has no tracker packets to compare with".into());
+        }
+        for (which, reference) in self.references.iter().enumerate() {
+            line(String::new());
+            line(format!(
+                "tracker {which} ({} {}): {} frames, {} kicks reported, ball height {}",
+                reference.name,
+                reference.uuid,
+                reference.frames,
+                reference.kicks.len(),
+                if reference.has_height { "reported" } else { "never above 30 mm" }
+            ));
+            // The tracker's state is from some time before it arrived, or after, if it
+            // predicts. The shift that makes moving robots agree best is taken to be that.
+            let moving: Vec<Pair> = reference
+                .robot_pairs
                 .iter()
-                .filter_map(|pair| pair.their_velocity.map(|theirs| pair.our_velocity.distance(theirs)))
-                .collect()
-        };
-        line(spread("robot position against the tracker", errors(&self.robot_pairs, shift), "mm"));
-        line(spread("robot velocity", velocity_errors(&self.robot_pairs), "mm/s"));
-        line(spread("robot heading", self.angle_errors.clone(), "deg"));
-        line(format!(
-            "robots: in both {}, only in ours {}, only in the tracker {}",
-            self.robots_both, self.robots_only_ours, self.robots_only_theirs
-        ));
-        let ball_errors = errors(&self.ball_pairs, shift);
-        let elsewhere = ball_errors.iter().filter(|error| **error > 300.0).count();
-        line(spread("ball position against the tracker", ball_errors, "mm"));
-        line(spread("ball velocity", velocity_errors(&self.ball_pairs), "mm/s"));
-        line(format!(
-            "ball: more than 300 mm from the tracker's in {elsewhere} of {} samples; seen only by us {}, only by the tracker {}",
-            self.ball_pairs.len(),
-            self.ball_only_ours,
-            self.ball_only_theirs
-        ));
-        line(format!(
-            "ball in the air: both {}, only ours {}, only the tracker's {}",
-            self.fly_both, self.fly_only_ours, self.fly_only_theirs
-        ));
+                .copied()
+                .filter(|pair| pair.our_velocity.length() > 500.0)
+                .step_by(7)
+                .collect();
+            let errors = |pairs: &[Pair], shift: f64| -> Vec<f32> {
+                pairs
+                    .iter()
+                    .map(|pair| {
+                        let dt = (pair.their_time + shift - pair.our_time) as f32;
+                        (pair.ours + pair.our_velocity * dt).distance(pair.theirs)
+                    })
+                    .collect()
+            };
+            let shift = (-150..=100)
+                .map(|ms| f64::from(ms) * 1e-3)
+                .min_by(|a, b| median(errors(&moving, *a), 0.5).total_cmp(&median(errors(&moving, *b), 0.5)))
+                .unwrap_or(0.0);
+            line(format!(
+                "  its state fits ours best {:+.0} ms from its arrival ({} samples of moving robots)",
+                shift * 1e3,
+                moving.len()
+            ));
+            let velocity_errors = |pairs: &[Pair]| -> Vec<f32> {
+                pairs
+                    .iter()
+                    .filter_map(|pair| pair.their_velocity.map(|theirs| pair.our_velocity.distance(theirs)))
+                    .collect()
+            };
+            let headings: Vec<f32> = reference
+                .robot_pairs
+                .iter()
+                .filter_map(|pair| {
+                    let (angle, rate, theirs) = pair.turn?;
+                    let dt = (pair.their_time + shift - pair.our_time) as f32;
+                    let turn = (angle + rate * dt - theirs).rem_euclid(std::f32::consts::TAU);
+                    Some(turn.min(std::f32::consts::TAU - turn).to_degrees())
+                })
+                .collect();
+            line(spread("  robot position", errors(&reference.robot_pairs, shift), "mm"));
+            line(spread("  robot velocity", velocity_errors(&reference.robot_pairs), "mm/s"));
+            line(spread("  robot heading", headings, "deg"));
+            line(format!(
+                "  robots: in both {}, only in ours {}, only in the tracker {}",
+                reference.robots_both, reference.robots_only_ours, reference.robots_only_theirs
+            ));
+            line(spread("  ball position", errors(&reference.ball_pairs, shift), "mm"));
+            line(spread("  ball velocity", velocity_errors(&reference.ball_pairs), "mm/s"));
+            line(format!(
+                "  ball on the ground more than 300 mm from the tracker's: {} samples; a camera had just detected a ball at the tracker's in {}, at ours in {}",
+                reference.apart, reference.apart_detected_theirs, reference.apart_detected_ours
+            ));
+            let lost = reference.lost_distance.len();
+            line(format!(
+                "  ball lost by us and not by the tracker: {lost} samples, only we have it {}; of the {lost}: the tracker's ball is at a robot in {}, a camera had just detected a ball there in {}",
+                reference.ball_only_ours, reference.lost_at_robot, reference.lost_but_detected
+            ));
+            line(spread("  then our ball is from the tracker's", reference.lost_distance.clone(), "mm"));
+
+            let long: Vec<_> = reference.flights.iter().filter(|flight| flight.1 - flight.0 > 0.2).collect();
+            let seen = long.iter().filter(|flight| flight.3).count();
+            line(format!(
+                "  flights of the tracker longer than 0.2 s: {}, of which ours flew in {seen}",
+                long.len()
+            ));
+            for flight in long.iter().filter(|flight| !flight.3).take(20) {
+                line(format!(
+                    "    missed at {:8.2} s: {:.2} s, up to {:.0} mm",
+                    flight.0,
+                    flight.1 - flight.0,
+                    flight.2
+                ));
+            }
+            let agreed = reference.our_flights.iter().filter(|flight| flight.2).count();
+            line(format!(
+                "  our flights: {}, of which the tracker's ball was off the ground in {agreed}",
+                reference.our_flights.len()
+            ));
+            for flight in reference.our_flights.iter().filter(|flight| !flight.2).take(20) {
+                line(format!("    only ours at {:8.2} s: {:.2} s", flight.0, flight.1 - flight.0));
+            }
+            let found = reference
+                .kicks
+                .iter()
+                .filter(|kick| ours.iter().any(|(from, to)| *from < **kick + 0.6 && *to > **kick - 0.3))
+                .count();
+            let known = ours
+                .iter()
+                .filter(|(from, to)| {
+                    reference.kicks.iter().any(|kick| *from < kick + 0.6 && *to > kick - 0.3)
+                })
+                .count();
+            line(format!(
+                "  kicks: the tracker reports {}, of which we slide or fly at {found}; we slide or fly {} times, of which the tracker has a kick at {known}",
+                reference.kicks.len(),
+                ours.len()
+            ));
+            let missed = reference
+                .kicks
+                .iter()
+                .filter(|kick| !ours.iter().any(|(from, to)| *from < **kick + 0.6 && *to > **kick - 0.3));
+            let missed: Vec<String> = missed.take(30).map(|kick| format!("{kick:.1}")).collect();
+            line(format!("    the tracker's kicks we have nothing at: {}", missed.join(" ")));
+        }
+        if !self.trace.is_empty() {
+            line(String::new());
+            for traced in &self.trace {
+                line(traced.clone());
+            }
+        }
         out
     }
 }
