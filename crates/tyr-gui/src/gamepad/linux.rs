@@ -1,8 +1,10 @@
 //! The gamepad on Linux, as the kernel's joystick devices give it: `/dev/input/js0` and so on.
 //!
 //! Such a device numbers its axes and buttons without saying which is which. The numbers
-//! follow from the list of what the device has, which is in `/sys`, and the kernel has one
-//! code for each stick, trigger and button whatever the maker prints on it.
+//! follow from the list of what the device has, which is in `/sys`. For the gamepads that the
+//! kernel has a driver for, there is one code for each stick, trigger and button whatever the
+//! maker prints on it. For any other it counts the buttons through, and which of them ends up
+//! as Start depends on the gamepad.
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
@@ -156,10 +158,9 @@ impl Layout {
         let stick = |x: u16, y: u16| Vec2::new(axis(x).unwrap_or(0.0), -axis(y).unwrap_or(0.0));
         // -1 when it is let go. A device without it has it let go.
         let trigger = |code: u16| (axis(code).unwrap_or(-1.0) + 1.0) / 2.0;
-        // Most have the right stick at RX and RY and the triggers at Z and RZ. A gamepad on
-        // Bluetooth without a driver of its own has the stick there, and pedals.
-        let pedals = axis(code::GAS).is_some() && axis(code::BRAKE).is_some();
-        let (right, triggers) = if pedals && axis(code::RX).is_none() {
+        // Most have the right stick at RX and RY and the triggers at Z and RZ. One without a driver
+        // of its own has the stick there, and its triggers are pedals or buttons.
+        let (right, triggers) = if axis(code::RX).is_none() {
             (stick(code::Z, code::RZ), [code::GAS, code::BRAKE])
         } else {
             (stick(code::RX, code::RY), [code::Z, code::RZ])
@@ -183,8 +184,8 @@ fn bits(text: &str) -> Option<Vec<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gamepad::{Gamepad, Shared};
-    use std::sync::{Arc, Mutex};
+    use crate::gamepad::tests::ends;
+    use crate::testing::TempDir;
 
     /// What `/sys` has for an Xbox 360 gamepad: X Y Z RX RY RZ and the cross.
     const XBOX_ABS: &str = "3003f";
@@ -192,14 +193,12 @@ mod tests {
 
     /// Directories like `/dev/input` and `/sys/class/input`, with a joystick for each entry:
     /// its number, name, axes and keys.
-    struct Machine {
-        root: PathBuf,
-    }
+    struct Machine(TempDir);
 
     impl Machine {
         fn new(label: &str, joysticks: &[(u32, &str, &str, &str)]) -> Self {
-            let root = std::env::temp_dir().join(format!("tyr-gui-gamepad-{}-{label}", std::process::id()));
-            let _ = fs::remove_dir_all(&root);
+            let dir = TempDir::new(label);
+            let root = dir.path();
             fs::create_dir_all(root.join("dev")).unwrap();
             fs::write(root.join("dev/event0"), "").unwrap();
             for (number, name, axes, keys) in joysticks {
@@ -210,18 +209,12 @@ mod tests {
                 fs::write(about.join("capabilities/key"), format!("{keys}\n")).unwrap();
                 fs::write(root.join(format!("dev/js{number}")), "").unwrap();
             }
-            Self { root }
+            Self(dir)
         }
 
         fn find(&self) -> Result<Option<Layout>, String> {
-            let found = find(&self.root.join("dev"), &self.root.join("sys"))?;
+            let found = find(&self.0.path().join("dev"), &self.0.path().join("sys"))?;
             Ok(found.map(|(_, layout)| layout))
-        }
-    }
-
-    impl Drop for Machine {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
         }
     }
 
@@ -258,8 +251,9 @@ mod tests {
         assert!(find(Path::new("/nowhere/at/all"), Path::new("/nowhere")).unwrap().is_none());
         // One that is listed and cannot be opened.
         let machine = Machine::new("barred", &[(0, "pad", XBOX_ABS, XBOX_KEYS)]);
-        fs::remove_file(machine.root.join("dev/js0")).unwrap();
-        std::os::unix::fs::symlink("nothing", machine.root.join("dev/js0")).unwrap();
+        let device = machine.0.path().join("dev/js0");
+        fs::remove_file(&device).unwrap();
+        std::os::unix::fs::symlink("nothing", &device).unwrap();
         assert!(machine.find().unwrap_err().starts_with("Cannot read pad at "));
     }
 
@@ -292,13 +286,23 @@ mod tests {
         }
         let expected = Reading { right: Vec2::new(1.0, 0.0), trigger: 1.0, ..Reading::default() };
         assert_eq!(layout.reading(), expected);
+
+        // The triggers are buttons: X Y Z RZ. And BTN_0, which counts after the gamepad's own.
+        let keys = "7fff000000000001 0 0 0 0";
+        let machine = Machine::new("buttons", &[(0, "pad", "27", keys)]);
+        let mut layout = machine.find().unwrap().unwrap();
+        assert!(layout.reading().is_neutral());
+        layout.take(event(AXIS, 2, -32767));
+        layout.take(event(BUTTON, 15, 1));
+        let expected = Reading { right: Vec2::new(-1.0, 0.0), ..Reading::default() };
+        assert_eq!(layout.reading(), expected);
+        layout.take(event(BUTTON, 0, 1));
+        assert!(layout.reading().south);
     }
 
     #[test]
     fn a_gamepad_counts_only_once_it_has_said_where_everything_is() {
-        let shared = Arc::new(Mutex::new(Shared::default()));
-        let port = Port { shared: Arc::clone(&shared), window: egui::Context::default() };
-        let gamepad = Gamepad { shared };
+        let (gamepad, port) = ends();
         // The triggers come after the left stick, and let go they are at -32767.
         let axes = [0, 0, -32767, 0, 0, -32767, 0, 0].into_iter().zip(0..);
         let mut said: Vec<u8> =

@@ -1,10 +1,14 @@
 //! The gamepad on Windows and macOS, through the `gilrs` crate, which knows how the buttons
 //! of the usual gamepads are numbered there.
 
+use std::time::Duration;
+
 use base::Vec2;
 use gilrs::{Axis, Button, EventType, Gilrs, GilrsBuilder};
 
 use super::{Port, Reading, SEARCH};
+
+const BREATH: Duration = Duration::from_millis(20);
 
 pub(super) fn run(port: &Port) {
     // Without its filters: they have dead middles of their own.
@@ -15,15 +19,24 @@ pub(super) fn run(port: &Port) {
     let mut used = None;
     loop {
         if used.is_none() {
-            used = gilrs.gamepads().next().map(|(id, _)| id);
+            // Pedals, flight sticks and wheels are listed too.
+            let mut pads = gilrs.gamepads().filter(|(_, pad)| {
+                let has = |button| pad.button_code(button).is_some();
+                has(Button::Start) && has(Button::South) && pad.axis_code(Axis::LeftStickX).is_some()
+            });
+            used = pads.next().map(|(id, _)| id);
             if let Some(id) = used {
                 port.found(gilrs.gamepad(id).name().to_string(), reading(&gilrs, id));
             }
         }
-        let Some(event) = gilrs.next_event_blocking(Some(SEARCH)).filter(|event| Some(event.id) == used)
-        else {
+        let Some(event) = gilrs.next_event_blocking(Some(SEARCH)) else {
+            // It returns at once, every time, when its own thread is gone.
+            std::thread::sleep(BREATH);
             continue;
         };
+        if Some(event.id) != used {
+            continue;
+        }
         if event.event == EventType::Disconnected {
             used = None;
             port.none(String::new());

@@ -279,7 +279,7 @@ fn bench(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, robot: Robot, pane: Re
     let tended = off.is_none() && focused && !stopped;
     let steering = state.hands.steering.filter(|(steered, _)| tended && *steered == robot);
     let mut steering = steering.map(|(_, by)| by);
-    let lost = state.hands.gamepad_lost;
+    let lost = state.hands.gamepad_lost.filter(|(lost, _)| *lost == robot).map(|(_, why)| why);
     let mut input = Input::default();
     let mut kick = false;
 
@@ -330,7 +330,7 @@ fn bench(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, robot: Robot, pane: Re
         steering = None;
     }
     if steering.is_some() {
-        state.hands.gamepad_lost = "";
+        state.hands.gamepad_lost = None;
     }
     state.hands.steering = steering.map(|by| (robot, by));
     match steering {
@@ -387,7 +387,7 @@ fn steer_row(
     controls: &mut Bench,
     steering: &mut Option<Steering>,
     gamepad: &gamepad::View,
-    lost: &str,
+    lost: Option<&str>,
 ) {
     row(ui, robot, "bench steer", |ui| {
         let button = |on: bool, text: &str| {
@@ -406,9 +406,10 @@ fn steer_row(
         let on = matches!(steering, Some(Steering::Gamepad { .. }));
         let pad = gamepad.pad.as_ref();
         let hint = format!(
-            "{}: the left stick drives and the right one turns. A (cross) kicks flat and B (circle) chips \
-             while it is held down. The triggers dribble. Start is the emergency stop, also when this \
-             is off.",
+            "{}: the left stick drives and the right one turns. The lower one of the four buttons kicks \
+             flat and the right one chips, while it is held down. The triggers dribble. Start is the \
+             emergency stop, also when this is off. Try it before you count on it: on an uncommon \
+             gamepad it can be another button.",
             pad.map_or("", |pad| &pad.name)
         );
         let why_not = if gamepad.problem.is_empty() { "No gamepad is connected" } else { &gamepad.problem };
@@ -427,15 +428,15 @@ fn steer_row(
     // they are.
     row(ui, robot, "bench steer note", |ui| {
         let waits = matches!(steering, Some(Steering::Gamepad { ready: false, .. }));
-        let note = match steering {
+        let note = match (*steering, lost) {
             _ if waits => {
                 RichText::new("Let go of the gamepad once, then it drives.").color(ui.visuals().warn_fg_color)
             }
-            None if !lost.is_empty() => RichText::new(lost).color(ui.visuals().warn_fg_color),
-            Some(Steering::Gamepad { .. }) => {
-                RichText::new("Sticks drive and turn, A kicks, B chips, triggers dribble, Start stops all.")
-                    .weak()
-            }
+            (None, Some(lost)) => RichText::new(lost).color(ui.visuals().warn_fg_color),
+            (Some(Steering::Gamepad { .. }), _) => RichText::new(
+                "The lower button kicks, the right one chips, the triggers dribble. Start stops all.",
+            )
+            .weak(),
             _ => RichText::new("Keys: W A S D and Q E").weak(),
         };
         ui.add(egui::Label::new(note).truncate());

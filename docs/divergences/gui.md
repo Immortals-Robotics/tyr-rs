@@ -195,13 +195,13 @@ tool, config edits and call-site switches.
 ### The gamepad works a robot on the bench, and can only stop the rest
 - Kind: design, and a bug
 - TyrSharp: `Gui/Views/RobotDebugView.cs:374-425`, `Gui/Views/GameControllerView.cs:698-718`
-- What C# does: any stick, trigger or button lifts the halt that Start or the window set. The
-  first command after switching it on, or after choosing another robot, is whatever the sticks
-  say. When the gamepad is unplugged nothing more is sent, not even a halt. One button kicks
-  in one window and is the referee's FORCE_START in another, depending on which has the focus.
-  The right stick turns the robot to the left when it is pushed to the right: `targetAngle =
-  rightX * 90`, and angles count to the left. A diagonal is up to 1.4 times as fast as the set
-  speed.
+- What C# does: moving a stick, pulling a trigger, A and B lift the halt that Start or the
+  window set. The first command after switching it on, or after choosing another robot, is
+  whatever the sticks say. When the gamepad is unplugged nothing more is sent, not even a
+  halt. While the robot's window does not have the focus, A shoots and also sends the referee's
+  FORCE_START. The right stick turns the robot to the left when it is pushed to the right:
+  `targetAngle = rightX * 90`, and angles count to the left. A diagonal is up to 1.4 times as
+  fast as the set speed.
 - What Rust does: the sticks, the triggers, A and B are one more input of the bench, under all
   of its rules, and a person switches them on for one robot. Then nothing happens until the
   gamepad was let go once. HALT, the emergency stop, a window without the focus, another robot
@@ -212,7 +212,8 @@ tool, config edits and call-site switches.
   connection itself, so it does not wait for a window that is hidden or hangs. Nothing on the
   gamepad re-arms.
 - A gamepad whose radio is lost looks to the system like one that is held still, for as long as
-  it takes to notice. One that says nothing new for 5 s while it is not let go is switched off.
+  it takes to notice. So it is switched off when nothing on it changed for 5 s while it was not
+  let go. A stick or a trigger that is held at its end for that long ends the same way.
 - The referee's commands are not on the gamepad.
 - Test: `a_gamepad_drives_only_where_it_was_switched_on_and_lifts_no_halt_or_stop`,
   `a_gamepad_does_nothing_until_it_was_let_go_once`,
@@ -253,7 +254,11 @@ tool, config edits and call-site switches.
   file.
 - One gamepad is used at a time, the first one found. Its buttons cannot be assigned.
 - On Windows a gamepad is heard only while a window of the GUI has the focus, Start included.
-  On Linux it has to be one that the kernel knows as a gamepad (`/dev/input/js*`).
+  On Linux it has to be one that the kernel knows as a gamepad (`/dev/input/js*`). One that has
+  no driver of its own there can have its buttons in another order, so that Start is another
+  button: try it before counting on it. The help and the button's hint say so.
+- On Windows and macOS only changes are reported. A stick that is pushed already when the
+  gamepad is connected counts as let go until it moves.
 - The game controller and the simulator are not started from the GUI.
 - Not tried with a real gamepad: the tests and a look on screen used a made-up one, on Linux.
 - Not tried with real robots, a radio, real vision or a real referee, nor on Windows or

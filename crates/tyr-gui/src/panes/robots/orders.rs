@@ -359,8 +359,8 @@ pub struct Hands {
     robots: [[Hand; MAX_ROBOTS]; 2],
     /// The robot that is steered, and by what.
     pub steering: Option<(Robot, Steering)>,
-    /// Why the gamepad steers no longer although nobody switched it off. Empty otherwise.
-    pub gamepad_lost: &'static str,
+    /// The robot that the gamepad steers no longer although nobody switched it off, and why.
+    pub gamepad_lost: Option<(Robot, &'static str)>,
     /// The robot on the bench whose command was made in this frame.
     tended: Option<Robot>,
 }
@@ -490,11 +490,11 @@ impl Hands {
                 let bench = &self.of(robot).bench;
                 return if ready { bench.by_gamepad(&pad.reading) } else { Input::default() };
             }
-            Some(pad) if pad.id == *id => "The gamepad went silent, so it is switched off.",
+            Some(pad) if pad.id == *id => "Nothing on the gamepad changed for 5 s, so it is switched off.",
             _ => "The gamepad was disconnected.",
         };
         self.steering = None;
-        self.gamepad_lost = lost;
+        self.gamepad_lost = Some((robot, lost));
         Input::default()
     }
 
@@ -889,7 +889,7 @@ mod tests {
             hands.steering = Some((THREE, Steering::Gamepad { id: 7, ready: true }));
             assert_eq!(hands.read_gamepad(THREE, there, now), Input::default());
             assert_eq!(hands.steering, None);
-            assert!(!hands.gamepad_lost.is_empty());
+            assert!(hands.gamepad_lost.is_some_and(|(robot, _)| robot == THREE));
             let pad = Pad { heard: now, ..pad.clone() };
             assert_eq!(hands.read_gamepad(THREE, Some(&pad), now), Input::default(), "it came back");
         }

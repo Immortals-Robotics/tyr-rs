@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use base::Vec2;
 
-use crate::link::Stopper;
+use crate::link::{Link, Stopper};
 
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
@@ -29,9 +29,9 @@ const SEARCH: Duration = Duration::from_secs(1);
 /// A stick or trigger that is moved less than this far does nothing: they do not come back
 /// to exactly the middle.
 const DEAD: f32 = 0.18;
-/// A gamepad that has said nothing new for this long while it was steering has lost its radio, or
-/// lies on a table with something on its stick. The system goes on reporting the last position in
-/// both cases. A hand on a stick does not hold it this still.
+/// A gamepad on which nothing changed for this long while it was not let go may have lost its
+/// radio: the system goes on reporting the last position. A stick that a person holds at its end
+/// all that time looks the same, so that ends too.
 const SILENT: Duration = Duration::from_secs(5);
 
 /// Where everything on a gamepad is. The default is a gamepad that nobody touches.
@@ -135,9 +135,13 @@ impl Gamepad {
         lock(&self.shared).view.clone()
     }
 
-    /// Where the stop goes from now on.
-    pub fn stops(&self, stopper: Option<Stopper>) {
-        lock(&self.shared).stopper = stopper;
+    /// Starts looking for a stack on `port`, as [`Link::start`] does, and sends the stops of the
+    /// gamepad there from now on.
+    pub fn link(&self, port: u16, window: &egui::Context) -> std::io::Result<Link> {
+        let window = window.clone();
+        let link = Link::start(port, move || window.request_repaint())?;
+        lock(&self.shared).stopper = Some(link.stopper());
+        Ok(link)
     }
 }
 
@@ -187,6 +191,17 @@ impl Port {
     }
 }
 
+/// The thread ended, which it does not do unless something in it failed. A stick that was pushed
+/// then must not stay pushed, and nobody should count on Start any more.
+impl Drop for Port {
+    fn drop(&mut self) {
+        if lock(&self.shared).view.problem.is_empty() {
+            let problem = "The gamepad is not read any more, nor is its Start. Open this window again.";
+            self.none(problem.into());
+        }
+    }
+}
+
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     // Whoever panicked with the lock held had no half-done change in it.
     shared.lock().unwrap_or_else(PoisonError::into_inner)
@@ -195,7 +210,6 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::link::Link;
 
     #[test]
     fn sticks_have_a_dead_middle_and_go_evenly_to_their_end() {
@@ -215,19 +229,23 @@ mod tests {
         assert!(!Reading { east: true, ..at(0.0, 0.0) }.is_neutral());
     }
 
-    /// Both ends without the thread, and a link that finds no stack.
-    fn ends() -> (Gamepad, Port, Link) {
+    /// Both ends without the thread.
+    pub(super) fn ends() -> (Gamepad, Port) {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let port = Port { shared: Arc::clone(&shared), window: egui::Context::default() };
-        // Nothing listens on this one: it is the port of a socket that is closed again.
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        (Gamepad { shared }, port, Link::start(free, || {}).unwrap())
+        (Gamepad { shared }, port)
+    }
+
+    /// A port on which no stack listens: that of a socket that is closed again.
+    fn nobody() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
 
     #[test]
     fn start_stops_without_a_frame_whenever_it_goes_down() {
-        let (gamepad, port, link) = ends();
-        gamepad.stops(Some(link.stopper()));
+        let (gamepad, port) = ends();
+        let window = egui::Context::default();
+        let link = gamepad.link(nobody(), &window).unwrap();
         let (up, down) = (Reading::default(), Reading { start: true, ..Reading::default() });
         // Held while the gamepad is connected: nobody pressed it now.
         port.found("pad".into(), down);
@@ -238,21 +256,34 @@ mod tests {
         port.read(down);
         assert!(link.view().stop_unanswered);
 
-        // From then on to another stack, and to none.
-        let (_, _, another) = ends();
-        gamepad.stops(Some(another.stopper()));
+        // From then on it is another stack.
+        let another = gamepad.link(nobody(), &window).unwrap();
         port.read(up);
         assert!(!another.view().stop_unanswered);
         port.read(down);
         assert!(another.view().stop_unanswered);
-        gamepad.stops(None);
+        drop((link, another));
         port.read(up);
         port.read(down);
     }
 
     #[test]
+    fn a_pushed_stick_does_not_outlive_the_thread_that_reads_it() {
+        let (gamepad, port) = ends();
+        port.found("pad".into(), Reading { left: Vec2::Y, ..Reading::default() });
+        drop(port);
+        let view = gamepad.view();
+        assert!(view.pad.is_none() && !view.problem.is_empty(), "{view:?}");
+        // It keeps to the reason it was given.
+        let (gamepad, port) = ends();
+        port.none("why".into());
+        drop(port);
+        assert_eq!(gamepad.view().problem, "why");
+    }
+
+    #[test]
     fn every_connected_gamepad_is_a_new_one() {
-        let (gamepad, port, _link) = ends();
+        let (gamepad, port) = ends();
         assert_eq!(gamepad.view(), View::default());
         port.found("pad".into(), Reading::default());
         let first = gamepad.view().pad.unwrap();

@@ -207,12 +207,10 @@ impl App {
         self.link = None;
         self.mine.lose();
         self.stack_session.clear();
-        let ctx = ctx.clone();
-        match Link::start(port, move || ctx.request_repaint()) {
+        match self.gamepad.link(port, ctx) {
             Ok(link) => self.link = Some(link),
             Err(error) => self.problem = Some(format!("Cannot start the connection to the stack: {error}")),
         }
-        self.gamepad.stops(self.link.as_ref().map(Link::stopper));
     }
 
     /// Takes in what the link has learnt since the last frame.
@@ -748,7 +746,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("[ ]", "Play slower or faster"),
     ("Ctrl+O", "Open a session"),
     ("Esc", "Emergency stop of the connected stack. First it leaves a text, a menu or a pick on the field"),
-    ("Gamepad Start", "Emergency stop too, whatever the window shows"),
+    ("Gamepad Start", "Emergency stop too, whatever the window shows. Try it before you count on it"),
     ("F", "Fit the field to its pane (pointer over the field)"),
 ];
 

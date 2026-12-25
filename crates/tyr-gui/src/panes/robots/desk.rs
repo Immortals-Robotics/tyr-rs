@@ -288,6 +288,12 @@ fn a_gamepad_drives_only_where_it_was_switched_on_and_lifts_no_halt_or_stop() {
     desk.button(OUTSIDE, true);
     desk.button(OUTSIDE, false);
     assert_eq!(desk.command(THREE).velocity, ahead);
+    // The Drive button and its numbers win for as long as it is down.
+    let drive = desk.find("Drive");
+    desk.button(drive, true);
+    assert_eq!(desk.command(THREE).velocity, Vec2::new(300.0, 0.0));
+    desk.button(drive, false);
+    assert_eq!(desk.command(THREE).velocity, ahead);
 
     // The halt of the bench, and the emergency stop with its re-arm.
     desk.click("HALT");
@@ -319,6 +325,10 @@ fn a_gamepad_drives_only_where_it_was_switched_on_and_lifts_no_halt_or_stop() {
     assert_eq!(desk.command(THREE).velocity, Vec2::ZERO);
     desk.frame(&[]);
     assert!(desk.shows("was disconnected"));
+    desk.push(false);
+    desk.click("Drive with gamepad");
+    desk.click("DRIVING WITH GAMEPAD");
+    assert!(!desk.shows("was disconnected") && desk.state.hands.steering.is_none());
 }
 
 #[test]
