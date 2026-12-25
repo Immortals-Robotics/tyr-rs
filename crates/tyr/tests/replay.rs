@@ -446,7 +446,9 @@ fn ticks_that_overlapped_come_out_the_same() {
             };
             rec.wait_for_room();
             team_step(team, &input, &mut jobs, &mut out);
-            team_record(team, &input, &out, at(begin + 2), None, Some(rec));
+            // Every third one did not get out.
+            let sent = (i % 3 != 0).then_some(at(begin + 2));
+            team_record(team, &input, &out, at(begin + 3), sent, Some(rec));
         }
         for_perception.wait_for_room();
     }
@@ -455,6 +457,27 @@ fn ticks_that_overlapped_come_out_the_same() {
     assert!(report.passed(), "{report}");
     // Blue had no world in its first tick, and so no commands.
     assert_eq!(report.compared, 5 * 100 - 1);
+
+    // A copy has the same ticks, also when each began and ended, and that nothing was sent.
+    let copy = replay(&started.dir, &Options { record: Some(root.0.join("copy")), ..OPTIONS });
+    let [old, new] = [&started.dir, &copy.recorded.unwrap().0].map(|dir| Reader::open(dir).unwrap());
+    for (module, team) in [
+        (Module::Vision, None),
+        (Module::Referee, None),
+        (Module::Soccer, Some(YELLOW)),
+        (Module::Soccer, Some(TeamColor::Blue)),
+    ] {
+        let [old, new] = [&old, &new].map(|reader| -> Vec<TickRecord> {
+            let ticks = reader.stream(StreamId::tick(module as u8, team)).iter();
+            let record = |&number| match reader.get(number).unwrap().body {
+                Body::Tick(tick) => tick.record,
+                _ => panic!(),
+            };
+            ticks.map(record).collect()
+        });
+        assert_eq!(old.len(), 100);
+        assert_eq!(new, old, "{module} {team:?}");
+    }
 }
 
 /// Prevents: replay blames the recorder for gaps, because a team's thread that stalled between the

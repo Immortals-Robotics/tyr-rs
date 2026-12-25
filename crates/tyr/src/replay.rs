@@ -12,7 +12,8 @@
 //! configured rate in the log's time, as if nobody touched anything. There is nothing to compare
 //! with; it is a way to look at a match, and to try code on it.
 //!
-//! Either can be recorded to a new session.
+//! Either can be recorded to a new session. The replay of a session keeps its times, so what is new in
+//! there are the outputs and the debug items, and not how long a tick took.
 //!
 //! A recording can have gaps (the recorder fell behind), end early (the process died) or be
 //! damaged. Replay does what is left of it and reports what was missing. The ticks after a gap
@@ -33,7 +34,7 @@ use record::reader::{Body, Entry, Message, Reader, State, StreamId};
 use record::recorder::{Recorder, Stats};
 use record::store::{self, ConfigPart, SegmentSize, TickRecord};
 
-use crate::headless::Headless;
+use crate::headless::{Headless, Moments};
 use crate::pipeline::{PacketCounts, World};
 use crate::safety::Arbitrated;
 use crate::session;
@@ -346,6 +347,10 @@ impl<'r> Ticks<'r> {
     }
 }
 
+fn moments(tick: &TickRecord) -> Moments {
+    Moments { start: tick.start, end: tick.end, commands_sent: tick.commands_sent }
+}
+
 /// The record of one tick.
 fn tick_of(reader: &Reader, id: StreamId, index: u64) -> Option<TickRecord> {
     match reader.get(reader.with_key(id, index)?).ok()?.body {
@@ -579,7 +584,7 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
 
             headless.perception.resume(&tick);
             report.perception_ticks += 1;
-            let world = headless.perceive(tick.time).ok().copied();
+            let world = headless.perceive_at(tick.time, &moments(&tick)).ok().copied();
             report.panics += u64::from(world.is_none());
             let [vision, referee] = headless.perception.panicked;
             report.compare_panic(tick.panicked, vision, place("tick"));
@@ -620,7 +625,9 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
             }
             let mut world = None;
             if let Some(id) = tick.world {
-                world = Some(headless.world).filter(|world| made == Some(id) && world.frame.id == id);
+                let published = tick.world_published;
+                world = Some(World { published, ..headless.world })
+                    .filter(|world| made == Some(id) && world.frame.id == id);
                 if world.is_none() {
                     // The step that made it is missing, or panicked in the replay, which is
                     // reported there. The recorded one is as good.
@@ -628,14 +635,21 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
                     world = recorded_worlds.read(id).map(|frame| World {
                         frame,
                         packet_arrival: tick.packet_arrival,
-                        published: tick.world_published,
+                        published,
                     });
                 }
             }
 
             headless.team(color).resume(&tick);
             report.team_ticks[color.index()] += 1;
-            let out = headless.tick_team_on(color, tick.time, world.as_ref(), &team.operator, &team.feedback);
+            let out = headless.tick_team_at(
+                color,
+                tick.time,
+                &moments(&tick),
+                world.as_ref(),
+                &team.operator,
+                &team.feedback,
+            );
             report.panics += u64::from(out.panic.is_some());
             report.compare_panic(tick.panicked, out.panic.is_some(), place("tick"));
             if tick.panicked == out.panic.is_some() {
