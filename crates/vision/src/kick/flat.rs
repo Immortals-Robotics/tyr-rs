@@ -41,6 +41,8 @@ pub struct FlatCfg {
 const STALE_GAP: Duration = Duration::from_millis(100);
 /// Before this the ball is still at the kicker, and the fit is still loose.
 const MIN_AGE: Duration = Duration::from_millis(100);
+/// A kick that no fit has explained for this long is given up.
+const MAX_AGE_WITHOUT_FIT: Duration = Duration::from_secs(1);
 /// How many of the newest detections show where the ball is going. [`Records`] never thins
 /// out that many.
 const NEWEST: usize = 10;
@@ -139,10 +141,14 @@ impl FlatEstimator {
     /// stopped, reached a robot or left the field.
     pub fn is_done(&self, robots: &Robots, ctx: &Ctx<'_>) -> bool {
         let records = self.records.as_slice();
-        let (Some(first), Some(fit)) = (records.first(), &self.fit) else {
-            return false;
+        let Some(first) = records.first() else {
+            return true;
         };
-        if ctx.time - first.captured < MIN_AGE {
+        let age = ctx.time - first.captured;
+        let Some(fit) = &self.fit else {
+            return age > MAX_AGE_WITHOUT_FIT;
+        };
+        if age < MIN_AGE {
             return false;
         }
         let ball = fit.state_at(ctx.model, ctx.time);
@@ -527,7 +533,10 @@ mod tests {
         for balls in fails {
             let estimator = FlatEstimator::new(&event(&balls, Angle::ZERO), &Before::new(), &ctx);
             assert_eq!(estimator.fit(), None, "{balls:?}");
-            assert!(!estimator.is_done(&Robots::default(), &ctx));
+            // With nothing to go on it is over at once, and else when no fit has come in time.
+            assert_eq!(estimator.is_done(&Robots::default(), &ctx), balls.is_empty(), "{balls:?}");
+            let later = world.at(START + secs(1.1));
+            assert!(estimator.is_done(&Robots::default(), &later), "{balls:?}");
         }
         // It recovers as soon as there is something.
         let mut estimator = FlatEstimator::default();

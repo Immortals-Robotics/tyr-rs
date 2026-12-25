@@ -14,10 +14,12 @@ use base::field::FieldGeometry;
 use base::msg::raw::CameraCalibration;
 use base::msg::{BallModel, BallState, RobotState};
 use base::numeric::line::fit_line;
-use base::{Angle, FixedVec, RobotArray, RobotId, TeamColor, Timestamp, Vec2, Vec3};
+use base::{Angle, Duration, FixedVec, Ring, RobotArray, RobotId, TeamColor, Timestamp, Vec2, Vec3};
 use config::Config;
 
 use crate::ball::RawBall;
+use chip::ChipEstimator;
+use flat::FlatEstimator;
 
 /// The most detections an estimator fits to.
 pub const MAX_RECORDS: usize = 50;
@@ -29,6 +31,20 @@ pub type Robots = [RobotArray<RobotState>; 2];
 
 #[derive(Config, Clone, Copy, Debug, PartialEq)]
 pub struct KickCfg {
+    /// The fit of the other estimator takes over when its error is smaller by this part
+    #[config(default = 0.2, range = 0.0..=1.0)]
+    pub switch_margin: f32,
+    /// A detected kick whose direction differs by more than this from the kick being followed
+    /// is a new kick
+    #[config(default = Angle::from_deg(20.0), range = 0.0..=180.0)]
+    pub new_kick_angle: Angle,
+    /// A detected kick further than this from where the kick being followed started is a new
+    /// kick
+    #[config(default = 500.0, unit = "mm", range = 0.0..=5000.0)]
+    pub new_kick_distance: f32,
+    /// This long after a kick, the estimator that fits it worse is given up
+    #[config(default = Duration::from_millis(500), range = Duration::ZERO..=Duration::from_secs(10))]
+    pub settle_time: Duration,
     pub detect: detect::DetectCfg,
     pub flat: flat::FlatCfg,
     pub chip: chip::ChipCfg,
@@ -168,6 +184,163 @@ pub fn under_a_robot(robots: &Robots, position: Vec2, robot_radius: f32) -> bool
         .iter()
         .flat_map(|team| team.iter())
         .any(|(_, robot)| robot.position.distance_squared(position) < robot_radius * robot_radius)
+}
+
+/// How many states of the published ball are kept for an estimator to look back at.
+const BEFORE: usize = 20;
+/// The least time between two of them.
+const BEFORE_INTERVAL: Duration = Duration::from_millis(10);
+
+/// The two ways a ball is kicked, and the two estimators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Flat,
+    Chip,
+}
+
+/// The estimators that follow the current kick, and which of them is believed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Kicks {
+    flat: Option<FlatEstimator>,
+    chip: Option<ChipEstimator>,
+    /// The estimator whose fit is published.
+    best: Option<Kind>,
+    /// Time of the newest detected kick that was taken up.
+    last_kick: Timestamp,
+    /// The published ball of the recent past, oldest first.
+    before: Ring<BallState, BEFORE>,
+    before_time: Timestamp,
+}
+
+impl Kicks {
+    /// Keeps the ball published for `time`, for a later kick to look back at.
+    pub fn remember(&mut self, ball: &BallState, time: Timestamp) {
+        if self.before.is_empty() || time - self.before_time >= BEFORE_INTERVAL {
+            self.before.push(*ball);
+            self.before_time = time;
+        }
+    }
+
+    /// Which estimator is believed, if any.
+    pub fn best(&self) -> Option<Kind> {
+        self.best
+    }
+
+    /// Moves on to `ctx.time`. `raw` is the detection of the ball that the frame being
+    /// processed added, and `event` the kick found in it. Returns the fit to publish the ball
+    /// from.
+    pub fn update(
+        &mut self,
+        event: Option<&KickEvent>,
+        raw: Option<&RawBall>,
+        robots: &Robots,
+        ctx: &Ctx<'_>,
+    ) -> Option<KickFit> {
+        if let Some(raw) = raw {
+            if let Some(flat) = &mut self.flat {
+                flat.add(raw, ctx);
+            }
+            if let Some(chip) = &mut self.chip {
+                chip.add(raw, ctx);
+            }
+        }
+
+        let flat_done = self.flat.is_some_and(|flat| flat.is_done(robots, ctx));
+        let chip_done = self.chip.is_some_and(|chip| chip.is_done(robots, ctx));
+        // Both follow the same kick. When the one that explains it says it is over, it is.
+        let kick_over = match self.best {
+            Some(Kind::Flat) => flat_done,
+            Some(Kind::Chip) => chip_done,
+            None => false,
+        };
+        if flat_done || kick_over {
+            self.flat = None;
+        }
+        if chip_done || kick_over {
+            self.chip = None;
+        }
+
+        if let Some(event) = event {
+            self.on_kick(event, ctx);
+        }
+        self.choose(ctx)
+    }
+
+    fn fit(&self, kind: Kind) -> Option<&KickFit> {
+        match kind {
+            Kind::Flat => self.flat.as_ref()?.fit(),
+            Kind::Chip => self.chip.as_ref()?.fit(),
+        }
+    }
+
+    fn on_kick(&mut self, event: &KickEvent, ctx: &Ctx<'_>) {
+        let Some(direction) = event.direction() else {
+            return;
+        };
+        let followed = self.best.and_then(|kind| self.fit(kind));
+        // A chipped ball jumps from one camera's view of it to the next, and every bounce
+        // turns its velocity. Both look like kicks.
+        if self.best == Some(Kind::Chip)
+            && followed.is_some_and(|fit| fit.state_at(ctx.model, ctx.time).is_airborne())
+        {
+            return;
+        }
+        let new_kick = followed.is_some_and(|fit| {
+            let velocity = fit.kick.velocity.truncate();
+            velocity == Vec2::ZERO
+                || Angle::from_vec(velocity).distance(Angle::from_vec(direction))
+                    > ctx.cfg.new_kick_angle.rad()
+                || fit.kick.position.truncate().distance(event.position) > ctx.cfg.new_kick_distance
+        });
+        // A kick found by the jump in velocity has too few detections to tell a chip by. The
+        // slow detector finds it again a few frames later.
+        if !event.fast && (self.chip.is_none() || new_kick) {
+            self.chip = Some(ChipEstimator::new(event, ctx));
+        }
+        if self.flat.is_none() || new_kick {
+            self.flat = Some(FlatEstimator::new(event, &self.before, ctx));
+        }
+        self.last_kick = event.time;
+    }
+
+    /// Decides which fit is believed.
+    fn choose(&mut self, ctx: &Ctx<'_>) -> Option<KickFit> {
+        let error = |fit: Option<&KickFit>| fit.map(|fit| fit.error);
+        let (flat, chip) = (error(self.fit(Kind::Flat)), error(self.fit(Kind::Chip)));
+        let of = |kind| match kind {
+            Kind::Flat => flat,
+            Kind::Chip => chip,
+        };
+        let better = match (flat, chip) {
+            (Some(flat), Some(chip)) if chip < flat => Kind::Chip,
+            (Some(_), _) => Kind::Flat,
+            (None, Some(_)) => Kind::Chip,
+            (None, None) => {
+                self.best = None;
+                return None;
+            }
+        };
+        // The one believed so far stays unless the other is clearly better.
+        let margin = f64::from(1.0 - ctx.cfg.switch_margin);
+        let stays = self
+            .best
+            .and_then(of)
+            .is_some_and(|believed| of(better).is_some_and(|error| error >= believed * margin));
+        if !stays {
+            self.best = Some(better);
+        }
+        let best = self.best?;
+        let fit = *self.fit(best)?;
+
+        if ctx.time - self.last_kick > ctx.cfg.settle_time {
+            match best {
+                Kind::Flat if chip.is_some_and(|error| error > fit.error) => self.chip = None,
+                Kind::Chip if flat.is_some_and(|error| error > fit.error) => self.flat = None,
+                _ => {}
+            }
+        }
+        Some(fit)
+    }
 }
 
 #[cfg(test)]

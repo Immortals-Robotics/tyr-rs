@@ -107,10 +107,11 @@ pub struct History {
 }
 
 impl History {
-    /// Adds a frame of this camera. Does nothing unless `ball.raw` is a detection of it.
-    pub fn push(&mut self, ball: &MergedBall, robots: &Robots, cfg: &DetectCfg) {
+    /// Adds a frame of this camera, and returns `true`. Does nothing and returns `false`
+    /// unless `ball.raw` is a detection of it.
+    pub fn push(&mut self, ball: &MergedBall, robots: &Robots, cfg: &DetectCfg) -> bool {
         let Some(raw) = ball.raw.filter(|raw| raw.confidence > 0.0) else {
-            return;
+            return false;
         };
         if let Some(newest) = self.samples.newest() {
             let gap = raw.captured - newest.raw.captured;
@@ -126,6 +127,7 @@ impl History {
             }
         }
         self.samples.push(sample);
+        true
     }
 
     pub fn samples(&self) -> &Ring<Sample, HISTORY> {
@@ -352,13 +354,7 @@ mod tests {
 
     fn merged(camera: u32, ms: f64, position: Vec2) -> MergedBall {
         let raw = RawBall { position, captured: at_ms(ms), camera, frame: ms as u32, confidence: 1.0 };
-        MergedBall {
-            time: raw.captured,
-            position,
-            raw_position: position,
-            raw: Some(raw),
-            ..Default::default()
-        }
+        MergedBall { time: raw.captured, position, raw: Some(raw), ..Default::default() }
     }
 
     /// One camera with everything it has noticed.
