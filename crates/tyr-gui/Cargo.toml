@@ -1,0 +1,32 @@
+[package]
+name = "tyr-gui"
+description = "The viewer: reads a recording, live or finished, and shows field, timeline, plots, logs and config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tyr-gui"
+path = "src/main.rs"
+# The library beside it has the same name, and so the same page.
+doc = false
+
+[dependencies]
+base.workspace = true
+config.workspace = true
+record.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_plot.workspace = true
+egui_tiles.workspace = true
+rfd.workspace = true
+log.workspace = true
+toml_edit.workspace = true
+
+# Only to test that what the stack writes can be read back; the viewer never links it.
+[dev-dependencies]
+tyr = { path = "../tyr" }
+
+[lints]
+workspace = true

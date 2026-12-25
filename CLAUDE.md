@@ -23,6 +23,7 @@ cargo test                                # all tests
 cargo test -p base angle                  # one crate, tests matching "angle"
 cargo clippy --workspace --all-targets    # CI fails on any warning
 cargo fmt --all
+cargo run -p tyr-gui -- --demo            # the viewer on a made-up live session
 BLESS=1 cargo test -p proto --test drift  # regenerate the committed protobuf code
 ```
 
@@ -66,9 +67,13 @@ recording, recorded time) and the in-process simulator (virtual time).
 | module crates | `vision`, `referee`, `nav`, `soccer` | base, config, record, jobs (soccer also nav) |
 | `sim` | the simulator: robots, ball and cameras in SI units and `f64`, and `sim::adapter`, its face in the stack's units | base, config |
 | `sim-net`, `sim-cli`, `sim-logtool` | the simulator's league protocols over UDP, its binary, and the tool that fits it to recorded games | sim, proto, io, base, config |
+| `tyr-gui` | the viewer: panes, timeline, field renderer | base, config, record, the egui crates; proto and io once it talks to a running stack |
 
-`tyr-gui` links `base`, `config`, `record`, `proto` and `io` (for `io::control`, its socket
-to the stack), never a module crate.
+`tyr-gui` never links a module crate or `tyr`. It is not part of the deterministic stack, so
+it uses std maths, threads and clocks freely, and the no-allocation rule does not apply to
+it. Shared widgets are plain functions in `tyr_gui::widgets`; a pane is a `State` struct and
+`ui`, `save` and `load` functions. `docs/divergences/gui.md` lists how it differs from the
+TyrSharp GUI.
 
 No module crate depends on a simulator crate; the in-process driver in `tyr` does. The
 simulator came from its own repository and is not yet written to all the rules below: it has
@@ -105,8 +110,8 @@ field, and a step that allocates. `docs/sim/README.md` lists what is left to cha
 - **Panics.** `unwrap` is a clippy warning outside tests. Use `expect` with the reason it
   cannot fail, or handle the case. Wire data and files are never trusted.
 - **Unsafe.** Denied workspace-wide. A crate that needs it (`jobs`, `testkit`, `record`, `io`,
-  `tyr`) allows it on the smallest module with a `// SAFETY:` comment per block. `base` and
-  every module crate forbid it.
+  `tyr`, and `tyr-gui` for its OpenGL calls) allows it on the smallest module with a
+  `// SAFETY:` comment per block. `base` and every module crate forbid it.
 - **Comments** say why, or what is not obvious from the code. Doc comments on public items.
   No history ("was moved from"), no restating the code.
 - **Tests.** Seeded loops instead of a property-test crate; print the seed on failure.
