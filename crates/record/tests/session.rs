@@ -119,6 +119,8 @@ fn every_kind_reads_back() {
     assert_eq!(message.bytes, to_bytes(&robots));
     assert_eq!(message.read::<RobotArray<f32>>().unwrap(), robots);
     assert!(matches!(message.read::<RobotArray<u32>>(), Err(Error::Layout)));
+    assert_eq!(message.read::<RobotArray<f32>>().unwrap(), robots, "from the remembered type");
+    assert!(reader.type_of::<RobotArray<u32>>().is_none());
     assert_eq!(message.decode().unwrap(), Value::Robots(vec![(5, Value::F32(1.5))]));
     assert_eq!(reader.type_of::<RobotArray<f32>>().unwrap().number, message.ty.number);
 

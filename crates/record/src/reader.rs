@@ -11,6 +11,7 @@
 //! over.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use base::ids::TeamColor;
 use base::schema::{Record, layout_hash};
@@ -62,6 +63,24 @@ pub struct RecordedType {
     pub number: u32,
     pub layout_hash: u64,
     pub schema: Schema,
+    /// Address of the last Rust type description found to have this layout. Hashing one walks
+    /// all of it, 4 us for a world frame, so it is not done for every message.
+    known: AtomicUsize,
+}
+
+impl RecordedType {
+    fn is_known<T: Record>(&self) -> bool {
+        self.known.load(Ordering::Relaxed) == std::ptr::from_ref(T::DESC).addr()
+    }
+
+    /// Whether `T`, whose layout hash is `hash`, has this layout.
+    fn has_layout<T: Record>(&self, hash: u64) -> bool {
+        let same = self.layout_hash == hash;
+        if same {
+            self.known.store(std::ptr::from_ref(T::DESC).addr(), Ordering::Relaxed);
+        }
+        same
+    }
 }
 
 /// What makes up one stream: records of which times and keys rise.
@@ -137,7 +156,8 @@ pub struct Tick<'a> {
 impl<'a> Message<'a> {
     /// The message as its Rust type, when that still has the recorded layout.
     pub fn read<T: Record>(&self) -> Result<T, Error> {
-        if layout_hash(T::DESC) != self.ty.layout_hash || self.bytes.len() != T::SIZE {
+        let same_layout = self.ty.is_known::<T>() || self.ty.has_layout::<T>(layout_hash(T::DESC));
+        if !same_layout || self.bytes.len() != T::SIZE {
             return Err(Error::Layout);
         }
         T::read(self.bytes).ok_or(Error::Corrupt("message"))
@@ -236,7 +256,12 @@ impl Reader {
         let valid = match id.kind {
             Kind::Type if !known => match payload.and_then(Schema::parse) {
                 Some(schema) => {
-                    self.types.push(RecordedType { number: row.ty, layout_hash: row.key, schema });
+                    self.types.push(RecordedType {
+                        number: row.ty,
+                        layout_hash: row.key,
+                        schema,
+                        known: AtomicUsize::new(0),
+                    });
                     true
                 }
                 None => false,
@@ -308,8 +333,10 @@ impl Reader {
 
     /// The recorded type with the layout of `T`.
     pub fn type_of<T: Record>(&self) -> Option<&RecordedType> {
-        let hash = layout_hash(T::DESC);
-        self.types.iter().find(|ty| ty.layout_hash == hash)
+        self.types.iter().find(|ty| ty.is_known::<T>()).or_else(|| {
+            let hash = layout_hash(T::DESC);
+            self.types.iter().find(|ty| ty.has_layout::<T>(hash))
+        })
     }
 
     pub fn streams(&self) -> impl Iterator<Item = StreamId> {
