@@ -312,20 +312,18 @@ pub fn nrf_datagram(commands: &Commands, cfg: &LinkCfg, out: &mut [u8; nrf::MAX_
     len + nrf::Frame::Heartbeat.encode(&mut out[len..])
 }
 
-/// The two messages for one of the newer robots, to be sent in this order. The capacitors
-/// charge while the robot plays and discharge when it halts.
+/// The messages for one of the newer robots, to be sent in this order. The capacitors charge
+/// while the robot plays. A halt says nothing about them, so they keep their charge and the
+/// robot can kick as soon as it plays on. Nothing here ever discharges them.
 pub fn zmq_commands(
     commands: &Commands,
     id: RobotId,
     cfg: &LinkCfg,
-) -> (zmq::MikonaCommand, zmq::RobotCommand) {
+) -> (Option<zmq::MikonaCommand>, zmq::RobotCommand) {
     /// The end of the slider in TyrSharp's bench tool. No limit is documented.
     const MAX_POWER: f32 = 16.0;
     let Some(command) = active(commands, id, cfg) else {
-        return (
-            zmq::MikonaCommand { discharge: true, ..Default::default() },
-            zmq::RobotCommand { halted: true, ..Default::default() },
-        );
+        return (None, zmq::RobotCommand { halted: true, ..Default::default() });
     };
     let velocity = command.velocity / MM_PER_M * cfg.zmq.velocity_gain;
     let (flat, chip) = cfg.zmq.kickers.powers(id, launch_speeds(command.kick, cfg), MAX_POWER);
@@ -344,7 +342,7 @@ pub fn zmq_commands(
         dribbler_speed: dribbler.speed / MM_PER_M,
         dribbler_force: dribbler.force,
     };
-    (zmq::MikonaCommand { charge: true, ..Default::default() }, robot)
+    (Some(zmq::MikonaCommand { charge: true, ..Default::default() }), robot)
 }
 
 #[cfg(test)]
@@ -433,7 +431,8 @@ mod tests {
         let nrf_halt = nrf_wire(commands)[ID.index()] == nrf::Frame::Halt { robot: 3 };
         let (mikona, robot) = zmq_commands(commands, ID, &LinkCfg::default());
         let zmq_halt = robot == zmq::RobotCommand { halted: true, ..Default::default() }
-            && mikona == zmq::MikonaCommand { discharge: true, ..Default::default() };
+            // The capacitors are left alone.
+            && mikona.is_none();
         assert!(sim_halt == nrf_halt && sim_halt == zmq_halt, "{commands:?}");
         sim_halt
     }
@@ -716,7 +715,7 @@ mod tests {
     fn network_robots_match_tyrsharp() {
         let commands = kicking(Kick::Flat { speed: 5000.0 });
         let (mikona, robot) = zmq_commands(&commands, ID, &LinkCfg::default());
-        assert_eq!(mikona, zmq::MikonaCommand { charge: true, ..Default::default() });
+        assert_eq!(mikona, Some(zmq::MikonaCommand { charge: true, ..Default::default() }));
         assert!(!robot.halted);
         assert_close!(robot.vx, 2.64, 1e-6);
         assert_close!(robot.vy, -0.66, 1e-6);

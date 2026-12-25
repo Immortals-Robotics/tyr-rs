@@ -153,7 +153,7 @@ fn sending_does_not_allocate() {
         convert::nrf_datagram(&commands, &cfg, &mut datagram);
         for id in RobotId::all() {
             let (mikona, robot) = convert::zmq_commands(&commands, id, &cfg);
-            mikona.encode(&mut [0; zmq::MikonaCommand::MAX_LEN]);
+            mikona.map(|m| m.encode(&mut [0; zmq::MikonaCommand::MAX_LEN]));
             let mut out = [0; zmq::RobotCommand::MAX_LEN];
             let len = robot.encode(&mut out);
             assert_eq!(zmq::RobotCommand::decode(&out[..len]), Ok(robot));

@@ -182,7 +182,7 @@ calibration (`LinkCfg`) whose defaults send what TyrSharp sent.
 | Flat kick | calibrated per robot (:85). Rust: same | m/s × 0.7, no limit, in the field `chip` (:92). Rust: same, limited to 6500 mm/s | **mm/s sent as m/s** (:55). Rust: m/s |
 | Chip | power up to 150, calibrated (:94). Rust: power from the distance | 5 or nothing, in the field `shoot` (:93). Rust: same | **power × 5 as m/s** (:59). Rust: m/s from the distance |
 | Dribbler | not sent. Rust: same, the format has no field | speed, and force **5 N when none was asked for** (:95). Rust: as asked | **the number sent as rpm** (:77). Rust: rpm from the surface speed |
-| Halt | a separate frame. Rust: same | `halted`, and the capacitors discharge (:81). Rust: same | **not sent**. Rust: everything zero |
+| Halt | a separate frame. Rust: same | `halted`, and the capacitors **discharge** (:82). Rust: `halted`, and they keep their charge | **not sent**. Rust: everything zero |
 
 ### Simulator kicks and dribbler are in the wrong units
 - Kind: bug
@@ -249,6 +249,21 @@ calibration (`LinkCfg`) whose defaults send what TyrSharp sent.
 - Test: `io::convert::command::tests::{everything_that_is_not_a_good_command_is_a_halt,
   a_simulator_gets_commands_for_the_robots_it_has}`
 - Parity: mask robots that C# sends nothing to.
+
+### A halt does not discharge the kicker
+- Kind: design
+- TyrSharp: `Sender/ZmqRobotSender.cs:82` at 568d84c
+- What C# does: tells the capacitors to discharge for as long as a robot is halted, and to charge
+  otherwise. A robot that vision does not see is sent nothing and keeps its charge. A halt is the only
+  time it discharges, apart from the checkbox of the bench tool (`Gui/Views/RobotDebugView.cs:368`).
+  C++ Tyr skips halted robots before it fills the message (`source/sender/zmq_robot_sender.cpp:149`),
+  so it never discharges.
+- What Rust does: as C++ Tyr, `zmq_commands` has no message for the capacitors of a robot that halts
+  or is absent, so the last one, to charge, stands. Nothing in the stack discharges them. In Rust an
+  absent robot is told to halt, so discharging on a halt would empty the kicker at every occlusion.
+  What the firmware does with the charge when the messages stop is not known.
+- Test: `io::convert::command::tests::everything_that_is_not_a_good_command_is_a_halt`
+- Parity: mask `MikonaCommand` of halted robots.
 
 ### Open: flat and chip are crossed over ZeroMQ
 C++ Tyr does the same (`source/sender/zmq_robot_sender.cpp:165`), so it is probably deliberate, and
