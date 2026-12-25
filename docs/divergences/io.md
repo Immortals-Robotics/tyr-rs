@@ -140,6 +140,19 @@
 - Test: `io::udp::tests::two_receivers_share_a_group_and_port`
 - Parity: none.
 
+## Control socket (`io::control`)
+
+### The GUI gives its orders over a socket
+- Kind: design
+- TyrSharp: `Gui/Views/ManualControlView.cs:122`, `Gui/Views/ConfigsView.cs:368` at 568d84c
+- What C# does: the GUI runs in the process of the stack and sets its statics and config directly.
+- What Rust does: the GUI is another process and sends each order over TCP on 127.0.0.1, which the
+  stack polls. Every order gets a reply. A client that does not read its replies is dropped, and so is
+  a connection from a build with another protocol version. Any program on the machine can connect.
+- Test: `control::{every_request_is_answered, a_client_that_does_not_read_is_dropped,
+  a_client_with_the_wrong_magic_or_version_is_closed}` in `crates/io/tests`
+- Parity: none.
+
 ## Conversion in (`io::convert`)
 
 ### A robot without an orientation faces +x
