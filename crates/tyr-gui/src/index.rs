@@ -471,8 +471,14 @@ pub fn log_text<'a>(reader: &'a Reader, log: &LogRef) -> Option<&'a str> {
 
 /// Where a message type keeps the game state: the field `referee.game` of a world frame, or
 /// `game` of a referee state published on its own.
+///
+/// Told by the name of the type that has it. The recorded state of the referee module has a
+/// `game` too, which is not always the one that was published: it outlives a silence.
 fn game_place(schema: &Schema) -> Option<(usize, Schema)> {
     let (offset, inner) = field(schema, "referee").unwrap_or((0, schema));
+    if inner.name != "RefereeState" {
+        return None;
+    }
     let (game, schema) = field(inner, "game")?;
     matches!(schema.kind, SchemaKind::Enum(_)).then(|| (offset + game, schema.clone()))
 }
@@ -499,7 +505,8 @@ fn game_label(game: Value<'_>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::Recording;
+    use crate::testing::{Recording, START};
+    use base::msg::{GameState, RefereeState};
     use record::item::SiteKind;
 
     #[test]
@@ -570,6 +577,28 @@ mod tests {
                 (MarkerKind::Config, "soccer.goalie.box_notch = 900.0"),
             ]
         );
+    }
+
+    #[test]
+    fn only_a_published_game_state_makes_a_marker() {
+        #[derive(base::Record)]
+        struct State {
+            game: GameState,
+        }
+        let dir = crate::testing::TempDir::new("states");
+        let size = record::store::SegmentSize { bytes: 1 << 16, rows: 64 };
+        let mut writer = record::store::Writer::create(dir.path(), START, START, "test", size).unwrap();
+        for (n, game) in [GameState::Stop, GameState::Lost, GameState::Running].into_iter().enumerate() {
+            let time = START + Duration::from_secs(n as i64);
+            let published = RefereeState { game, ..Default::default() };
+            writer.message(2, None, n as u64, time, &published).unwrap();
+            // It goes on with the command from before the silence.
+            writer.message(2, None, n as u64, time, &State { game: GameState::Halt }).unwrap();
+        }
+        writer.close();
+        let index = Recording::open(dir).index();
+        let labels: Vec<_> = index.markers.iter().map(|marker| marker.label.as_str()).collect();
+        assert_eq!(labels, ["Stop", "Lost", "Running"]);
     }
 
     /// The same session gives the same index whatever the size of the batches.
