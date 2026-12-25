@@ -1,0 +1,13 @@
+//! The SSL simulation protocol: robot control, simulator control and their replies.
+
+pub use crate::generated::sim::*;
+use crate::{Error, check};
+pub use robot_move_command::Command as MoveCommand;
+
+/// Decodes a simulator's reply to [`RobotControl`].
+///
+/// grSim sometimes answers on the same socket with a [`SimulationSyncResponse`]. One that carries
+/// detections or feedback fails to decode here.
+pub fn decode_feedback(buf: &[u8]) -> Result<RobotControlResponse, Error> {
+    check::decode(buf, &check::SIM_FEEDBACK)
+}
