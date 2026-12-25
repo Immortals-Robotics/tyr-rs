@@ -17,4 +17,6 @@ pub mod sink;
 pub mod reader;
 pub mod recorder;
 pub mod schema;
+mod segment;
+pub mod sessions;
 pub mod store;

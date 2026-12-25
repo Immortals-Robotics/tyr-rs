@@ -1,0 +1,114 @@
+//! The directory that holds the sessions: listing it and keeping it from filling the disk.
+
+use std::fs::{self, File};
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
+
+use base::time::Timestamp;
+
+use crate::segment::{self, Header};
+use crate::store::has_writer;
+
+/// Added to the name of a session just before it is deleted, so that an interrupted
+/// deletion does not leave half a session under its old name.
+const DOOMED: &str = ".deleting";
+
+pub struct Session {
+    pub path: PathBuf,
+    /// When it was created, as Unix time.
+    pub created: Timestamp,
+    /// The format version it is in, which this build may not read.
+    pub version: u32,
+    /// A writer has it open.
+    pub live: bool,
+    /// Size on disk.
+    pub bytes: u64,
+}
+
+/// The sessions in `dir`, newest first. Anything that is not a session is left out.
+pub fn list(dir: &Path) -> io::Result<Vec<Session>> {
+    let mut sessions = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        // Not following links: a session elsewhere is not this directory's to prune.
+        if !entry.file_type()?.is_dir() || is_doomed(&entry.path()) {
+            continue;
+        }
+        let path = entry.path();
+        let Some(header) = read_header(&path) else { continue };
+        sessions.push(Session {
+            created: Timestamp::from_nanos(header.created as i64),
+            version: header.version,
+            live: has_writer(&path),
+            bytes: size_of_files(&path),
+            path,
+        });
+    }
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.created));
+    Ok(sessions)
+}
+
+fn read_header(session: &Path) -> Option<Header> {
+    let mut bytes = [0; 40];
+    File::open(segment::path(session, 0)).ok()?.read_exact(&mut bytes).ok()?;
+    Header::decode(&bytes)
+}
+
+/// Files that vanish while being counted count as nothing.
+fn size_of_files(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else { return 0 };
+    entries.filter_map(|entry| Some(entry.ok()?.metadata().ok()?.len())).sum()
+}
+
+fn is_doomed(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == &DOOMED[1..])
+}
+
+#[derive(Debug, Default)]
+pub struct Pruned {
+    pub deleted: usize,
+    pub bytes: u64,
+    /// Sessions that should have gone but could not be deleted, for example because
+    /// a viewer has them open on Windows.
+    pub failed: usize,
+}
+
+/// Deletes the oldest sessions in `dir` until at most `max_sessions` are left and they take
+/// at most `max_bytes`. Live sessions count towards both but are never deleted. Nothing
+/// else calls this: a session is only ever deleted by asking for it.
+pub fn prune(dir: &Path, max_sessions: usize, max_bytes: u64) -> io::Result<Pruned> {
+    let mut pruned = Pruned::default();
+    // Finish what an interrupted call began.
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && is_doomed(&entry.path())
+            && fs::remove_dir_all(entry.path()).is_err()
+        {
+            pruned.failed += 1;
+        }
+    }
+    let sessions = list(dir)?;
+    let mut count = sessions.len();
+    let mut bytes: u64 = sessions.iter().map(|session| session.bytes).sum();
+    for session in sessions.iter().rev() {
+        if count <= max_sessions && bytes <= max_bytes {
+            break;
+        }
+        // A writer never opens an existing session, so one that is not live stays that way.
+        if session.live {
+            continue;
+        }
+        let mut doomed = session.path.clone().into_os_string();
+        doomed.push(DOOMED);
+        if fs::rename(&session.path, &doomed).and_then(|()| fs::remove_dir_all(&doomed)).is_err() {
+            pruned.failed += 1;
+            continue;
+        }
+        count -= 1;
+        bytes -= session.bytes;
+        pruned.deleted += 1;
+        pruned.bytes += session.bytes;
+    }
+    Ok(pruned)
+}
