@@ -32,6 +32,7 @@ pub trait Path {
     fn duration(&self) -> f32;
     /// Where it is at `t`. Before 0 it is at the start, after the end at the end.
     fn pos(&self, t: f32) -> Vec2;
+    /// How fast it moves at `t`, mm/s. Zero after the end.
     fn vel(&self, t: f32) -> Vec2;
     /// A box around every position from 0 to `until`.
     fn bounds(&self, until: f32) -> Rect;

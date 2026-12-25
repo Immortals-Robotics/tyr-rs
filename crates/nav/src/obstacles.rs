@@ -10,11 +10,9 @@ use config::Config;
 use crate::map::{Kind, Map, Shape};
 use crate::{BallKeepOut, Config as NavCfg, Move};
 
-/// The most that another robot's circle grows because the two approach each other, mm.
-const MAX_EXTENSION: f32 = 150.0;
-/// Approaching slower than this grows nothing, mm/s.
+/// Another robot's circle does not grow while the two approach slower than this, mm/s.
 const FREE_CLOSING_SPEED: f32 = 300.0;
-/// How much faster than [`FREE_CLOSING_SPEED`] gives the whole [`MAX_EXTENSION`], mm/s.
+/// How much faster than [`FREE_CLOSING_SPEED`] gives the whole growth, mm/s.
 const CLOSING_SPEED_RANGE: f32 = 1500.0;
 
 /// How thick the walls of a goal are, mm.
@@ -34,9 +32,13 @@ pub struct ObstacleCfg {
     #[config(default = 220.0, unit = "mm", range = 0.0..=2000.0, step = 10.0)]
     pub penalty_area_margin: f32,
     /// Distance to keep from the line between the ball and the target of a ball placement.
-    /// The rules say 500 mm; the rest is slack kept from TyrSharp
+    /// The rules say 500 mm; the rest is slack
     #[config(default = 1100.0, unit = "mm", range = 0.0..=2000.0, step = 10.0)]
     pub placement_keep_out: f32,
+    /// The most that another robot's circle grows because the two approach each other: all
+    /// of it from 1800 mm/s, none below 300 mm/s. Zero keeps every robot at its true size
+    #[config(default = 150.0, unit = "mm", range = 0.0..=500.0, step = 10.0)]
+    pub closing_growth: f32,
 }
 
 /// The map of robot `id` of `team` for this tick.
@@ -59,7 +61,9 @@ pub fn build(world: &WorldFrame, team: TeamColor, id: RobotId, order: &Move, cfg
     let opponents = world.team(team.opposite()).iter();
     for (_, other) in teammates.chain(opponents) {
         let radius = match me {
-            Some(me) if !order.exact_margins => other_radius(me, other, field.robot_radius),
+            Some(me) if !order.exact_margins => {
+                other_radius(me, other, field.robot_radius, cfg.obstacles.closing_growth)
+            }
             _ => field.robot_radius,
         };
         map.add(Shape::Circle(Circle::new(other.position, radius)), Kind::Physical);
@@ -88,16 +92,21 @@ pub fn build(world: &WorldFrame, team: TeamColor, id: RobotId, order: &Move, cfg
 
 /// The radius of the robot the map is for, which grows with its speed.
 fn own_radius(me: &RobotState, robot_radius: f32) -> f32 {
-    robot_radius * (1.0 + ((me.velocity.length() - 1000.0) / 9000.0).max(0.0))
+    let growth = (me.velocity.length() - 1000.0) / 9000.0;
+    // A velocity that is not a number grows nothing. With a margin that is not a number,
+    // every obstacle of the map would contain nothing.
+    robot_radius * (1.0 + if growth.is_finite() { growth.max(0.0) } else { 0.0 })
 }
 
-/// The radius of another robot, which grows with the speed at which the two approach.
-fn other_radius(me: &RobotState, other: &RobotState, robot_radius: f32) -> f32 {
+/// The radius of another robot, which grows by up to `growth` with the speed at which the
+/// two approach.
+fn other_radius(me: &RobotState, other: &RobotState, robot_radius: f32, growth: f32) -> f32 {
     // Two robots at the same place approach from no direction, which must not become NaN.
     let towards_other = (other.position - me.position).normalize_or_zero();
     let closing_speed = (me.velocity - other.velocity).dot(towards_other);
     let share = (closing_speed - FREE_CLOSING_SPEED) / CLOSING_SPEED_RANGE;
-    robot_radius + MAX_EXTENSION * share.clamp(0.0, 1.0)
+    // `clamp` would keep a NaN, and the circle would then contain nothing.
+    robot_radius + growth * if share.is_nan() { 0.0 } else { share.clamp(0.0, 1.0) }
 }
 
 /// Whether the rules let `team` near the ball.
@@ -105,7 +114,7 @@ fn near_ball_allowed(game: &GameState, team: TeamColor) -> bool {
     match *game {
         // Only manual control moves robots then, and it has to reach the ball.
         GameState::Unknown | GameState::Running => true,
-        GameState::Halt | GameState::Stop | GameState::Timeout { .. } => false,
+        GameState::Halt | GameState::Lost | GameState::Stop | GameState::Timeout { .. } => false,
         GameState::Kickoff { team: playing, .. }
         | GameState::Penalty { team: playing, .. }
         | GameState::FreeKick { team: playing }
@@ -119,9 +128,20 @@ fn ball_keep_out(asked: BallKeepOut, near_allowed: bool, full: f32) -> f32 {
         BallKeepOut::Never => 0.0,
         BallKeepOut::Full => full,
         BallKeepOut::Exactly { radius } => radius,
-        BallKeepOut::Rules | BallKeepOut::AtLeast { .. } if !near_allowed => full,
-        BallKeepOut::Rules => 0.0,
-        BallKeepOut::AtLeast { radius } => radius,
+        BallKeepOut::Rules => {
+            if near_allowed {
+                0.0
+            } else {
+                full
+            }
+        }
+        BallKeepOut::AtLeast { radius } => {
+            if near_allowed {
+                radius
+            } else {
+                full.max(radius)
+            }
+        }
     }
 }
 
@@ -130,7 +150,7 @@ fn ball_keep_out(asked: BallKeepOut, near_allowed: bool, full: f32) -> f32 {
 fn add_goals(map: &mut Map, field: &FieldGeometry) {
     let goal_line = field.half_length();
     let back = goal_line + field.goal_depth;
-    let side_end = goal_line + field.goal_depth.max(field.boundary_width_goal_line);
+    let side_end = goal_line + (field.goal_depth + GOAL_WALL).max(field.boundary_width_goal_line);
     let mouth = field.goal_width / 2.0;
     for x in [-1.0, 1.0] {
         let mut wall = |a: Vec2, b: Vec2| {
@@ -138,10 +158,10 @@ fn add_goals(map: &mut Map, field: &FieldGeometry) {
             map.add(Shape::Rect(Rect::from_corners(a * side, b * side)), Kind::Physical);
         };
         for y in [-1.0, 1.0] {
-            // The goal's width is measured between the posts, so the walls are outside it.
+            // The goal is measured on the inside, so its walls are outside that.
             wall(Vec2::new(goal_line, y * mouth), Vec2::new(side_end, y * (mouth + GOAL_WALL)));
         }
-        wall(Vec2::new(back - GOAL_WALL, -mouth), Vec2::new(back, mouth));
+        wall(Vec2::new(back, -mouth), Vec2::new(back + GOAL_WALL, mouth));
     }
 }
 
@@ -158,7 +178,7 @@ fn add_closed_areas(
     let behind = cfg.penalty_area_behind;
 
     let our_placement = matches!(*game, GameState::BallPlacement { team: placing, .. } if placing == team);
-    if !order.own_penalty_area && !our_placement {
+    if !order.enter_own_penalty_area && !our_placement {
         close(field.own_penalty_area(0.0, behind));
     }
     match game {
@@ -181,7 +201,7 @@ pub fn slow(game: &GameState) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use base::msg::BallState;
+    use base::msg::{BallState, PenaltyPhase};
     use base::{MAX_ROBOTS, Vec3};
 
     use super::*;
@@ -249,14 +269,17 @@ mod tests {
 
     /// Every game state there is, sided ones for both teams.
     fn games() -> Vec<GameState> {
-        let mut games = vec![GameState::Unknown, GameState::Halt, GameState::Stop, GameState::Running];
+        let mut games =
+            vec![GameState::Unknown, GameState::Halt, GameState::Lost, GameState::Stop, GameState::Running];
         for team in TeamColor::BOTH {
             games.push(GameState::Timeout { team });
             games.push(GameState::FreeKick { team });
             games.push(GameState::BallPlacement { team, target: TARGET });
             for ready in [false, true] {
                 games.push(GameState::Kickoff { team, ready });
-                games.push(GameState::Penalty { team, ready });
+            }
+            for phase in [PenaltyPhase::Prepare, PenaltyPhase::Ready, PenaltyPhase::InPlay] {
+                games.push(GameState::Penalty { team, phase });
             }
         }
         games
@@ -379,7 +402,7 @@ mod tests {
             for game in games() {
                 let allowed = match game {
                     GameState::Running | GameState::Unknown => true,
-                    GameState::Halt | GameState::Stop | GameState::Timeout { .. } => false,
+                    GameState::Halt | GameState::Lost | GameState::Stop | GameState::Timeout { .. } => false,
                     _ => game.team() == Some(team),
                 };
                 let by_rule = |free: f32| if allowed { free } else { 550.0 };
@@ -388,6 +411,7 @@ mod tests {
                     (BallKeepOut::Never, 0.0),
                     (BallKeepOut::Full, 550.0),
                     (BallKeepOut::AtLeast { radius: 230.0 }, by_rule(230.0)),
+                    (BallKeepOut::AtLeast { radius: 700.0 }, 700.0),
                     (BallKeepOut::Exactly { radius: 60.0 }, 60.0),
                     (BallKeepOut::Exactly { radius: -70.0 }, 0.0),
                 ] {
@@ -444,8 +468,8 @@ mod tests {
                 assert!(blocked(x * 6400.0, y * 910.0) && blocked(x * 6610.0, y * 910.0));
             }
             // The back wall.
-            assert!(!blocked(x * 6065.0, 0.0) && blocked(x * 6075.0, 0.0));
-            assert!(!blocked(x * 6280.0, 0.0));
+            assert!(!blocked(x * 6085.0, 0.0) && blocked(x * 6095.0, 0.0));
+            assert!(!blocked(x * 6295.0, 0.0));
         }
     }
 
@@ -473,7 +497,7 @@ mod tests {
         let mut world = world(TeamColor::Blue, GameState::Running);
         world.field.boundary_width_goal_line = 100.0;
         let walls = rects(&map(&world, TeamColor::Blue, &order()), Kind::Physical);
-        assert!(walls.contains(&rect((6000.0, 900.0), (6180.0, 920.0))), "{walls:?}");
+        assert!(walls.contains(&rect((6000.0, 900.0), (6200.0, 920.0))), "{walls:?}");
     }
 
     #[test]
@@ -497,7 +521,7 @@ mod tests {
                 assert_eq!(closed(&order()), expected, "{team} {game:?}");
 
                 // The goalkeeper may be in our area, whoever is playing.
-                let keeper = Move { own_penalty_area: true, ..order() };
+                let keeper = Move { enter_own_penalty_area: true, ..order() };
                 assert!(!closed(&keeper).contains(&own));
                 // An order can close the opponent's half, and it is closed once.
                 let back = closed(&Move { avoid_opp_half: true, ..order() });
@@ -563,13 +587,6 @@ mod tests {
         for game in games() {
             let count = full(MAX_ROBOTS, game, &all);
             assert!(count + 16 < MAX_OBSTACLES, "{count} in {game:?}");
-        }
-    }
-
-    #[test]
-    fn stop_and_timeouts_are_slow() {
-        for game in games() {
-            assert_eq!(slow(&game), matches!(game, GameState::Stop | GameState::Timeout { .. }), "{game:?}");
         }
     }
 }

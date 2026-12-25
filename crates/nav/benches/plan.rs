@@ -1,16 +1,16 @@
 //! `cargo bench -p nav --bench plan`: what one plan costs in typical and in bad scenes, and
-//! how much of it dropping detours early saves.
+//! how many trajectories and path checks it takes.
 //!
 //! A plan is `warm` when it remembers the detour of the plan before, as in all but the first
 //! tick in front of an obstacle, and `cold` when it does not.
 #![allow(clippy::print_stdout)]
 
-use base::Vec2;
 use base::geom::{Circle, Rect};
 use base::math::TAU;
 use base::rng::Rng;
+use base::{Angle, Vec2};
 use nav::map::{Kind, Map, Shape, TraceCfg};
-use nav::planner::{Memory, Plan, PlannerCfg, Query, Stats, plan, plan_unpruned};
+use nav::planner::{Memory, PlannerCfg, Query, Stats, plan};
 use nav::traj::Profile;
 
 const ROBOT: f32 = 90.0;
@@ -73,12 +73,12 @@ fn scenes() -> [Scene; 7] {
         scene("start in stop circle", |map| {
             map.add(Shape::Circle(Circle::new(v(-1800.0, 0.0), 640.0)), Kind::Virtual);
             for i in 0..12 {
-                robot(map, v(-1800.0, 0.0) + Vec2::from_angle(i as f32 * TAU / 12.0) * 750.0);
+                robot(map, v(-1800.0, 0.0) + Angle::from_rad(i as f32 * TAU / 12.0).to_vec() * 750.0);
             }
         }),
         scene("target enclosed", |map| {
             for i in 0..12 {
-                robot(map, v(2000.0, 0.0) + Vec2::from_angle(i as f32 * TAU / 12.0) * 500.0);
+                robot(map, v(2000.0, 0.0) + Angle::from_rad(i as f32 * TAU / 12.0).to_vec() * 500.0);
             }
         }),
         scene("target in a closed area", |map| {
@@ -88,9 +88,7 @@ fn scenes() -> [Scene; 7] {
     ]
 }
 
-type PlanFn = fn(&Map, &mut Memory, &Query, &PlannerCfg) -> Plan;
-
-fn run(scene: &Scene, warm: bool, how: &str, plan: PlanFn) {
+fn run(scene: &Scene, warm: bool) {
     let cfg = PlannerCfg::default();
     let new_memory = || Memory::new(Rng::new(1));
     let next = |memory: &mut Memory| {
@@ -109,7 +107,7 @@ fn run(scene: &Scene, warm: bool, how: &str, plan: PlanFn) {
 
     let mut memory = new_memory();
     let state = if warm { "warm" } else { "cold" };
-    testkit::bench(&format!("{}, {state}, {how}", scene.name), || next(&mut memory));
+    testkit::bench(&format!("{}, {state}", scene.name), || next(&mut memory));
 
     const PLANS: u32 = 500;
     let mut memory = new_memory();
@@ -143,8 +141,7 @@ fn run(scene: &Scene, warm: bool, how: &str, plan: PlanFn) {
 fn main() {
     for scene in scenes() {
         for warm in [true, false] {
-            run(&scene, warm, "pruned", plan);
-            run(&scene, warm, "unpruned", plan_unpruned);
+            run(&scene, warm);
         }
     }
 }

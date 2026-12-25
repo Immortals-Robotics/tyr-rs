@@ -23,7 +23,7 @@ const HIGH: Vec2 = Vec2::new(5500.0, 4000.0);
 
 /// Eleven robots a side that drive from one random point to the next for `ticks` ticks, the
 /// opponents in straight lines. Adds what each tick took, in microseconds, to `times`.
-fn game(seed: u64, state: GameState, ticks: u64, jobs: &Jobs, times: &mut Vec<f64>) {
+fn game(seed: u64, state: GameState, ticks: u64, jobs: &mut Jobs, times: &mut Vec<f64>) {
     let mut rng = Rng::new(seed);
     let mut world = WorldFrame::default();
     world.referee.game = state;
@@ -74,9 +74,9 @@ fn game(seed: u64, state: GameState, ticks: u64, jobs: &Jobs, times: &mut Vec<f6
 }
 
 fn main() {
-    let pool = Jobs::new(4, "nav-bench-", None);
+    let mut pool = Jobs::new(4, "nav-bench-", None);
     for (name, state) in [("running", GameState::Running), ("stopped", GameState::Stop)] {
-        for (threads, jobs) in [("1 thread", &Jobs::inline()), ("4 workers", &pool)] {
+        for (threads, jobs) in [("1 thread", &mut Jobs::inline()), ("4 workers", &mut pool)] {
             let mut times = Vec::new();
             for seed in 0..10 {
                 game(seed, state, 3000, jobs, &mut times);

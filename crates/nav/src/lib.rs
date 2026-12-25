@@ -9,6 +9,7 @@
 //! The world is the one soccer sees: our goal at -x.
 
 #![forbid(unsafe_code)]
+#![forbid(clippy::disallowed_macros, clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub mod map;
 pub mod obstacles;
@@ -27,6 +28,7 @@ use crate::obstacles::ObstacleCfg;
 use crate::planner::{Memory, PlannerCfg};
 use crate::traj::{Chained, Path, Profile, Traj2, bang_bang, full_stop};
 
+/// Everything that can be tuned in navigation.
 #[derive(ConfigDerive, Clone, PartialEq, Debug)]
 pub struct Config {
     pub planner: PlannerCfg,
@@ -38,15 +40,16 @@ pub struct Config {
     pub slow_speed: f32,
     /// The longest tick the commanded velocity is advanced by, so that a stalled tick is not
     /// followed by a jump in speed
-    #[config(default = Duration::from_millis(30), range = Duration::ZERO..=Duration::from_millis(200))]
+    #[config(default = Duration::from_millis(30), range = Duration::from_millis(1)..=Duration::from_millis(200))]
     pub max_tick: Duration,
 }
 
 /// Braking hard when the robot is about to run into something.
 #[derive(ConfigDerive, Clone, PartialEq, Debug)]
 pub struct BrakeCfg {
-    /// Brake when the planned trajectory hits a robot, the ball or a goal wall
-    #[config(default = true)]
+    /// Brake when the planned trajectory hits a robot, the ball or a goal wall. Off, as in
+    /// the last matches TyrSharp played
+    #[config(default = false)]
     pub enabled: bool,
     /// A collision below this speed is accepted: the robot brakes only above it and only
     /// down to it
@@ -95,7 +98,7 @@ pub struct Move {
     /// Never brake for an imminent collision.
     pub no_brake: bool,
     /// May enter our own penalty area: the goalkeeper.
-    pub own_penalty_area: bool,
+    pub enter_own_penalty_area: bool,
     /// Stay out of the opponent's half, also when the game state does not ask for it.
     pub avoid_opp_half: bool,
     /// Keep away from the line between the ball and the placement target, also when it is
@@ -113,7 +116,7 @@ impl Move {
             no_obstacles: false,
             exact_margins: false,
             no_brake: false,
-            own_penalty_area: false,
+            enter_own_penalty_area: false,
             avoid_opp_half: false,
             avoid_placement_line: false,
         }
@@ -137,6 +140,7 @@ pub enum BallKeepOut {
     Exactly { radius: f32 },
 }
 
+/// What one tick of navigation is given.
 pub struct Input<'a> {
     pub tick: TickInfo,
     /// As soccer sees it: predicted to the tick time, our goal at -x.
@@ -147,12 +151,15 @@ pub struct Input<'a> {
     pub requests: &'a RobotArray<Request>,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug, Default)]
+/// What one tick of navigation gives.
+#[derive(Record, Clone, Copy, PartialEq, Debug, Default)]
+#[repr(C)]
 pub struct Output {
     /// One entry per request that was served.
     pub robots: RobotArray<Motion>,
 }
 
+/// What to do with one robot now.
 #[derive(Record, Clone, Copy, PartialEq, Debug, Default)]
 #[repr(C)]
 pub struct Motion {
@@ -172,6 +179,7 @@ pub struct State {
     pub robots: [RobotNav; MAX_ROBOTS],
 }
 
+/// What navigation remembers about one robot.
 #[derive(Record, Clone, Copy, PartialEq, Debug)]
 #[repr(C)]
 pub struct RobotNav {
@@ -218,9 +226,12 @@ struct Done {
     target: Vec2,
     stats: planner::Stats,
     dropped_obstacles: u32,
+    /// The way is not clear and no way round was found.
+    stuck: bool,
 }
 
-pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &Jobs, out: &mut Output) {
+/// Plans every robot that has a request and is in the world. Draws and plots what it did.
+pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs, out: &mut Output) {
     let robots = input.world.team(input.team);
     let mut slots: [Slot; MAX_ROBOTS] = core::array::from_fn(|robot| Slot {
         request: input.requests.get(RobotId::from_index(robot)).copied(),
@@ -232,16 +243,26 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &Jobs, out
     let dt = input.tick.dt.max(Duration::ZERO).min(cfg.max_tick).as_secs_f32();
     jobs.for_each(&mut slots, |robot, slot| {
         let id = RobotId::from_index(robot);
-        if let (Some(request), Some(robot)) = (slot.request, robots.get(id)) {
+        // A robot at a place that is not a number is as good as not seen.
+        if let (Some(request), Some(robot)) = (slot.request, robots.get(id))
+            && robot.position.is_finite()
+        {
             let mut done = drive(id, robot.position, request, &mut slot.nav, input, cfg, dt);
-            // Whatever came in, no robot is sent a velocity that is not a number, and none
-            // is kept for the next tick to start from.
+            // Whatever else came in, nothing that is not a number goes out or is kept for
+            // the next tick to start from.
             if !done.motion.velocity.is_finite() {
                 done.motion.velocity = Vec2::ZERO;
+            }
+            if !done.motion.waypoint.is_finite() {
+                done.motion.waypoint = robot.position;
             }
             slot.done = Some(done);
         }
         slot.nav.motion = slot.done.map_or(Vec2::ZERO, |done| done.motion.velocity);
+        // The detour of a move that is over says nothing about the next one.
+        if !matches!((slot.request, &slot.done), (Some(Request::Move(_)), Some(_))) {
+            slot.nav.memory.waypoint = None;
+        }
     });
 
     out.robots.clear();
@@ -284,6 +305,7 @@ fn drive(
             target,
             stats: planner::Stats::default(),
             dropped_obstacles: 0,
+            stuck: false,
         }
     };
     let order = match request {
@@ -327,6 +349,7 @@ fn drive(
         target: order.target,
         stats: plan.stats,
         dropped_obstacles: map.dropped(),
+        stuck: plan.detour.is_none() && plan.stats.candidates > 0,
     }
 }
 
@@ -341,6 +364,9 @@ fn sampled(path: &impl Path, until: f32) -> impl Iterator<Item = Vec2> {
 fn show(robot: usize, position: Vec2, done: &Done, robot_radius: f32) {
     if !done.target.is_finite() {
         record::log::warn!("robot {robot}: asked to move to a target that is not a number");
+    }
+    if done.stuck {
+        record::log::debug!("robot {robot}: found no way to its target");
     }
     if done.dropped_obstacles > 0 {
         record::log::warn!("robot {robot}: {} obstacles did not fit in the map", done.dropped_obstacles);

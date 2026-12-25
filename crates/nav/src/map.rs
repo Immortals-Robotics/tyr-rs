@@ -48,6 +48,7 @@ pub enum Mask {
     Physical,
 }
 
+/// The outline of an obstacle, at its true size.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Shape {
     Circle(Circle),
@@ -113,6 +114,8 @@ fn box_around(shape: &Shape, margin: f32) -> Rect {
 
 /// How many boxes are compared at a time.
 const LANES: usize = 8;
+// A chunk of boxes is always whole, and a set of obstacles is the bits of a `u64`.
+const _: () = assert!(MAX_OBSTACLES.is_multiple_of(LANES) && MAX_OBSTACLES <= 64);
 
 /// [`LANES`] boxes, one array per side, so that the compiler compares them all at once.
 #[derive(Clone, Copy, Debug)]
@@ -183,6 +186,7 @@ fn grown(rect: Rect, margin: f32) -> Rect {
     Rect { min: rect.min - Vec2::splat(margin), max: rect.max + Vec2::splat(margin) }
 }
 
+/// One thing or closed area in a [`Map`].
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Obstacle {
     pub shape: Shape,
@@ -203,6 +207,8 @@ pub struct TraceCfg {
     pub max_step: Duration,
 }
 
+/// What one robot must not drive into: the obstacles, each grown by the robot's margin, and
+/// everything outside the area a robot can be in.
 #[derive(Clone, Copy, Debug)]
 pub struct Map {
     area: Rect,

@@ -4,22 +4,44 @@
 //! The files in `data/` hold inputs and outputs of TyrSharp's own code. `data/README.md` says
 //! how they are laid out and how to make them again.
 //!
-//! The data was made on Linux, and both sides take their sine and cosine from the C library
-//! there. On another platform these can differ in the last bit, which moves a result that
-//! hangs on a tie. The limits below leave room for that; on Linux nothing differs but what
-//! each test says.
+//! The data was made on x86-64 Linux, where both sides take their sine and cosine from the
+//! same C library, and there the comparison is exact: every number the same but for what
+//! each test names. On another platform a sine can differ in the last bit, which moves a
+//! result that hangs on a tie, so there the tests allow a little.
 
+use base::Duration;
 use base::geom::{Circle, Rect};
 use base::rng::Rng;
 use base::{Record, Vec2};
 use nav::map::{Kind, Map, Mask, Shape, TraceCfg};
-use nav::planner::{Memory, PlannerCfg, Query, plan};
+use nav::planner::{Memory, NearestFreeCfg, PlannerCfg, Query, plan};
 use nav::traj::{Chained, Path, Profile, bang_bang};
 
 /// The field of the reference data: Division A with 700 mm to the walls on all sides, less
 /// the radius of a robot.
 const AREA: Rect = Rect { min: Vec2::new(-6610.0, -5110.0), max: Vec2::new(6610.0, 5110.0) };
 const ROBOT_RADIUS: f32 = 90.0;
+
+/// Whether this is the platform the data was made on.
+const EXACT: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+
+/// TyrSharp's config when the data was made, whatever our defaults become.
+fn trace_cfg() -> TraceCfg {
+    TraceCfg { max_segment: 125.0, min_step: Duration::from_millis(10), max_step: Duration::from_millis(100) }
+}
+
+fn planner_cfg() -> PlannerCfg {
+    PlannerCfg {
+        lookahead: Duration::from_secs(3),
+        rings: 3,
+        points_per_ring: 16,
+        min_radius: 50.0,
+        ring_step: 1000.0,
+        chain_step: Duration::from_millis(200),
+        escape_margin: 100.0,
+        nearest_free: NearestFreeCfg { accept_distance: 50.0, ring_spacing: 120.0, random_samples: 1000 },
+    }
+}
 
 /// The values of one line.
 struct Line<'a> {
@@ -107,6 +129,9 @@ fn trajectories_match_tyrsharp() {
     }
     println!("{count} trajectories: worst {worst_time} s, {worst_pos} mm, {worst_vel} mm/s");
     assert_eq!(count, 1000);
+    if EXACT {
+        assert_eq!((worst_time, worst_pos, worst_vel), (0.0, 0.0, 0.0));
+    }
     assert!(worst_time < 1e-3 && worst_pos < 0.1 && worst_vel < 1.0);
 }
 
@@ -114,14 +139,14 @@ fn trajectories_match_tyrsharp() {
 /// the same, because nothing in this data is hit in the little that is left.
 #[test]
 fn the_map_matches_tyrsharp() {
-    let mut map = Map::new(AREA, 0.0, &TraceCfg::default());
+    let mut map = Map::new(AREA, 0.0, &trace_cfg());
     let (mut maps, mut points, mut segments, mut paths) = (0, [0; 2], [0; 2], [0; 2]);
     let mut records = records(include_str!("data/map.txt"));
     while let Some(record) = records.next() {
         let mut line = Line::new(record);
         match line.word() {
             "M" => {
-                map = Map::new(AREA, line.f32(), &TraceCfg::default());
+                map = Map::new(AREA, line.f32(), &trace_cfg());
                 let count: usize = line.word().parse().expect("a count");
                 for _ in 0..count {
                     add_obstacle(&mut map, records.next().expect("an obstacle"));
@@ -172,23 +197,31 @@ fn the_map_matches_tyrsharp() {
     assert_eq!((maps, points[0], segments[0], paths[0]), (80, 3200, 3200, 4800));
     // No sine in these: the same everywhere.
     assert_eq!((points[1], segments[1]), (0, 0));
-    assert!(paths[1] <= 5);
+    let allowed = if EXACT { 0 } else { 5 };
+    assert!(paths[1] <= allowed, "{} path checks differ", paths[1]);
 }
 
 /// TyrSharp takes a trajectory to end when the first of its two axes arrives, and we when the
 /// last one does (docs/divergences/nav.md). That changes what a detour costs, so some plans
 /// come out otherwise: 30 of these 800. With TyrSharp's end put back in `Traj2::duration`,
 /// every one of them is the same, to the last random number drawn.
+/// The plans that the longer trajectories change.
+const DIFFERING: [u64; 30] = [
+    30, 100, 103, 144, 151, 208, 221, 227, 235, 276, 277, 299, 310, 338, 360, 366, 408, 423, 436, 444, 466,
+    467, 533, 588, 637, 641, 659, 753, 765, 775,
+];
+
 #[test]
 fn plans_match_tyrsharp() {
-    let cfg = PlannerCfg::default();
-    let (mut count, mut wrong, mut wrong_direct, mut wrong_draws) = (0, 0, 0, 0);
+    let cfg = planner_cfg();
+    let (mut count, mut wrong_direct, mut wrong_draws) = (0, 0, 0);
+    let mut differing = Vec::new();
     let mut records = records(include_str!("data/plan.txt"));
     while let Some(record) = records.next() {
         let mut line = Line::new(record);
         assert_eq!(line.word(), "Q");
         let index: u64 = line.word().parse().expect("an index");
-        let mut map = Map::new(AREA, line.f32(), &TraceCfg::default());
+        let mut map = Map::new(AREA, line.f32(), &trace_cfg());
         let query = Query {
             start: line.vec(),
             velocity: line.vec(),
@@ -223,12 +256,19 @@ fn plans_match_tyrsharp() {
             && same_point(memory.waypoint, remembered)
             && same_point(memory.nearest_free, nearest_free);
         count += 1;
-        wrong += u32::from(!same);
         wrong_draws += u32::from(our_state != state);
         // A plan that needs no detour does not depend on how long a trajectory lasts.
         wrong_direct += u32::from(!same && line.word() == "direct");
+        if !same {
+            differing.push(index);
+        }
     }
-    println!("{count} plans: {wrong} differ, {wrong_direct} of them direct, {wrong_draws} drew otherwise");
+    println!(
+        "{count} plans: {wrong_direct} direct ones differ, {wrong_draws} drew otherwise, differing: {differing:?}"
+    );
     assert_eq!(count, 800);
-    assert!(wrong <= 40 && wrong_direct <= 2 && wrong_draws <= 2);
+    if EXACT {
+        assert_eq!((differing.as_slice(), wrong_direct, wrong_draws), (&DIFFERING[..], 0, 0));
+    }
+    assert!(differing.len() <= 40 && wrong_direct <= 2 && wrong_draws <= 2);
 }

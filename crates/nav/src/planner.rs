@@ -8,7 +8,7 @@
 //! Working out every detour in full is most of the cost of navigation, and nearly all of it
 //! goes into detours that lose. So [`plan`] keeps a lower bound of the penalty of the detour
 //! it is working on and drops it once it can no longer win. The answer is the same to the
-//! last bit as without the bounds, which the tests check against [`plan_unpruned`].
+//! last bit as without the bounds, which the tests check against the full search.
 
 use base::math::{PI, TAU, sin_cos};
 use base::rng::Rng;
@@ -23,6 +23,10 @@ const MAX_RINGS: usize = 8;
 const MAX_POINTS_PER_RING: usize = 32;
 const MAX_CANDIDATES: usize = MAX_RINGS * MAX_POINTS_PER_RING;
 
+/// The most rings around a blocked point that are searched for a free one. Enough to reach
+/// across half a Division A field at the default spacing.
+const MAX_SEARCH_RINGS: f32 = 64.0;
+
 /// What a collision within the lookahead costs, on top of a second for each second it comes
 /// before the end of the lookahead. More than any sensible way round, so a detour that hits
 /// something is taken only when all of them do.
@@ -35,6 +39,7 @@ const BEYOND_LOOKAHEAD_SPEED: f32 = 1000.0;
 /// This is what keeps it from switching sides in front of an obstacle.
 const SWITCH_GAIN: f32 = 1.0;
 
+/// How the planner searches for a way round.
 #[derive(Config, Clone, PartialEq, Debug)]
 pub struct PlannerCfg {
     /// How far ahead a path is checked
@@ -54,7 +59,7 @@ pub struct PlannerCfg {
     pub ring_step: f32,
     /// Time between the points along the way to a detour point from which the rest of the
     /// way to the target is tried
-    #[config(default = Duration::from_millis(200), range = Duration::from_millis(10)..=Duration::from_secs(2))]
+    #[config(default = Duration::from_millis(200), range = Duration::from_millis(50)..=Duration::from_secs(2))]
     pub chain_step: Duration,
     /// Room to leave to the obstacles when a robot that starts inside one picks where to
     /// get out
@@ -108,6 +113,7 @@ pub struct Stats {
     pub dropped: u32,
 }
 
+/// The answer of the planner.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Plan {
     /// Where to drive now.
@@ -132,13 +138,6 @@ pub struct Query {
 /// Where the robot drives now.
 pub fn plan(map: &Map, memory: &mut Memory, query: &Query, cfg: &PlannerCfg) -> Plan {
     plan_with(map, memory, query, cfg, best_detour)
-}
-
-/// [`plan`] with every detour worked out in full, in TyrSharp's order. The same answer for
-/// much more work: the reference for the tests and the benchmark.
-#[doc(hidden)]
-pub fn plan_unpruned(map: &Map, memory: &mut Memory, query: &Query, cfg: &PlannerCfg) -> Plan {
-    plan_with(map, memory, query, cfg, best_detour_unpruned)
 }
 
 /// A point to go round by and the way through it.
@@ -222,9 +221,9 @@ fn nearest_free(
     let accept_d2 = cfg.accept_distance * cfg.accept_distance;
     // Not below a millimetre, with which the rings would not end.
     let spacing = cfg.ring_spacing.max(margin + robot_radius).max(1.0);
-    // Rings larger than the field is long find little. The random points are for what is
-    // further away.
-    let max_radius = area.max.max_element() + robot_radius;
+    // Rings larger than the field is long find little, and a field of a size that makes no
+    // sense must not make the search long. The random points are for what is further away.
+    let max_radius = (area.max.max_element() + robot_radius).min(MAX_SEARCH_RINGS * spacing);
     let mut radius = spacing;
     'rings: while radius <= max_radius && radius * radius < min_d2 {
         let samples = ((TAU * radius / spacing).ceil() as u32).max(8);
@@ -573,62 +572,6 @@ fn least_time(distance: f32, v: f32, v_max: f32, a: f32) -> f32 {
     }
 }
 
-/// What [`best_detour`] must agree with: TyrSharp's search, step by step.
-fn best_detour_unpruned(search: &Search<'_>, candidates: &Candidates, stats: &mut Stats) -> Option<Detour> {
-    let mut min = f32::MAX;
-    let mut best = None;
-    for candidate in candidates.new_points() {
-        let detour = turn_off_unpruned(search, *candidate, stats);
-        let penalty = penalty_unpruned(search, &detour, stats);
-        if penalty < min {
-            min = penalty;
-            best = Some((candidate.point, detour));
-        }
-    }
-    if let Some(candidate) = &candidates.last {
-        let detour = turn_off_unpruned(search, *candidate, stats);
-        if penalty_unpruned(search, &detour, stats) < min + SWITCH_GAIN {
-            best = Some((candidate.point, detour));
-        }
-    }
-    best
-}
-
-fn turn_off_unpruned(search: &Search<'_>, candidate: Candidate, stats: &mut Stats) -> Chained {
-    stats.candidates += 1;
-    let first = search.trajectory(search.start, search.velocity, candidate.point, stats);
-    let end = search.lookahead.min(first.duration());
-    let mut last_pos = first.pos(0.0);
-    let mut hit = false;
-    let mut t = candidate.offset;
-    while t < end {
-        let (pos, vel) = (first.pos(t), first.vel(t));
-        hit = hit || search.map.hits_segment(last_pos, pos, search.mask);
-        let second = search.trajectory(pos, vel, search.target, stats);
-        if !search.collides(&second, stats) || hit {
-            return Chained { first, second, cut: t };
-        }
-        last_pos = pos;
-        t += search.chain_step;
-    }
-    let second = search.trajectory(first.pos(end), first.vel(end), search.target, stats);
-    Chained { first, second, cut: end }
-}
-
-fn penalty_unpruned(search: &Search<'_>, detour: &Chained, stats: &mut Stats) -> f32 {
-    stats.traces += 2;
-    let mut penalty = detour.duration();
-    if let Some(t) = search.map.first_collision(detour, search.lookahead, search.mask) {
-        penalty += COLLISION_PENALTY;
-        penalty += (search.lookahead - t).max(0.0);
-    }
-    match search.map.reach_free(detour, search.lookahead, search.mask) {
-        Some(t) => penalty += BLOCKED_PENALTY * t,
-        None => penalty = f32::INFINITY,
-    }
-    penalty + search.beyond_lookahead(detour)
-}
-
 #[cfg(test)]
 mod tests {
     use base::geom::{Circle, Rect, Segment};
@@ -636,6 +579,72 @@ mod tests {
 
     use super::*;
     use crate::map::{Kind, Shape, TraceCfg};
+
+    /// [`plan`] with every detour worked out in full, in TyrSharp's order: what [`plan`] must
+    /// agree with to the last bit.
+    fn plan_unpruned(map: &Map, memory: &mut Memory, query: &Query, cfg: &PlannerCfg) -> Plan {
+        plan_with(map, memory, query, cfg, best_detour_unpruned)
+    }
+
+    /// What [`best_detour`] must agree with: TyrSharp's search, step by step.
+    fn best_detour_unpruned(
+        search: &Search<'_>,
+        candidates: &Candidates,
+        stats: &mut Stats,
+    ) -> Option<Detour> {
+        let mut min = f32::MAX;
+        let mut best = None;
+        for candidate in candidates.new_points() {
+            let detour = turn_off_unpruned(search, *candidate, stats);
+            let penalty = penalty_unpruned(search, &detour, stats);
+            if penalty < min {
+                min = penalty;
+                best = Some((candidate.point, detour));
+            }
+        }
+        if let Some(candidate) = &candidates.last {
+            let detour = turn_off_unpruned(search, *candidate, stats);
+            if penalty_unpruned(search, &detour, stats) < min + SWITCH_GAIN {
+                best = Some((candidate.point, detour));
+            }
+        }
+        best
+    }
+
+    fn turn_off_unpruned(search: &Search<'_>, candidate: Candidate, stats: &mut Stats) -> Chained {
+        stats.candidates += 1;
+        let first = search.trajectory(search.start, search.velocity, candidate.point, stats);
+        let end = search.lookahead.min(first.duration());
+        let mut last_pos = first.pos(0.0);
+        let mut hit = false;
+        let mut t = candidate.offset;
+        while t < end {
+            let (pos, vel) = (first.pos(t), first.vel(t));
+            hit = hit || search.map.hits_segment(last_pos, pos, search.mask);
+            let second = search.trajectory(pos, vel, search.target, stats);
+            if !search.collides(&second, stats) || hit {
+                return Chained { first, second, cut: t };
+            }
+            last_pos = pos;
+            t += search.chain_step;
+        }
+        let second = search.trajectory(first.pos(end), first.vel(end), search.target, stats);
+        Chained { first, second, cut: end }
+    }
+
+    fn penalty_unpruned(search: &Search<'_>, detour: &Chained, stats: &mut Stats) -> f32 {
+        stats.traces += 2;
+        let mut penalty = detour.duration();
+        if let Some(t) = search.map.first_collision(detour, search.lookahead, search.mask) {
+            penalty += COLLISION_PENALTY;
+            penalty += (search.lookahead - t).max(0.0);
+        }
+        match search.map.reach_free(detour, search.lookahead, search.mask) {
+            Some(t) => penalty += BLOCKED_PENALTY * t,
+            None => penalty = f32::INFINITY,
+        }
+        penalty + search.beyond_lookahead(detour)
+    }
 
     const NORMAL: Profile = Profile { speed: 3300.0, accel: 4000.0 };
     const ROBOT: f32 = 90.0;
@@ -919,12 +928,14 @@ mod tests {
     #[test]
     fn agrees_with_the_full_search() {
         let (mut detours, mut kept, mut from_inside, mut stuck, mut dropped) = (0, 0, 0, 0, 0);
+        let mut plans = 0;
         for_seeds(6000, |seed| {
             let mut scene = Scene::random(seed);
             let mut reference = Scene { cfg: scene.cfg.clone(), ..scene };
             let inside = scene.map.blocked(scene.start, 0.0, Mask::All);
             // The second time from the memory the first one left.
             for _ in 0..2 {
+                plans += 1;
                 let last = scene.memory.waypoint;
                 let (got, expected) = (scene.run(plan), reference.run(plan_unpruned));
                 let waypoint_bits = |plan: &Plan| plan.waypoint.to_array().map(f32::to_bits);
@@ -946,7 +957,7 @@ mod tests {
             "{detours} detours, {kept} kept, {from_inside} from inside, {stuck} stuck, {dropped} dropped"
         );
         // Every case was met, unless only one seed was run.
-        if std::env::var_os("TESTKIT_SEED").is_none() {
+        if plans > 10_000 {
             assert!(detours > 5000 && kept > 2000 && from_inside > 1000 && stuck > 100 && dropped > 50_000);
         }
     }

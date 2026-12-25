@@ -4,8 +4,9 @@ Trajectories, the obstacle map, the obstacles a robot sees and the path planner.
 paths are at commit 568d84c.
 
 `crates/nav/tests/parity.rs` compares the three parts with reference data from TyrSharp's own
-code. Trajectories and map queries are the same to the last bit. Plans are the same but for
-the first entry below; with that one bug put back, all of them are.
+code. On x86-64 Linux, where the data was made, it asserts that trajectories and map queries
+are the same to the last bit, and that plans are the same but for the 30 that the first
+entry below changes. With that one bug put back, all of them are.
 
 ## Bugs
 
@@ -17,7 +18,8 @@ the first entry below; with that one bug put back, all of them are.
   moves: its duration is too short in the planner's penalty and the obstacle check stops
   early. The plain case is a move straight along x or y from rest. Its duration is 0, so
   the planner sees no path to check and `CurrentMotion`
-  (`Soccer/Robot/Robot.Navigation.cs:25-28`) commands no velocity at all.
+  (`Soccer/Robot/Robot.Navigation.cs:25-28`) commands no velocity at all. C++ Tyr takes the
+  same minimum (`source/soccer/navigation/trajectory/trajectory_2d.h:70`).
 - What Rust does: a trajectory lasts until the last axis has arrived.
 - Test: `nav::traj::tests::straight_along_an_axis_lasts_as_long_as_the_moving_axis`
 - Parity: the cost of a detour changes wherever a robot has to brake on one axis longer
@@ -34,20 +36,6 @@ the first entry below; with that one bug put back, all of them are.
 - What Rust does: `Traj2::rest(p)` stays at the robot.
 - Test: `nav::traj::tests::full_stop_brakes_along_the_velocity`
 - Parity: none, the velocity is zero in both.
-
-### A robot about to hit something does not brake
-- Kind: bug
-- TyrSharp: `Soccer/Robot/Robot.Navigation.cs:131-135` at 568d84c (audit U2)
-- What C# does: works out whether the trajectory hits a physical obstacle within three
-  times the braking time, and then does nothing with the answer: the full stop is
-  commented out. C++ Tyr brakes.
-- What Rust does: brakes at `brake.accel` (8000 mm/s², twice the normal profile, as the C#
-  intends) when the robot is faster than `brake.above_speed` and its trajectory hits a
-  robot, the ball or a goal wall within the lookahead. `brake.enabled` switches it off, and
-  so does `no_brake` on a request. At or below the threshold nothing is checked; C# would
-  check a lookahead of zero there, which is hit only by a robot already inside an obstacle.
-- Test: `nav::tick::a_robot_about_to_hit_another_brakes_hard` (`tests/tick.rs`)
-- Parity: the commanded velocity whenever the brake engages.
 
 ### Teammates grow with our own speed
 - Kind: bug
@@ -71,9 +59,14 @@ the first entry below; with that one bug put back, all of them are.
   us has its bare radius, and one driving away has up to 150 mm more. C++ Tyr has the same
   sign.
 - What Rust does: uses the closing speed, the negative of that. The extension starts at
-  300 mm/s and reaches its 150 mm at 1800 mm/s, as before.
+  300 mm/s and reaches its 150 mm at 1800 mm/s, as before. The 150 mm are
+  `obstacles.closing_growth`; zero keeps every robot at its true size.
 - Test: `nav::obstacles::tests::robots_grow_when_they_approach_and_not_when_they_separate`
 - Parity: the radius of every opponent that moves relative to us faster than 300 mm/s.
+- Risk: the growth now does what it was meant to, which never ran in a match in either
+  codebase. A robot coming at ours at 1.8 m/s is 240 mm in radius instead of 90, so ours
+  counts as inside it from 330 mm between the centres and starts to back out. The numbers
+  were never tuned with the right sign. Try it in the simulator before a match.
 
 ### A robot at our own position is no obstacle
 - Kind: bug
@@ -85,7 +78,7 @@ the first entry below; with that one bug put back, all of them are.
 - Test: `nav::obstacles::tests::robots_at_the_same_place_still_block`
 - Parity: only when two tracked positions are identical.
 
-### The goal walls at +y stand inside the goal
+### The goal walls at +y and at the back stand inside the goal
 - Kind: bug
 - TyrSharp: `Soccer/Robot/Robot.Obstacles.cs:107-109`, `:113`, `:128-131` and `:136-139` at
   568d84c
@@ -93,10 +86,13 @@ the first entry below; with that one bug put back, all of them are.
   at -y is outside that, at `[-w/2 - 20, -w/2]`, but the one at +y is at `[w/2 - 20, w/2]`,
   inside the mouth. Its extension behind the goal is shifted the same way. C++ Tyr has the
   same goal walls.
-- What Rust does: `[w/2, w/2 + 20]` at +y, the mirror image of -y.
+  The back wall is the last 20 mm of the goal's depth, which is also measured on the
+  inside.
+- What Rust does: `[w/2, w/2 + 20]` at +y, the mirror image of -y, and the back wall behind
+  the depth.
 - Test: `nav::obstacles::tests::goal_walls_are_outside_the_mouth`,
   `nav::obstacles::tests::goal_walls_are_mirror_images`
-- Parity: the walls at +y are 20 mm further out.
+- Parity: the walls at +y and the back walls are 20 mm further out.
 
 ### Slow game states speed slow robots up
 - Kind: bug
@@ -124,6 +120,26 @@ the first entry below; with that one bug put back, all of them are.
 - Test: `nav::tick::threads_do_not_change_the_result`, `nav::tick::a_tick_does_not_allocate`
 - Parity: none for a single plan. The random numbers are another sequence, so a game is
   compared in its statistics.
+
+### Braking before a collision is there, and off
+- Kind: design
+- TyrSharp: `Soccer/Robot/Robot.Navigation.cs:119-136` at 568d84c (audit U2)
+- What C# does: works out whether the trajectory hits a physical obstacle within three
+  times the braking time, and does nothing with the answer. The full stop was commented
+  out on purpose in commit 2d78c4e, "Remove collisionImminent (Should be changed)". C++
+  Tyr brakes.
+- What Rust does: has the brake, behind `brake.enabled`, which is off by default as in the
+  last matches. When on, a robot faster than `brake.above_speed` whose trajectory hits a
+  robot, the ball or a goal wall within the lookahead brakes at `brake.accel` (8000 mm/s²,
+  twice the normal profile, as the C# intends). `no_brake` on a request switches it off for
+  that robot. At or below the threshold nothing is checked; C# would check a lookahead of
+  zero there, which is hit only by a robot already inside an obstacle.
+- Test: `nav::tick::a_robot_about_to_hit_another_brakes_hard`,
+  `nav::tick::the_brake_takes_the_speed_out_of_a_crash` (`tests/tick.rs`)
+- Parity: none while it is off.
+- Open question for Ali: whether it goes on. In the second test a robot at full speed
+  meets another that turns up 900 mm ahead: without the brake it hits at 3.2 m/s, with it
+  at 0.3 m/s. What made the team switch it off is not written down anywhere.
 
 ### The commanded velocity is one real tick ahead
 - Kind: design
@@ -165,13 +181,47 @@ the first entry below; with that one bug put back, all of them are.
 - What Rust does: `planner.lookahead` everywhere.
 - Parity: none while the config is 3 s, which it is.
 
+### A robot that is not moved starts from rest and forgets its detour
+- Kind: design
+- TyrSharp: `Soccer/Robot/Robot.Navigation.cs:23-28` and
+  `Soccer/Navigation/Planner/Planner.cs:20` at 568d84c
+- What C# does: a robot keeps its last trajectory and its last detour point until the next
+  `Navigate`, however much later that is and whatever its target then is. The old detour
+  point gets the bonus that keeps a robot on its side of an obstacle.
+- What Rust does: a robot without a move request in a tick has no commanded velocity and no
+  remembered detour afterwards. The next plan starts from rest.
+- Test: `nav::tick::only_robots_with_a_request_that_are_in_the_world_move`
+- Parity: the first plans after a tick without a request.
+
+### Small differences in the planner
+- Kind: design
+- TyrSharp: `Soccer/Navigation/Planner/Planner.cs:66-70` and `:92-97`,
+  `Soccer/Navigation/Planner/Planner.NearestFree.cs:61`, `Soccer/Robot/Robot.Obstacles.cs:77-83`
+  at 568d84c
+- What C# does and what Rust does:
+  - The remembered detour point is the end of the trajectory to it in C#, the point itself
+    in Rust. They differ by rounding, less than 0.01 mm.
+  - C# logs a warning on every tick on which no detour reaches free space. Rust logs it at
+    debug level.
+  - The rings of the search for a free point go as far as the longer half of the field plus
+    its boundary in C#. Rust stops at 64 rings as well, so that a field of a size that makes
+    no sense cannot make a tick long. The same on any real field.
+  - `BallKeepOut::AtLeast` keeps the larger of its radius and the distance of the rules.
+    The C# flags gave the distance of the rules even when the radius asked for was larger;
+    its fixed radii, 230 and 60 mm, never are.
+  - Where a robot can be is taken from `FieldGeometry::walled_area`, which fixes the wrong
+    boundary on x that [base-msg.md](base-msg.md) lists.
+- Parity: none in the reference data.
+
 ### A target that is not a number stops the robot
 - Kind: design
 - TyrSharp: `Soccer/Robot/Robot.Navigation.cs:89` at 568d84c
 - What C# does: plans to it, and commands whatever comes out.
-- What Rust does: brakes with the acceleration of the request and logs a warning. No
-  velocity that is not a number leaves `nav::tick` or is kept for the next tick.
-- Test: `nav::tick::a_target_that_is_not_a_number_stops_the_robot`
+- What Rust does: brakes with the acceleration of the request and logs a warning. A robot
+  whose own position is not a number is not planned. Nothing that is not a number leaves
+  `nav::tick` or is kept for the next tick.
+- Test: `nav::tick::a_target_that_is_not_a_number_stops_the_robot`,
+  `nav::tick::nonsense_in_gives_numbers_out`
 - Parity: none.
 
 ### The ball can be reached without a referee
