@@ -19,24 +19,11 @@ pub const TOUCH_MM: f32 = 0.01;
 mod testing {
     use glam::Vec2;
 
-    /// Xorshift64*, enough to scatter test points.
-    pub(super) struct Rand(u64);
+    use crate::rng::Rng;
 
-    impl Rand {
-        pub(super) fn new(seed: u64) -> Self {
-            Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
-        }
-        pub(super) fn range(&mut self, min: f32, max: f32) -> f32 {
-            self.0 ^= self.0 >> 12;
-            self.0 ^= self.0 << 25;
-            self.0 ^= self.0 >> 27;
-            let bits = self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40;
-            min + (max - min) * (bits as f32 / (1 << 24) as f32)
-        }
-        /// A point within `half` of the origin on each axis.
-        pub(super) fn point(&mut self, half: f32) -> Vec2 {
-            Vec2::new(self.range(-half, half), self.range(-half, half))
-        }
+    /// A point within `half` of the origin on each axis.
+    pub(super) fn point(rng: &mut Rng, half: f32) -> Vec2 {
+        rng.in_rect(Vec2::splat(-half), Vec2::splat(half))
     }
 
     #[track_caller]

@@ -61,9 +61,10 @@ pub fn farthest_from(reference: Vec2, points: &[Vec2]) -> Option<Vec2> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testing::{Rand, assert_near};
+    use super::super::testing::{assert_near, point};
     use super::*;
     use crate::math::PI;
+    use crate::rng::Rng;
 
     #[test]
     fn directions() {
@@ -96,10 +97,10 @@ mod tests {
         assert_near(Vec2::new(2.0, 0.0).rotated(Angle::QUARTER_TURN), Vec2::new(0.0, 2.0), 1e-6);
         assert_eq!(Vec2::ZERO.rotated(Angle::from_deg(30.0)), Vec2::ZERO);
         let seed = 1;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..2000 {
-            let v = rand.point(6000.0);
-            let angle = Angle::from_rad(rand.range(-PI, PI));
+            let v = point(&mut rng, 6000.0);
+            let angle = Angle::from_rad(rng.range(-PI, PI));
             let turned = v.rotated(angle);
             assert!((turned.length() - v.length()).abs() < 0.01, "seed {seed} {v} {angle}");
             assert_near(turned.rotated(-angle), v, 0.01);

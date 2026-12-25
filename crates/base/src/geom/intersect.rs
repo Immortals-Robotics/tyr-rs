@@ -112,9 +112,10 @@ fn crossings(line: Line, circle: Circle) -> FixedVec<f32, 2> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testing::{Rand, assert_near};
+    use super::super::testing::{assert_near, point};
     use super::*;
     use crate::angle::Angle;
+    use crate::rng::Rng;
 
     fn v(x: f32, y: f32) -> Vec2 {
         Vec2::new(x, y)
@@ -139,11 +140,11 @@ mod tests {
     #[test]
     fn random_lines_meet_on_both() {
         let seed = 11;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         let mut met = 0;
         for _ in 0..5000 {
-            let a = Line::through(rand.point(6000.0), rand.point(6000.0)).unwrap();
-            let b = Line::through(rand.point(6000.0), rand.point(6000.0)).unwrap();
+            let a = Line::through(point(&mut rng, 6000.0), point(&mut rng, 6000.0)).unwrap();
+            let b = Line::through(point(&mut rng, 6000.0), point(&mut rng, 6000.0)).unwrap();
             let sin = a.dir.perp_dot(b.dir).abs();
             if let Some(p) = line_line(a, b) {
                 met += 1;
@@ -168,10 +169,10 @@ mod tests {
         assert_eq!(line_segment(x2, segment(3.0, 3.0, 3.0, 3.0)), None, "a point off it");
 
         let seed = 12;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..5000 {
-            let l = Line::through(rand.point(6000.0), rand.point(6000.0)).unwrap();
-            let s = Segment::new(rand.point(6000.0), rand.point(6000.0));
+            let l = Line::through(point(&mut rng, 6000.0), point(&mut rng, 6000.0)).unwrap();
+            let s = Segment::new(point(&mut rng, 6000.0), point(&mut rng, 6000.0));
             let crosses = l.signed_distance(s.start) * l.signed_distance(s.end) < 0.0;
             match line_segment(l, s) {
                 Some(p) => assert!(l.distance(p) < 0.02 && s.distance(p) < 0.02, "seed {seed}: {l:?} {s:?}"),
@@ -191,10 +192,10 @@ mod tests {
         assert_eq!(segment_segment(a, segment(10.0, 10.0, 20.0, 0.0)), Some(v(10.0, 10.0)), "shared end");
 
         let seed = 13;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..5000 {
-            let a = Segment::new(rand.point(6000.0), rand.point(6000.0));
-            let b = Segment::new(rand.point(6000.0), rand.point(6000.0));
+            let a = Segment::new(point(&mut rng, 6000.0), point(&mut rng, 6000.0));
+            let b = Segment::new(point(&mut rng, 6000.0), point(&mut rng, 6000.0));
             let (la, lb) = (a.line().unwrap(), b.line().unwrap());
             let crosses = la.signed_distance(b.start) * la.signed_distance(b.end) < 0.0
                 && lb.signed_distance(a.start) * lb.signed_distance(a.end) < 0.0;
@@ -253,11 +254,11 @@ mod tests {
     #[test]
     fn random_circle_hits_are_on_both() {
         let seed = 14;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..5000 {
-            let s = Segment::new(rand.point(6000.0), rand.point(6000.0));
+            let s = Segment::new(point(&mut rng, 6000.0), point(&mut rng, 6000.0));
             let l = s.line().unwrap();
-            let c = Circle::new(rand.point(6000.0), rand.range(1.0, 3000.0));
+            let c = Circle::new(point(&mut rng, 6000.0), rng.range(1.0, 3000.0));
             let on_line = line_circle(l, c);
             assert_eq!(
                 on_line.is_empty(),
@@ -299,10 +300,10 @@ mod tests {
     #[test]
     fn random_rect_hits_are_on_both() {
         let seed = 15;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..5000 {
-            let l = Line::through(rand.point(6000.0), rand.point(6000.0)).unwrap();
-            let r = Rect::from_corners(rand.point(6000.0), rand.point(6000.0));
+            let l = Line::through(point(&mut rng, 6000.0), point(&mut rng, 6000.0)).unwrap();
+            let r = Rect::from_corners(point(&mut rng, 6000.0), point(&mut rng, 6000.0));
             let hits = line_rect(l, r);
             for p in &hits {
                 assert!(l.distance(*p) < 0.03 && r.distance(*p).abs() < 0.01, "seed {seed}: {l:?} {r:?} {p}");

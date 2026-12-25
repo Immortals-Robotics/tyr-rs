@@ -279,10 +279,11 @@ impl RobotShape {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testing::{Rand, assert_near};
+    use super::super::testing::{assert_near, point};
     use super::super::vec::Vec2Ext;
     use super::*;
     use crate::math::PI;
+    use crate::rng::Rng;
 
     fn v(x: f32, y: f32) -> Vec2 {
         Vec2::new(x, y)
@@ -319,15 +320,15 @@ mod tests {
     #[test]
     fn line_closest_point_is_the_closest() {
         let seed = 2;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..500 {
-            let (a, b, p) = (rand.point(6000.0), rand.point(6000.0), rand.point(6000.0));
+            let (a, b, p) = (point(&mut rng, 6000.0), point(&mut rng, 6000.0), point(&mut rng, 6000.0));
             let line = Line::through(a, b).unwrap();
             assert!(line.distance(b) < 0.01, "seed {seed}: {a} {b}");
             let best = line.closest_point(p).distance(p);
             assert!((best - line.distance(p)).abs() < 0.01, "seed {seed}: {a} {b} {p}");
             for _ in 0..20 {
-                let other = line.at(rand.range(-9000.0, 9000.0));
+                let other = line.at(rng.range(-9000.0, 9000.0));
                 assert!(other.distance(p) >= best - 0.01, "seed {seed}: {a} {b} {p} {other}");
             }
         }
@@ -346,10 +347,10 @@ mod tests {
         assert_eq!(dot.line(), None);
 
         let seed = 3;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..500 {
-            let s = Segment::new(rand.point(6000.0), rand.point(6000.0));
-            let p = rand.point(6000.0);
+            let s = Segment::new(point(&mut rng, 6000.0), point(&mut rng, 6000.0));
+            let p = point(&mut rng, 6000.0);
             let best = s.distance(p);
             for i in 0..=20 {
                 let other = s.start.lerp(s.end, i as f32 / 20.0);
@@ -401,10 +402,10 @@ mod tests {
         assert_eq!(r.distance(v(100.0, 100.0)), 0.0);
 
         let seed = 4;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..2000 {
-            let r = Rect::from_corners(rand.point(1000.0), rand.point(1000.0));
-            let p = rand.point(2000.0);
+            let r = Rect::from_corners(point(&mut rng, 1000.0), point(&mut rng, 1000.0));
+            let p = point(&mut rng, 2000.0);
             let expected = if r.contains(p) {
                 -p.distance(r.nearest_outside(p))
             } else {
@@ -442,17 +443,17 @@ mod tests {
     #[test]
     fn nearest_outside_is_outside_and_nearest() {
         let seed = 5;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..500 {
-            let r =
-                Rect::from_corners(rand.point(1000.0), rand.point(1000.0)).expanded(rand.range(0.0, 200.0));
-            let c = Circle::new(rand.point(1000.0), rand.range(0.0, 800.0));
-            let p = rand.point(1500.0);
+            let r = Rect::from_corners(point(&mut rng, 1000.0), point(&mut rng, 1000.0))
+                .expanded(rng.range(0.0, 200.0));
+            let c = Circle::new(point(&mut rng, 1000.0), rng.range(0.0, 800.0));
+            let p = point(&mut rng, 1500.0);
             let (by_rect, by_circle) = (r.nearest_outside(p), c.nearest_outside(p));
             assert!(r.distance(by_rect) > -0.01, "seed {seed}: {r:?} {p}");
             assert!(c.distance(by_circle) > -0.01, "seed {seed}: {c:?} {p}");
             for _ in 0..50 {
-                let other = rand.point(2000.0);
+                let other = point(&mut rng, 2000.0);
                 if !r.contains(other) {
                     assert!(
                         other.distance(p) >= by_rect.distance(p) - 0.01,
@@ -486,11 +487,11 @@ mod tests {
         assert_eq!(hits(v(100.0, 50.0), v(200.0, 50.0)), (true, true), "leaves from the edge");
 
         let seed = 6;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..3000 {
-            let r = Rect::from_corners(rand.point(500.0), rand.point(500.0));
-            let c = Circle::new(rand.point(500.0), rand.range(0.0, 300.0));
-            let s = Segment::new(rand.point(1000.0), rand.point(1000.0));
+            let r = Rect::from_corners(point(&mut rng, 500.0), point(&mut rng, 500.0));
+            let c = Circle::new(point(&mut rng, 500.0), rng.range(0.0, 300.0));
+            let s = Segment::new(point(&mut rng, 1000.0), point(&mut rng, 1000.0));
             // Sampling can miss a graze, so shrink or grow the shape by the sampling step.
             let samples = || (0..=400).map(|i| s.start.lerp(s.end, i as f32 / 400.0));
             let slack = s.length() / 400.0;
@@ -526,10 +527,10 @@ mod tests {
         assert_eq!(round.front_line().length(), 0.0);
 
         let seed = 7;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..500 {
-            let angle = Angle::from_rad(rand.range(-PI, PI));
-            let turned = RobotShape { center: rand.point(6000.0), angle, ..robot };
+            let angle = Angle::from_rad(rng.range(-PI, PI));
+            let turned = RobotShape { center: point(&mut rng, 6000.0), angle, ..robot };
             let front = turned.front_line();
             for end in [front.start, front.end] {
                 assert!((end.distance(turned.center) - 90.0).abs() < 0.01, "seed {seed}: {turned:?}");
