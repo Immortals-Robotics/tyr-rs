@@ -59,6 +59,8 @@ pub struct TypeDesc {
     pub kind: Kind,
 }
 
+/// The bytes of a type as written. Where a variant says that the rest is zero, writers write
+/// zeros and readers do not check.
 #[derive(Debug, PartialEq)]
 pub enum Kind {
     /// One byte, 0 or 1.
@@ -75,7 +77,6 @@ pub enum Kind {
     F64,
     /// Fields at fixed offsets.
     Struct(&'static [FieldDesc]),
-    // Where the docs below say zero, writers write zeros and readers do not check.
     /// A `u8` tag at offset 0, then the fields of that variant; the rest is zero.
     Enum(&'static [VariantDesc]),
     /// `len` elements back to back.
