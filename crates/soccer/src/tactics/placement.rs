@@ -784,7 +784,10 @@ mod tests {
                 let orders = step(&scene, &mut states);
                 let targets = orders.map(|order| order.target());
                 assert!(targets.iter().flatten().all(|target| target.is_finite()), "case {case}, {phase:?}");
-                if let [Some(a), Some(b)] = targets {
+                // On its way round the ball the wall kicker heads for a point that depends on
+                // where it is, which is a waypoint and no place to stand.
+                let circling = matches!(states[1].phase, Phase::Stuck { .. });
+                if let ([Some(a), Some(b)], false) = (targets, circling) {
                     assert!(a.distance(b) > 100.0, "case {case}, {phase:?}: {a} and {b}");
                 }
                 if states[0].phase == Phase::LineUp {

@@ -441,7 +441,6 @@ mod tests {
 
     /// The whole way from the scene to the target.
     #[test]
-    #[ignore = "needs know::open_angle"]
     fn a_blocker_in_front_of_the_goal_centre_is_shot_past() {
         let mut scene = Scene::new();
         scene.ball(Vec2::new(4000.0, 0.0), Vec2::ZERO);
