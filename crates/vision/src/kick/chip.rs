@@ -708,7 +708,9 @@ mod tests {
         // failures of the whole kick, and after a second drops it at the first one.
         let mut failed = ChipEstimator { fit: None, failing_since: Some(end), ..good };
         let late = T0 + Duration::from_secs(2);
-        assert!(!ChipEstimator { failing_since: Some(late), ..failed }.is_done(&no_robots(), &scene.ctx(late)));
+        assert!(
+            !ChipEstimator { failing_since: Some(late), ..failed }.is_done(&no_robots(), &scene.ctx(late))
+        );
         let patience = scene.cfg.chip.max_time_failing;
         failed.failing_since = Some(end - patience);
         assert!(!failed.is_done(&no_robots(), &scene.ctx(end)));

@@ -91,7 +91,9 @@ impl RobotTracker {
         let (xy, w) = (cfg.initial_variance, cfg.initial_variance_heading);
         let position = detection.position;
         let (velocity, velocity_variance, heading, rate) = match known {
-            Some(robot) => (robot.velocity, xy, detection.angle.unwrap_or(robot.angle), robot.angular_velocity),
+            Some(robot) => {
+                (robot.velocity, xy, detection.angle.unwrap_or(robot.angle), robot.angular_velocity)
+            }
             None => (Vec2::ZERO, cfg.initial_velocity_variance, detection.angle.unwrap_or(Angle::ZERO), 0.0),
         };
         Self {
