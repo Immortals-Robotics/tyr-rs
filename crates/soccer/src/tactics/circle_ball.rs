@@ -159,7 +159,7 @@ fn advance(
     let left = |limit: f32| distance > limit * cfg.hysteresis;
     let in_place = offset.abs_rad() < cfg.kick_angle.abs_rad();
     state.in_place_since = match state.phase {
-        Phase::Circle if in_place && kick != Kick::None => state.in_place_since.or(Some(now)),
+        Phase::Circle if in_place => state.in_place_since.or(Some(now)),
         Phase::Kick => state.in_place_since,
         _ => None,
     };

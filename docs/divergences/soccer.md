@@ -1093,10 +1093,11 @@ In the order of the layers: the frame, knowledge, skills, tactics.
   the direction the robot faces, and that can still be tens of degrees off when the target has
   just changed.
 - What Rust does: also waits until the robot faces the target to within
-  `tactics.circle_ball.kick_angle`, and gives the kick up when it is turned away by more than
-  twice that. After a second in its place it takes a poorer heading, up to 16 degrees off,
-  so that a robot that cannot hold its heading still kicks. It turns to the target from 30 degrees before its place on, instead of facing the
-  ball until the kick. The kick is no longer given up by the angle round the ball but by how far
+  `tactics.circle_ball.kick_angle`. After a second in its place it takes a poorer heading, up
+  to 16 degrees off, so that a robot that cannot hold its heading still kicks. On the way in it
+  gives the kick up when it is turned away by more than twice what it may at the start. It
+  turns to the target from 30 degrees before its place on, instead of facing the ball until the
+  kick. The kick is no longer given up by the angle round the ball but by how far
   the robot is to the side of the line, 35 mm: next to the ball the cameras' noise alone is a
   big angle.
 - Test: `soccer::tactics::circle_ball::tests::the_robot_faces_the_target_before_it_drives_in`,

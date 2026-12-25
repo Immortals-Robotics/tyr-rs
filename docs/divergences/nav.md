@@ -148,8 +148,9 @@ written down in the test, so a change to them is noticed.
 - What Rust does: has the brake, behind `brake.enabled`, which is on by default. A robot
   faster than `brake.above_speed` whose trajectory hits a robot, the ball or a goal wall
   within the lookahead brakes at `brake.accel` (8000 mm/s², twice the normal profile, as the
-  C# intends). `no_brake` on a request switches it off for that robot. At or below the threshold nothing is checked; C# would check a lookahead of
-  zero there, which is hit only by a robot already inside an obstacle.
+  C# intends). `no_brake` on a request switches it off for that robot. At or below the
+  threshold nothing is checked; C# would check a lookahead of zero there, which is hit only by
+  a robot already inside an obstacle.
 - Test: `nav::tick::a_robot_about_to_hit_another_brakes_hard`,
   `nav::tick::the_brake_takes_the_speed_out_of_a_crash` (`tests/tick.rs`)
 - Parity: robots brake where they crashed.
