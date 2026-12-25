@@ -249,6 +249,43 @@ mod tests {
     }
 
     #[test]
+    fn a_new_tracker_finds_the_speed_within_a_few_frames() {
+        // TyrSharp starts a tracker with a velocity variance of 100 mm²/s²: sure to 10 mm/s
+        // that the robot stands still. After five frames it reports a third of this speed.
+        let (tracker, time) = follow(2000.0, 0.0, 5);
+        let robot = merge([&tracker].into_iter(), time, &cfg()).unwrap();
+        assert_close!(robot.velocity.x, 2000.0, 100.0);
+        assert!(robot.position.distance(Vec2::new(100.0, 500.0)) < 2.0, "{}", robot.position);
+    }
+
+    #[test]
+    fn a_tracker_that_has_fallen_behind_counts_for_less() {
+        // Two cameras see the robot 30 mm apart and are equally sure. One stops sending.
+        let (live, _) = follow(0.0, 0.0, 100);
+        let (mut silent, _) = follow(0.0, 0.0, 100);
+        let (pos_std, vel_std) = (f64::from(live.position.pos_std()), f64::from(live.position.vel_std()));
+        silent.position = PositionFilter::new(
+            Vec2::new(30.0, 500.0),
+            Vec2::ZERO,
+            pos_std * pos_std,
+            vel_std * vel_std,
+            live.position.time(),
+        );
+        let mut live = live;
+        let mut share = 0.5;
+        for frame in 101..=150 {
+            let time = T0 + FRAME * frame;
+            live.predict(time, 1, &cfg());
+            live.update(&detection(Vec2::new(0.0, 500.0), 0.0), &cfg());
+            let robot = merge([&live, &silent].into_iter(), time, &cfg()).unwrap();
+            // Where the silent one thinks the robot is says less and less.
+            assert!(robot.position.x / 30.0 <= share + 1e-3, "frame {frame}: {}", robot.position);
+            share = robot.position.x / 30.0;
+        }
+        assert!(share < 0.02, "{share}");
+    }
+
+    #[test]
     fn a_detection_out_of_reach_is_refused() {
         let (mut tracker, time) = follow(0.0, 0.0, 50);
         let before = tracker;

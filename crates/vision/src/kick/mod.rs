@@ -352,7 +352,7 @@ impl Kicks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base::Duration;
+    use core::ops::Range;
 
     fn ball(frame: u32) -> RawBall {
         RawBall {
@@ -383,6 +383,210 @@ mod tests {
             let frames: Vec<u32> = records.as_slice().iter().map(|ball| ball.frame).collect();
             assert!(frames[keep_first] + 3 * (MAX_RECORDS as u32) < 399, "{frames:?}");
         }
+    }
+
+    const START: Timestamp = Timestamp::from_nanos(5_000_000_000);
+    const FRAME: Duration = Duration::from_millis(10);
+
+    /// One camera above the centre of a division B field.
+    struct World {
+        model: BallModel,
+        field: FieldGeometry,
+        cameras: [CameraCalibration; 1],
+        cfg: KickCfg,
+    }
+
+    impl World {
+        fn new() -> Self {
+            Self {
+                model: BallModel::default(),
+                field: FieldGeometry::DIVISION_B,
+                cameras: [CameraCalibration { camera: 0, position: Vec3::new(0.0, 0.0, 4000.0) }],
+                cfg: KickCfg::default(),
+            }
+        }
+
+        fn at(&self, frame: i64) -> Ctx<'_> {
+            let time = START + FRAME * frame;
+            Ctx { time, model: &self.model, field: &self.field, cameras: &self.cameras, cfg: &self.cfg }
+        }
+
+        /// What the camera sees in `frame` of a ball that was `kick` in frame `kicked`.
+        fn seen(&self, kick: &BallState, kicked: i64, frame: i64) -> RawBall {
+            let ball = base::ball::predict(kick, &self.model, FRAME * (frame - kicked));
+            RawBall {
+                position: project_to_ground(ball.position, self.cameras[0].position),
+                captured: START + FRAME * frame,
+                camera: 0,
+                frame: frame as u32,
+                confidence: 1.0,
+            }
+        }
+
+        /// The kick as a detector reports it in frame `kicked + balls - 1`.
+        fn event(&self, kick: &BallState, kicked: i64, balls: i64, fast: bool) -> KickEvent {
+            KickEvent {
+                position: kick.position.truncate(),
+                time: START + FRAME * kicked,
+                fast,
+                balls: (kicked..kicked + balls).map(|frame| self.seen(kick, kicked, frame)).collect(),
+                ..Default::default()
+            }
+        }
+
+        /// Runs `kicks` over the frames, one detection each.
+        fn follow(
+            &self,
+            kicks: &mut Kicks,
+            kick: &BallState,
+            kicked: i64,
+            frames: Range<i64>,
+        ) -> Option<KickFit> {
+            let mut fit = None;
+            for frame in frames {
+                let raw = self.seen(kick, kicked, frame);
+                fit = kicks.update(None, Some(&raw), &Robots::default(), &self.at(frame));
+            }
+            fit
+        }
+    }
+
+    fn flat(from: Vec2, velocity: Vec2) -> BallState {
+        BallState { position: from.extend(0.0), velocity: velocity.extend(0.0), ..Default::default() }
+    }
+
+    fn chip(from: Vec2, velocity: Vec3) -> BallState {
+        BallState { position: from.extend(0.0), velocity, ..Default::default() }
+    }
+
+    #[test]
+    fn a_fast_kick_starts_the_flat_estimator_and_a_slow_one_the_chip_estimator_too() {
+        let world = World::new();
+        let kick = flat(Vec2::new(-1000.0, 0.0), Vec2::new(4000.0, 1000.0));
+        let mut kicks = Kicks::default();
+        assert_eq!(kicks.update(None, None, &Robots::default(), &world.at(0)), None);
+
+        let fast = world.event(&kick, 0, 3, true);
+        let fit = kicks.update(Some(&fast), None, &Robots::default(), &world.at(2)).expect("a flat fit");
+        assert!(fit.kick.velocity.distance(kick.velocity) < 50.0, "{fit:?}");
+        assert!(kicks.flat.is_some() && kicks.chip.is_none());
+        assert_eq!(kicks.best(), Some(Kind::Flat));
+
+        // The slow detector finds the same kick two frames later. The flat estimator goes on.
+        let flat = kicks.flat;
+        let slow = world.event(&kick, 0, 5, false);
+        kicks.update(Some(&slow), None, &Robots::default(), &world.at(4));
+        assert_eq!(kicks.flat, flat);
+        assert_eq!(kicks.chip, Some(ChipEstimator::new(&slow, &world.at(4))));
+
+        // A second later the ball has rolled on as fitted, and the chip estimator, which never
+        // had a fit, has given up.
+        let fit = world.follow(&mut kicks, &kick, 0, 5..100).expect("still followed");
+        assert!(fit.kick.velocity.distance(kick.velocity) < 5.0, "{fit:?}");
+        assert!(fit.error < 1.0);
+        assert_eq!((kicks.best(), kicks.chip), (Some(Kind::Flat), None));
+    }
+
+    #[test]
+    fn a_kick_back_the_way_the_ball_came_is_a_new_kick() {
+        let world = World::new();
+        let out = flat(Vec2::new(-1000.0, 0.0), Vec2::new(2000.0, 0.0));
+        let mut kicks = Kicks::default();
+        kicks.update(Some(&world.event(&out, 0, 5, false)), None, &Robots::default(), &world.at(4));
+        world.follow(&mut kicks, &out, 0, 5..20);
+
+        // A robot 400 mm on sends it straight back. TyrSharp compares the directions without
+        // their sign, sees the same kick, and goes on fitting the old one.
+        let back = flat(Vec2::new(-600.0, 0.0), Vec2::new(-3000.0, 0.0));
+        let event = world.event(&back, 20, 5, false);
+        let fit = kicks.update(Some(&event), None, &Robots::default(), &world.at(24)).expect("a fit");
+        assert_eq!(fit.time, START + FRAME * 20);
+        assert!(fit.kick.velocity.distance(back.velocity) < 50.0, "{fit:?}");
+        assert_eq!(kicks.chip, Some(ChipEstimator::new(&event, &world.at(24))));
+    }
+
+    #[test]
+    fn a_kick_somewhere_else_is_a_new_kick() {
+        let world = World::new();
+        let first = flat(Vec2::new(-1000.0, 0.0), Vec2::new(2000.0, 0.0));
+        let mut kicks = Kicks::default();
+        kicks.update(Some(&world.event(&first, 0, 5, false)), None, &Robots::default(), &world.at(4));
+        world.follow(&mut kicks, &first, 0, 5..10);
+        // The same direction, but 600 mm to the side: another ball, or one that was moved.
+        let second = flat(Vec2::new(-1000.0, 600.0), Vec2::new(2000.0, 0.0));
+        let event = world.event(&second, 10, 5, false);
+        let fit = kicks.update(Some(&event), None, &Robots::default(), &world.at(14)).expect("a fit");
+        assert_eq!(fit.time, START + FRAME * 10);
+        // The same kick reported again, as the detectors do, changes nothing.
+        let (flat, chip) = (kicks.flat, kicks.chip);
+        kicks.update(Some(&world.event(&second, 10, 5, true)), None, &Robots::default(), &world.at(14));
+        assert_eq!((kicks.flat, kicks.chip), (flat, chip));
+    }
+
+    #[test]
+    fn a_chip_takes_over_when_it_fits_clearly_better_and_its_bounces_are_no_kicks() {
+        let world = World::new();
+        let kick = chip(Vec2::new(-1500.0, 500.0), Vec3::new(2500.0, -800.0, 3500.0));
+        let mut kicks = Kicks::default();
+        let event = world.event(&kick, 0, 5, false);
+        kicks.update(Some(&event), None, &Robots::default(), &world.at(4));
+        assert_eq!(kicks.best(), Some(Kind::Flat));
+
+        let mut switched = None;
+        for frame in 5..60 {
+            let before = (kicks.fit(Kind::Flat).map(|fit| fit.error), kicks.best());
+            let raw = world.seen(&kick, 0, frame);
+            let fit = kicks.update(None, Some(&raw), &Robots::default(), &world.at(frame));
+            if before.1 == Some(Kind::Flat) && kicks.best() == Some(Kind::Chip) {
+                // The flat fit was believed, and is given up only for one clearly better.
+                let (flat, chip) =
+                    (kicks.fit(Kind::Flat).map_or(f64::INFINITY, |fit| fit.error), fit.unwrap().error);
+                assert!(chip < 0.8 * flat, "frame {frame}: {chip} against {flat}");
+                switched = Some(frame);
+            }
+        }
+        // A camera sees a chip as a ball that speeds up along the ground. Twenty frames are
+        // enough to tell.
+        assert!(switched.is_some_and(|frame| frame < 20), "{switched:?}");
+        let fit = *kicks.fit(Kind::Chip).unwrap();
+        assert!(fit.kick.velocity.distance(kick.velocity) < 100.0, "{fit:?}");
+        // The flat estimator, which fits worse, went half a second after the kick.
+        assert!(kicks.flat.is_none());
+
+        // In the air the ball's image jumps and turns as cameras change, which the detectors
+        // take for kicks.
+        let chip = kicks.chip;
+        let false_alarm = world.event(&flat(Vec2::new(0.0, 0.0), Vec2::new(0.0, 3000.0)), 55, 5, false);
+        let after = kicks.update(Some(&false_alarm), None, &Robots::default(), &world.at(60));
+        assert_eq!((kicks.flat, kicks.chip, after), (None, chip, Some(fit)));
+    }
+
+    #[test]
+    fn a_kick_that_ends_takes_both_estimators_with_it() {
+        let world = World::new();
+        let kick = flat(Vec2::new(-1000.0, 0.0), Vec2::new(3000.0, 0.0));
+        let mut kicks = Kicks::default();
+        kicks.update(Some(&world.event(&kick, 0, 5, false)), None, &Robots::default(), &world.at(4));
+        assert!(world.follow(&mut kicks, &kick, 0, 5..15).is_some());
+        assert!(kicks.flat.is_some() && kicks.chip.is_some());
+
+        // The ball arrives at a robot.
+        let mut robots = Robots::default();
+        let at = base::ball::predict(&kick, &world.model, FRAME * 15).position.truncate();
+        robots[0].insert(RobotId::from_index(0), RobotState { position: at, ..Default::default() });
+        assert_eq!(kicks.update(None, None, &robots, &world.at(15)), None);
+        assert_eq!((kicks.flat, kicks.chip, kicks.best()), (None, None, None));
+    }
+
+    #[test]
+    fn the_ball_of_the_past_is_kept_at_most_every_10_ms() {
+        let mut kicks = Kicks::default();
+        for ms in [0, 4, 8, 12, 15, 30] {
+            let ball = BallState { position: Vec3::new(ms as f32, 0.0, 0.0), ..Default::default() };
+            kicks.remember(&ball, START + Duration::from_millis(ms));
+        }
+        let kept: Vec<f32> = kicks.before.iter().map(|ball| ball.position.x).collect();
+        assert_eq!(kept, [0.0, 12.0, 30.0]);
     }
 
     #[test]

@@ -266,3 +266,183 @@ fn all(robots: &Robots) -> impl Iterator<Item = (TeamColor, RobotId, Vec2)> {
         .into_iter()
         .flat_map(|team| robots[team.index()].iter().map(move |(id, robot)| (team, id, robot.position)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base::msg::RobotState;
+    use base::msg::raw::{RobotDetection, SourceTime};
+    use base::{Angle, Duration};
+
+    const T0: i64 = 50_000;
+
+    /// A frame of camera 0 captured `ms` after the start, numbered by the 10 ms.
+    fn frame(ms: i64) -> CameraFrame {
+        let at = |ms: i64| SourceTime::from_nanos((T0 + ms) * 1_000_000);
+        CameraFrame {
+            number: (ms / 10) as u32,
+            captured: at(ms),
+            sent: at(ms + 5),
+            arrival: Timestamp::from_nanos((T0 + ms + 5) * 1_000_000),
+            ..Default::default()
+        }
+    }
+
+    fn with_robot(mut frame: CameraFrame, team: TeamColor, id: usize, position: Vec2) -> CameraFrame {
+        let detection = RobotDetection {
+            id: RobotId::from_index(id),
+            position,
+            angle: Some(Angle::ZERO),
+            confidence: 1.0,
+        };
+        assert!(frame.robots[team.index()].push(detection));
+        frame
+    }
+
+    fn with_ball(mut frame: CameraFrame, position: Vec2) -> CameraFrame {
+        assert!(frame.balls.push(BallDetection { position, confidence: 1.0 }));
+        frame
+    }
+
+    struct World {
+        robots: Robots,
+        ball: Option<BallState>,
+        field: FieldGeometry,
+        cfg: Config,
+    }
+
+    impl World {
+        fn new() -> Self {
+            Self {
+                robots: Robots::default(),
+                ball: None,
+                field: FieldGeometry::DIVISION_B,
+                cfg: Config::default(),
+            }
+        }
+
+        fn see(&self, camera: &mut Camera, frame: &CameraFrame) -> bool {
+            let scene = Scene {
+                robots: &self.robots,
+                ball: self.ball.as_ref(),
+                field: &self.field,
+                ball_radius: 21.0,
+            };
+            camera.on_frame(frame, &scene, &self.cfg)
+        }
+    }
+
+    #[test]
+    fn frames_are_taken_once_and_in_order() {
+        let world = World::new();
+        let mut camera = Camera::new(0);
+        assert!(!camera.has_frame());
+        for ms in [0, 10, 20] {
+            assert!(world.see(&mut camera, &frame(ms)));
+        }
+        let taken = camera;
+        // TyrSharp runs a late frame as the newest one: its trackers get detections from the
+        // past, and a frame is counted as lost.
+        for ms in [20, 10, 0] {
+            assert!(!world.see(&mut camera, &frame(ms)));
+        }
+        assert_eq!(Camera { arrival: taken.arrival, ..camera }, taken);
+        // One frame was lost on the way.
+        assert!(world.see(&mut camera, &frame(40)));
+        assert_eq!(camera.time() - taken.time(), Duration::from_millis(20));
+    }
+
+    #[test]
+    fn a_camera_that_starts_again_starts_from_nothing() {
+        let world = World::new();
+        let mut camera = Camera::new(0);
+        let robot = Vec2::new(1000.0, 0.0);
+        for ms in (0..300).step_by(10) {
+            assert!(world.see(&mut camera, &with_robot(frame(1000 + ms), YELLOW, 4, robot)));
+        }
+        assert_eq!(camera.robot(YELLOW, RobotId::from_index(4)).unwrap().quality(), 30.0 / 64.0);
+        // The vision software is started again: it counts from zero, and the robot has gone.
+        let mut first = frame(1300);
+        first.number = 0;
+        assert!(world.see(&mut camera, &first));
+        assert!(camera.robot(YELLOW, RobotId::from_index(4)).is_none());
+        let mut second = frame(1310);
+        second.number = 1;
+        assert!(world.see(&mut camera, &second));
+    }
+
+    #[test]
+    fn a_time_that_does_not_advance_is_not_a_frame() {
+        let world = World::new();
+        let mut camera = Camera::new(0);
+        assert!(world.see(&mut camera, &frame(0)));
+        assert!(world.see(&mut camera, &frame(10)));
+        // The next number, but captured before the last one.
+        let mut odd = frame(5);
+        odd.number = 2;
+        odd.arrival = frame(20).arrival;
+        odd.sent = frame(20).sent;
+        assert!(!world.see(&mut camera, &odd));
+        assert!(world.see(&mut camera, &frame(30)));
+    }
+
+    const YELLOW: TeamColor = TeamColor::Yellow;
+    const BLUE: TeamColor = TeamColor::Blue;
+
+    #[test]
+    fn a_robot_is_not_seen_inside_another_or_beyond_the_walls() {
+        let mut world = World::new();
+        let mut camera = Camera::new(0);
+        let known = RobotState { position: Vec2::new(1000.0, 0.0), ..Default::default() };
+        world.robots[BLUE.index()].insert(RobotId::from_index(1), known);
+
+        let mut packet = frame(0);
+        // Blue 1 where it is known to be, its pattern also misread as yellow 7 and as blue 2,
+        // a robot next to it, and one being carried off behind the wall.
+        for (team, id, position) in [
+            (BLUE, 1, Vec2::new(1003.0, 0.0)),
+            (YELLOW, 7, Vec2::new(1010.0, 5.0)),
+            (BLUE, 2, Vec2::new(990.0, 0.0)),
+            (YELLOW, 8, Vec2::new(1190.0, 0.0)),
+            (YELLOW, 9, Vec2::new(0.0, 3800.0)),
+        ] {
+            packet = with_robot(packet, team, id, position);
+        }
+        assert!(world.see(&mut camera, &packet));
+        let seen = |team, id| camera.robot(team, RobotId::from_index(id)).is_some();
+        assert!(seen(BLUE, 1) && seen(YELLOW, 8));
+        assert!(!seen(YELLOW, 7) && !seen(BLUE, 2) && !seen(YELLOW, 9));
+    }
+
+    #[test]
+    fn a_ball_coming_into_view_is_followed_at_once_and_another_ball_is_not_given_its_speed() {
+        let mut world = World::new();
+        let velocity = Vec3::new(3000.0, 0.0, 0.0);
+        world.ball =
+            Some(BallState { position: Vec3::new(-100.0, 0.0, 0.0), velocity, ..Default::default() });
+        let mut camera = Camera::new(0);
+        // The known ball comes into view, and something lies in a corner. TyrSharp starts both
+        // trackers at 3 m/s.
+        let packet = with_ball(with_ball(frame(0), Vec2::new(-70.0, 0.0)), Vec2::new(4000.0, 2500.0));
+        assert!(world.see(&mut camera, &packet));
+        let balls = camera.balls(None).trackers;
+        assert_eq!(balls.len(), 2);
+        let later = camera.time() + Duration::from_millis(100);
+        assert_eq!(balls[0].position_at(later), Vec2::new(230.0, 0.0));
+        assert_eq!(balls[1].position_at(later), Vec2::new(4000.0, 2500.0));
+    }
+
+    #[test]
+    fn an_ignored_half_has_no_detections() {
+        let mut world = World::new();
+        world.cfg.ignored_half = crate::IgnoredHalf::Positive;
+        let mut camera = Camera::new(0);
+        let mut packet = with_ball(with_ball(frame(0), Vec2::new(500.0, 0.0)), Vec2::new(-500.0, 0.0));
+        packet =
+            with_robot(with_robot(packet, BLUE, 1, Vec2::new(1000.0, 0.0)), BLUE, 2, Vec2::new(-1000.0, 0.0));
+        assert!(world.see(&mut camera, &packet));
+        assert_eq!(camera.balls(None).trackers.len(), 1);
+        assert!(camera.robot(BLUE, RobotId::from_index(1)).is_none());
+        assert!(camera.robot(BLUE, RobotId::from_index(2)).is_some());
+    }
+}

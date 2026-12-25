@@ -276,6 +276,26 @@ fn a_chipped_ball_is_followed_through_the_air() {
 }
 
 #[test]
+fn a_ball_lost_in_the_air_is_put_on_the_ground() {
+    let mut scene = kick_scene(8, Angle::from_deg(20.0));
+    let mut vision = Vision::new(&scene);
+    vision.watch(&mut scene, START + ms(500), |_, _| {});
+    let from = scene.ball_at(scene.now).unwrap().position.truncate();
+    scene.set_ball(kicked(from, Vec3::new(2500.0, 900.0, 4000.0)));
+    vision.watch(&mut scene, START + ms(900), |_, _| {});
+    let flying = vision.world.ball.unwrap();
+    assert!(flying.position.z > 500.0, "{flying:?}");
+
+    // It flies out of sight: over the wall, or too high for the cameras. TyrSharp leaves it
+    // hanging in the air where it was, for as long as it stays lost.
+    scene.ball = None;
+    vision.watch(&mut scene, START + ms(2500), |_, _| {});
+    let lost = vision.world.ball.unwrap();
+    assert_eq!((lost.position.z, lost.velocity, lost.spin), (0.0, Vec3::ZERO, Vec2::ZERO));
+    assert!(lost.last_seen < START + ms(920));
+}
+
+#[test]
 fn a_camera_that_falls_silent_is_forgotten_and_the_rest_carries_on() {
     let mut scene = Scene::new(4);
     scene.add_robot(YELLOW, 1, Vec2::new(-3000.0, 0.0), Vec2::new(0.0, 500.0));

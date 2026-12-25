@@ -506,6 +506,40 @@ mod tests {
     }
 
     #[test]
+    fn a_new_tracker_finds_the_speed_within_a_few_frames() {
+        // TyrSharp starts a tracker with a velocity variance of 1000 mm²/s²: sure to 32 mm/s
+        // that the ball lies still. After five frames it reports a tenth of this speed.
+        let mut trackers = Trackers::new();
+        for step in 0..=5 {
+            frame(&mut trackers, step, &[detection(step as f32 * 40.0, 0.0)]);
+        }
+        let ball = merged(&trackers, 5, None).unwrap();
+        assert_close!(ball.velocity.x, 4000.0, 400.0);
+        assert_close!(ball.position.x, 200.0, 5.0);
+    }
+
+    #[test]
+    fn a_camera_that_has_fallen_behind_counts_for_less() {
+        let (mut live, mut silent) = (Trackers::new(), Trackers::new());
+        for step in 0..100 {
+            frame(&mut live, step, &[detection(0.0, 0.0)]);
+            frame(&mut silent, step, &[detection(30.0, 0.0)]);
+        }
+        let mut share = 0.51;
+        for step in 100..150 {
+            frame(&mut live, step, &[detection(0.0, 0.0)]);
+            let views = [
+                View { camera: 0, position: None, trackers: &live },
+                View { camera: 1, position: None, trackers: &silent },
+            ];
+            let ball = merge(views.into_iter(), T0 + FRAME * step, None, Some(0), &cfg()).unwrap();
+            assert!(ball.position.x / 30.0 <= share + 1e-3, "frame {step}: {}", ball.position);
+            share = ball.position.x / 30.0;
+        }
+        assert!(share < 0.05, "{share}");
+    }
+
+    #[test]
     fn a_ball_bounces_off_a_robot() {
         let robot = Obstacle {
             shape: RobotShape {

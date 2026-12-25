@@ -39,5 +39,6 @@ down as a bug.
 - [record.md](record.md): debug data and recording
 - [io.md](io.md): protocols, sockets, wire conversion
 - [shell.md](shell.md): stopping, command ownership, tick timing
+- [vision.md](vision.md): cameras and their clocks, trackers, kick detection and estimators
 
-Module ports add `vision.md`, `referee.md`, `nav.md` and `soccer.md`.
+Module ports add `referee.md`, `nav.md` and `soccer.md`.
