@@ -57,11 +57,10 @@ section "Open questions" at the end lists what looks doubtful in C# and was kept
 ### Tick counts are times
 - Kind: design
 - TyrSharp: `Soccer/Tactics/Defender.cs:171` (10 ticks),
-  `Soccer/Knowledge/Knowledge.AttackerDecision.cs:99` (30 ticks),
-  `Soccer/Tactics/BallPlacement.cs` (frame counters) at 568d84c
+  `Soccer/Knowledge/Knowledge.AttackerDecision.cs:99` (30 ticks) at 568d84c
 - What C# does: counts ticks of about 16 ms.
 - What Rust does: `Duration`s compared with the tick's time: 160 ms for the diving
-  defender, 480 ms for pass or shoot, 333 ms for placement settling.
+  defender, 480 ms for pass or shoot.
 - Test: `soccer::know::attack::tests::a_choice_is_held_for_a_time_and_not_for_a_number_of_ticks`,
   `soccer::tactics::defender::tests::the_diver_changes_only_after_the_other_was_closer_for_a_while`
 - Parity: none at 60 Hz.
@@ -243,11 +242,37 @@ section "Open questions" at the end lists what looks doubtful in C# and was kept
 - Kind: design
 - TyrSharp: `Soccer/Tactics/Defender.cs:171` at 568d84c
 - What C# does: 10 ticks of hysteresis that only favour defender 1; a switch away from
-  defender 2 is immediate.
+  defender 2 is immediate. Each defender's tactic counts for itself, so after one of them
+  was replaced the two can disagree: both dive, or neither.
 - What Rust does: either one keeps the dive until the other has been closer to the path for
-  160 ms.
+  160 ms. The choice is made once per tick and both read it (`tactics::Team`).
 - Test: `soccer::tactics::defender::tests::the_diver_changes_only_after_the_other_was_closer_for_a_while`
 - Parity: symmetric in y; a switch from 2 to 1 can come 160 ms later.
+
+### The two ball placers share their phases
+- Kind: design
+- TyrSharp: `Soccer/Tactics/BallPlacement.cs:34-55` at 568d84c
+- What C# does: each placer has a state machine of its own. They agree only as long as both
+  were created in the same tick; a placer that is replaced, or lost by vision for a moment,
+  starts again from idle and lines up while its partner still carries the ball.
+- What Rust does: one copy of the phases for both, advanced once per tick
+  (`tactics::Team`). Release ends when both robots are clear of the ball. A ball that ends
+  up on the target while the robots line up is left there.
+- Test: `soccer::tactics::placement::tests::a_placer_that_takes_over_in_a_carry_carries_on`,
+  `soccer::tactics::placement::tests::a_ball_that_ends_up_on_the_target_is_not_lined_up_for`
+- Parity: none while both placers keep their roles.
+
+### Circling starts again when the kick direction changes
+- Kind: design
+- TyrSharp: `Soccer/Role/CircleBall.cs:9-25` at 568d84c
+- What C# does: the role is a record that holds the target, so a new target makes a new
+  tactic, which starts with the approach. A target that moves a little every tick (a pass
+  receiver) restarts it every tick.
+- What Rust does: the role's key leaves the target out, so the tactic lives on. When the
+  robot is about to kick and stands more than three kick angles off the line that is asked
+  for now, it goes round the ball again.
+- Test: `soccer::tactics::circle_ball::tests::a_kick_in_another_direction_starts_with_going_round_again`
+- Parity: no restart for small changes of the target.
 
 ### A placed ball is never kicked
 - Kind: design
@@ -268,8 +293,8 @@ section "Open questions" at the end lists what looks doubtful in C# and was kept
   although the idle state accepts 100 mm.
 - What Rust does: the receiver's front plus the ball radius puts the ball on the target;
   slot 2 stands still once the ball is within 1 m; slot 1 moves out if closer than 400 mm;
-  the finished state keeps 500 mm to the robot's edge; release ends for each robot when it
-  is that far; one 100 mm threshold for both.
+  the finished state keeps 500 mm to the robot's edge, with the robots 700 and 900 mm from
+  the ball; release ends when both are that far; one 100 mm threshold for both.
 - Test: none
 - Parity: millimetres at the receiver; otherwise as described.
 
@@ -371,6 +396,65 @@ In the order of the layers: the frame, knowledge, skills, tactics.
 - Parity: only with more than eight robots.
 
 
+### Without the keeper a field robot lost its role
+- Kind: bug
+- TyrSharp: `Soccer/Knowledge/Knowledge.cs:15`, `Soccer/Plays/Stop.cs:37` (and the same loop
+  in the other plays) at 568d84c
+- What C# does: sizes the formation by the robots it sees and always starts it with the
+  keeper. When the referee's keeper id is not on the field, or is driven by hand, nobody
+  can take that role, and the last robot of the formation gets none. A robot without a role
+  keeps its last command.
+- What Rust does: sizes the formation for the field robots plus the keeper whether it plays
+  or not. A robot that still has no role stands where it is through navigation, so the
+  keep-outs of the game state move it, and halts only in a halt or timeout.
+- Test: `soccer/tests/game.rs::without_the_keeper_every_other_robot_still_has_a_role`,
+  `soccer/tests/game.rs::a_robot_the_play_has_no_use_for_still_obeys_the_rules`
+- Parity: only without the keeper, or with more robots than a play has roles.
+
+### A supporter counted itself among the crowd of its zone
+- Kind: bug
+- TyrSharp: `Soccer/Knowledge/Zone.cs:50-56` at 568d84c
+- What C# does: a zone with more than two of our robots scores 0, and the supporters that
+  stand in it count. A third supporter arriving empties the zone's score, all three are
+  sent elsewhere, the score returns, and they come back.
+- What Rust does: robots whose last role was supporter do not count; no two supporters get
+  the same zone anyway.
+- Test: `soccer/tests/game.rs::with_a_ball_at_rest_the_roles_settle`
+- Parity: supporters stay where C# moved them around.
+
+### A robot that cannot kick took the restart
+- Kind: bug
+- TyrSharp: `Soccer/Role/CircleBall.cs:27-32`, `Soccer/Role/PenaltyKicker.cs` at 568d84c
+- What C# does: the roles that take a kickoff, free kick or penalty cost the travel time to
+  the ball and nothing else, so the nearest robot takes it also when its kicker is broken.
+- What Rust does: adds `know.attack.no_kick_penalty` for a robot without a flat kick (for
+  kickoff and free kick: without a chip either), as the attacker's cost does.
+- Test: `soccer/tests/game.rs::a_robot_that_cannot_kick_does_not_take_the_restart`
+- Parity: none while every robot can kick.
+
+### The kicker of a restart could touch the ball twice
+- Kind: bug
+- TyrSharp: `Soccer/Plays/NormalPlay.cs`, `Soccer/Role/Attacker.cs` at 568d84c
+- What C# does: nothing remembers who took a kickoff or free kick. When the ball is in play
+  the nearest robot becomes the attacker, and that is the kicker whose kick was short. The
+  rules call that a double touch: the kicker may not touch the ball again before another
+  robot has.
+- What Rust does: remembers the kicker until another robot has been at the ball or the game
+  stops, and gives it no attacker role until then.
+- Test: `soccer/tests/game.rs::the_kicker_of_a_restart_leaves_the_ball_to_the_others`
+- Parity: after a short restart kick another robot goes for the ball.
+
+### The keeper could not clear a saved penalty
+- Kind: bug
+- TyrSharp: `Soccer/Robot/Robot.Obstacles.cs:78`, `Soccer/Skills/KickBall.cs:48` at 568d84c
+- What C# does: while the referee's state keeps robots away from the ball, the stop radius
+  replaces the kick skill's own ball keep-out. During their penalty that includes our
+  keeper, the one robot that may play the ball, so it circles a saved ball at 550 mm.
+- What Rust does: the keeper's clearance asks navigation for exactly the kick skill's
+  radius (`BallKeepOut::Exactly`).
+- Test: `soccer::tactics::goalie::tests::clears_a_saved_penalty_from_close_by`
+- Parity: only during their penalty, with the ball at rest in our area.
+
 ### Robots block what lies between their tangents
 - Kind: bug
 - TyrSharp: `Soccer/Knowledge/OpenAngle.cs:164` at 568d84c
@@ -393,7 +477,7 @@ In the order of the layers: the frame, knowledge, skills, tactics.
 
 ### Robots beyond the goal line do not block a shot
 - Kind: bug
-- TyrSharp: `Soccer/Knowledge/OpenAngle.cs:47` at 568d84c
+- TyrSharp: `Soccer/Knowledge/OpenAngle.cs:46-66` (the two loops over the robots) at 568d84c
 - What C# does: every robot in line with the goal counts, also one parked behind it.
 - What Rust does: ignores a robot that is entirely beyond the goal line.
 - Test: `soccer::know::open_angle::tests::robots_that_are_not_in_the_way`
@@ -571,7 +655,8 @@ In the order of the layers: the frame, knowledge, skills, tactics.
   and a 6 m/s kick, by C#'s own model.
 - What Rust does: uses the redirect model in both cases and solves for the facing by
   bisection. For a shot the tactic gives no target, and the skill finds the gap.
-- Test: `soccer::skills::kick::tests::a_redirected_ball_goes_to_the_target`,
+- Test: `soccer::skills::kick::tests::a_one_touch_at_a_target_sends_the_ball_there_and_waits_at_rest`,
+  `soccer::skills::kick::tests::a_redirected_ball_goes_to_the_target`,
   `soccer::tactics::attacker::tests::a_one_touch_shot_leaves_the_aim_to_the_skill`
 - Parity: one-touches face up to 10 to 20 degrees more towards the incoming ball.
 
@@ -666,7 +751,8 @@ In the order of the layers: the frame, knowledge, skills, tactics.
 - What C# does: creates a new `InterceptV2` every tick, so its previous plan and the 150 ms
   plan hysteresis are always lost.
 - What Rust does: the tactic keeps the skill's memory as long as it intercepts.
-- Test: `soccer::know::intercept::tests::keeps_to_the_previous_plan_when_another_is_barely_better`
+- Test: `soccer::tactics::attacker::tests::an_interception_remembers_its_plan`,
+  `soccer::know::intercept::tests::keeps_to_the_previous_plan_when_another_is_barely_better`
 - Parity: the robot wavers less between meeting points.
 
 ### The keeper no longer steps past a ball close to the goal
@@ -682,7 +768,7 @@ In the order of the layers: the frame, knowledge, skills, tactics.
 
 ### The keeper stays on its line until their penalty is in play
 - Kind: bug
-- TyrSharp: `Soccer/Tactics/Goalie.cs:69` at 568d84c
+- TyrSharp: `Soccer/Tactics/Goalie.cs:61` at 568d84c
 - What C# does: plays its normal tactic during the whole penalty, so it stands up to 900 mm
   out before the kick. The C++ held it on the line during prepare.
 - What Rust does: before the ball is in play the target is on the goal line between the
@@ -851,7 +937,17 @@ Kept as in TyrSharp, for the team to decide. None blocks the port.
 
 - **Chip distances.** A pass chip of power 35 lands at 312 mm by the simulator's rule and
   peaks at about 78 mm, which clears no robot. Either the power means something else on the
-  real robot or the three chip values need tuning (`know.attack`, goalie, free kick).
+  real robot or the three chip values need tuning (`know.attack`, goalie, free kick). At
+  the other end, a clearance of power 150 is 5734 mm, which needs 7.5 m/s; the league
+  allows 6.5 m/s, so the shell's limit shortens it.
+- **Our kickoff with few robots.** The kick goes to the first receiver's place on the
+  wing, also when there are too few robots for anyone to wait there.
+- **Three robots or fewer.** The keeper and the two defenders come before the attacker in
+  every play, so with up to three robots nobody goes for the ball. Same in C#.
+- **A restart with an opponent at the ball.** The kicker circles at 244 mm and waits for
+  room. An opponent that stands there (against the rules) blocks it until the referee acts.
+- **Two margins to our penalty area.** `know.receive.penalty_area_margin` is 110 mm and
+  `skills.defend.penalty_area_margin` 100 mm, as the two C# settings they come from.
 - **Placement pass speed.** At 2000 mm/s the ball model rolls about 3.8 m, but passes start
   above 4 m, so every pass falls short and is finished by a second pass or a carry.
 - **`PenaltyAreaMark`.** On, as in `config.toml`, every goal-side marker stands at the edge
@@ -883,7 +979,8 @@ Kept as in TyrSharp, for the team to decide. None blocks the port.
   can alternate from tick to tick.
 - **Placement.** Both robots start the carry together, so the ball rolls loose in front of
   the rear one until the target. A failing wall kick is not retried from further back (C++
-  did). With one placer only, the line-up waits forever.
+  did). With one placer only, the line-up waits forever. Whether the carry works with real
+  dribblers and a real ball is not tested here: the test simulator has no contact.
 - **Interception** searches up to the walls although play stops at the lines;
   `wait_for_ball` follows the ball's infinite line however far away; a robot behind a ball
   faster than 300 mm/s keeps the full ball keep-out while chasing.

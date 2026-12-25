@@ -116,7 +116,9 @@ fn at_a_kickoff_everyone_stays_in_our_half() {
                     if kicker {
                         continue;
                     }
-                    // Whoever was in the other half has had the time to come back.
+                    // Whoever was in the other half has had the time to come back. Navigation
+                    // puts a robot's edge on the halfway line; the 20 mm are for how exactly
+                    // the simulated robot follows it.
                     if time > 4.0 {
                         assert!(
                             robot.position.x <= -radius + 20.0,
@@ -370,6 +372,9 @@ fn the_state_survives_being_written_and_read() {
     assert_eq!(State::read(&bytes), Some(sim.state));
 }
 
+/// Not a rule, and the one test here about what the robots achieve: it shows that roles,
+/// tactics, skills, navigation and the kick work together at all. No value in it is tuned;
+/// 15 s is several times what any sensible play needs.
 #[test]
 fn an_open_goal_is_scored_on() {
     testkit::for_seeds(5, |seed| {
