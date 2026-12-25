@@ -7,6 +7,7 @@ pub mod gamelog;
 
 // Sockets.
 pub mod discovery;
+pub mod net;
 pub mod netif;
 pub mod udp;
 pub mod zmq;
