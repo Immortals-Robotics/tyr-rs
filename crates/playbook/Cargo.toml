@@ -1,0 +1,14 @@
+[package]
+name = "playbook"
+description = "Scripted free kicks: what a play is, when it can be used, and what is wrong with it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base.workspace = true
+config.workspace = true
+
+[lints]
+workspace = true

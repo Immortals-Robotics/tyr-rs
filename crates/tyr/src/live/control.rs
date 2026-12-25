@@ -266,7 +266,8 @@ impl Housekeeper {
                 Restart::Live => "",
                 Restart::Module | Restart::Process => " (after a restart)",
             };
-            log.info(format_args!("{} = {}, before {}{when}", change.path, change.new, change.old));
+            let (new, old) = (Short(&change.new), Short(&change.old));
+            log.info(format_args!("{} = {new}, before {old}{when}", change.path));
         }
         if update.changes.len() > MOST {
             log.info(format_args!("and {} more values", update.changes.len() - MOST));
@@ -357,6 +358,19 @@ impl fmt::Display for Switch {
             Some(true) => "on",
             Some(false) => "off",
         })
+    }
+}
+
+/// A value for a line of the log. A list, such as the playbook, can be many kilobytes long.
+struct Short<'a>(&'a str);
+
+impl fmt::Display for Short<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const MOST: usize = 120;
+        match self.0.char_indices().nth(MOST) {
+            Some((end, _)) => write!(f, "{}... ({} bytes)", &self.0[..end], self.0.len()),
+            None => f.write_str(self.0),
+        }
     }
 }
 

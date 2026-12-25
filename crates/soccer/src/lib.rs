@@ -4,7 +4,8 @@
 //!
 //! 1. [`predict`] moves the world ahead to when the commands take effect.
 //! 2. [`know`] works out what everything below needs to know about the game.
-//! 3. A play ([`plays`]) names the roles the game state needs.
+//! 3. A play ([`plays`]) names the roles the game state needs. At our free kick those include
+//!    the runners of the play from the playbook that is on ([`script`]).
 //! 4. [`assign`] gives each role to the robot it costs least.
 //! 5. Each robot's tactic ([`tactics`]) picks a skill ([`skills`]), which fills in the
 //!    robot's [`order::Order`]: where to drive and face, and what to do with the ball.
@@ -24,6 +25,7 @@ pub mod order;
 pub mod plays;
 pub mod predict;
 pub mod role;
+pub mod script;
 pub mod skills;
 pub mod tactics;
 #[cfg(test)]
@@ -42,6 +44,7 @@ pub use crate::cfg::Config;
 use crate::ctx::{Ctx, Game, Me};
 use crate::order::Order;
 use crate::role::Role;
+use crate::script::Script;
 use crate::tactics::Tactic;
 
 /// What one tick of the AI is given.
@@ -89,6 +92,8 @@ pub struct State {
     pub team: tactics::Team,
     /// See [`Ctx::restart_kicker`].
     pub restart_kicker: Option<RobotId>,
+    /// The play from the playbook that is on.
+    pub script: Script,
     /// Which required roles had no robot last tick, to report a change once.
     pub unfilled: u32,
     /// The last world was not side-normalised, to report it once.
@@ -108,7 +113,7 @@ pub struct RobotMemory {
 }
 
 impl State {
-    /// `seed` is for navigation's random numbers.
+    /// `seed` is for the random numbers: of navigation, and of which play is chosen.
     pub fn new(seed: u64) -> Self {
         Self {
             nav: nav::State::new(seed),
@@ -119,6 +124,7 @@ impl State {
             ball_moving: false,
             team: tactics::Team::default(),
             restart_kicker: None,
+            script: Script::new(seed),
             unfilled: 0,
             not_normalised: false,
         }
@@ -205,7 +211,8 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
 
     let keeper_plays = ctx.our_keeper().is_some_and(|keeper| ai_robots & (1 << keeper.index()) != 0);
     let know = know::update(&mut state.know, &ctx, ai_robots.count_ones() as usize, keeper_plays);
-    let formation = plays::formation(&ctx, &know);
+    script::update(&ctx, &know, ai_robots, &mut state.script);
+    let formation = plays::formation(&ctx, &know, &state.script);
     let assignment = assign::solve(&ctx, &know, &formation, ai_robots);
     // Which roles nobody could take, folded into one number.
     let unfilled = assignment.unfilled.iter().fold(0_u32, |all, role| {

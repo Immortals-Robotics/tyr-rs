@@ -1448,17 +1448,38 @@ fn what_cannot_start_says_so() {
 /// The configuration file the project is run with, in full and with what each value is for.
 ///
 /// Its values are the defaults until the team tunes them: a value that is meant to differ is changed
-/// in both places. `BLESS=1 cargo test -p tyr --test live` writes it again.
+/// in both places. `BLESS=1 cargo test -p tyr --test live` writes it again. The plays at the end are
+/// the team's own, with no default to compare them to.
 #[test]
 fn the_projects_configuration_is_the_default() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/config.toml");
+    let mut text = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+    let values = documented();
+    // The description of the list stays above the first play.
+    let values = values.strip_suffix("list = []\n").expect("the plays are the last value");
     if std::env::var_os("BLESS").is_some() {
-        fs::write(&path, documented()).unwrap();
+        let plays = text.find("[[soccer.plays.list]]").map_or("list = []\n", |at| &text[at..]);
+        text = format!("{values}{plays}");
+        fs::write(&path, &text).unwrap();
     }
-    let text = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
-    let (cfg, problems) = config::from_text::<Cfg>(&text);
+    let (mut cfg, problems) = config::from_text::<Cfg>(&text);
+    cfg.soccer.plays.list.clear();
     assert_eq!((cfg, problems), (Cfg::default(), vec![]));
-    assert!(text == documented(), "the values are right, but the text is old");
+    assert!(text.starts_with(values), "the values are right, but the text is old");
+}
+
+/// A play that the AI never chooses is of no use to anybody, so the ones that are switched off are
+/// kept right too.
+#[test]
+fn the_projects_plays_can_be_played() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/config.toml");
+    let (cfg, _) = config::from_text::<Cfg>(&fs::read_to_string(path).unwrap());
+    let plays = &cfg.soccer.plays.list;
+    for (i, play) in plays.iter().enumerate() {
+        let faults = playbook::faults(play, &base::field::FieldGeometry::DIVISION_A);
+        assert!(faults.is_empty(), "{}: {}", play.name, faults[0]);
+        assert!(plays.iter().skip(i + 1).all(|other| other.name != play.name), "two plays are {}", play.name);
+    }
 }
 
 /// Every default with its description above it.

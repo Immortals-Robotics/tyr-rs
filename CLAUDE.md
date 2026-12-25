@@ -24,6 +24,7 @@ cargo test -p base angle                  # one crate, tests matching "angle"
 cargo clippy --workspace --all-targets    # CI fails on any warning
 cargo fmt --all
 cargo run -p tyr-gui -- --demo            # the GUI on a made-up live session and stack
+cargo run -p tyr -- try --play <name>     # one free kick with a play, in the simulator
 BLESS=1 cargo test -p proto --test drift  # regenerate the committed protobuf code
 ```
 
@@ -64,7 +65,8 @@ recording, recorded time) and the in-process simulator (virtual time).
 | `testkit` | allocation counter, bench harness, float compare | nothing |
 | `io` | sockets, wire-to-internal conversion, robot link, log reader | base, proto, config, record |
 | `tyr` | drivers, thread wiring, CLI | all of the above |
-| module crates | `vision`, `referee`, `nav`, `soccer` | base, config, record, jobs (soccer also nav) |
+| `playbook` | the plays for our free kicks: what one is, what is wrong with it, the kick it needs | base, config |
+| module crates | `vision`, `referee`, `nav`, `soccer` | base, config, record, jobs (soccer also nav and playbook) |
 | `sim` | the simulator: robots, ball and cameras in SI units and `f64`, and `sim::adapter`, its face in the stack's units | base, config |
 | `sim-net`, `sim-cli`, `sim-logtool` | the simulator's league protocols over UDP, its binary, and the tool that fits it to recorded games | sim, proto, io, base, config |
 | `tyr-gui` | the viewer and the controls of a running stack | base, config, record, io, the egui crates |

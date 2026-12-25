@@ -3,10 +3,13 @@
 //! What is asserted is what must hold whatever the tuning: distances the rules ask for, who
 //! may kick when, and that the tick is a function of its inputs.
 
-use base::Vec2;
+use base::msg::raw::Command;
 use base::msg::{CommandOwner, Facing, GameState, Kick, ManualOrder, PenaltyPhase, RobotCommand};
+use base::{Duration, Vec2};
 use jobs::Jobs;
+use playbook::{After, Area, Ball, Lift, Play, Runner};
 use soccer::role::Role;
+use soccer::script::Phase;
 use soccer::{Config, Output, State};
 
 #[global_allocator]
@@ -336,7 +339,11 @@ fn the_same_inputs_give_the_same_outputs() {
     let mut pool = Jobs::new(4, "soccer-test-", None);
     let mut alone = Sim::new(9, 11, 11);
     let mut together = Sim::new(9, 11, 11);
-    for game in [GameState::Stop, GameState::Running, GameState::FreeKick { team: US }] {
+    for sim in [&mut alone, &mut together] {
+        assert!(sim.cfg.plays.list.push(crossing()));
+        sim.put_ball(BALL);
+    }
+    for game in [GameState::Stop, GameState::Running] {
         alone.game(game);
         together.game(game);
         for _ in 0..300 {
@@ -345,6 +352,15 @@ fn the_same_inputs_give_the_same_outputs() {
             assert_eq!(one, four);
         }
     }
+    // Then a play from its line-up to its end.
+    let phases = |sim: &mut Sim, jobs: &mut Jobs| {
+        let mut all = vec![];
+        free_kick_with(sim, jobs, BALL, 10.0, |sim, out| all.push((sim.state.script.phase(), *out)));
+        all
+    };
+    let (one, four) = (phases(&mut alone, &mut inline), phases(&mut together, &mut pool));
+    assert!(one.iter().any(|(phase, _)| *phase == Phase::PlayOn));
+    assert!(one == four);
     assert_eq!(alone.state, together.state);
     assert_eq!(alone.world, together.world);
 }
@@ -368,6 +384,7 @@ fn a_tick_does_not_allocate() {
     let mut jobs = Jobs::inline();
     let mut sim = Sim::new(11, 11, 11);
     sim.manual.orders.insert(id(7), ManualOrder::Intercept);
+    assert!(sim.cfg.plays.list.push(crossing()));
     let mut out = Output::default();
     for game in states {
         sim.game(game);
@@ -375,6 +392,17 @@ fn a_tick_does_not_allocate() {
             sim.step(&mut jobs);
             testkit::assert_no_alloc(|| sim.run(&mut jobs, &mut out));
         }
+    }
+    // A play from its line-up to its end, without the robot that is held by hand.
+    let mut sim = Sim::new(11, 11, 0);
+    assert!(sim.cfg.plays.list.push(crossing()));
+    let mut seen = vec![];
+    free_kick(&mut sim, BALL, 10.0, |sim, _| {
+        testkit::assert_no_alloc(|| sim.run(&mut jobs, &mut out));
+        seen.push(sim.state.script.phase());
+    });
+    for phase in [Phase::LineUp, Phase::Kick, Phase::PlayOn] {
+        assert!(seen.contains(&phase), "{phase:?}");
     }
 }
 
@@ -659,4 +687,261 @@ fn a_lone_field_robot_defends_after_its_own_free_kick() {
         defended += 1;
     }
     assert!(defended > 0, "the free kick was never taken, so nothing was tested");
+}
+
+/// Where the ball lies for [`crossing`].
+const BALL: Vec2 = Vec2::new(500.0, 3000.0);
+
+/// A play whose two runners have ways of different lengths.
+fn crossing() -> Play {
+    let runner = |start: [f32; 2], run: &[[f32; 2]], after| Runner {
+        start: start.into(),
+        run: run.iter().map(|point| Vec2::from_array(*point)).collect(),
+        after,
+        ..Runner::default()
+    };
+    Play {
+        name: "crossing".into(),
+        area: Area { min: Vec2::ZERO, max: Vec2::new(2000.0, 4500.0) },
+        ball: Ball { target: Vec2::new(3500.0, -500.0), lift: Lift::Flat, speed: 2500.0, ..Ball::default() },
+        runners: [
+            runner([500.0, -2500.0], &[[2000.0, -2500.0], [3500.0, -500.0]], After::Receive),
+            runner([3000.0, 1500.0], &[[3500.0, 2200.0]], After::Stay),
+        ]
+        .into_iter()
+        .collect(),
+        ..Play::default()
+    }
+}
+
+/// Stops the game with the ball at `ball` and our free kick announced, then gives it, with a
+/// countdown of `seconds`, and lets the game run once the ball has moved. `check` sees every tick.
+fn free_kick(sim: &mut Sim, ball: Vec2, seconds: f32, check: impl FnMut(&mut Sim, &Output)) {
+    free_kick_with(sim, &mut Jobs::inline(), ball, seconds, check);
+}
+
+fn free_kick_with(
+    sim: &mut Sim,
+    jobs: &mut Jobs,
+    ball: Vec2,
+    seconds: f32,
+    mut check: impl FnMut(&mut Sim, &Output),
+) {
+    sim.put_ball(ball);
+    sim.game(GameState::Stop);
+    sim.world.referee.next_command = Some(Command::FreeKick { team: US });
+    for _ in 0..500 {
+        let out = sim.step(jobs);
+        check(sim, &out);
+    }
+    sim.game(GameState::FreeKick { team: US });
+    sim.world.referee.next_command = None;
+    for tick in 0..1500 {
+        let kicking = matches!(sim.world.referee.game, GameState::FreeKick { .. });
+        let left = Duration::from_secs_f32(seconds - tick as f32 * sim::DT.as_secs_f32());
+        sim.world.referee.action_time_left = kicking.then_some(left);
+        if kicking && sim.ball().distance(ball) > 50.0 {
+            sim.game(GameState::Running);
+        }
+        let out = sim.step(jobs);
+        check(sim, &out);
+    }
+}
+
+/// The robot that has runner `slot` of the play.
+fn runner_of(out: &Output, slot: u8) -> Option<usize> {
+    out.roles.iter().position(|role| matches!(role, Some(Role::Runner { slot: other, .. }) if *other == slot))
+}
+
+#[test]
+fn a_play_sends_ball_and_runners_to_the_same_place() {
+    // On the side of the field that it is drawn for and on the other.
+    for side in [1.0, -1.0] {
+        testkit::for_seeds(5, |seed| {
+            let mut sim = Sim::new(seed, 11, 0);
+            let play = crossing();
+            assert!(sim.cfg.plays.list.push(play));
+            // What the kicker takes in this world, where every robot does at once what it is told.
+            sim.cfg.script.kicker_delay = Duration::from_millis(150);
+            let mirror = |at: Vec2| Vec2::new(at.x, at.y * side);
+            let target = mirror(play.ball.target);
+            let mut phases = vec![];
+            let mut set_off = [None; 2];
+            let mut receiver = None;
+            let mut nearest = f32::MAX;
+            let mut time = 0.0;
+            free_kick(&mut sim, mirror(BALL), 10.0, |sim, out| {
+                assert_sane(out, &sim.cfg);
+                time += sim::DT.as_secs_f32();
+                let phase = sim.state.script.phase();
+                if phases.last() != Some(&phase) {
+                    phases.push(phase);
+                }
+                if !matches!(phase, Phase::Idle | Phase::LineUp) {
+                    for slot in 0..2 {
+                        let Some(robot) = runner_of(out, slot) else { continue };
+                        let start = mirror(play.runners[slot as usize].start);
+                        let position = sim.world.team(US).get(id(robot)).expect("on the field").position;
+                        if position.distance(start) > sim.cfg.script.ready_distance + 100.0 {
+                            set_off[slot as usize].get_or_insert(time);
+                        }
+                    }
+                }
+                // Once the ball is on its way it may have become the attacker.
+                receiver = runner_of(out, 0).or(receiver);
+                if let Some(there) = receiver.and_then(|robot| sim.world.team(US).get(id(robot))) {
+                    // It may meet the ball a little before the target.
+                    if there.position.distance(target) < 700.0 {
+                        nearest = nearest.min(there.position.distance(sim.ball()));
+                    }
+                }
+            });
+            let expected = [Phase::Idle, Phase::LineUp, Phase::Run, Phase::Kick, Phase::PlayOn, Phase::Idle];
+            // It lines up from the first tick of the stop on.
+            assert_eq!(phases, expected[1..], "seed {seed}");
+            assert!(nearest < 100.0, "seed {seed}: ball and receiver came no closer than {nearest} mm");
+            let first = set_off[0].expect("the one with the longer way sets off before the kick");
+            let second = set_off[1].expect("the other one sets off too");
+            assert!(second > first + 0.2, "seed {seed}: {set_off:?}");
+        });
+    }
+}
+
+#[test]
+fn a_play_is_kicked_in_time_whatever_happens_to_its_runners() {
+    // Nothing, a runner that is taken off the field in every tick of the line-up, down to a few
+    // robots, one while running, and one that cannot get to its place.
+    for trouble in 0..4 {
+        testkit::for_seeds(3, |seed| {
+            let mut sim = Sim::new(seed, 11, 0);
+            assert!(sim.cfg.plays.list.push(crossing()));
+            let mut kicked_with = None;
+            free_kick(&mut sim, BALL, 5.0, |sim, out| {
+                let phase = sim.state.script.phase();
+                let bad = match trouble {
+                    1 => phase == Phase::LineUp && sim.world.referee.action_time_left.is_some(),
+                    2 => phase == Phase::Run,
+                    3 => matches!(phase, Phase::LineUp | Phase::Run),
+                    _ => false,
+                };
+                if let Some(robot) = runner_of(out, 0).filter(|_| bad) {
+                    if trouble == 3 {
+                        // Held where it is.
+                        let robots = &mut sim.world.robots[US.index()];
+                        robots.get_mut(id(robot)).expect("on the field").position = Vec2::new(-3000.0, 0.0);
+                    } else {
+                        sim.world.robots[US.index()].remove(id(robot));
+                    }
+                }
+                if kicks(out) > 0 && kicked_with.is_none() {
+                    kicked_with = sim.world.referee.action_time_left;
+                }
+            });
+            let left = kicked_with.expect("somebody kicks");
+            assert!(left > Duration::ZERO, "seed {seed}, trouble {trouble}: the time ran out");
+            assert_eq!(
+                sim.state.script.phase(),
+                Phase::Idle,
+                "seed {seed}, trouble {trouble}: it never ends"
+            );
+        });
+    }
+}
+
+#[test]
+fn the_next_free_kick_gets_a_play_of_its_own() {
+    // The ball goes out in every phase of the first play, and the next free kick is on the other side.
+    for phase in [Phase::LineUp, Phase::Run, Phase::Kick, Phase::PlayOn] {
+        let mut sim = Sim::new(2, 11, 0);
+        assert!(sim.cfg.plays.list.push(crossing()));
+        let mut jobs = Jobs::inline();
+        sim.put_ball(BALL);
+        sim.game(GameState::FreeKick { team: US });
+        for _ in 0..1000 {
+            if sim.state.script.phase() == phase {
+                break;
+            }
+            if sim.ball().distance(BALL) > 50.0 && sim.world.referee.game != GameState::Running {
+                sim.game(GameState::Running);
+            }
+            sim.step(&mut jobs);
+        }
+        assert_eq!(sim.state.script.phase(), phase);
+        let other = Vec2::new(BALL.x, -BALL.y);
+        let mut aims = None;
+        free_kick(&mut sim, other, 5.0, |sim, out| {
+            let kicker = out.roles.iter().find_map(|role| match role {
+                Some(Role::CircleBall { target, kick }) if *kick != Kick::None => Some(*target),
+                _ => None,
+            });
+            if let Some(target) = kicker.filter(|_| aims.is_none()) {
+                aims = Some((target, sim.world.referee.action_time_left));
+            }
+        });
+        let (target, left) = aims.expect("the second one is kicked too");
+        let drawn = crossing().ball.target;
+        assert_eq!(target, Vec2::new(drawn.x, -drawn.y), "{phase:?}");
+        assert!(left.is_some_and(|left| left > Duration::ZERO), "{phase:?}");
+    }
+}
+
+#[test]
+fn a_runner_that_had_to_kick_does_not_run_on() {
+    // The keeper, two defenders, the kicker and the two runners: when the kicker goes, a runner has
+    // to kick, and may not touch the ball after that.
+    testkit::for_seeds(5, |seed| {
+        let mut sim = Sim::new(seed, 6, 0);
+        assert!(sim.cfg.plays.list.push(crossing()));
+        let mut gone = false;
+        free_kick(&mut sim, BALL, 5.0, |sim, out| {
+            let kicker = out.roles.iter().position(|role| matches!(role, Some(Role::CircleBall { .. })));
+            if let Some(kicker) = kicker.filter(|_| !gone && sim.state.script.phase() == Phase::Run) {
+                sim.world.robots[US.index()].remove(id(kicker));
+                gone = true;
+            }
+            if let Some(kicker) = sim.state.restart_kicker {
+                let role = out.roles[kicker.index()];
+                assert!(!matches!(role, Some(Role::Runner { .. })), "seed {seed}: {role:?}");
+            }
+        });
+        assert!(gone);
+    });
+}
+
+#[test]
+fn runners_line_up_by_the_rules() {
+    // A play that would have them stand beside the ball, which the rules only allow the moment it
+    // is ours.
+    testkit::for_seeds(3, |seed| {
+        let mut sim = Sim::new(seed, 11, 11);
+        let mut play = crossing();
+        play.runners[0].start = BALL + Vec2::new(250.0, 0.0);
+        assert!(sim.cfg.plays.list.push(play));
+        let radius = sim.world.field.robot_radius;
+        let mut ticks = 0;
+        free_kick(&mut sim, BALL, 10.0, |sim, out| {
+            if sim.world.referee.game != GameState::Stop {
+                return;
+            }
+            ticks += 1;
+            assert_eq!(kicks(out), 0, "seed {seed}");
+            assert!(runner_of(out, 0).is_some() || ticks < 2, "seed {seed}: nobody lines up");
+            for (id, robot) in sim.ours().filter(|_| ticks > 400) {
+                let gap = robot.position.distance(BALL) - radius;
+                assert!(gap >= 500.0, "seed {seed}: robot {id} is {gap} mm from the ball in a stop");
+            }
+        });
+    });
+}
+
+#[test]
+fn a_free_kick_is_not_ours_to_script_when_it_is_theirs() {
+    let mut sim = Sim::new(4, 11, 11);
+    assert!(sim.cfg.plays.list.push(crossing()));
+    sim.put_ball(BALL);
+    sim.world.referee.next_command = Some(Command::FreeKick { team: THEM });
+    for game in [GameState::Stop, GameState::FreeKick { team: THEM }, GameState::Running] {
+        sim.game(game);
+        sim.play(1.0, |sim, _, _| assert_eq!(sim.state.script.phase(), Phase::Idle, "{game:?}"));
+    }
 }

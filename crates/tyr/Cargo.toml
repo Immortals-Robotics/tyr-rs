@@ -30,6 +30,7 @@ jobs.workspace = true
 vision.workspace = true
 referee.workspace = true
 soccer.workspace = true
+playbook.workspace = true
 sim.workspace = true
 sim-net.workspace = true
 

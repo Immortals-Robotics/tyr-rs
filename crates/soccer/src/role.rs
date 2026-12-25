@@ -65,6 +65,15 @@ pub enum Role {
         target: Vec2,
         look_at: Option<Vec2>,
     },
+    /// Runs in a play from the playbook. `slot` is the number of the runner in the play.
+    Runner {
+        slot: u8,
+        target: Vec2,
+        /// The robot that has set off, which nobody takes over from.
+        holder: Option<RobotId>,
+        /// The ball is on its way: wait for it at the target and step into its way.
+        receive: bool,
+    },
 }
 
 #[derive(Record, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -83,6 +92,7 @@ pub enum RoleKind {
     PenaltyKicker,
     PenaltyWaiter,
     Waiter,
+    Runner,
 }
 
 /// What makes a role the same role from one tick to the next.
@@ -90,7 +100,7 @@ pub enum RoleKind {
 #[repr(C)]
 pub struct RoleKey {
     pub kind: RoleKind,
-    /// The defender or placer slot, the zone, the marked opponent, the waiter's index.
+    /// The defender or placer slot, the zone, the marked opponent, the waiter's or runner's index.
     pub slot: u8,
 }
 
@@ -109,6 +119,7 @@ impl Role {
             Self::PenaltyKicker => (RoleKind::PenaltyKicker, 0),
             Self::PenaltyWaiter { index, .. } => (RoleKind::PenaltyWaiter, index),
             Self::Waiter { slot, .. } => (RoleKind::Waiter, slot),
+            Self::Runner { slot, .. } => (RoleKind::Runner, slot),
         };
         RoleKey { kind, slot }
     }
@@ -122,7 +133,7 @@ impl Role {
             Self::CircleBall { .. } => 1.0,
             Self::StopWall | Self::DefenceWall { .. } => 0.8,
             Self::Mark { .. } => 0.7,
-            Self::Supporter { .. } | Self::Waiter { .. } => 0.5,
+            Self::Supporter { .. } | Self::Waiter { .. } | Self::Runner { .. } => 0.5,
         }
     }
 
@@ -186,7 +197,14 @@ impl Role {
             Self::PenaltyWaiter { index, count, ours } => {
                 time_to(tactics::penalty_wait_position(ctx, index, count, ours))
             }
-            Self::Waiter { target, .. } => time_to(target),
+            Self::Waiter { target, .. } | Self::Runner { target, holder: None, .. } => time_to(target),
+            Self::Runner { holder: Some(holder), .. } => {
+                if holder == me.id {
+                    0.0
+                } else {
+                    return None;
+                }
+            }
         })
     }
 }

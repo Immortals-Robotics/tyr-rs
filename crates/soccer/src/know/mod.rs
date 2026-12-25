@@ -37,6 +37,14 @@ pub struct Know {
     pub attack: attack::Attack,
 }
 
+impl Know {
+    /// How many robots a play can be made for. Only the robot the referee names can keep the goal.
+    /// Without it the goalkeeper's role stays empty, and must not cost a field robot its role.
+    pub fn team_size(&self) -> usize {
+        self.own_count + usize::from(!self.keeper_plays)
+    }
+}
+
 /// What knowledge remembers between ticks.
 #[derive(Record, Clone, Copy, PartialEq, Debug, Default)]
 #[repr(C)]

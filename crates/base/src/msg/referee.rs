@@ -4,6 +4,7 @@ use crate::Record;
 use glam::Vec2;
 
 use crate::ids::{RobotId, TeamColor};
+use crate::msg::raw::Command;
 use crate::time::{Duration, Timestamp};
 
 #[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
@@ -22,6 +23,9 @@ pub struct RefereeState {
     /// How many robots each team may have on the field right now (cards lower it). Indexed
     /// by [`TeamColor::index`]. `None` when the game controller does not say.
     pub max_robots: [Option<u8>; 2],
+    /// What the referee will order after the stop or the ball placement that is on. `None` when it
+    /// has not been decided or the game controller does not say.
+    pub next_command: Option<Command>,
 }
 
 /// The game states of the SSL rules, each with what it needs to be acted on.
