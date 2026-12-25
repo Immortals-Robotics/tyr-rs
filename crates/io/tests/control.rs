@@ -14,7 +14,9 @@ use base::msg::control::{Reply, Request, Status, VERSION};
 use base::rng::Rng;
 use base::schema::to_bytes;
 use base::{Duration, Record, TeamColor, Timestamp};
-use io::control::{Client, HANDSHAKE_LIMIT, MAX_CONNECTIONS, MAX_QUEUED_REPLIES, REQUESTS_PER_POLL, Server};
+use io::control::{
+    Client, HANDSHAKE_LIMIT, MAX_CONNECTIONS, MAX_QUEUED_REPLIES, MAX_UNANSWERED, REQUESTS_PER_POLL, Server,
+};
 use io::net::Error;
 use testkit::{assert_no_alloc, for_seeds};
 
@@ -398,19 +400,69 @@ fn a_client_is_dead_after_an_error() {
     assert!(matches!(client.send(&site(2)), Err(Error::NotConnected)));
 }
 
+/// Prevents: a GUI goes on sending orders by hand while the stack hangs, and the stack carries out
+/// thousands of them when it comes back, each as if it were new.
 #[test]
-fn a_stack_that_hangs_does_not_block_the_client() {
+fn a_stack_that_hangs_gets_no_backlog() {
     let mut server = Server::bind(0).unwrap();
     let mut client = connect(&mut server);
-    let mut sent = 0;
-    // Ends only because the OS runs out of room. A blocking send would hang here.
-    while client.send(&Request::Status).is_ok() {
-        sent += 1;
-        assert!(sent < 1_000_000);
+    // Neither call blocks, or this would hang.
+    for id in 0..MAX_UNANSWERED as u32 {
+        client.send(&site(id)).unwrap();
     }
-    assert!(matches!(client.send(&Request::Status), Err(Error::NotConnected)));
-    // A GUI may load a page of settings at once.
-    assert!(sent >= 32, "{sent}");
+    let error = client.send(&site(999)).unwrap_err();
+    assert!(error.to_string().contains("the stack does not answer"), "{error}");
+    assert!(matches!(client.send(&site(999)), Err(Error::NotConnected)));
+    assert!(matches!(client.replies(|_| ()), Err(Error::NotConnected)));
+
+    // Let the end of the connection arrive.
+    thread::sleep(std::time::Duration::from_millis(50));
+    let port = server.local_port();
+    let next = thread::spawn(move || {
+        let mut client = Client::connect(port, LONG).unwrap();
+        client.request(&site(1000), LONG).unwrap()
+    });
+    let mut seen = Vec::new();
+    wait_until(|| {
+        server.poll(NOW, |request| {
+            seen.push(*request);
+            answer(request)
+        });
+        next.is_finished()
+    });
+    assert_eq!(next.join().unwrap(), refused("1000"));
+    assert_eq!(seen, [site(1000)], "nothing from the old connection");
+}
+
+/// The bound counts what is outstanding, not what was sent, and a stack that comes back in time
+/// answers everything.
+#[test]
+fn a_client_that_collects_can_go_on_at_the_bound() {
+    let mut server = Server::bind(0).unwrap();
+    let mut client = connect(&mut server);
+    for _ in 0..3 {
+        for id in 0..MAX_UNANSWERED as u32 {
+            client.send(&site(id)).unwrap();
+        }
+        poll_for(&mut server, MAX_UNANSWERED);
+        assert_eq!(collect(&mut client, MAX_UNANSWERED).last(), Some(&refused("63")));
+    }
+}
+
+/// The requests that a poll left for later are dropped too.
+#[test]
+fn a_client_that_leaves_takes_its_requests_along() {
+    let mut server = Server::bind(0).unwrap();
+    let mut raw = greeted(&mut server);
+    for id in 0..MAX_UNANSWERED as u32 {
+        raw.say(&to_bytes(&site(id)));
+    }
+    thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(server.poll(NOW, answer), REQUESTS_PER_POLL);
+    drop(raw);
+    thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(server.poll(NOW, answer), 0);
+    assert_eq!(server.connections(), 0);
 }
 
 #[test]

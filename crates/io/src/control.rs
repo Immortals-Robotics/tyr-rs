@@ -4,7 +4,7 @@
 //! On the wire each side first sends `MAGIC` and `VERSION`, then the client sends requests and
 //! the server replies. A request or reply is its `Record` encoding with nothing around it: both
 //! have a fixed size, so one that does not decode leaves the stream in step. Every request gets
-//! one reply, in order, and a client may send more before it reads.
+//! one reply, in order, and a client may send up to [`MAX_UNANSWERED`] before it reads.
 //!
 //! The magic also keeps web pages out: a browser can be made to connect to a local port, but it
 //! starts with an HTTP request.
@@ -28,6 +28,13 @@ pub const REQUESTS_PER_POLL: usize = 16;
 /// The most replies kept for a client that does not read, on top of what the OS holds. A client
 /// that falls further behind is dropped.
 pub const MAX_QUEUED_REPLIES: usize = 64;
+
+/// The most requests a [`Client`] may have outstanding: sent, and the reply not collected yet. About
+/// a second of a GUI that sends one in every frame at 60 Hz.
+///
+/// A stack that hangs and comes back carries out what waits on an open connection and takes it for
+/// new, orders by hand included. So this is also how old such an order can be, in requests.
+pub const MAX_UNANSWERED: usize = 64;
 
 /// How long a new connection may take to send its magic and version.
 pub const HANDSHAKE_LIMIT: Duration = Duration::from_secs(1);
@@ -63,6 +70,13 @@ impl Server {
     /// Calls `handle` for each request that has arrived, in order per connection, and sends what it
     /// returns. Then accepts new clients, whose first requests are read by the next poll. Returns
     /// how many requests were handled.
+    ///
+    /// Requests of a client that has closed its connection are dropped, not handled: nobody waits
+    /// for them, and they can be old. The poll looks for the end of the connection before it handles
+    /// anything, but not again until the next poll, so at worst [`REQUESTS_PER_POLL`] are handled
+    /// for a client that leaves meanwhile. Only a peer that has more than [`MAX_UNANSWERED`]
+    /// outstanding, which [`Client`] never has, can hide its end behind them. Then as many are
+    /// handled as it is over that.
     ///
     /// Only accepting and closing a connection use the heap. `now` limits the time for a
     /// handshake and may come from any clock that moves forward.
@@ -119,14 +133,16 @@ impl Conn {
             stream,
             opened: now,
             greeted: false,
-            inbox: Inbox::new(REQUESTS_PER_POLL * Request::SIZE),
+            // Room for one more, so that behind all of them there is still a read that finds the end.
+            inbox: Inbox::new((MAX_UNANSWERED + 1) * Request::SIZE),
             outbox: Vec::with_capacity((MAX_QUEUED_REPLIES + REQUESTS_PER_POLL) * Reply::SIZE),
         })
     }
 
     fn serve(&mut self, now: Timestamp, handle: &mut impl FnMut(&Request) -> Reply) -> Result<(), Error> {
-        // One read, and the size of the inbox limits how many requests it brings.
-        self.inbox.fill(&self.stream)?;
+        // All there is, up to the size of the inbox. An error is the end of the connection, and
+        // whatever came before it is dropped with it.
+        while !self.inbox.is_full() && self.inbox.fill(&self.stream)? {}
         if !self.greeted {
             match self.inbox.take(HELLO) {
                 Some(hello) => check_hello(hello)?,
@@ -137,7 +153,8 @@ impl Conn {
             }
             self.greeted = true;
         }
-        while let Some(frame) = self.inbox.take(Request::SIZE) {
+        for _ in 0..REQUESTS_PER_POLL {
+            let Some(frame) = self.inbox.take(Request::SIZE) else { break };
             let reply = match Request::read(frame) {
                 Some(request) => handle(&request),
                 None => Reply::Refused { why: FixedStr::from_str_truncated("not a valid request") },
@@ -170,10 +187,10 @@ impl Conn {
 ///
 /// Any error closes the connection, because the stream may be cut inside a frame. Every later call
 /// returns [`Error::NotConnected`]; connect again to go on. What was sent and not yet answered may
-/// or may not have been carried out.
+/// or may not have been carried out. If the stack has not begun with it, it never will.
 ///
-/// The same holds for dropping a client: only a reply proves that a request has arrived. A tool
-/// that sends one order and exits uses [`Client::request`].
+/// The same holds for dropping a client: only a reply proves that a request was carried out. A tool
+/// that sends one order and exits uses [`Client::request`], also for [`Request::Stop`].
 pub struct Client {
     link: Option<Link>,
 }
@@ -217,9 +234,8 @@ impl Client {
 
     /// Sends one request without waiting. [`Client::replies`] collects the reply.
     ///
-    /// When the OS has no room for it, the stack has not read for a long time, and that is an error
-    /// too. Until then the OS keeps what is sent, which can be thousands of requests, and a stack that
-    /// comes back handles them all.
+    /// With [`MAX_UNANSWERED`] requests outstanding the stack hangs, and that is an error too. A
+    /// reply counts from when `replies` hands it out, so a caller that sends also collects.
     pub fn send(&mut self, request: &Request) -> Result<(), Error> {
         self.run(|link| link.send(request))
     }
@@ -257,6 +273,9 @@ struct Link {
 
 impl Link {
     fn send(&mut self, request: &Request) -> Result<(), Error> {
+        if self.unanswered >= MAX_UNANSWERED {
+            return Err(Error::Os("the stack does not answer", io::ErrorKind::TimedOut.into()));
+        }
         let mut frame = [0; Request::SIZE];
         request.write(&mut frame);
         write_whole(&self.stream, &frame)?;
@@ -289,7 +308,7 @@ impl Link {
 }
 
 /// Received bytes: `buf[start..end]` is not used up yet. The buffer never grows. The caller takes
-/// every whole frame out before it fills again, so there is always room.
+/// every whole frame out before it fills again, or asks whether there is room.
 struct Inbox {
     buf: Box<[u8]>,
     start: usize,
@@ -299,6 +318,10 @@ struct Inbox {
 impl Inbox {
     fn new(size: usize) -> Self {
         Self { buf: vec![0; size].into(), start: 0, end: 0 }
+    }
+
+    fn is_full(&self) -> bool {
+        self.end - self.start == self.buf.len()
     }
 
     /// Reads once. `false` when nothing came. The end of the stream is an error.
