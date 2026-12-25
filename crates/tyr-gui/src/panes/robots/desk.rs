@@ -8,6 +8,7 @@ use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use super::orders::{is_on_bench, order_of};
 use super::*;
 use crate::cfg::Recorded;
+use crate::gamepad::{self, Pad, Reading};
 use crate::index::Index;
 use crate::panes::{Pick, PointOf, Stack, Want};
 use crate::sites::SiteFilter;
@@ -38,6 +39,7 @@ struct Desk {
     live: bool,
     stopped: bool,
     focused: bool,
+    gamepad: gamepad::View,
     shown: bool,
     /// Why the recording says that blue 3 halts.
     halted_by: Option<&'static str>,
@@ -66,6 +68,7 @@ impl Desk {
             live: true,
             stopped: false,
             focused: true,
+            gamepad: gamepad::View::default(),
             shown: true,
             halted_by: None,
             lost_four: false,
@@ -123,6 +126,7 @@ impl Desk {
                 config: &self.config,
                 selected: &mut self.selected,
                 pick: &mut self.pick,
+                gamepad: &self.gamepad,
                 step_by: &mut None,
                 sites: &mut SiteFilter::default(),
                 switched: &Default::default(),
@@ -190,8 +194,17 @@ impl Desk {
         assert_eq!(self.command(THREE).velocity, Vec2::new(500.0, 0.0));
     }
 
+    /// Pushes the left stick of the gamepad ahead, or lets it go.
+    fn push(&mut self, pushed: bool) {
+        let left = if pushed { Vec2::new(0.0, 1.0) } else { Vec2::ZERO };
+        let reading = Reading { left, ..Reading::default() };
+        let heard = std::time::Instant::now();
+        self.gamepad.pad = Some(Pad { id: 1, name: "made-up pad".into(), reading, heard });
+        self.frame(&[]);
+    }
+
     fn is_halted(&mut self) -> bool {
-        self.command(THREE) == RobotCommand::HALT && self.state.hands.driving.is_none()
+        self.command(THREE) == RobotCommand::HALT && self.state.hands.steering.is_none()
     }
 }
 
@@ -257,6 +270,68 @@ fn keys_drive_only_after_they_were_switched_on_and_only_while_they_are_down() {
 }
 
 #[test]
+fn a_gamepad_drives_only_where_it_was_switched_on_and_lifts_no_halt_or_stop() {
+    let mut desk = Desk::new("desk-gamepad");
+    desk.push(true);
+    desk.click("Bench");
+    desk.click("Release the halt");
+    desk.push(true);
+    assert_eq!(desk.command(THREE).velocity, Vec2::ZERO, "it was not switched on");
+    desk.click("Drive with gamepad");
+    assert!(desk.shows("DRIVING WITH GAMEPAD") && desk.shows("Let go of the gamepad once"));
+    assert_eq!(desk.command(THREE).velocity, Vec2::ZERO, "the stick was pushed all along");
+    let ahead = Vec2::new(500.0, 0.0);
+    desk.push(false);
+    desk.push(true);
+    assert_eq!(desk.command(THREE).velocity, ahead);
+    // Nothing is typed on it, so a click elsewhere takes nothing away.
+    desk.button(OUTSIDE, true);
+    desk.button(OUTSIDE, false);
+    assert_eq!(desk.command(THREE).velocity, ahead);
+    // The Drive button and its numbers win for as long as it is down.
+    let drive = desk.find("Drive");
+    desk.button(drive, true);
+    assert_eq!(desk.command(THREE).velocity, Vec2::new(300.0, 0.0));
+    desk.button(drive, false);
+    assert_eq!(desk.command(THREE).velocity, ahead);
+
+    // The halt of the bench, and the emergency stop with its re-arm.
+    desk.click("HALT");
+    for pushed in [true, false, true] {
+        desk.push(pushed);
+        assert!(desk.is_halted());
+    }
+    desk.click("Release the halt");
+    desk.click("Drive with gamepad");
+    desk.push(false);
+    desk.push(true);
+    assert_eq!(desk.command(THREE).velocity, ahead);
+    desk.stopped = true;
+    desk.frame(&[]);
+    desk.stopped = false;
+    for pushed in [true, false, true] {
+        desk.push(pushed);
+        assert!(desk.is_halted(), "no stick undoes a stop, nor drives on after it was lifted");
+    }
+
+    // Unplugged while it drives.
+    desk.click("Release the halt");
+    desk.click("Drive with gamepad");
+    desk.push(false);
+    desk.push(true);
+    assert_eq!(desk.command(THREE).velocity, ahead);
+    desk.gamepad.pad = None;
+    desk.frame(&[]);
+    assert_eq!(desk.command(THREE).velocity, Vec2::ZERO);
+    desk.frame(&[]);
+    assert!(desk.shows("was disconnected"));
+    desk.push(false);
+    desk.click("Drive with gamepad");
+    desk.click("DRIVING WITH GAMEPAD");
+    assert!(!desk.shows("was disconnected") && desk.state.hands.steering.is_none());
+}
+
+#[test]
 fn turning_away_in_any_way_stops_a_driven_robot() {
     // A window without the focus: egui hears no key any more, and no release either.
     let mut desk = Desk::on_bench("desk-focus");
@@ -303,7 +378,7 @@ fn a_click_elsewhere_takes_the_keys_away() {
     desk.drive();
     desk.button(OUTSIDE, true);
     assert_eq!(desk.command(THREE).velocity, Vec2::ZERO);
-    assert_eq!(desk.state.hands.driving, None);
+    assert_eq!(desk.state.hands.steering, None);
     desk.button(OUTSIDE, false);
     desk.frame(&[]);
     assert_eq!(desk.command(THREE).velocity, Vec2::ZERO, "the key is still down");

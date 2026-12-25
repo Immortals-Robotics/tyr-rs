@@ -12,6 +12,7 @@
 //! - [`transport`] is the one time cursor; every pane shows the session at that moment.
 //! - [`link`] is the connection to the stack; [`controls`] is what the window always shows
 //!   of it: the emergency stop, the teams' switches, the robots held by hand.
+//! - [`gamepad`] reads the gamepad that drives a robot on the bench, and stops everything.
 //! - [`ops`] is what the shell recorded about people and robots: owners, halts, reports.
 //! - [`panes`] are the docked views; [`widgets`] is what they share.
 //! - [`demo`] writes a made-up session and plays a stack, for trying the GUI without one.
@@ -23,6 +24,7 @@ pub mod app;
 pub mod cfg;
 pub mod controls;
 pub mod demo;
+pub mod gamepad;
 pub mod index;
 pub mod layout;
 pub mod link;

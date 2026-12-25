@@ -25,5 +25,8 @@ rfd.workspace = true
 log.workspace = true
 toml_edit.workspace = true
 
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+gilrs.workspace = true
+
 [lints]
 workspace = true

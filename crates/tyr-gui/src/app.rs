@@ -20,6 +20,7 @@ use toml_edit::{DocumentMut, Item, Table};
 use crate::cfg::Recorded;
 use crate::controls::{self, Notices};
 use crate::demo;
+use crate::gamepad::Gamepad;
 use crate::link::{Hold, Link, View};
 use crate::ops::{self, Owner, TeamOps};
 use crate::panes::{self, Action, Cx, Pane, Panes, Pick, Robot, STALE, Session, Stack, Want};
@@ -52,6 +53,7 @@ pub struct App {
     port: u16,
     /// `None` when its thread could not be started.
     link: Option<Link>,
+    gamepad: Gamepad,
     mine: Mine,
     /// The robot that is chosen, in the field or in the robots pane.
     selected: Option<Robot>,
@@ -127,6 +129,7 @@ impl App {
             gl: cc.gl.clone(),
             port,
             link: None,
+            gamepad: Gamepad::start(&cc.egui_ctx),
             mine: Mine::default(),
             selected: None,
             pick: Pick::default(),
@@ -204,8 +207,7 @@ impl App {
         self.link = None;
         self.mine.lose();
         self.stack_session.clear();
-        let ctx = ctx.clone();
-        match Link::start(port, move || ctx.request_repaint()) {
+        match self.gamepad.link(port, ctx) {
             Ok(link) => self.link = Some(link),
             Err(error) => self.problem = Some(format!("Cannot start the connection to the stack: {error}")),
         }
@@ -337,6 +339,7 @@ impl eframe::App for App {
         }
 
         let view = self.poll_stack(&ctx);
+        let gamepad = self.gamepad.view();
         let mut menu = Menu::default();
         {
             // The index is locked for the frame; the worker waits with its next batch.
@@ -396,6 +399,7 @@ impl eframe::App for App {
                 config: &self.config,
                 selected: &mut self.selected,
                 pick: &mut self.pick,
+                gamepad: &gamepad,
                 step_by: &mut self.step_by,
                 sites: &mut self.sites,
                 switched: &self.switched,
@@ -742,6 +746,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("[ ]", "Play slower or faster"),
     ("Ctrl+O", "Open a session"),
     ("Esc", "Emergency stop of the connected stack. First it leaves a text, a menu or a pick on the field"),
+    ("Gamepad Start", "Emergency stop too, whatever the window shows. Try it before you count on it"),
     ("F", "Fit the field to its pane (pointer over the field)"),
 ];
 
