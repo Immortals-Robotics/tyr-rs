@@ -6,14 +6,14 @@ use super::position;
 
 /// Converts a packet of the game controller. `arrival` is when it was received.
 ///
-/// The command matters most, so only a packet whose command, stage or times are not usable is
-/// an error. A ball placement can come out without a place, as it can on the wire.
+/// The command matters most, so only a packet whose command or times are not usable is an
+/// error. An unknown stage is `None`. A ball placement can come out without a place, as it can on the wire.
 pub fn referee(packet: &wire::Referee, arrival: Timestamp) -> Result<Referee, Error> {
     let teams = [&packet.yellow, &packet.blue];
     Ok(Referee {
         arrival,
         sent: micros(packet.packet_timestamp).ok_or(Error::Value("Referee.packet_timestamp"))?,
-        stage: stage(packet.stage).ok_or(Error::Value("Referee.stage"))?,
+        stage: stage(packet.stage),
         command: command(packet.command).ok_or(Error::Value("Referee.command"))?,
         command_counter: packet.command_counter,
         command_time: micros(packet.command_timestamp).ok_or(Error::Value("Referee.command_timestamp"))?,
@@ -113,7 +113,7 @@ mod tests {
         let expected = Referee {
             arrival: ARRIVAL,
             sent: SourceTime::from_nanos(1_750_000_000_000_001_000),
-            stage: Stage::SecondHalf,
+            stage: Some(Stage::SecondHalf),
             command: Command::BallPlacement { team: TeamColor::Blue },
             command_counter: 12,
             command_time: SourceTime::from_nanos(1_749_999_990_000_000_000),
@@ -167,12 +167,17 @@ mod tests {
         for bad in [
             wire::Referee { command: 18, ..packet() },
             wire::Referee { command: -1, ..packet() },
-            wire::Referee { stage: 14, ..packet() },
             wire::Referee { packet_timestamp: u64::MAX, ..packet() },
             wire::Referee { command_timestamp: i64::MAX as u64, ..packet() },
         ] {
             assert!(matches!(referee(&bad, ARRIVAL), Err(Error::Value(_))));
         }
+    }
+
+    #[test]
+    fn an_unknown_stage_keeps_the_command() {
+        let result = referee(&wire::Referee { stage: 14, ..packet() }, ARRIVAL).unwrap();
+        assert_eq!((result.stage, result.command), (None, referee(&packet(), ARRIVAL).unwrap().command));
     }
 
     /// Our variants have the wire's names without the colour, so a mix-up shows in the text.
