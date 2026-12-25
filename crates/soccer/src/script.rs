@@ -6,6 +6,7 @@
 //! which the ball is at its target. A runner sets off when what is left of its run takes as long
 //! as what is left until then, and the ball is kicked when that is as long as the ball takes.
 
+use base::ball::closest_point_on_path;
 use base::geom::Rect;
 use base::msg::Kick;
 use base::msg::raw::Command;
@@ -63,6 +64,8 @@ const LATE_START: Duration = Duration::from_millis(500);
 const SOONER: f32 = 0.3;
 /// For this long after a kick the ball can still be next to an opponent that did nothing.
 const KICK_TIME: Duration = Duration::from_millis(300);
+/// A ball that comes no closer than this to its target, mm, is no pass any more but a loose ball.
+const OFF_TARGET: f32 = 700.0;
 /// A runner that waits for the ball may play it on from this long before it is due: enough for the
 /// attacker to line up a one-touch.
 const LEAD: Duration = Duration::from_millis(300);
@@ -154,6 +157,7 @@ impl Script {
     pub fn roles(&self) -> FixedVec<Role, MAX_RUNNERS> {
         let mut roles = FixedVec::new();
         let Some(play) = self.play() else { return roles };
+        let receiver = play.receiver();
         for optional in [false, true] {
             for (slot, runner) in play.runners.iter().enumerate().filter(|(_, r)| r.optional == optional) {
                 let holder = self.holders[slot];
@@ -161,7 +165,7 @@ impl Script {
                     continue;
                 }
                 let passed = usize::from(self.passed[slot]);
-                let waits_for_ball = self.phase == Phase::PlayOn && runner.after == After::Receive;
+                let waits_for_ball = self.phase == Phase::PlayOn && receiver == Some(slot);
                 let _ = roles.push(Role::Runner {
                     slot: slot as u8,
                     target: runner.point(passed),
@@ -317,9 +321,13 @@ fn play_on(ctx: &Ctx<'_>, know: &Know, robots: u16, script: &mut Script) {
     if script.holders.iter().all(Option::is_none) {
         return script.stop();
     }
-    let mut waiting = script.play.runners.iter().zip(&script.holders);
-    script.passing =
-        !due && waiting.any(|(runner, holder)| runner.after == After::Receive && holder.is_some());
+    let receiver = script.play.receiver().and_then(|slot| script.holders[slot]);
+    let is_coming = ctx.now - script.since <= KICK_TIME || {
+        let target = script.play.ball.target;
+        let there = closest_point_on_path(&ctx.ball, &ctx.world.ball_model, target, f32::INFINITY);
+        there.position.distance(target) < OFF_TARGET
+    };
+    script.passing = !due && receiver.is_some() && is_coming;
 }
 
 /// The runner that is to be the attacker: the one that is soonest at the ball, unless somebody who is
@@ -395,7 +403,9 @@ fn run(ctx: &Ctx<'_>, runners: &[Option<Me>; MAX_RUNNERS], until_arrival: Durati
     for slot in 0..script.play.runners.len() {
         let is_time =
             || time_needed(ctx, runners, script, slot).is_some_and(|needed| needed >= until_arrival);
-        if script.passed[slot] == 0 && is_time() {
+        // Without a run it only has to be there, which `advance` finds out.
+        let waits = script.passed[slot] == 0 && !script.play.runners[slot].run.is_empty();
+        if waits && is_time() {
             script.passed[slot] = 1;
         }
     }

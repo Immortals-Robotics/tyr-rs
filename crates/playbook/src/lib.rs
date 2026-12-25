@@ -129,7 +129,7 @@ pub struct Runner {
 #[derive(Config, Record, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(u8)]
 pub enum After {
-    /// Waits for the ball and steps into its way.
+    /// Waits for the ball. The one that ends up nearest to the kick's target steps into its way.
     #[default]
     Receive,
     /// Stays where it is for a while, in the opponents' way.
@@ -188,6 +188,14 @@ impl Play {
     /// The play as it is played for a ball at `ball`.
     pub fn facing(&self, ball: Vec2) -> Self {
         if ball.y < 0.0 { self.mirrored() } else { *self }
+    }
+
+    /// The runner that the kick is for: the one that waits for the ball and ends up nearest to the
+    /// target. Its number in the list.
+    pub fn receiver(&self) -> Option<usize> {
+        let receivers = self.runners.iter().enumerate().filter(|(_, r)| r.after == After::Receive);
+        let distances = receivers.map(|(slot, runner)| (slot, runner.end().distance(self.ball.target)));
+        distances.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(slot, _)| slot)
     }
 
     /// Whether the ball is where the play wants it. Both sides of the field count.
@@ -310,6 +318,17 @@ mod tests {
         assert!(mirrored.area.rect().contains(Vec2::new(200.0, -300.0)));
         assert_eq!(original.facing(Vec2::new(0.0, -1.0)), mirrored);
         assert_eq!(original.facing(Vec2::new(0.0, 1.0)), original);
+    }
+
+    #[test]
+    fn the_ball_is_for_the_receiver_nearest_to_its_target() {
+        let mut play = play("a", 1.0);
+        assert_eq!(play.receiver(), None);
+        for (x, after) in [(1000.0, After::Receive), (2500.0, After::Receive), (3000.0, After::Stay)] {
+            let run = [Vec2::new(x, 0.0)].into_iter().collect();
+            assert!(play.runners.push(Runner { run, after, ..Runner::default() }));
+        }
+        assert_eq!(play.receiver(), Some(1));
     }
 
     #[test]

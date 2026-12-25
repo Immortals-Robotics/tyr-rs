@@ -74,7 +74,7 @@ section "Open questions" at the end lists what looks doubtful in C# and was kept
   - Runners arrive with the ball: each sets off when its way takes as long as is left until
     then. The kick is ordered when the longest run left takes as long as the ball, or when
     the time for the free kick is nearly up.
-  - While the ball is on its way to a runner that waits for it nobody else goes for it, and
+  - While the ball is on its way to the runner that it is for nobody else goes for it, and
     the play ends when an opponent gets it.
   - The runners line up during the stop and the ball placement before the free kick, when
     the game controller announces it (`next_command`).

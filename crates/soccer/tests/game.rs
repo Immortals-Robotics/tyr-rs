@@ -886,6 +886,56 @@ fn the_next_free_kick_gets_a_play_of_its_own() {
 }
 
 #[test]
+fn a_ball_that_is_no_pass_is_not_left_alone() {
+    // How the ball lies 100 ms after it came into play: kicked as it should be, hardly moved, or on
+    // its way to nobody.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Ball {
+        Passed,
+        Pushed,
+        Deflected,
+        Theirs,
+    }
+    for ball in [Ball::Passed, Ball::Pushed, Ball::Deflected, Ball::Theirs] {
+        let mut sim = Sim::new(3, 11, 1);
+        assert!(sim.cfg.plays.list.push(crossing()));
+        let mut since: Option<f32> = None;
+        let (mut left_alone, mut ended) = (0.0, None);
+        free_kick(&mut sim, BALL, 5.0, |sim, out| {
+            if sim.world.referee.game != GameState::Running {
+                return;
+            }
+            let time = since.map_or(0.0, |time| time + sim::DT.as_secs_f32());
+            let begins = |at: f32| time >= at && since.is_none_or(|before| before < at);
+            if begins(0.1) && matches!(ball, Ball::Pushed | Ball::Deflected) {
+                sim.put_ball(BALL + Vec2::new(0.0, 60.0));
+                if ball == Ball::Deflected {
+                    sim.kick_ball(Vec2::new(-1000.0, 1000.0));
+                }
+            }
+            if begins(0.5) && ball == Ball::Theirs {
+                sim.put_ball(BALL);
+                let robots = &mut sim.world.robots[THEM.index()];
+                robots.iter_mut().for_each(|(_, robot)| robot.position = BALL + Vec2::new(120.0, 0.0));
+            }
+            since = Some(time);
+            if !out.roles.iter().any(|role| matches!(role, Some(Role::Attacker { .. }))) {
+                left_alone = time;
+            }
+            if sim.state.script.phase() == Phase::Idle {
+                ended.get_or_insert(time);
+            }
+        });
+        let ended = ended.expect("it ends");
+        match ball {
+            Ball::Passed => assert!(left_alone > 0.6, "two go for one pass after {left_alone} s"),
+            Ball::Pushed | Ball::Deflected => assert!(left_alone < 0.5, "{ball:?} for {left_alone} s"),
+            Ball::Theirs => assert!(ended < 0.6, "it goes on for {ended} s"),
+        }
+    }
+}
+
+#[test]
 fn a_runner_that_had_to_kick_does_not_run_on() {
     // The keeper, two defenders, the kicker and the two runners: when the kicker goes, a runner has
     // to kick, and may not touch the ball after that.

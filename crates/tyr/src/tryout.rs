@@ -192,8 +192,10 @@ fn watch(run: &mut Run, play: &Play) -> Report {
     let mut robots = [None; MAX_RUNNERS];
     while kicked_at.is_none_or(|kick| run.now < kick + AFTER_KICK) && step(run) {
         for (id, role) in run.roles[TEAM.index()].iter().flat_map(|roles| roles.robots.iter()) {
-            if let Role::Runner { slot, .. } = *role {
-                robots[usize::from(slot)] = Some(id);
+            match *role {
+                Role::Runner { slot, .. } => robots[usize::from(slot)] = Some(id),
+                Role::CircleBall { .. } if kicked_at.is_none() => kicker = Some(id),
+                _ => {}
             }
         }
         let now = run.now;
