@@ -25,6 +25,13 @@ pub struct Session {
     pub bytes: u64,
 }
 
+impl Session {
+    /// Whether this build reads the format version the session is in.
+    pub fn is_readable(&self) -> bool {
+        self.version == segment::VERSION
+    }
+}
+
 /// The sessions in `dir`, newest first. Anything that is not a session is left out.
 pub fn list(dir: &Path) -> io::Result<Vec<Session>> {
     let mut sessions = Vec::new();
