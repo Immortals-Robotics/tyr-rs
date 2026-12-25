@@ -15,7 +15,7 @@
 //!
 //! One [`SharedLatch`] serves the whole process, both teams included.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base::containers::FixedVec;
 use base::ids::{MAX_ROBOTS, RobotId, TeamColor};
@@ -38,7 +38,9 @@ pub struct StopLatch {
 #[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct Stop {
+    /// The first one, since that says what went wrong.
     pub reason: StopReason,
+    /// When it was set, or when a person last asked for it again. A re-arm names this time.
     pub time: Timestamp,
 }
 
@@ -58,50 +60,73 @@ impl StopLatch {
     }
 
     fn trip(&mut self, reason: StopReason, now: Timestamp) {
-        self.stop.get_or_insert(Stop { reason, time: now });
+        let before = self.stop;
+        let stop = self.stop.get_or_insert(Stop { reason, time: now });
+        // A person who presses stop once more has seen something new. A re-arm that somebody decided
+        // on before must not undo it. Panics go on and on, and would keep everybody from re-arming.
+        if before.is_some() && reason == StopReason::Operator {
+            stop.time = now;
+        }
     }
 }
 
 /// The emergency stop of the process, which any thread can set.
 ///
-/// Every change happens under the lock, so none can undo a stop that another thread sets at
-/// the same time. A thread that panics does not take the emergency stop with it.
+/// It is one atomic number, so nobody waits for anybody, no reader sees the reason of one stop with
+/// the time of another, and no change can undo a stop that another thread sets at the same time.
 ///
 /// It is only in memory: a process that is started again starts with the stop clear, also
 /// after a crash. The driver decides what to do about that, for example set it again when the
 /// previous recording ended with it set.
 #[derive(Debug)]
-pub struct SharedLatch(Mutex<StopLatch>);
+pub struct SharedLatch(AtomicU64);
+
+/// The time in nanoseconds in the upper 63 bits and the reason in the lowest, or [`CLEAR`]. That
+/// number would be a panic at the end of 2262, one step after the last time that [`pack`] uses.
+const CLEAR: u64 = u64::MAX;
+
+fn pack(latch: StopLatch) -> u64 {
+    let Some(Stop { reason, time }) = latch.stop else { return CLEAR };
+    let reason = match reason {
+        StopReason::Operator => 0,
+        StopReason::Panics => 1,
+    };
+    (time.as_nanos().clamp(0, i64::MAX - 1) as u64) << 1 | reason
+}
+
+fn unpack(bits: u64) -> StopLatch {
+    let reason = if bits & 1 == 0 { StopReason::Operator } else { StopReason::Panics };
+    let stop = Stop { reason, time: Timestamp::from_nanos((bits >> 1) as i64) };
+    StopLatch { stop: (bits != CLEAR).then_some(stop) }
+}
 
 impl Default for SharedLatch {
     fn default() -> Self {
-        let latch = Self(Mutex::new(StopLatch::default()));
-        // On macOS a std mutex allocates when it is first locked. Do that here, not on a
-        // real-time thread.
-        drop(latch.lock());
-        latch
+        Self(AtomicU64::new(CLEAR))
     }
 }
 
 impl SharedLatch {
-    fn lock(&self) -> MutexGuard<'_, StopLatch> {
-        // Every change is one assignment, so a poisoned lock still guards a whole value.
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     pub fn get(&self) -> StopLatch {
-        *self.lock()
+        unpack(self.0.load(Ordering::Acquire))
     }
 
-    /// Stops everything. When it is stopped already the first reason and time stay, since
-    /// they say what went wrong.
+    /// Stops everything. When it is stopped already the first reason stays, and only a person moves
+    /// the time.
     pub fn trip(&self, reason: StopReason, now: Timestamp) {
-        self.lock().trip(reason, now);
+        let tripped = |bits| {
+            let mut latch = unpack(bits);
+            latch.trip(reason, now);
+            pack(latch)
+        };
+        self.0.update(Ordering::AcqRel, Ordering::Acquire, tripped);
     }
 
-    /// Lets the robots move again. Only for a person's explicit request.
-    pub fn rearm(&self) {
-        *self.lock() = StopLatch::default();
+    /// Lets the robots move again, if the stop that is set has this time. Returns whether it did.
+    /// Only for a person's explicit request.
+    pub fn rearm(&self, stop: Timestamp) -> bool {
+        let lifted = |bits| unpack(bits).stop.is_some_and(|set| set.time == stop).then_some(CLEAR);
+        self.0.try_update(Ordering::AcqRel, Ordering::Acquire, lifted).is_ok()
     }
 
     /// Counts a tick that panicked, and stops everything when that makes `panic_limit` of them
@@ -401,7 +426,7 @@ pub fn halt_all(team: TeamColor, now: Timestamp, discharge: bool) -> Commands {
 
 /// Whether something from `time` is too old to act on. A time that is as far in the future is
 /// no better: whatever set it uses another clock, and it would seem fresh for ever.
-fn is_stale(time: Timestamp, now: Timestamp, limit: Duration) -> bool {
+pub(crate) fn is_stale(time: Timestamp, now: Timestamp, limit: Duration) -> bool {
     now.as_nanos().abs_diff(time.as_nanos()) > limit.as_nanos().max(0) as u64
 }
 
@@ -559,16 +584,80 @@ mod tests {
 
     #[test]
     fn the_latch_keeps_its_first_reason() {
-        let later = NOW + Duration::from_secs(1);
+        let [first, second, third] = [0, 1, 2].map(|s| NOW + Duration::from_secs(s));
         let latch = SharedLatch::default();
         assert!(!latch.get().is_set());
-        latch.trip(StopReason::Panics, NOW);
-        latch.trip(StopReason::Operator, later);
-        assert_eq!(latch.get().stop, Some(Stop { reason: StopReason::Panics, time: NOW }));
-        latch.rearm();
-        assert!(!latch.get().is_set());
-        latch.trip(StopReason::Operator, later);
-        assert_eq!(latch.get().stop, Some(Stop { reason: StopReason::Operator, time: later }));
+        latch.trip(StopReason::Panics, first);
+        let stop = |reason, time| Some(Stop { reason, time });
+        assert_eq!(latch.get().stop, stop(StopReason::Panics, first));
+        latch.trip(StopReason::Panics, second);
+        assert_eq!(latch.get().stop, stop(StopReason::Panics, first), "or nobody could re-arm it");
+        latch.trip(StopReason::Operator, second);
+        assert_eq!(latch.get().stop, stop(StopReason::Panics, second), "somebody asked again");
+        assert!(latch.rearm(second) && !latch.get().is_set());
+        latch.trip(StopReason::Operator, third);
+        latch.trip(StopReason::Panics, third + Duration::from_secs(1));
+        assert_eq!(latch.get().stop, stop(StopReason::Operator, third));
+    }
+
+    /// Prevents: one person lifts a stop at the moment another one presses the button, and the
+    /// robots drive on.
+    #[test]
+    fn a_rearm_lifts_only_the_stop_it_names() {
+        let [first, second] = [0, 1].map(|s| NOW + Duration::from_secs(s));
+        let latch = SharedLatch::default();
+        assert!(!latch.rearm(first), "none is set");
+        latch.trip(StopReason::Operator, first);
+        for other in [second, Timestamp::ZERO, first - Duration::from_nanos(1), Timestamp::MAX] {
+            assert!(!latch.rearm(other) && latch.get().is_set());
+        }
+        // Pressed again while the re-arm was on its way.
+        latch.trip(StopReason::Operator, second);
+        assert!(!latch.rearm(first) && latch.get().is_set());
+        assert!(latch.rearm(second) && !latch.get().is_set());
+        assert!(!latch.rearm(second), "it is lifted already");
+    }
+
+    /// The time and the reason are in one number, which has to hold both in full.
+    #[test]
+    fn the_latch_hands_out_what_was_put_in() {
+        let last = Timestamp::from_nanos(i64::MAX - 1);
+        for reason in [StopReason::Operator, StopReason::Panics] {
+            for time in [Timestamp::ZERO, Timestamp::from_nanos(1), NOW, last] {
+                let latch = SharedLatch::default();
+                latch.trip(reason, time);
+                assert_eq!(latch.get().stop, Some(Stop { reason, time }));
+                assert!(latch.rearm(time));
+            }
+            // A clock that is broken still stops the robots.
+            for time in [Timestamp::MAX, Timestamp::from_nanos(-1), Timestamp::from_nanos(i64::MIN)] {
+                let latch = SharedLatch::default();
+                latch.trip(reason, time);
+                assert!(latch.get().is_set());
+            }
+        }
+    }
+
+    /// Prevents: a reader sees the reason of one stop with the time of another.
+    #[test]
+    fn a_reader_never_sees_half_a_stop() {
+        let latch = SharedLatch::default();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 0..200_000_i64 {
+                    let reason = if n % 2 == 0 { StopReason::Operator } else { StopReason::Panics };
+                    latch.trip(reason, Timestamp::from_nanos(n));
+                    assert!(latch.rearm(Timestamp::from_nanos(n)));
+                }
+                done.store(true, Ordering::Release);
+            });
+            while !done.load(Ordering::Acquire) {
+                if let Some(stop) = latch.get().stop {
+                    assert_eq!(stop.time.as_nanos() % 2 == 1, stop.reason == StopReason::Panics, "{stop:?}");
+                }
+            }
+        });
     }
 
     /// Prevents: the operator presses stop while a tick panics, the panicking thread writes
@@ -579,7 +668,7 @@ mod tests {
         let latch = SharedLatch::default();
         let start = std::sync::Barrier::new(2);
         for round in 0..2000 {
-            latch.rearm();
+            latch.rearm(NOW);
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     start.wait();
@@ -590,22 +679,6 @@ mod tests {
             });
             assert!(latch.get().is_set(), "round {round}");
         }
-    }
-
-    /// Prevents: after a panic under the lock, every thread that asks for the stop panics too,
-    /// the one that feeds the robots included.
-    #[test]
-    fn the_latch_works_after_a_panic_under_its_lock() {
-        let latch = SharedLatch::default();
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = latch.0.lock();
-            panic!("expected by this test");
-        }));
-        assert!(panicked.is_err() && latch.0.is_poisoned());
-        latch.trip(StopReason::Operator, NOW);
-        assert!(latch.get().is_set());
-        latch.rearm();
-        assert!(!latch.get().is_set());
     }
 
     /// TyrSharp: manual mode returned before the plays ran, and the halt is a play. The bench
@@ -1029,7 +1102,7 @@ mod tests {
             let last = NOW + spacing * limit;
             latch.tick_panicked(&mut panics, last, &cfg);
             assert_eq!(latch.get().stop, Some(Stop { reason: StopReason::Panics, time: last }), "{spacing}");
-            latch.rearm();
+            assert!(latch.rearm(last));
             latch.tick_panicked(&mut panics, last + tick, &cfg);
             assert!(latch.get().is_set(), "re-armed, not repaired");
         }

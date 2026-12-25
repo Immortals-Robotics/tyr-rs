@@ -13,9 +13,8 @@
 //! Every team has a worker pool besides. The recorder and the log printer are threads of
 //! [`crate::session`] and [`crate::logging`].
 //!
-//! The threads share [`Shared`]. The real-time ones only copy out of it and try its locks, with
-//! one exception, the emergency stop, whose lock is held for one assignment. What they have to
-//! say to people they count in [`Counts`], and this thread prints it.
+//! The threads share [`Shared`]. The real-time ones only copy out of it and try its locks. What they
+//! have to say to people they count in [`Counts`], and this thread prints it.
 //!
 //! **A team ticks only while somebody plays it**: its AI is switched on, or a person holds one of
 //! its robots. Then it halts its robots for `safety.final_halt` and says nothing more, because
@@ -511,7 +510,7 @@ fn keep_house(
             return Some("a thread of a robot died".into());
         }
         let now = shared.clock.now();
-        server.poll(now, |request| housekeeper.handle(request));
+        server.poll(now, |arrived, request| housekeeper.handle(arrived, request));
         housekeeper.publish_filters();
         if now >= config_due {
             housekeeper.poll_config();

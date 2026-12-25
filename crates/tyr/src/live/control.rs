@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use ::io::control::Arrived;
 use base::containers::FixedStr;
 use base::ids::TeamColor;
 use base::msg::Manual;
@@ -15,9 +16,13 @@ use record::buffer::{Filter, Override};
 use record::recorder::Producer;
 
 use super::{Shared, retire};
-use crate::safety::StopReason;
+use crate::safety::{StopReason, is_stale};
 use crate::session::record_config;
 use crate::shell_cfg::{Live, Update};
+
+/// The most debug sites that differ from how they are declared. More than the whole stack has; the
+/// numbers come from outside, and each stays until it is taken back.
+const MAX_SITES: usize = 4096;
 
 pub(super) struct Housekeeper {
     shared: Arc<Shared>,
@@ -25,8 +30,9 @@ pub(super) struct Housekeeper {
     rec: Option<Producer>,
     /// The directory of the recording, or empty.
     session: String,
-    /// The newest orders by hand, to log what changes.
+    /// The newest orders by hand, and the connection they came from.
     manual: Manual,
+    holder: u64,
     sites: Vec<Override>,
     sites_changed: bool,
     old_filters: VecDeque<Filter>,
@@ -45,13 +51,14 @@ impl Housekeeper {
             rec,
             session: session.map(|dir| dir.display().to_string()).unwrap_or_default(),
             manual: Manual::default(),
+            holder: 0,
             sites: vec![],
             sites_changed: false,
             old_filters: VecDeque::new(),
         }
     }
 
-    pub(super) fn handle(&mut self, request: &Request) -> Reply {
+    pub(super) fn handle(&mut self, arrived: Arrived, request: &Request) -> Reply {
         let shared = self.shared.clone();
         let log = &shared.log;
         match request {
@@ -61,21 +68,32 @@ impl Housekeeper {
                 shared.latch.trip(StopReason::Operator, shared.clock.now());
                 match before.stop {
                     None => log.warn(format_args!("EMERGENCY STOP by the operator")),
-                    Some(stop) => log.info(format_args!("stop: it was set already ({:?})", stop.reason)),
+                    Some(stop) => log.info(format_args!("stop: it is set already ({:?})", stop.reason)),
                 }
             }
-            Request::Rearm => {
+            Request::Rearm { stop } => {
                 let before = shared.latch.get();
-                shared.latch.rearm();
-                match before.stop {
-                    None => log.info(format_args!("rearm: no stop was set")),
-                    Some(stop) => {
-                        log.warn(format_args!("the emergency stop is lifted; it was {:?}", stop.reason));
-                    }
+                if !shared.latch.rearm(*stop) {
+                    let why = match before.stop {
+                        None => "no stop is set",
+                        Some(_) => "the stop was set again after the one that this lifts",
+                    };
+                    log.warn(format_args!("rearm: {why}"));
+                    return refuse(why);
                 }
+                let reason = before.stop.map(|stop| stop.reason).unwrap_or_default();
+                log.warn(format_args!("the emergency stop is lifted; it was {reason:?}"));
             }
             Request::Manual { manual } => {
-                let manual = Manual { time: shared.clock.now(), ..*manual };
+                let timeout = shared.cfg.snapshot().value.shell.safety.manual_timeout;
+                let held = !self.manual.orders.is_empty()
+                    && !is_stale(self.manual.time, shared.clock.now(), timeout);
+                if held && self.holder != arrived.connection {
+                    return refuse("another client holds robots by hand");
+                }
+                self.holder = arrived.connection;
+                // Not the time now: orders that waited while we hung are as old as they are.
+                let manual = Manual { time: arrived.time, ..*manual };
                 shared.manual.publish(&manual);
                 let held = |manual: &Manual| (manual.team, manual.orders.mask());
                 // It comes many times a second. What is in the orders is in the recording.
@@ -119,6 +137,9 @@ impl Housekeeper {
             }
             Request::Site { id, on } => {
                 let at = self.sites.iter().position(|site| site.site == *id);
+                if at.is_none() && on.is_some() && self.sites.len() == MAX_SITES {
+                    return refuse("too many debug sites are switched");
+                }
                 let before = at.map(|at| self.sites.swap_remove(at).enabled);
                 self.sites.extend(on.map(|enabled| Override { site: *id, enabled }));
                 self.sites_changed |= before != *on;
@@ -132,7 +153,7 @@ impl Housekeeper {
         Status {
             time: self.shared.clock.now(),
             session: FixedStr::from_str_truncated(&self.session),
-            stopped: self.shared.latch.get().is_set(),
+            stop: self.shared.latch.get().stop.map(|stop| stop.time),
             teams: TeamColor::BOTH.map(|team| self.shared.teams[team.index()].run.load(Ordering::Relaxed)),
             config_version: self.live.version(),
             config_pending: self.live.store().pending().len() as u32,
@@ -186,7 +207,11 @@ impl Housekeeper {
 }
 
 fn refused(problem: &Problem) -> Reply {
-    Reply::Refused { why: FixedStr::from_str_truncated(&problem.to_string()) }
+    refuse(&problem.to_string())
+}
+
+fn refuse(why: &str) -> Reply {
+    Reply::Refused { why: FixedStr::from_str_truncated(why) }
 }
 
 /// Robots that a person holds.
@@ -212,5 +237,37 @@ impl fmt::Display for Switch {
             Some(true) => "on",
             Some(false) => "off",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::shared;
+    use super::*;
+    use crate::shell_cfg::Cfg;
+
+    fn housekeeper() -> Housekeeper {
+        let mut shared = shared();
+        let live = Live::open("no such file", "no such file");
+        shared.cfg = live.shared();
+        assert_eq!(shared.cfg.snapshot().value, Cfg::default());
+        Housekeeper::new(Arc::new(shared), live, None, None)
+    }
+
+    /// Prevents: a client that makes up numbers fills the memory of the stack.
+    #[test]
+    fn the_switched_sites_are_bounded() {
+        let mut housekeeper = housekeeper();
+        let arrived = Arrived { connection: 1, time: housekeeper.shared.clock.now() };
+        let mut switch = |id, on| housekeeper.handle(arrived, &Request::Site { id, on });
+        for id in 0..MAX_SITES as u32 {
+            assert_eq!(switch(id, Some(true)), Reply::Done);
+        }
+        assert!(matches!(switch(99_999, Some(true)), Reply::Refused { .. }));
+        assert_eq!(switch(5, Some(false)), Reply::Done, "a known one can still change");
+        assert_eq!(switch(99_999, None), Reply::Done, "nothing to take back");
+        assert_eq!(switch(5, None), Reply::Done);
+        assert_eq!(switch(99_999, Some(true)), Reply::Done, "there is room again");
+        assert_eq!(housekeeper.sites.len(), MAX_SITES);
     }
 }

@@ -18,7 +18,7 @@ pub const MAGIC: [u8; 4] = *b"TYRC";
 
 /// Changes whenever a frame's layout or meaning does. A side that reads another number
 /// closes the connection.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Where the stack listens unless its config says otherwise. Loopback only.
 pub const PORT: u16 = 5680;
@@ -40,11 +40,17 @@ pub enum Request {
     Status,
     /// Stops every robot of every team until [`Request::Rearm`]. Wins over everything.
     Stop,
-    /// Lifts a stop, whoever set it.
-    Rearm,
+    /// Lifts the stop that was set at `stop`, whoever set it: the one in [`Status::stop`] that the
+    /// person has seen. It is refused when another one is set by now, or none, so that it cannot undo
+    /// a stop that came after the person decided.
+    Rearm { stop: Timestamp },
     /// Which robots of one team a person holds, and what they are told to do. The stack
-    /// stamps `manual.time` itself on arrival. Send it at 20 Hz or more while any robot is
-    /// held: when it stops coming, those robots halt.
+    /// stamps `manual.time` itself, with the earliest time at which it can have arrived. Send it at
+    /// 20 Hz or more while any robot is held: when it stops coming, those robots halt.
+    ///
+    /// One connection at a time holds robots. While it does, and is heard, a `Manual` from another
+    /// one is refused, whatever team it is for. The holder lets go with one that has no orders, or by
+    /// silence.
     Manual { manual: Manual },
     /// Starts or stops the AI of one team. A stopped team's robots halt, except those that a person
     /// holds: orders by hand are carried out either way.
@@ -94,8 +100,9 @@ pub struct Status {
     pub time: Timestamp,
     /// The directory of the recording being written. Empty when the run is not recorded.
     pub session: FixedStr<SESSION>,
-    /// Whether the stop is set.
-    pub stopped: bool,
+    /// When the stop that is set was set, or last asked for again by a person. `None` when none is
+    /// set. [`Request::Rearm`] names it.
+    pub stop: Option<Timestamp>,
     /// Whether each team's AI runs. Indexed by [`TeamColor::index`].
     pub teams: [bool; 2],
     /// Counts up with every change of the config the modules see.
@@ -118,6 +125,7 @@ mod tests {
         for request in [
             Request::Status,
             Request::Stop,
+            Request::Rearm { stop: Timestamp::from_nanos(5) },
             Request::Manual { manual: Manual { team: TeamColor::Blue, ..Manual::default() } },
             Request::Team { team: TeamColor::Yellow, run: true },
             Request::ConfigSet { path, value },
@@ -129,7 +137,8 @@ mod tests {
         ] {
             assert_eq!(Request::read(&to_bytes(&request)), Some(request));
         }
-        let status = Status { stopped: true, teams: [true, false], config_version: 9, ..Status::default() };
+        let stop = Some(Timestamp::from_nanos(7));
+        let status = Status { stop, teams: [true, false], config_version: 9, ..Status::default() };
         for reply in [Reply::Done, Reply::Status { status }, Reply::Refused { why: FixedStr::new() }] {
             assert_eq!(Reply::read(&to_bytes(&reply)), Some(reply));
         }

@@ -396,19 +396,57 @@ fn go_ahead(team: TeamColor, i: usize) -> ManualOrder {
     ManualOrder::GoTo { target, facing: Facing::Angle { angle: Angle::ZERO } }
 }
 
-/// A person at the GUI, who sends the same order again and again until this is dropped.
-fn hold(rig: &Rig, manual: Manual) -> Peer {
+/// A person at the GUI, who sends the same order again and again. Dropped, the GUI has crashed.
+struct Hand {
+    lets_go: Arc<AtomicBool>,
+    _peer: Peer,
+}
+
+impl Hand {
+    /// Gives the robots back.
+    fn let_go(self) {
+        self.lets_go.store(true, Ordering::Relaxed);
+    }
+}
+
+fn hold(rig: &Rig, manual: Manual) -> Hand {
     let mut client = rig.client();
-    Peer::start(move |stop| {
-        while !stop.load(Ordering::Relaxed) {
-            match client.request(&Request::Manual { manual }, REPLY) {
-                Ok(reply) => assert_eq!(reply, Reply::Done),
-                // The run has ended, which is for the test to judge.
-                Err(_) => return,
+    let lets_go = Arc::new(AtomicBool::new(false));
+    let peer = Peer::start({
+        let lets_go = lets_go.clone();
+        move |stop| {
+            let mut holds = false;
+            while !stop.load(Ordering::Relaxed) {
+                match client.request(&Request::Manual { manual }, REPLY) {
+                    Ok(Reply::Done) => holds = true,
+                    // The one before may have crashed just now.
+                    Ok(reply) => assert!(!holds && is_refused(&reply, "another client"), "{reply:?}"),
+                    // The run has ended, which is for the test to judge.
+                    Err(_) => return,
+                }
+                sleep(15);
             }
-            sleep(15);
+            if lets_go.load(Ordering::Relaxed) {
+                let _ = client.request(&nobody(manual.team), REPLY);
+            }
         }
-    })
+    });
+    Hand { lets_go, _peer: peer }
+}
+
+/// Holds nothing any more.
+fn nobody(team: TeamColor) -> Request {
+    Request::Manual { manual: Manual { team, ..Manual::default() } }
+}
+
+fn is_refused(reply: &Reply, because: &str) -> bool {
+    matches!(reply, Reply::Refused { why } if why.contains(because))
+}
+
+/// Lifts the stop that is set.
+fn rearm(client: &mut Client) {
+    let stop = status(client).stop.expect("a stop is set");
+    order(client, Request::Rearm { stop });
 }
 
 fn set(path: &str, value: &str) -> Request {
@@ -443,21 +481,27 @@ fn the_emergency_stop_holds_until_it_is_lifted() {
     let _hand = hold(&rig, holding(YELLOW, 0, go_ahead(YELLOW, 0)));
     rig.yellow.wait_moving(0);
     let mut client = rig.client();
-    assert!(!status(&mut client).stopped);
+    assert_eq!(status(&mut client).stop, None);
+    let stop = Timestamp::from_nanos(1);
+    assert!(is_refused(&ask(&mut client, Request::Rearm { stop }), "no stop"));
 
     order(&mut client, Request::Stop);
     // A tick may have been on its way to the simulator when the reply came.
     rig.yellow.wait_halted();
     let halted = rig.yellow.count();
-    assert!(status(&mut client).stopped);
+    let first = status(&mut client).stop.unwrap();
+    // Somebody else presses it too. Lifting the first one does not undo that.
+    order(&mut rig.client(), Request::Stop);
+    assert!(is_refused(&ask(&mut client, Request::Rearm { stop: first }), "again"));
+    assert!(status(&mut client).stop.is_some_and(|stop| stop > first));
     // The order to go keeps coming, and does not lift it.
     wait_until("20 more ticks", || rig.yellow.count() > halted + 20);
     assert!(rig.yellow.heard.lock().unwrap()[halted..].iter().all(halts_all));
 
-    order(&mut client, Request::Rearm);
+    rearm(&mut client);
     rig.yellow.wait_moving(0);
     let now = status(&mut client);
-    assert_eq!((now.stopped, now.teams), (false, [true, false]));
+    assert_eq!((now.stop, now.teams), (None, [true, false]));
     assert!(now.time > Timestamp::ZERO && now.session.is_empty());
     rig.finish();
 }
@@ -499,6 +543,39 @@ fn a_robot_halts_when_the_person_who_holds_it_is_gone() {
     rig.finish();
 }
 
+/// Prevents: two GUIs that each hold a robot take turns, and in between each robot is the AI's.
+#[test]
+fn one_client_at_a_time_holds_robots() {
+    let mut rig = Rig::start("live-two-hands", Setup::default());
+    let hand = hold(&rig, holding(YELLOW, 0, go_ahead(YELLOW, 0)));
+    rig.yellow.wait_moving(0);
+    let mut other = rig.client();
+    let from = rig.yellow.count();
+    for (team, robot) in [(YELLOW, 1), (BLUE, 1)] {
+        let manual = holding(team, robot, go_ahead(team, robot));
+        let reply = ask(&mut other, Request::Manual { manual });
+        assert!(is_refused(&reply, "another client"), "{reply:?}");
+    }
+    assert!(
+        is_refused(&ask(&mut other, nobody(YELLOW)), "another client"),
+        "nor does it let go for the first"
+    );
+    wait_until("20 more ticks", || rig.yellow.count() > from + 20);
+    assert!(rig.yellow.heard.lock().unwrap()[from..].iter().all(|packet| velocity_is_halt(packet, 1)));
+    rig.yellow.wait_moving(0);
+    assert_eq!(rig.blue.count(), 0);
+    drop(other);
+
+    // Whoever lets go makes room at once, and whoever falls silent after the dead-man timeout.
+    hand.let_go();
+    let hand = hold(&rig, holding(YELLOW, 1, go_ahead(YELLOW, 1)));
+    rig.yellow.wait_moving(1);
+    drop(hand);
+    let _hand = hold(&rig, holding(YELLOW, 2, go_ahead(YELLOW, 2)));
+    rig.yellow.wait_moving(2);
+    rig.finish();
+}
+
 #[test]
 fn a_team_that_is_switched_off_halts_and_goes_quiet() {
     let mut rig = Rig::start("live-team", Setup { teams: Teams::None, ..Setup::default() });
@@ -524,9 +601,7 @@ fn a_team_that_is_switched_off_halts_and_goes_quiet() {
     let heard = rig.blue.heard.lock().unwrap()[ticks..].to_vec();
     assert!(heard.iter().any(|packet| !velocity_is_halt(packet, 1)));
     assert!(heard.iter().all(|packet| [0, 2, 3].iter().all(|&i| velocity_is_halt(packet, i))));
-    drop(hand);
-    // Orders for nobody give the robot back.
-    order(&mut client, Request::Manual { manual: Manual { team: BLUE, ..Manual::default() } });
+    hand.let_go();
     assert!(halts_all(&rig.blue.wait_quiet(1000)), "a halt is the last thing it hears");
 
     order(&mut client, Request::Team { team: BLUE, run: true });
@@ -549,8 +624,7 @@ fn a_robot_on_the_bench_moves_without_anything_else() {
     let velocity = rig.blue.wait_moving(9);
     assert!((velocity.forward - 0.3).abs() < 1e-3, "{velocity:?}");
     // Let go in full motion.
-    drop(hand);
-    order(&mut rig.client(), Request::Manual { manual: Manual { team: BLUE, ..Manual::default() } });
+    hand.let_go();
     let last = rig.blue.wait_quiet(1000);
     assert!(velocity_is_halt(&last, 9), "it is not forgotten: {last:?}");
     rig.finish();
@@ -704,23 +778,23 @@ fn a_run_replays_without_a_difference() {
     rig.yellow.wait_moving(0);
     order(&mut client, Request::Stop);
     rig.yellow.wait_halted();
-    order(&mut client, Request::Rearm);
+    rearm(&mut client);
     rig.yellow.wait_moving(0);
     order(&mut client, set("shell.safety.manual_timeout", "'60ms'"));
     rig.field.see(false);
     rig.yellow.wait_halted();
     rig.field.see(true);
-    drop(hand);
+    hand.let_go();
     // The stand-in for the AI panics on this one.
     let nowhere = ManualOrder::GoTo { target: Vec2::INFINITY, facing: Facing::Angle { angle: Angle::ZERO } };
     order(&mut client, Request::Manual { manual: holding(BLUE, 0, nowhere) });
     wait_until("the panic is reported", || rig.log.has("a tick of blue panicked"));
-    wait_until("too many of them", || status(&mut client).stopped);
+    wait_until("too many of them", || status(&mut client).stop.is_some());
     order(&mut client, Request::Manual { manual: Manual::default() });
     // One more panic after it is lifted would set it again.
     let ticks = rig.blue.count();
     wait_until("the order is gone", || rig.blue.count() > ticks + 3);
-    order(&mut client, Request::Rearm);
+    rearm(&mut client);
     order(&mut client, Request::Team { team: BLUE, run: false });
     // The ticks go on where they were.
     rig.blue.wait_quiet(500);
@@ -794,7 +868,7 @@ fn a_real_robot() {
 
     order(&mut client, Request::Stop);
     wait_until("it halts", || robot.newest().is_some_and(|command| command.halted));
-    order(&mut client, Request::Rearm);
+    rearm(&mut client);
     wait_until("it moves again", moves);
 
     drop(announced);

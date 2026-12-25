@@ -149,8 +149,16 @@
 - What Rust does: the GUI is another process and sends each order over TCP on 127.0.0.1, which the
   stack polls. Every order gets a reply. A client that does not read its replies is dropped, and so is
   a connection from a build with another protocol version. Any program on the machine can connect.
+  A socket can hold orders back while the stack hangs, which a call in the same process cannot. So a
+  client gives up when 64 of its orders have no reply (`MAX_UNANSWERED`), each order by hand counts
+  from the earliest time at which it can have arrived, and a stop is handled before everything else.
+  Several clients can connect, but only one at a time holds robots by hand, and lifting a stop has to
+  name it, so that it cannot undo one that another person sets meanwhile.
 - Test: `control::{every_request_is_answered, a_client_that_does_not_read_is_dropped,
-  a_client_with_the_wrong_magic_or_version_is_closed}` in `crates/io/tests`
+  a_client_with_the_wrong_magic_or_version_is_closed, a_stack_that_hangs_gets_no_backlog,
+  a_request_is_as_old_as_the_last_time_nothing_waited, a_stop_is_handled_before_everything_else}` in
+  `crates/io/tests`, `one_client_at_a_time_holds_robots` in `crates/tyr/tests/live.rs`,
+  `tyr::safety::tests::a_rearm_lifts_only_the_stop_it_names`
 - Parity: none.
 
 ## Conversion in (`io::convert`)
