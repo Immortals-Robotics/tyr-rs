@@ -51,15 +51,23 @@ pub struct State {
     zero: Timestamp,
     /// The stretch of time in view. `None` shows the whole session.
     zoom: Option<View>,
-    /// The view that was wanted and what came of it, when an original or its replay does not have
-    /// all of it.
-    cut: Option<(View, Option<View>)>,
+    cut: Option<Cut>,
     /// The cursor, the mode and the newest time of the last frame.
     cursor: Timestamp,
     mode: Option<Mode>,
     newest: Timestamp,
     errors: Errors,
     columns: Columns,
+}
+
+/// A view that an original or its replay does not have all of.
+#[derive(Clone, Copy)]
+struct Cut {
+    wanted: View,
+    /// What came of it.
+    shown: Option<View>,
+    /// The cursor when the one with all of it was left.
+    cursor: Timestamp,
 }
 
 pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, replay: &mut replay::State) {
@@ -98,12 +106,16 @@ fn change_session(state: &mut State, session: &Session<'_>, transport: &Transpor
     let last = std::mem::take(state);
     (state.session, state.zero, state.newest) = (session.serial, session.zero, range.1);
     if last.zero == session.zero {
-        let wanted = last.cut.filter(|(_, left)| *left == last.zoom).map(|(wanted, _)| wanted);
-        let wanted = wanted.or(last.zoom);
+        let back = last.cut.filter(|cut| cut.shown == last.zoom);
+        let wanted = back.map(|cut| cut.wanted).or(last.zoom);
         state.zoom = wanted.map(|view| view.panned(Duration::ZERO, range)).filter(|view| *view != whole);
-        (state.cursor, state.mode) = (last.cursor, last.mode);
+        // A cursor that is back too did not jump, and may be out of view as it was.
+        let is_back = back.is_some_and(|cut| cut.cursor == transport.cursor);
+        state.cursor = if is_back { transport.cursor } else { last.cursor };
+        state.mode = last.mode;
         follow_time(state, transport, range);
-        state.cut = wanted.filter(|_| state.zoom != wanted).map(|wanted| (wanted, state.zoom));
+        let cut = wanted.filter(|_| state.zoom != wanted);
+        state.cut = cut.map(|wanted| Cut { wanted, shown: state.zoom, cursor: last.cursor });
     }
 }
 
@@ -1073,6 +1085,15 @@ mod tests {
                 assert_eq!(frame(&mut state, &original, 6000), here);
             }
         }
+
+        // The replay has neither the cursor nor the view, which is off the cursor.
+        frame(&mut state, &original, 2000);
+        state.zoom = Some(view(7000, 8000));
+        for _ in 0..2 {
+            assert_eq!(frame(&mut state, &replay, 5000), Some(view(5000, 6000)));
+            assert_eq!(frame(&mut state, &original, 2000), Some(view(7000, 8000)));
+        }
+        frame(&mut state, &original, 6000);
 
         // What was changed in the replay stays.
         state.zoom = Some(view(2000, 3000));

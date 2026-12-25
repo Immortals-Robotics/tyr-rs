@@ -228,8 +228,9 @@ fn message(line: &str) -> &str {
 /// Why it failed, from all that the program said.
 fn reason(why: &str) -> String {
     // One that does not know what it is asked explains itself at length after an empty line.
-    let lines = why.lines().take_while(|line| !line.is_empty());
-    lines.map(message).collect::<Vec<_>>().join("\n")
+    let lines: Vec<_> = why.lines().take_while(|line| !line.is_empty()).map(message).collect();
+    // A notice has no room for all that a log can have. What went wrong is near the end.
+    lines[lines.len().saturating_sub(8)..].join("\n")
 }
 
 fn report(said: &str) -> Report {

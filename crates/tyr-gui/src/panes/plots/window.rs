@@ -52,9 +52,10 @@ impl Window {
         }
         // With a rounding error the last left edge can be before `start`.
         self.shown = self.left.clamp(start, (end - width).max(start));
-        if std::mem::take(&mut self.moved) {
-            // No further than there is something to see. At any other time it is another session that
-            // ends the window, and the one before may come back.
+        if std::mem::take(&mut self.moved) || (self.follow && self.held.is_none()) {
+            // No further than there is something to see, or it would slide on when a live session grows.
+            // At any other time it is another session that cuts the window, and the one before may come
+            // back.
             self.left = self.shown;
         }
         (self.shown, self.shown + width)
@@ -72,7 +73,9 @@ impl Window {
 
     /// Moves the window by hand, which takes it off the cursor.
     pub(super) fn pan(&mut self, seconds: f64) {
-        self.left = self.shown + seconds;
+        // A zoom in the same frame goes on from here.
+        self.shown += seconds;
+        self.left = self.shown;
         (self.follow, self.moved) = (false, true);
     }
 
@@ -189,6 +192,32 @@ mod tests {
         window.pan(1.0);
         window.place(at(10.0), at(0.0), replay);
         close(window.place(at(3.0), at(0.0), original), (11.0, 13.0));
+    }
+
+    #[test]
+    fn a_window_at_the_live_end_stays_when_it_is_let_go() {
+        let live = |end: f64| (0.0, end);
+        for unfollow in [false, true] {
+            let mut window = Window::new(10.0, true);
+            close(window.place(at(60.0), at(0.0), live(60.0)), (50.0, 60.0));
+            if unfollow {
+                window.follow = false;
+            } else {
+                window.hold(at(55.0));
+            }
+            close(window.place(at(55.0), at(0.0), live(61.0)), (50.0, 60.0));
+            close(window.place(at(55.0), at(0.0), live(70.0)), (50.0, 60.0));
+        }
+    }
+
+    #[test]
+    fn a_pan_and_a_zoom_in_one_frame_both_count() {
+        let mut window = Window::new(10.0, false);
+        window.pan(20.0);
+        window.place(at(0.0), at(0.0), (0.0, 60.0));
+        window.pan(4.0);
+        window.zoom(2.0, 24.0, 60.0);
+        close(window.place(at(0.0), at(0.0), (0.0, 60.0)), (24.0, 29.0));
     }
 
     #[test]
