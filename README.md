@@ -20,6 +20,19 @@ cargo fmt --all
 packages are needed: no `protoc`, no C libraries, no CMake. Rust itself needs a linker: the
 MSVC Build Tools on Windows, the Xcode command line tools on macOS, `cc` on Linux.
 
+## The viewer
+
+```sh
+cargo run -p tyr-gui                # lists the sessions in ./sessions
+cargo run -p tyr-gui -- PATH        # a session, or a directory of sessions
+cargo run -p tyr-gui -- --demo      # a made-up session that keeps growing
+```
+
+It shows what a stack recorded, while it runs or afterwards: field, timeline, plots, logs,
+configuration and messages, all at one time cursor. It needs OpenGL 3.3 or OpenGL ES 3.0.
+On Linux the window libraries are loaded at run time, as on any desktop: Wayland, or X11
+with `libxkbcommon-x11`.
+
 ## Layout
 
 | Crate | Holds |
@@ -33,7 +46,7 @@ MSVC Build Tools on Windows, the Xcode command line tools on macOS, `cc` on Linu
 | `io` | sockets, wire-to-internal conversion, robot link, league log reader |
 | `testkit` | allocation counter, benchmark harness, float comparison |
 | `tyr` | the stack binary: drivers, thread wiring, command line |
+| `tyr-gui` | the viewer: a separate program that reads a recording, live or finished |
 
-The module crates (`vision`, `referee`, `nav`, `soccer`) and the GUI binary (`tyr-gui`) come
-next. The design is in the architecture document linked from `CLAUDE.md`, and every
+The module crates (`vision`, `referee`, `nav`, `soccer`) come next. The design is in the architecture document linked from `CLAUDE.md`, and every
 difference from TyrSharp is listed in `docs/divergences/`.
