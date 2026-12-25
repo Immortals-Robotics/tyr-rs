@@ -1,0 +1,5 @@
+/target
+/user.toml
+/sessions
+*.swp
+.DS_Store
