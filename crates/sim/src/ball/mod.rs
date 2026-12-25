@@ -1,7 +1,7 @@
 //! The ball: state plus the closed-form trajectory model used both to advance
 //! the simulation and (exported) for prediction.
 //!
-//! OWNER: math agent. See `docs/design.md` §5.2.
+//! See `docs/sim/design.md` §5.2.
 
 pub mod trajectory;
 

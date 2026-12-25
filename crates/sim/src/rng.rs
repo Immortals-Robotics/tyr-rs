@@ -1,7 +1,5 @@
 //! Seeded random streams, one per concern, so changing one feature's use of
 //! randomness never perturbs another's.
-//!
-//! OWNER: general agent A. Replace the `todo!()` bodies; keep the signatures.
 
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;

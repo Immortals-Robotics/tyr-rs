@@ -1,7 +1,5 @@
 //! The simulation world: owns everything, advances in fixed substeps, applies
 //! control requests between substeps, and hands vision output to the caller.
-//!
-//! OWNER: lead. Integration point for all other modules.
 
 use std::collections::BTreeMap;
 

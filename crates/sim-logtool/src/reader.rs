@@ -1,6 +1,6 @@
 //! Decodes the messages of a game log.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use io::gamelog::{self, LogFile, MessageType};
@@ -8,6 +8,8 @@ use proto::Message;
 use proto::referee::Referee;
 use proto::tracker::TrackerWrapperPacket;
 use proto::vision::WrapperPacket;
+
+use crate::output::progress;
 
 /// One decoded message.
 #[derive(Debug, Clone)]
@@ -34,20 +36,28 @@ pub(crate) struct LogReader {
     /// Messages read so far. Blank messages and the index are not among them.
     pub(crate) count: u64,
     pub(crate) decode_errors: u64,
+    path: PathBuf,
 }
 
 impl LogReader {
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let input = gamelog::open(path).with_context(|| format!("open {}", path.display()))?;
-        Ok(Self { input, count: 0, decode_errors: 0 })
+        Ok(Self { input, count: 0, decode_errors: 0, path: path.to_path_buf() })
     }
 
     /// Read the next message; `Ok(None)` at end of file.
     pub(crate) fn next_entry(&mut self) -> Result<Option<Entry>> {
-        let Some(message) =
-            self.input.next().with_context(|| format!("read the message after {}", self.count))?
-        else {
-            return Ok(None);
+        let message = match self.input.next() {
+            Ok(Some(message)) => message,
+            Ok(None) => return Ok(None),
+            // A recorder that was stopped mid-write leaves such a log. What it holds is still good.
+            Err(gamelog::Error::Truncated) => {
+                progress(format_args!("{}: ends inside a message, read up to there", self.path.display()));
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("read the message after {}", self.count));
+            }
         };
         self.count += 1;
         let record = match message.kind {

@@ -1,8 +1,6 @@
 //! Drive model: firmware rate limiter, wheel kinematics, and the wheel force
 //! model (`DriveModel::Wheels`) or direct integration (`DriveModel::Ideal`).
 //!
-//! OWNER: math agent.
-//!
 //! Wheel i has mounting angle `phi_i` (CCW from robot +x to its radial
 //! direction) and drives along the tangent `(-sin phi_i, cos phi_i)`. With
 //! mount radius `R`, wheel surface speed for a local twist `(vx, vy, omega)` is

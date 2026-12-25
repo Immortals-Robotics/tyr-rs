@@ -4,8 +4,8 @@
 //!
 //! The model is calibrated against ten 2026 division-A/B game logs; every
 //! number it uses comes from [`VisionConfig`] or [`Realism`], and the evidence
-//! for each default is in `docs/calibration/vision.md` (section references are
-//! quoted at each item below). See `docs/design.md` §5.5.
+//! for each default is in `docs/sim/calibration/vision.md` (section references are
+//! quoted at each item below). See `docs/sim/design.md` §5.5.
 //!
 //! # Per-camera capture instants
 //!

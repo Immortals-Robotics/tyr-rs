@@ -2,8 +2,6 @@
 //! bounded force and releases (slips) when the required force exceeds the
 //! budget. Optional "glue" mode snaps the ball instead.
 //!
-//! OWNER: math agent.
-//!
 //! Model: the seated point is `shoot_radius` along the heading (default
 //! `center_to_dribbler + ball_radius - seat_depth`, i.e. the ball nests
 //! `seat_depth` into the kicker face plane; measured `seat_depth = 0`, the

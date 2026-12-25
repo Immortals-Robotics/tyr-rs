@@ -1,7 +1,6 @@
 //! One physics substep, split into the robot phase and the ball phase.
 //!
-//! OWNER: math agent. `World::step` calls these in order; see
-//! `docs/design.md` §5.1.
+//! `World::step` calls these in order; see `docs/sim/design.md` §5.1.
 
 use std::collections::BTreeMap;
 

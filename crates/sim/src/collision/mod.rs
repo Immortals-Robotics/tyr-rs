@@ -1,7 +1,5 @@
 //! Collision detection and response.
 //!
-//! OWNER: math agent.
-//!
 //! Ball contacts: swept-circle tests against robot hulls (disc + flat front
 //! chord, height-gated by robot height), wall segments (height-gated) and the
 //! room box, ordered by time of impact. Response uses the Sumatra kernel with

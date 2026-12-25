@@ -3,12 +3,11 @@
 //! The core has no I/O, no threads and no protobuf. It owns a [`World`] that is
 //! advanced in fixed substeps of [`SimConfig::substep`] and produces
 //! [`vision::DetectionFrame`]s and ground-truth [`WorldSnapshot`]s. All units
-//! are SI (m, s, rad, kg); wire conversions live in `ssl-sim-net`.
+//! are SI (m, s, rad, kg). The design is in `docs/sim/design.md`.
 //!
-//! Module ownership during the initial build-out (see `docs/design.md` §9):
-//! - `types`, `params`, `robot` (state struct), `world`: lead
-//! - `ball`, `collision`, `physics`, `robot::drive`, `robot::dribbler`: math agent
-//! - `field`, `vision`, `rng`, `robot::kicker`, presets/formations: general agent
+//! Two crates stand between this one and the outside. [`adapter`] is the stack's side: one
+//! step function in the stack's own types and units, for running a match in the stack's
+//! process. `sim-net` is the wire's side: the league's protocols over UDP.
 
 #![forbid(unsafe_code)]
 

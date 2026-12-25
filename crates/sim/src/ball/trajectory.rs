@@ -1,7 +1,5 @@
 //! Closed-form ball trajectories (TIGERs Sumatra model, SI units).
 //!
-//! OWNER: math agent.
-//!
 //! Flat motion is the spin-driven two-phase model: from state `(v0, s0)` the
 //! ground-contact slip is `c = v0 - s0`; while `|c| > eps` the ball slides
 //! with acceleration `acc_slide * c_hat`, its spin accelerates by
@@ -18,7 +16,7 @@
 //! apex would be below `min_hop_height`, then the flat model continues.
 //!
 //! The floor can be raised (`from_state_on`) so the same model runs on top of
-//! a robot (`docs/design.md` §5.2, cut-cylinder hull).
+//! a robot (`docs/sim/design.md` §5.2, cut-cylinder hull).
 //!
 //! The trajectory stores its phase boundaries (hop list, switch time, rest
 //! time) at construction so that `state_at` is O(1) for the common case

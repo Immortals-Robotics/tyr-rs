@@ -1,9 +1,7 @@
 //! Kicker: charge/cooldown state, kick-zone test, and the impulse applied to
 //! the ball, with the measured kick error model (`Realism`:
 //! `kick_direction_stddev`, `chip_angle_stddev`, `kick_speed_factor_stddev`;
-//! `docs/calibration/dynamics.md` §4-5).
-//!
-//! OWNER: general agent A. Replace the `todo!()` bodies; keep the public API.
+//! `docs/sim/calibration/dynamics.md` §4-5).
 
 use rand::Rng;
 

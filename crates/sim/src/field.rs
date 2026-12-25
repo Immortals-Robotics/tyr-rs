@@ -1,7 +1,5 @@
 //! Field geometry: dimensions, line/arc sets for the geometry packet, and the
 //! collision primitives (boundary boards, goal frames, room box).
-//!
-//! OWNER: general agent A. Replace the `todo!()` bodies; keep the signatures.
 
 use serde::{Deserialize, Serialize};
 

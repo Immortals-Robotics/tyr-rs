@@ -1,6 +1,6 @@
 //! Tunable parameters: ball physics, per-robot specs, vision, realism, and the
 //! top-level simulation config. Defaults are the values settled in
-//! `docs/design.md` §5. All structs are `serde` so the CLI can load them from TOML.
+//! `docs/sim/design.md` §5. All structs are `serde` so the CLI can load them from TOML.
 
 use serde::{Deserialize, Serialize};
 
@@ -266,7 +266,7 @@ impl RobotLimits {
 
 /// Wheel mounting angles [rad], CCW from robot +x (forward) to the wheel's
 /// radial direction. Protocol order. The protocol documents them clockwise;
-/// `ssl-sim-net` negates on the way in.
+/// `sim-net` negates on the way in.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WheelAngles {
@@ -759,7 +759,7 @@ impl Realism {
     }
 
     /// Measured from ten 2026 game logs (German Open + RoboCup, pooled). The
-    /// default. See `docs/calibration/vision.md` and `dynamics.md`.
+    /// default. See `docs/sim/calibration/vision.md` and `dynamics.md`.
     pub fn realistic() -> Self {
         Self {
             stddev_ball_p: 0.0007,

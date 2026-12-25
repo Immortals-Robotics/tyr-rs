@@ -1,7 +1,4 @@
 //! Robot state and actuator sub-models.
-//!
-//! `Robot` (this file) is owned by the lead. `drive` and `dribbler` are owned
-//! by the math agent, `kicker` by general agent A.
 
 pub mod dribbler;
 pub mod drive;
