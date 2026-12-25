@@ -143,6 +143,18 @@ struct Pair {
     turn: Option<(f32, f32, f32)>,
 }
 
+/// A while in which our ball and a tracker's are far apart on the ground.
+struct Spell {
+    from: f64,
+    to: f64,
+    samples: u32,
+    /// In how many of them a camera had just detected a ball at ours, and at the tracker's.
+    detected: [u32; 2],
+    /// Our ball and the tracker's.
+    first: (Vec2, Vec2),
+    last: (Vec2, Vec2),
+}
+
 /// One tracker in the log, and how vision compares with it.
 #[derive(Default)]
 struct Reference {
@@ -173,6 +185,7 @@ struct Reference {
     apart: u64,
     apart_detected_theirs: u64,
     apart_detected_ours: u64,
+    apart_spells: Vec<Spell>,
     /// The tracker's flights: start, end, greatest height, whether ours flew during it.
     flights: Vec<(f64, f64, f32, bool)>,
     flight: Option<(f64, f64, f32, bool)>,
@@ -745,6 +758,24 @@ impl Stats {
                     reference.apart += 1;
                     reference.apart_detected_theirs += u64::from(detected_theirs);
                     reference.apart_detected_ours += u64::from(detected_ours);
+                    let (ours, theirs) = (ours.position.truncate(), theirs.truncate());
+                    match reference.apart_spells.last_mut() {
+                        Some(spell) if at - spell.to < 0.2 => {
+                            spell.to = at;
+                            spell.last = (ours, theirs);
+                            spell.samples += 1;
+                            spell.detected[0] += u32::from(detected_ours);
+                            spell.detected[1] += u32::from(detected_theirs);
+                        }
+                        _ => reference.apart_spells.push(Spell {
+                            from: at,
+                            to: at,
+                            samples: 1,
+                            detected: [u32::from(detected_ours), u32::from(detected_theirs)],
+                            first: (ours, theirs),
+                            last: (ours, theirs),
+                        }),
+                    }
                 }
             }
             (Some(_), None) => reference.ball_only_ours += 1,
@@ -1049,6 +1080,22 @@ impl Stats {
                 "  ball on the ground more than 300 mm from the tracker's: {} samples; a camera had just detected a ball at the tracker's in {}, at ours in {}",
                 reference.apart, reference.apart_detected_theirs, reference.apart_detected_ours
             ));
+            let mut spells: Vec<&Spell> = reference.apart_spells.iter().collect();
+            spells.sort_by_key(|spell| std::cmp::Reverse(spell.samples));
+            for spell in spells.iter().take(25) {
+                line(format!(
+                    "    A {:.2} s for {:.2} s, {} samples, ball seen at ours {} at theirs {}: ours {:.0} to {:.0}, the tracker's {:.0} to {:.0}",
+                    spell.from,
+                    spell.to - spell.from,
+                    spell.samples,
+                    spell.detected[0],
+                    spell.detected[1],
+                    spell.first.0,
+                    spell.last.0,
+                    spell.first.1,
+                    spell.last.1
+                ));
+            }
             let lost = reference.lost_distance.len();
             line(format!(
                 "  ball lost by us and not by the tracker: {lost} samples, only we have it {}; of the {lost}: the tracker's ball is at a robot in {}, a camera had just detected a ball there in {}",
