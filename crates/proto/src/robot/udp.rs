@@ -27,8 +27,9 @@ pub const BEACON_PERIOD_MS: u64 = 200;
 pub const STATUS_PERIOD_MS: u64 = 10;
 /// A robot that has accepted no command for this long stops, and then takes commands from anybody.
 pub const LINK_TIMEOUT_MS: u64 = 100;
-/// A robot that has accepted no command for this long discharges its kicker and reports no more.
-/// People may be about to pick it up, and nobody is there to tell it.
+/// A robot that has accepted no command for this long reports no more, and one that has accepted
+/// none that says to charge discharges its kicker. People may be about to pick it up, and nobody
+/// is there to tell it.
 pub const IDLE_TIMEOUT_MS: u64 = 1000;
 
 const BEACON: u8 = 1;
@@ -180,12 +181,14 @@ impl Command {
         ]
     }
 
-    /// A command with a number that is not finite is sent as a halt. What it says about the
-    /// capacitors stands.
+    /// A command with a number that is not finite is sent as a halt that does not charge: nothing
+    /// in a broken command is to be relied on, except that it may say to discharge.
     pub fn encode(&self, out: &mut [u8]) -> usize {
         let mut command = *self;
-        if command.halt || command.numbers().iter().any(|v| !v.is_finite()) {
+        let broken = command.numbers().iter().any(|v| !v.is_finite());
+        if command.halt || broken {
             let Self { robot, session, seq, charge, discharge, .. } = command;
+            let charge = charge && !broken;
             command = Self { robot, session, seq, charge, discharge, halt: true, ..Self::default() };
         }
         let out = &mut out[..Self::LEN];
@@ -400,6 +403,8 @@ pub struct Firmware {
     robot: u8,
     /// The last command accepted and when, if there ever was one.
     accepted: Option<(u64, Command)>,
+    /// When a command last said to charge.
+    charge_at: Option<u64>,
     /// The `kick_id` of the last kick fired in this session.
     fired: u8,
     statuses: u32,
@@ -407,7 +412,7 @@ pub struct Firmware {
 
 impl Firmware {
     pub fn new(robot: u8) -> Self {
-        Self { robot, accepted: None, fired: 0, statuses: 0 }
+        Self { robot, accepted: None, charge_at: None, fired: 0, statuses: 0 }
     }
 
     /// Takes in a datagram that arrived on the command port. True when it is the command to obey
@@ -429,7 +434,15 @@ impl Firmware {
             _ => self.fired = 0,
         }
         self.accepted = Some((now, command));
+        if command.charge {
+            self.charge_at = Some(now);
+        }
         true
+    }
+
+    /// Somebody commands the robot: a command was accepted within [`LINK_TIMEOUT_MS`].
+    pub fn linked(&self, now: u64) -> bool {
+        self.silent_for(now).is_some_and(|silent_for| silent_for <= LINK_TIMEOUT_MS)
     }
 
     fn silent_for(&self, now: u64) -> Option<u64> {
@@ -438,18 +451,24 @@ impl Firmware {
 
     /// What to do now. `None` is to stop: there is no command, it is a halt, or it is too old.
     pub fn command(&self, now: u64) -> Option<&Command> {
-        let (at, command) = self.accepted.as_ref()?;
-        (now - at <= LINK_TIMEOUT_MS && !command.halt).then_some(command)
+        let (_, command) = self.accepted.as_ref()?;
+        (self.linked(now) && !command.halt).then_some(command)
     }
 
-    /// What to do with the capacitors now. Before the first command they are left as they are,
-    /// which is empty.
+    /// What to do with the capacitors now. They hold a charge only for [`IDLE_TIMEOUT_MS`] after
+    /// the last command that said to charge. A robot that hears nothing for longer, or only halts,
+    /// is one that people may pick up.
     pub fn capacitors(&self, now: u64) -> Capacitors {
+        let told = self.charge_at.is_some_and(|at| now - at <= IDLE_TIMEOUT_MS);
         match &self.accepted {
-            None => Capacitors::Leave,
-            Some((at, command)) if now - at > IDLE_TIMEOUT_MS || command.discharge => Capacitors::Discharge,
-            Some((_, command)) if command.charge => Capacitors::Charge,
-            Some(_) => Capacitors::Leave,
+            Some((_, command)) if told && !command.discharge => {
+                if command.charge {
+                    Capacitors::Charge
+                } else {
+                    Capacitors::Leave
+                }
+            }
+            _ => Capacitors::Discharge,
         }
     }
 
@@ -677,8 +696,10 @@ mod tests {
                 let mut command = driving();
                 *command.numbers()[i] = bad;
                 let sent = Command::decode(&bytes(&command)).unwrap();
-                assert!(sent.halt && sent.charge && !sent.discharge && sent.kick_id == 0, "{sent:?}");
+                assert!(sent.halt && !sent.charge && !sent.discharge && sent.kick_id == 0, "{sent:?}");
                 assert_eq!((sent.session, sent.seq), (command.session, command.seq));
+                command.discharge = true;
+                assert!(Command::decode(&bytes(&command)).unwrap().discharge, "that much it may say");
 
                 // Somebody else's sender may not be as careful.
                 let mut raw = bytes(&driving());
@@ -770,7 +791,7 @@ mod tests {
     fn a_robot_stops_when_the_commands_do() {
         let mut robot = robot();
         assert!(take(&mut robot, 1000, from(1, 1)));
-        assert_eq!(Firmware::new(7).capacitors(0), Capacitors::Leave);
+        assert_eq!(Firmware::new(7).capacitors(0), Capacitors::Discharge, "nobody has said to charge");
         assert!(robot.command(1100).is_some());
         assert!(robot.command(1101).is_none(), "stopped");
         assert_eq!(robot.capacitors(2000), Capacitors::Charge, "and charged for a while yet");
@@ -786,6 +807,25 @@ mod tests {
         assert_eq!(robot.capacitors(5001), Capacitors::Leave, "a halt that says nothing about them");
         assert!(take(&mut robot, 5002, Command { halt: true, discharge: true, ..from(1, 4) }));
         assert_eq!(robot.capacitors(5002), Capacitors::Discharge, "it wins over the charge");
+    }
+
+    /// Prevents: a robot that is carried off the field, out of the cameras' sight, hears halts that
+    /// say nothing about the capacitors for as long as it is switched on, and stays charged.
+    #[test]
+    fn a_robot_that_is_only_halted_does_not_stay_charged() {
+        let mut robot = robot();
+        assert!(take(&mut robot, 0, from(1, 1)));
+        assert_eq!(robot.capacitors(0), Capacitors::Charge);
+        let halt = |seq| Command { halt: true, charge: false, ..from(1, seq) };
+        for tick in 1..=300 {
+            let now = tick * 10;
+            assert!(take(&mut robot, now, halt(1 + tick as u32)));
+            let left = if now <= IDLE_TIMEOUT_MS { Capacitors::Leave } else { Capacitors::Discharge };
+            assert_eq!(robot.capacitors(now), left, "{now}");
+            assert!(robot.linked(now) && robot.status(now, &Status::default()).is_some());
+        }
+        assert!(take(&mut robot, 3010, from(1, 400)));
+        assert_eq!(robot.capacitors(3010), Capacitors::Charge, "it plays again");
     }
 
     #[test]

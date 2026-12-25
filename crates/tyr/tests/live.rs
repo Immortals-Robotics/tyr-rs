@@ -1009,11 +1009,12 @@ fn a_real_robot() {
     rearm(&mut client);
     wait_until("it moves again", || moves(&robot));
 
+    // Without beacons alone it would stay: it still answers.
     robot.announce(None);
+    robot.switch_off();
     wait_until("the stack lets go of it", || rig.log.has("robot 1 is gone"));
-    wait_until("it stops by itself", || robot.driven().is_none());
-    wait_until("it discharges by itself", || robot.capacitors() == Capacitors::Discharge);
     assert!(!robot.newest().unwrap().discharge);
+    robot.restart();
     let let_go = robot.count();
     let ticks = status(&mut client).time;
     wait_until("a while passes", || status(&mut client).time - ticks > Duration::from_millis(300));

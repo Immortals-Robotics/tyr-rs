@@ -81,17 +81,18 @@ pub struct UdpCfg {
     pub contact_force: f32,
 }
 
-/// The kicker power for a speed: `gain * speed + offset`, limited to what the link takes.
+/// What a link is sent for a kick of some speed: `gain * speed + offset`, limited to what the link
+/// takes. That is a power for the older robots, and a corrected speed for the newer ones.
 ///
 /// The speed is that of the ball as it leaves the robot, in m/s. For a chip it follows from
 /// the distance `d` and [`LinkCfg::chip_angle`] `a`: `sqrt(g d / sin 2a)`. A line fits this
 /// better than the distance, which grows with the square of the speed.
 #[derive(Config, Clone, Copy, PartialEq, Debug)]
 pub struct KickCurve {
-    /// Power per m/s
+    /// Per m/s of the kick: power for the older robots, m/s for the newer ones
     #[config(default = 1.0)]
     pub gain: f32,
-    /// Power at no speed
+    /// At no speed, in the same unit
     #[config(default = 0.0)]
     pub offset: f32,
 }
@@ -555,8 +556,8 @@ mod tests {
         let halts_len = nrf_datagram(&Commands::default(), &cfg, &mut halts);
         assert_eq!(datagram[..len], halts[..halts_len]);
 
-        // The robot plays, so its capacitors stay charged.
-        assert_eq!(udp_wire(&commands, &cfg), udp::Command { charge: true, ..UDP_HALT });
+        // Like every halt that is not for people on the field, it leaves the capacitors as they are.
+        assert_eq!(udp_wire(&commands, &cfg), UDP_HALT);
     }
 
     #[test]

@@ -67,6 +67,8 @@ struct State {
     firmware: Firmware,
     report_to: Option<SocketAddr>,
     beacons_to: Option<u16>,
+    /// Switched off: it hears and says nothing.
+    off: bool,
     ball: bool,
     battery: f32,
     accepted: Vec<Accepted>,
@@ -100,6 +102,7 @@ impl FakeRobot {
             firmware: Firmware::new(id),
             report_to: None,
             beacons_to: None,
+            off: false,
             ball: false,
             battery: BATTERY,
             accepted: vec![],
@@ -138,7 +141,13 @@ impl FakeRobot {
         let mut state = self.state();
         state.firmware = Firmware::new(state.id);
         state.report_to = None;
+        state.off = false;
         std::mem::take(&mut state.statuses)
+    }
+
+    /// Until [`restart`](Self::restart).
+    pub fn switch_off(&self) {
+        self.state().off = true;
     }
 
     /// The commands it obeyed, in the order in which it did, also from before a restart.
@@ -191,6 +200,9 @@ fn run(socket: &UdpSocket, state: &Mutex<State>, stop: &AtomicBool) {
     while !stop.load(Ordering::Relaxed) {
         let received = socket.recv_from(&mut buf);
         let mut state = lock(state);
+        if state.off {
+            continue;
+        }
         let now = state.now();
         if let Ok((len, from)) = received {
             if state.firmware.on_datagram(now, &buf[..len]) {
@@ -311,6 +323,7 @@ fn relay(
                 let (len, from) = match socket.recv_from(&mut buf) {
                     Ok(received) => received,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) if stop.load(Ordering::Relaxed) => break,
                     Err(_) => continue,
                 };
                 if down {

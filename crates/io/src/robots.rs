@@ -17,13 +17,26 @@ const LINK_TIMEOUT: Duration = Duration::from_millis(udp::LINK_TIMEOUT_MS as i64
 /// One robot, as the program that commands it knows it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Peer {
-    /// Of the kick that is armed, or of the last one that was.
+    /// Of the kick that is under way, or of the last one that was.
     kick_id: u8,
-    armed: bool,
-    /// When the robot was first known to have fired `kick_id`.
-    fired_at: Option<Timestamp>,
+    kick: Kick,
     /// The newest status of our session: when it came, its `seq`, and the kick it reports.
     heard: Option<(Timestamp, u32, u8)>,
+}
+
+/// How far the kick `kick_id` has got.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Kick {
+    /// Not under way: a kick that is asked for now is a new one.
+    #[default]
+    Idle,
+    /// A command asked for it at this time last, and the robot has not said that it fired it.
+    /// Asked for again within [`REARM`] it is still the same kick, so that one tick without it
+    /// does not make it two.
+    Armed { asked: Timestamp },
+    /// The robot has fired it, as we know since this time. Until [`REARM`] later no other kick
+    /// is armed, whether this one is still asked for or not.
+    Fired { since: Timestamp },
 }
 
 impl Peer {
@@ -33,36 +46,29 @@ impl Peer {
         command.session = session;
         command.seq = seq;
         command.kick_id = 0;
-        if command.halt || command.kick_speed.is_nan() || command.kick_speed <= 0.0 {
-            self.armed = false;
+        let wanted = !command.halt && command.kick_speed > 0.0;
+        let fired = self.heard.map_or(0, |(_, _, fired)| fired);
+        self.kick = match self.kick {
+            Kick::Armed { .. } if fired == self.kick_id => Kick::Fired { since: now },
+            Kick::Armed { asked } if !wanted && now - asked >= REARM => Kick::Idle,
+            // A robot that restarted knows of no kick, and fires the next one at once. The rest
+            // then counts from that one.
+            Kick::Fired { since } if fired != self.kick_id || now - since >= REARM => Kick::Idle,
+            kick => kick,
+        };
+        if !wanted {
             return;
         }
-        let fired = self.heard.map_or(0, |(_, _, fired)| fired);
-        if !self.armed {
-            self.arm(fired);
-        } else if fired == self.kick_id {
-            let since = *self.fired_at.get_or_insert(now);
-            if now - since >= REARM {
-                self.arm(fired);
+        match self.kick {
+            Kick::Idle => {
+                self.kick_id = next_id(self.kick_id, fired);
+                self.kick = Kick::Armed { asked: now };
             }
-        } else {
-            // A robot that restarted has not fired it, and may fire it once more.
-            self.fired_at = None;
+            Kick::Armed { .. } => self.kick = Kick::Armed { asked: now },
+            // The robot takes the id for done.
+            Kick::Fired { .. } => {}
         }
         command.kick_id = self.kick_id;
-    }
-
-    /// The next id: not 0, which is no kick, and not the one the robot fired last, which it
-    /// would take for done.
-    fn arm(&mut self, fired: u8) {
-        loop {
-            self.kick_id = self.kick_id.wrapping_add(1);
-            if self.kick_id != 0 && self.kick_id != fired {
-                break;
-            }
-        }
-        self.armed = true;
-        self.fired_at = None;
     }
 
     /// Takes in a status from this robot. False when it is to be ignored: it answers another
@@ -85,6 +91,18 @@ impl Peer {
     /// When the newest status came.
     pub fn heard_at(&self) -> Option<Timestamp> {
         self.heard.map(|(at, _, _)| at)
+    }
+}
+
+/// The id after `last`: not 0, which is no kick, and not the one the robot fired last, which it
+/// would take for done.
+fn next_id(last: u8, fired: u8) -> u8 {
+    let mut id = last;
+    loop {
+        id = id.wrapping_add(1);
+        if id != 0 && id != fired {
+            return id;
+        }
     }
 }
 
@@ -119,21 +137,50 @@ mod tests {
         )
     }
 
+    fn quiet() -> Command {
+        Command { kick_speed: 0.0, ..kicking() }
+    }
+
     #[test]
     fn a_kick_keeps_its_id_while_it_is_commanded() {
         let mut peer = Peer::default();
-        let quiet = Command { kick_speed: 0.0, ..kicking() };
-        assert_eq!(stamped(&mut peer, quiet, 1, 0).kick_id, 0);
+        assert_eq!(stamped(&mut peer, quiet(), 1, 0).kick_id, 0);
         let first = stamped(&mut peer, kicking(), 2, 10);
         assert_eq!((first.session, first.seq, first.kick_id), (SESSION, 2, 1));
         for tick in 0..50 {
             assert_eq!(stamped(&mut peer, kicking(), 3 + tick, 20 + i64::from(tick)).kick_id, 1);
         }
-        assert_eq!(stamped(&mut peer, quiet, 60, 100).kick_id, 0);
-        assert_eq!(stamped(&mut peer, kicking(), 61, 110).kick_id, 2, "asked for again: another kick");
-        assert_eq!(stamped(&mut peer, Command { halt: true, ..kicking() }, 62, 120).kick_id, 0);
-        assert_eq!(stamped(&mut peer, Command { kick_speed: f32::NAN, ..kicking() }, 63, 130).kick_id, 0);
-        assert_eq!(stamped(&mut peer, kicking(), 64, 140).kick_id, 3);
+        assert_eq!(stamped(&mut peer, quiet(), 60, 100).kick_id, 0);
+        assert_eq!(stamped(&mut peer, quiet(), 61, 169).kick_id, 0);
+        assert_eq!(stamped(&mut peer, kicking(), 62, 180).kick_id, 2, "asked for again: another kick");
+        assert_eq!(stamped(&mut peer, Command { halt: true, ..kicking() }, 63, 300).kick_id, 0);
+        assert_eq!(stamped(&mut peer, Command { kick_speed: f32::NAN, ..kicking() }, 64, 310).kick_id, 0);
+        assert_eq!(stamped(&mut peer, kicking(), 65, 320).kick_id, 3);
+    }
+
+    /// Prevents: the kick is left out of one tick, the next tick takes it for a new one, and the
+    /// robot fires twice within 30 ms into a ball that is just leaving.
+    #[test]
+    fn a_tick_without_the_kick_does_not_make_it_two() {
+        let mut peer = Peer::default();
+        assert_eq!(stamped(&mut peer, kicking(), 1, 0).kick_id, 1);
+        assert_eq!(stamped(&mut peer, quiet(), 2, 10).kick_id, 0);
+        assert_eq!(stamped(&mut peer, kicking(), 3, 20).kick_id, 1, "not fired: it is still that kick");
+        assert_eq!(stamped(&mut peer, quiet(), 4, 119).kick_id, 0);
+        assert_eq!(stamped(&mut peer, kicking(), 5, 130).kick_id, 1, "99 ms since it was asked for");
+
+        assert!(fired(&mut peer, 1, 1, 135));
+        assert_eq!(stamped(&mut peer, quiet(), 6, 140).kick_id, 0);
+        for (seq, ms) in [(7, 150), (8, 239)] {
+            assert_eq!(stamped(&mut peer, kicking(), seq, ms).kick_id, 1, "{ms}: fired, and nothing new");
+        }
+        assert_eq!(stamped(&mut peer, kicking(), 9, 240).kick_id, 2, "100 ms after we knew");
+
+        // Also when nobody asked for a kick in between.
+        assert!(fired(&mut peer, 2, 2, 245));
+        assert_eq!(stamped(&mut peer, quiet(), 10, 250).kick_id, 0);
+        assert_eq!(stamped(&mut peer, quiet(), 11, 349).kick_id, 0);
+        assert_eq!(stamped(&mut peer, kicking(), 12, 350).kick_id, 3);
     }
 
     #[test]
@@ -149,20 +196,20 @@ mod tests {
         assert_eq!(stamped(&mut peer, kicking(), 6, 500).kick_id, 2, "and that one has not been fired");
     }
 
-    /// Prevents: a robot reports a kick, restarts and fires the same id once more, and the next
-    /// kick is armed at once, into the ball that is just leaving.
+    /// Prevents: a robot reports a kick, restarts and fires once more, and the kick after that is
+    /// armed at once, into the ball that is just leaving.
     #[test]
-    fn a_kick_that_a_restarted_robot_fires_again_counts_from_then() {
+    fn a_kick_that_a_restarted_robot_fires_counts_from_then() {
         let mut peer = Peer::default();
         assert_eq!(stamped(&mut peer, kicking(), 1, 0).kick_id, 1);
         assert!(fired(&mut peer, 1, 1, 5));
         assert_eq!(stamped(&mut peer, kicking(), 2, 10).kick_id, 1);
         assert!(fired(&mut peer, 1, 0, 200), "it is back, and has fired nothing");
-        assert_eq!(stamped(&mut peer, kicking(), 3, 210).kick_id, 1);
-        assert!(fired(&mut peer, 2, 1, 215));
-        assert_eq!(stamped(&mut peer, kicking(), 4, 220).kick_id, 1);
-        assert_eq!(stamped(&mut peer, kicking(), 5, 319).kick_id, 1);
-        assert_eq!(stamped(&mut peer, kicking(), 6, 320).kick_id, 2);
+        assert_eq!(stamped(&mut peer, kicking(), 3, 210).kick_id, 2, "which it fires");
+        assert!(fired(&mut peer, 2, 2, 215));
+        assert_eq!(stamped(&mut peer, kicking(), 4, 220).kick_id, 2);
+        assert_eq!(stamped(&mut peer, kicking(), 5, 319).kick_id, 2);
+        assert_eq!(stamped(&mut peer, kicking(), 6, 320).kick_id, 3);
     }
 
     #[test]
@@ -170,18 +217,11 @@ mod tests {
         let mut peer = Peer::default();
         assert!(fired(&mut peer, 1, 2, 0), "from before this program had armed anything");
         assert_eq!(stamped(&mut peer, kicking(), 1, 0).kick_id, 1);
-        let quiet = Command { kick_speed: 0.0, ..kicking() };
-        stamped(&mut peer, quiet, 2, 1);
-        assert_eq!(stamped(&mut peer, kicking(), 3, 2).kick_id, 3, "2 would never fire");
+        stamped(&mut peer, quiet(), 2, 100);
+        assert_eq!(stamped(&mut peer, kicking(), 3, 110).kick_id, 3, "2 would never fire");
         // Around the end of the range, where 0 is no kick.
-        let mut peer = Peer { kick_id: 254, ..Peer::default() };
-        let ids: Vec<u8> = (0..3)
-            .map(|i| {
-                stamped(&mut peer, quiet, 2 * i, 0);
-                stamped(&mut peer, kicking(), 2 * i + 1, 0).kick_id
-            })
-            .collect();
-        assert_eq!(ids, [255, 1, 2]);
+        assert_eq!([254, 255, 1].map(|last| next_id(last, 9)), [255, 1, 2]);
+        assert_eq!([(255, 1), (1, 2), (254, 255)].map(|(last, fired)| next_id(last, fired)), [2, 3, 1]);
     }
 
     #[test]

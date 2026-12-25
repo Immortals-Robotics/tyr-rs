@@ -274,6 +274,7 @@ impl Robots {
             return true;
         }
         self.unanswered[i] = None;
+        self.addresses.answered(id, now);
         if self.answers[i] != Some(true) {
             self.answers[i] = Some(true);
             log.info(format_args!("robot {id} answers"));
@@ -298,7 +299,10 @@ impl Robots {
             let silent = self.unanswered[i].is_some_and(|since| now - since > PATIENCE);
             if silent && self.answers[i] != Some(false) {
                 self.answers[i] = Some(false);
-                log.warn(format_args!("robot {id} does not answer"));
+                // A robot reports to the program that it obeys, so there is no telling the two apart.
+                log.warn(format_args!(
+                    "robot {id} does not answer: it hears nothing, or obeys another program"
+                ));
             }
         }
     }

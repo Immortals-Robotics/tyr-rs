@@ -823,7 +823,8 @@ mod tests {
         let mut commands = Commands { team: TeamColor::Yellow, time: now, ..Commands::default() };
         let velocity = Vec2::new(1000.0, 0.0);
         commands.robots.insert(ROBOT, RobotCommand { halt: false, velocity, ..RobotCommand::HALT });
-        assert_eq!(wire.send(&commands, 0, now, &Cfg::default().link), Ok(true));
+        // Not every call sends: a robot gets at most 100 commands a second.
+        assert!(wire.send(&commands, 0, now, &Cfg::default().link).is_ok());
     }
 
     /// A tick that never returns must not leave a simulated robot, or one on the radio, with the
@@ -947,7 +948,7 @@ mod tests {
     #[test]
     fn the_last_thing_a_robot_hears_is_a_halt() {
         let shared = Arc::new(shared());
-        let mut cfg = Cfg::default();
+        let mut cfg = test_cfg();
         cfg.shell.tick_rate = 1000;
         shared.cfg.publish(cfg);
         let (robot, mut wire) = robot();
@@ -955,21 +956,27 @@ mod tests {
         let state = &shared.teams[TeamColor::Yellow.index()];
         state.playing.store(true, Ordering::Relaxed);
         let mut threads = Threads { shared: shared.clone(), running: vec![] };
+        // How often the thread drove the robot after the stop. It is not there if the thread panicked.
+        let (report, late) = std::sync::mpsc::channel();
         threads
             .spawn("late", Priority::Normal, move |shared| {
-                let mut end = Timestamp::from_nanos(i64::MAX);
+                let (mut end, mut late) = (Timestamp::from_nanos(i64::MAX), 0);
                 while shared.clock.now() < end {
                     if shared.stopping() && end == Timestamp::from_nanos(i64::MAX) {
                         end = shared.clock.now() + cfg.shell.safety.final_halt + Duration::from_millis(1);
                     }
+                    late += u32::from(shared.stopping());
                     drive(shared, &mut wire);
                     thread::sleep(std::time::Duration::from_millis(1));
                 }
+                report.send(late).unwrap();
             })
             .unwrap();
         wait_until("it moves", || robot.driven().is_some());
 
         assert!(shut_down(threads, &mut [last, Wire::None]).is_empty());
+        let late = late.recv().expect("the thread that drives on has panicked");
+        assert!(late >= 10, "it drove on {late} times after the stop");
         wait_until("it hears the last halt", || robot.newest().is_some_and(|command| command.halt));
         assert!(robot.newest().unwrap().discharge);
         assert_eq!((robot.driven(), robot.capacitors()), (None, Capacitors::Discharge));

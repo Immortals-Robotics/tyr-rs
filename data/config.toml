@@ -153,18 +153,18 @@ chip_by_robot = { 0 = { gain = 20.0, offset = 2.32507 }, 1 = { gain = 15.4922, o
 
 [link.nrf.kickers.flat]
 
-# Power per m/s
+# Per m/s of the kick: power for the older robots, m/s for the newer ones
 gain = 1.0
 
-# Power at no speed
+# At no speed, in the same unit
 offset = 0.0
 
 [link.nrf.kickers.chip]
 
-# Power per m/s
+# Per m/s of the kick: power for the older robots, m/s for the newer ones
 gain = 20.0
 
-# Power at no speed
+# At no speed, in the same unit
 offset = 0.0
 
 [link.udp]
@@ -183,16 +183,16 @@ chip_by_robot = {}
 
 [link.udp.kickers.flat]
 
-# Power per m/s
+# Per m/s of the kick: power for the older robots, m/s for the newer ones
 gain = 1.0
 
-# Power at no speed
+# At no speed, in the same unit
 offset = 0.0
 
 [link.udp.kickers.chip]
 
-# Power per m/s
+# Per m/s of the kick: power for the older robots, m/s for the newer ones
 gain = 1.0
 
-# Power at no speed
+# At no speed, in the same unit
 offset = 0.0

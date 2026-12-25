@@ -2,10 +2,10 @@
 //!
 //! Robots announce themselves. [`discover`] keeps their addresses in a table, and the
 //! [`Wire`](super::link::Wire) of the team that owns them sends to whoever is in it. A robot that is
-//! taken out hears nothing more, and stops by its own timeout.
+//! taken out hears nothing more, and stops and discharges by its own timeouts.
 
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 
 use ::io::discovery::{Robot, Sighting, expire, on_datagram};
 use ::io::net::Error;
@@ -15,22 +15,38 @@ use base::ids::{MAX_ROBOTS, RobotId};
 use base::time::{Duration, Timestamp};
 
 use super::{Count, Shared};
+use crate::logging::Log;
 
 /// The address of every robot that is there. Reading it never waits, because the team's thread
 /// does so in every tick.
 ///
-/// By robot id, an IPv4 address as a number, or 0.
+/// The other way the team's thread says when each robot last answered it, which shows that the
+/// robot is there as well as a beacon does.
 #[derive(Default)]
-pub(super) struct Addresses([AtomicU32; MAX_ROBOTS]);
+pub(super) struct Addresses {
+    /// By robot id, an IPv4 address as a number, or 0.
+    at: [AtomicU32; MAX_ROBOTS],
+    /// By robot id, in nanoseconds, or 0.
+    answered: [AtomicI64; MAX_ROBOTS],
+}
 
 impl Addresses {
     pub(super) fn get(&self, id: RobotId) -> Option<Ipv4Addr> {
-        let address = self.0[id.index()].load(Ordering::Relaxed);
+        let address = self.at[id.index()].load(Ordering::Relaxed);
         (address != 0).then(|| Ipv4Addr::from_bits(address))
     }
 
     pub(super) fn set(&self, id: RobotId, address: Option<Ipv4Addr>) {
-        self.0[id.index()].store(address.map_or(0, Ipv4Addr::to_bits), Ordering::Relaxed);
+        self.at[id.index()].store(address.map_or(0, Ipv4Addr::to_bits), Ordering::Relaxed);
+    }
+
+    /// The robot at the address in the table has answered.
+    pub(super) fn answered(&self, id: RobotId, now: Timestamp) {
+        self.answered[id.index()].store(now.as_nanos(), Ordering::Relaxed);
+    }
+
+    fn last_answer(&self, id: RobotId) -> Timestamp {
+        Timestamp::from_nanos(self.answered[id.index()].load(Ordering::Relaxed))
     }
 }
 
@@ -72,10 +88,10 @@ fn follow(
 ) -> Result<(), Error> {
     /// 15 beacons.
     const SILENCE: Duration = Duration::from_secs(3);
-    /// Between two warnings about robots with the same id.
+    /// Between two complaints about robots with the same id.
     const QUIET: Duration = Duration::from_secs(5);
 
-    let mut warned: Option<Timestamp> = None;
+    let mut complained: Option<Timestamp> = None;
     let mut buf = [0; 64];
     while !shared.stopping() {
         let received = match udp::recv(socket, &mut buf) {
@@ -92,14 +108,15 @@ fn follow(
                 Ok(Sighting::New(id)) => {
                     if let Some(robot) = robots.get(id) {
                         shared.log.info(format_args!("robot {id} is at {}", robot.addr));
-                        addresses.set(id, Some(robot.addr));
                     }
                 }
                 Ok(Sighting::Conflict(id)) => {
-                    if warned.is_none_or(|last| now - last > QUIET) {
-                        warned = Some(now);
-                        shared.log.warn(format_args!(
-                            "a second robot {id} at {}: two robots have the same id",
+                    if complained.is_none_or(|last| now - last > QUIET) {
+                        complained = Some(now);
+                        let first = robots.get(id).map_or(Ipv4Addr::UNSPECIFIED, |robot| robot.addr);
+                        shared.log.error(format_args!(
+                            "two robots have the id {id}, at {first} and {}: neither is commanded \
+                             until one of them is switched off",
                             from.ip()
                         ));
                     }
@@ -107,13 +124,37 @@ fn follow(
                 Err(_) => shared.counts.add(Count::BadBeacons, 1),
             }
         }
-        let silent = expire(robots, now, SILENCE);
-        for id in RobotId::all().filter(|id| silent & 1 << id.index() != 0) {
-            shared.log.warn(format_args!("robot {id} is gone"));
-            addresses.set(id, None);
-        }
+        publish(robots, addresses, now, SILENCE, &shared.log);
     }
     Ok(())
+}
+
+/// Brings the table up to date with the robots that are known at `now`.
+fn publish(
+    robots: &mut RobotArray<Robot>,
+    addresses: &Addresses,
+    now: Timestamp,
+    silence: Duration,
+    log: &Log,
+) {
+    // Beacons are broadcast, which Wi-Fi sends once and without asking whether it arrived. What a
+    // robot answers to its commands is repeated until it arrives.
+    for (id, robot) in robots.iter_mut() {
+        robot.last_seen = robot.last_seen.max(addresses.last_answer(id));
+    }
+    let silent = expire(robots, now, silence);
+    for id in RobotId::all() {
+        if silent & 1 << id.index() != 0 {
+            log.warn(format_args!("robot {id} is gone"));
+        }
+        let robot = robots.get(id).filter(|robot| robot.alone(now, silence));
+        let was_withheld =
+            addresses.get(id).is_none() && robot.is_some_and(|robot| robot.contested.is_some());
+        addresses.set(id, robot.map(|robot| robot.addr));
+        if let (true, Some(robot)) = (was_withheld, robot) {
+            log.info(format_args!("robot {id} at {} is the only one with its id again", robot.addr));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -136,6 +177,63 @@ mod tests {
         assert_eq!(addresses.get(id), Some(address));
         addresses.set(id, None);
         assert_eq!(addresses.get(id), None);
+    }
+
+    const SILENCE: Duration = Duration::from_secs(3);
+
+    fn at(ms: i64) -> Timestamp {
+        Timestamp::from_nanos(1_700_000_000_000_000_000) + Duration::from_millis(ms)
+    }
+
+    /// The table after a beacon of robot 4 from each of the `senders` (the last byte of their
+    /// addresses), and then some time.
+    fn after(robots: &mut RobotArray<Robot>, addresses: &Addresses, senders: &[u8], ms: i64) -> Option<u8> {
+        let log = shared().log;
+        for &sender in senders {
+            let from = (Ipv4Addr::new(10, 0, 0, sender), 5669).into();
+            on_datagram(robots, b"IM\x01\x01\x04", from, at(ms)).unwrap();
+        }
+        publish(robots, addresses, at(ms), SILENCE, &log);
+        addresses.get(RobotId::from_index(4)).map(|address| address.octets()[3])
+    }
+
+    /// Prevents: of two robots that are set to one id, the one that was switched on first is
+    /// driven, and nobody knows whether that is the one on the field.
+    #[test]
+    fn two_robots_with_one_id_are_both_left_alone() {
+        let (mut robots, addresses) = (RobotArray::new(), Addresses::default());
+        assert_eq!(after(&mut robots, &addresses, &[1], 0), Some(1));
+        assert_eq!(after(&mut robots, &addresses, &[1, 2], 200), None, "a second one");
+        for ms in (400..5000).step_by(200) {
+            assert_eq!(after(&mut robots, &addresses, &[2, 1], ms), None, "{ms}");
+        }
+        // The second one is switched off.
+        for ms in (5000..7800).step_by(200) {
+            assert_eq!(after(&mut robots, &addresses, &[1], ms), None, "{ms}: it may still be there");
+        }
+        assert_eq!(after(&mut robots, &addresses, &[1], 7801), Some(1));
+        // And the other way round: the one that was there first goes, and the second gets the id.
+        assert_eq!(after(&mut robots, &addresses, &[1, 2], 8000), None);
+        for ms in (8200..11_000).step_by(200) {
+            assert_eq!(after(&mut robots, &addresses, &[2], ms), None, "{ms}");
+        }
+        assert_eq!(after(&mut robots, &addresses, &[], 11_001), None, "the first one is gone");
+        assert_eq!(after(&mut robots, &addresses, &[2], 11_200), Some(2));
+    }
+
+    /// Prevents: a crowded network loses 15 beacons in a row, and a robot that plays and answers
+    /// is halted in the middle of the game.
+    #[test]
+    fn a_robot_that_answers_is_there() {
+        let (mut robots, addresses) = (RobotArray::new(), Addresses::default());
+        let id = RobotId::from_index(4);
+        assert_eq!(after(&mut robots, &addresses, &[1], 0), Some(1));
+        for ms in (10..10_000).step_by(10) {
+            addresses.answered(id, at(ms));
+            assert_eq!(after(&mut robots, &addresses, &[], ms), Some(1), "{ms}");
+        }
+        assert_eq!(after(&mut robots, &addresses, &[], 12_990), Some(1));
+        assert_eq!(after(&mut robots, &addresses, &[], 12_991), None, "3 s after its last answer");
     }
 
     #[test]

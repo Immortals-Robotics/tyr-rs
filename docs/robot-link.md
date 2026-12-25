@@ -24,7 +24,8 @@ by the next one a few milliseconds later. Four rules make that safe:
 
 1. **Sequence numbers.** A command that arrives after a newer one is dropped.
 2. **Sessions.** A robot obeys one program at a time.
-3. **Timeouts.** A robot that hears no command for 100 ms stops by itself.
+3. **Timeouts.** A robot that hears no command for 100 ms stops by itself, and one that is not
+   told to charge for 1 s discharges by itself.
 4. **Kick ids.** A kick is named by a number and fired once for that number, however many
    commands carry it.
 
@@ -41,9 +42,11 @@ by the next one a few milliseconds later. Four rules make that safe:
   | 3 | type: 1 beacon, 2 command, 3 status |
   | 4 | robot id, 0 to 15 |
 
+- Bit 0 is the least significant bit of a byte, the one with the value 1.
 - Drop a datagram when: it is shorter than its type's length; the first two bytes are not `IM`;
   the version is not 1; the type is not the one expected on that port; the robot id is above 15;
-  any number in it is NaN or infinite; or, for a status, `kicker` is above 3.
+  any number in it is NaN or infinite; or, for a status, `kicker` is above 3. A robot also drops
+  a command whose robot id is not its own.
 - **Accept a datagram that is longer** than its type's length and ignore the rest. Fields can
   then be added at the end without a new version. A new version means that existing fields
   changed.
@@ -57,9 +60,14 @@ The robot broadcasts it to `255.255.255.255`, UDP port 5669, every 200 ms from t
 has a network, whether or not anybody commands it. The id is the one set on the robot's
 switches.
 
-Tyr takes the sender's IP address as the robot's. It forgets a robot 3 s after its last beacon
-and then stops sending to it. Two robots with the same id: the first keeps the id, and Tyr logs
-a warning about the second.
+Tyr takes the sender's IP address as the robot's. It forgets a robot 3 s after it last heard
+from it, a beacon or a status, and then stops sending to it. It reads at most 64 bytes of a
+beacon.
+
+**Two robots must not have the same id.** While Tyr hears beacons for one id from two addresses
+it commands neither of them, because it cannot know which one is on the field, and logs an
+error. Both then stop by their timeouts. 3 s after one of them has gone silent, the other one is
+commanded again.
 
 ## Command
 
@@ -104,15 +112,20 @@ in a halt are zero and mean nothing. A halt still counts as a command: it keeps 
 alive, and its `charge` and `discharge` bits apply.
 
 **Dribbler.** `dribbler_speed` is the speed of the bar's surface; positive pulls the ball in, 0
-is off. `dribbler_force` is the most the bar may pull on the ball with, as a limit on the motor
+is off, negative pushes it away. A robot whose bar turns one way only takes a negative speed as
+off. `dribbler_force` is the most the bar may pull on the ball with, as a limit on the motor
 current. A speed with a force of 0 is off. Tyr sends at most 10 m/s and 20 N by default.
 
 **Capacitors.** `charge`: charge the kicker's capacitors and keep them charged. `discharge`:
 empty them, because people may be about to handle the robot; it wins over `charge`. Neither:
-leave them as they are, neither charging nor discharging. Tyr sends `charge` to a robot that
-plays, `discharge` with the halts of a stopped game, an emergency stop, a team that is switched
-off and the end of a run, and neither with any other halt, such as the one for a robot that the
-cameras do not see.
+leave them as they are, neither charging nor discharging, but for no longer than 1 s after the
+last command with `charge` (see "When the commands stop"). A robot that has just been switched
+on has empty capacitors and keeps them empty until a command says `charge`.
+
+Tyr sends `charge` to a robot that plays. It sends `discharge` with the halts of the referee's
+HALT (also when the referee has gone silent), of an emergency stop, of a team that is switched
+off and of the end of a run. It sends neither with any other halt, such as the one for a robot
+that the cameras do not see for a moment.
 
 ## Which command to obey
 
@@ -123,8 +136,14 @@ The robot remembers the session and the `seq` of the last command it accepted, a
 was. For each valid command addressed to it:
 
 ```c
+bool     have_command;   // false after power-on
+uint32_t session, seq;   // of the last accepted command
+uint32_t accepted_at_ms, charge_at_ms;
+bool     linked;         // a command was accepted within the last 100 ms
+bool     reporting;      // a command was accepted within the last 1 s
+bool     may_hold;       // a command with `charge` was accepted within the last 1 s
+
 bool accept(const Command *c, uint32_t now_ms) {
-    bool linked = have_command && now_ms - accepted_at_ms <= 100;
     if (have_command && c->session == session) {
         // From whom we obey: only what is newer. Signed, so that it survives the wrap.
         if ((int32_t)(c->seq - seq) <= 0) return false;
@@ -138,12 +157,27 @@ bool accept(const Command *c, uint32_t now_ms) {
     session = c->session;
     seq = c->seq;
     accepted_at_ms = now_ms;
-    have_command = true;
+    have_command = linked = reporting = true;
+    if (c->flags & CHARGE) {
+        charge_at_ms = now_ms;
+        may_hold = true;
+    }
     command = *c;
     reply_to = sender_address_and_port;
     return true;
 }
+
+// Every millisecond, or at least every 10 ms.
+void timeouts(uint32_t now_ms) {
+    if (linked    && now_ms - accepted_at_ms > 100)  linked = false;
+    if (reporting && now_ms - accepted_at_ms > 1000) reporting = false;
+    if (may_hold  && now_ms - charge_at_ms   > 1000) may_hold = false;
+}
 ```
+
+The three flags only rise in `accept` and only fall in `timeouts`. Do not replace them by
+comparing the times where they are used: a 32-bit millisecond counter wraps after 49 days, and
+a command from long ago would then count as fresh for a moment.
 
 So:
 
@@ -157,18 +191,27 @@ So:
 
 ## When the commands stop
 
-Measured from the last accepted command:
-
-| After | The robot |
+| When | The robot |
 |---|---|
-| 100 ms | stops, exactly as for a `halt`: wheels, dribbler, no kick. It sets `link_lost` in its status. The capacitors stay as the last command left them. From now on any session is accepted. |
-| 1 s | discharges the capacitors and stops sending status. Nobody is in control, and people may pick the robot up. |
+| no command accepted for 100 ms (`linked` falls) | stops, exactly as for a `halt`: wheels, dribbler, no kick. It sets `link_lost` in its status. From now on any session is accepted. |
+| no command accepted for 1 s (`reporting` falls) | stops sending status. Nobody is in control. |
+| no command with `charge` accepted for 1 s (`may_hold` falls) | discharges the capacitors, whether it hears halts or nothing at all. People may pick the robot up. |
 
-The next accepted command ends both states at once.
+The next accepted command ends the first two states at once, and the next one with `charge` the
+third.
+
+What to do with the capacitors at any moment:
+
+```c
+if (!may_hold || (command.flags & DISCHARGE)) discharge();
+else if (command.flags & CHARGE)              charge();
+else                                          leave();   // neither charge nor discharge
+```
 
 Tyr sends a command every 10 to 20 ms, so 100 ms is five to ten lost in a row. Tyr does not rely
-on the timeout to stop a robot: it sends halts. The timeout is for a cable that is pulled, a
-program that crashes and a network that fails.
+on the timeouts to stop a robot: it sends halts. The timeouts are for a cable that is pulled, a
+program that crashes, a network that fails, and a robot that is carried away while Tyr still
+sends it halts.
 
 ## Kicking
 
@@ -183,10 +226,10 @@ barrier is interrupted. It may wait for the capacitors to hold enough for the sp
 The robot fires **once for each id**:
 
 ```c
-// Run this while the ball interrupts the barrier.
-if (linked && !command.halt && command.kick_id != 0 && command.kick_id != fired_kick_id
-        && command.kick_speed > 0) {
-    fire(command.chip, command.kick_speed);
+// Run this while the ball interrupts the barrier. `linked` is the flag from above.
+if (linked && !(command.flags & HALT) && command.kick_id != 0
+        && command.kick_id != fired_kick_id && command.kick_speed > 0) {
+    fire(command.flags & CHIP, command.kick_speed);
     fired_kick_id = command.kick_id;
 }
 ```
@@ -197,13 +240,18 @@ if (linked && !command.halt && command.kick_id != 0 && command.kick_id != fired_
   change while the id stays.
 - A command with `kick_id` 0, a halt, or the 100 ms timeout disarms. Nothing fires later from
   an old command.
-- `fired_kick_id` is reported in every status. It is set to 0 only when another session takes
-  over, and after a restart.
+- `fired_kick_id` is set at the moment the kicker fires, not when the kick is armed, and is
+  reported in every status. It is set to 0 only when another session takes over, and after a
+  restart.
+- For a chip, Tyr works out `kick_speed` from the distance the ball is to fly and the angle of
+  the chipper's ramp, which is a setting of Tyr's (`link.chip_angle`, 45° by default). It has
+  to be the angle of the real ramp.
 
 Tyr gives every kick it wants a new id: 1, 2, ... 255, 1, ..., leaving out 0 and the id the
-robot last reported as fired. When the robot reports the kick and Tyr's AI still commands one
-100 ms later, Tyr arms the next id. The firmware needs no rule of its own against kicking twice
-into a ball that is just leaving.
+robot last reported as fired. A kick that is left out of a command and asked for again within
+100 ms keeps its id. Once the robot reports the kick, Tyr arms no other id for 100 ms, and then
+the next one if its AI still asks for a kick. So the firmware needs no rule of its own against
+kicking twice into a ball that is just leaving.
 
 ## Status
 
@@ -243,16 +291,19 @@ command came from. Every 10 ms, from the first accepted command until 1 s after 
   Tyr only plots target against actual.
 - A sensor that is not there reports 0, never NaN.
 
-Tyr uses `session` to know that the robot obeys it, `command_seq` to see what arrived, and `seq`
-to drop a status that was overtaken. After 100 ms without a status Tyr accepts any `seq`, so a
-robot that restarted and counts from 1 again is heard at once.
+Tyr uses `session` to know that the robot obeys it, and `seq` to drop a status that was
+overtaken. After 100 ms without a status Tyr accepts any `seq`, so a robot that restarted and
+counts from 1 again is heard at once. `command_seq` and `link_lost` are for diagnosis: Tyr
+version 1 does not act on them.
 
 ## What Tyr does
 
 - One socket per run sends the commands and receives the status datagrams. Its port is whatever
   the system gives it, which is why the robot answers to the sender's port.
-- While a team is played, every robot that sends beacons gets a command each tick, at most 100
+- While a team is played, every robot that Tyr knows of gets a command each tick, at most 100
   a second. A robot that the cameras do not see gets a halt that leaves the capacitors alone.
+- A robot reports to the program it obeys, and to nobody else. When a robot does not answer,
+  Tyr cannot tell whether it hears nothing or obeys another program, and logs that.
 - A command older than 100 ms is not sent; a halt goes out in its place. The same when the
   emergency stop is pressed.
 - At the end of a run, and when a team is switched off, the robots get halts with `discharge`
@@ -268,8 +319,9 @@ robot that restarted and counts from 1 again is heard at once.
 | Beacon period | 200 ms |
 | Status period | 10 ms |
 | Stop without commands | 100 ms |
-| Discharge and silence without commands | 1 s |
-| Tyr forgets a robot without beacons | 3 s |
+| No status without commands | 1 s |
+| Discharge without a command that says `charge` | 1 s |
+| Tyr forgets a robot it hears nothing from | 3 s |
 | Tyr arms a wanted kick again | 100 ms after the report |
 
 ## Examples
@@ -325,6 +377,12 @@ For whoever knows the old firmware.
   nobody commands.
 - A kick that fires at once, without waiting for the ball, would need a flag bit. The bench tool
   in the old GUI had it; version 1 does not.
+- A robot refuses a second program without telling it. A datagram that says "I obey somebody
+  else" would let that program say so in its log.
+- Program A arms a kick and falls silent before it hears that the robot fired it. Program B
+  takes the robot over, then falls silent too, and A comes back still asking for the same kick.
+  The robot has forgotten A's kick ids and fires that kick a second time, if a ball is there.
+  Keeping the last fired id per session would close this; version 1 does not.
 - A command does not say when it was sent. A network that holds datagrams back and then delivers
   them in order hands the robot old commands, each obeyed until the next one arrives a moment
   later, and a kick that is armed in one of them can fire. A send time in the command, which
