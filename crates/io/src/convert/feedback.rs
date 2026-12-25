@@ -1,10 +1,10 @@
 use base::msg::{Feedback, Imu, Kicker, KickerFaults, KickerState, Motor, RobotFeedback};
 use base::{Duration, RobotId, Timestamp, Vec3};
 use proto::Error;
-use proto::robot::zmq::Status;
+use proto::robot::udp::{self, Status};
 use proto::sim::RobotControlResponse;
 
-use super::ZmqCfg;
+use super::UdpCfg;
 
 /// Enters what a simulator reports into `feedback`, which must be the one of the team whose
 /// commands this answers: the packet does not name it, so each team needs its own socket.
@@ -24,79 +24,51 @@ pub fn sim_feedback(packet: &RobotControlResponse, arrival: Timestamp, feedback:
     dropped
 }
 
-/// Enters one status message of a real robot into what is known about that robot.
+/// What one of the newer robots reports, in our units.
 ///
-/// A message with a number that is not finite is an error and changes nothing.
-pub fn robot_status(
-    status: &Status,
-    arrival: Timestamp,
-    cfg: &ZmqCfg,
-    robot: &mut RobotFeedback,
-) -> Result<(), Error> {
-    let finite = |values: &[f32], what| {
-        if values.iter().all(|v| v.is_finite()) { Ok(()) } else { Err(Error::Value(what)) }
-    };
-    match status {
-        Status::Imu(imu) => {
-            let acceleration = Vec3::new(imu.accel_x, imu.accel_y, imu.accel_z) * cfg.imu_acceleration_unit;
-            let angular_velocity = Vec3::new(imu.gyro_x, imu.gyro_y, imu.gyro_z) * cfg.imu_gyro_unit;
-            finite(&acceleration.to_array(), "ImuStatus")?;
-            finite(&angular_velocity.to_array(), "ImuStatus")?;
-            robot.imu = Some(Imu { acceleration, angular_velocity });
-        }
-        Status::Motors(motors) => {
-            let motors = motors.motors.as_slice();
-            for motor in motors {
-                finite(&[motor.target, motor.actual], "MotorStatus")?;
-            }
-            robot.motors = motors.iter().map(|m| Motor { target: m.target, actual: m.actual }).collect();
-        }
-        Status::Power(power) => {
-            finite(&[power.v24_voltage], "PowerStatus")?;
-            robot.battery = Some(power.v24_voltage);
-        }
-        Status::Mikona(kicker) => {
-            finite(&[kicker.voltage], "MikonaStatus")?;
-            robot.kicker = Some(Kicker {
-                state: if kicker.charging {
-                    KickerState::Charging
-                } else if kicker.discharging {
-                    KickerState::Discharging
-                } else if kicker.done {
-                    KickerState::Charged
-                } else {
-                    KickerState::Idle
-                },
-                voltage: kicker.voltage,
-                fault: kicker.fault,
-                faults: KickerFaults {
-                    invalid_command: kicker.fault_invalid_cmd,
-                    charge_timeout: kicker.fault_charge_timeout,
-                    discharge_stuck: kicker.fault_discharge_stuck,
-                    kick_a_no_drop: kicker.fault_kick_a_no_drop,
-                    kick_b_no_drop: kicker.fault_kick_b_no_drop,
-                },
-            });
-        }
-        Status::Diag(diag) => {
-            finite(&[diag.imu_temp], "DiagStatus")?;
-            robot.temperature = Some(diag.imu_temp);
-        }
-        Status::IrSensor(ir) => robot.ir_blocked = Some(ir.blocked),
-        Status::DribblerFeedback(dribbler) => {
-            finite(&[dribbler.actual_force], "DribblerFeedbackStatus")?;
-            robot.dribbler_force = Some(dribbler.actual_force);
-        }
-        // Switches and a button. The connection already says which robot it is.
-        Status::Info(_) => {}
+/// A number that is not finite is an error.
+pub fn robot_status(status: &Status, arrival: Timestamp, cfg: &UdpCfg) -> Result<RobotFeedback, Error> {
+    const MM_PER_M: f32 = 1000.0;
+    let acceleration = Vec3::from_array(status.acceleration) * MM_PER_M;
+    let angular_velocity = Vec3::from_array(status.angular_velocity);
+    let scalars = [status.battery, status.kicker_voltage, status.dribbler_force, status.temperature];
+    let vectors = acceleration.to_array().into_iter().chain(angular_velocity.to_array());
+    let motors = status.motor_target.into_iter().zip(status.motor_actual);
+    let finite = scalars.into_iter().chain(vectors).all(f32::is_finite)
+        && motors.clone().all(|(target, actual)| target.is_finite() && actual.is_finite());
+    if !finite {
+        return Err(Error::Value("robot status"));
     }
-    // The barrier alone also trips when a ball rolls past, and the force alone when the
-    // dribbler rubs on something. Each keeps its last value, however old, while any other status
-    // still arrives, as in TyrSharp.
-    robot.ball_contact = robot.ir_blocked == Some(true)
-        && robot.dribbler_force.is_some_and(|force| force >= cfg.contact_force);
-    robot.time = arrival;
-    Ok(())
+    let fault = |bit: u8| status.kicker_faults & bit != 0;
+    Ok(RobotFeedback {
+        time: arrival,
+        // The barrier alone also trips when a ball rolls past, and the force alone when the
+        // dribbler rubs on something.
+        ball_contact: status.ball && status.dribbler_force >= cfg.contact_force,
+        ir_blocked: Some(status.ball),
+        dribbler_force: Some(status.dribbler_force),
+        battery: Some(status.battery),
+        temperature: Some(status.temperature),
+        imu: Some(Imu { acceleration, angular_velocity }),
+        kicker: Some(Kicker {
+            state: match status.kicker {
+                udp::KickerState::Idle => KickerState::Idle,
+                udp::KickerState::Charging => KickerState::Charging,
+                udp::KickerState::Charged => KickerState::Charged,
+                udp::KickerState::Discharging => KickerState::Discharging,
+            },
+            voltage: status.kicker_voltage,
+            fault: fault(Status::FAULT),
+            faults: KickerFaults {
+                invalid_command: fault(Status::FAULT_INVALID_COMMAND),
+                charge_timeout: fault(Status::FAULT_CHARGE_TIMEOUT),
+                discharge_stuck: fault(Status::FAULT_DISCHARGE_STUCK),
+                kick_a_no_drop: fault(Status::FAULT_FLAT_NO_DROP),
+                kick_b_no_drop: fault(Status::FAULT_CHIP_NO_DROP),
+            },
+        }),
+        motors: motors.map(|(target, actual)| Motor { target, actual }).collect(),
+    })
 }
 
 /// Removes the robots whose last report is older than `max_age`.

@@ -1,7 +1,7 @@
 use base::msg::{Commands, Kick, RobotCommand};
 use base::{Angle, RobotArray, RobotId};
 use config::Config;
-use proto::robot::{nrf, zmq};
+use proto::robot::{nrf, udp};
 use proto::sim;
 
 const MM_PER_M: f32 = 1000.0;
@@ -11,9 +11,9 @@ const GRAVITY: f32 = base::ball::GRAVITY / MM_PER_M;
 
 /// How commands become what each link sends.
 ///
-/// The simulators take physical units. The robots take device units that nobody has written
-/// down, so everything under `nrf` and `zmq` is a calibration. The defaults send what TyrSharp
-/// sent; they are not measurements.
+/// The simulators and the newer robots take physical units. The older robots take device units
+/// that nobody has written down, so everything under `nrf` is a calibration. Its defaults send
+/// what TyrSharp sent; they are not measurements.
 #[derive(Config, Clone, Copy, PartialEq, Debug)]
 pub struct LinkCfg {
     /// Limit for the speed of a robot, on every link
@@ -36,13 +36,14 @@ pub struct LinkCfg {
     #[config(default = 6500.0, unit = "mm/s", range = 0.0..=10000.0, step = 100.0)]
     pub max_kick_speed: f32,
     /// Elevation at which a chipped ball leaves the robot. In simulation we choose it, and 45°
-    /// carries furthest for its speed and is least sensitive to an error in the angle. For real
-    /// robots it only scales the chipper gain
+    /// carries furthest for its speed and is least sensitive to an error in the angle. The newer
+    /// robots are asked for a launch speed, so for them it has to be the angle of their chipper.
+    /// For the older ones it only scales the chipper gain
     #[config(default = Angle::from_deg(45.0), range = 10.0..=80.0, step = 1.0)]
     pub chip_angle: Angle,
     pub sim: SimCfg,
     pub nrf: NrfCfg,
-    pub zmq: ZmqCfg,
+    pub udp: UdpCfg,
 }
 
 /// The simulators, all of which take the league's simulation protocol.
@@ -69,31 +70,15 @@ pub struct NrfCfg {
     pub kickers: KickerCfg,
 }
 
-/// The newer robots, reached over ZeroMQ.
+/// The newer robots, each reached by UDP datagrams of its own (`docs/robot-link.md`).
 #[derive(Config, Clone, Copy, PartialEq, Debug)]
-pub struct ZmqCfg {
-    /// Factor on the speed the robot is asked for. From TyrSharp, which does not say why
-    #[config(default = 1.2, range = 0.1..=3.0, step = 0.01)]
-    pub velocity_gain: f32,
-    /// Power is a number from 0 to 16
-    #[config(default = KickerCfg {
-        flat: KickCurve { gain: 0.7, offset: 0.0 },
-        // The same power for every distance.
-        chip: KickCurve { gain: 0.0, offset: 5.0 },
-        flat_by_robot: RobotArray::new(),
-        chip_by_robot: RobotArray::new(),
-    })]
+pub struct UdpCfg {
+    /// Corrects the launch speed a robot is asked for, in m/s, for a kicker that kicks harder or
+    /// softer than it is told. The default asks for the speed itself
     pub kickers: KickerCfg,
     /// Force on the dribbler from which a ball at the light barrier counts as held
     #[config(default = 1.0, unit = "N", range = 0.0..=20.0, step = 0.1)]
     pub contact_force: f32,
-    /// What one unit of the robot's accelerometer stands for. Assumes that it reports m/s²: a
-    /// robot at rest then shows 9810 upwards
-    #[config(default = 1000.0, unit = "mm/s²")]
-    pub imu_acceleration_unit: f32,
-    /// What one unit of the robot's gyroscope stands for. Assumes that it reports rad/s
-    #[config(default = 1.0, unit = "rad/s")]
-    pub imu_gyro_unit: f32,
 }
 
 /// The kicker power for a speed: `gain * speed + offset`, limited to what the link takes.
@@ -312,42 +297,36 @@ pub fn nrf_datagram(commands: &Commands, cfg: &LinkCfg, out: &mut [u8; nrf::MAX_
     len + nrf::Frame::Heartbeat.encode(&mut out[len..])
 }
 
-/// The messages for one of the newer robots, to be sent in this order.
+/// The command for one of the newer robots, without what the link adds: `session`, `seq` and
+/// `kick_id` are 0. A `kick_speed` above 0 says that a kick is wanted.
 ///
 /// The capacitors charge while the robot plays and discharge when its halt says so
-/// ([`RobotCommand::discharge`]). Any other halt, and a robot without a command, says
-/// nothing about them, so they keep their charge and the robot can kick as soon as it plays
-/// on. When a halt discharges is the shell's rule, not this function's.
-pub fn zmq_commands(
-    commands: &Commands,
-    id: RobotId,
-    cfg: &LinkCfg,
-) -> (Option<zmq::MikonaCommand>, zmq::RobotCommand) {
-    /// The end of the slider in TyrSharp's bench tool. No limit is documented.
-    const MAX_POWER: f32 = 16.0;
+/// ([`RobotCommand::discharge`]). Any other halt, and a robot without a command, leaves them
+/// as they are, so a robot on the field can kick as soon as it plays on and one on a table is
+/// not charged. When a halt discharges is the shell's rule, not this function's.
+pub fn robot_command(commands: &Commands, id: RobotId, cfg: &LinkCfg) -> udp::Command {
+    let robot = id.get();
     let Some(command) = active(commands, id, cfg) else {
         let discharge = commands.robots.get(id).is_some_and(|command| command.halt && command.discharge);
-        let mikona = discharge.then(|| zmq::MikonaCommand { discharge: true, ..Default::default() });
-        return (mikona, zmq::RobotCommand { halted: true, ..Default::default() });
+        return udp::Command { robot, halt: true, discharge, ..Default::default() };
     };
-    let velocity = command.velocity / MM_PER_M * cfg.zmq.velocity_gain;
-    let (flat, chip) = cfg.zmq.kickers.powers(id, launch_speeds(command.kick, cfg), MAX_POWER);
+    let velocity = command.velocity / MM_PER_M;
+    let max_kick = cfg.max_kick_speed.max(0.0) / MM_PER_M;
+    let (flat, chip) = cfg.udp.kickers.powers(id, launch_speeds(command.kick, cfg), max_kick);
     let dribbler = command.dribbler.unwrap_or_default();
-    let robot = zmq::RobotCommand {
-        halted: false,
+    udp::Command {
+        robot,
+        charge: true,
+        chip: chip > 0.0,
+        kick_speed: flat + chip,
         vx: velocity.x,
         vy: velocity.y,
-        current_angle: command.angle.deg(),
-        target_angle: command.target_angle.deg(),
-        // Crossed, because both TyrSharp and C++ Tyr fire the flat kicker through the field
-        // that the firmware calls `chip`, and the chipper through `shoot`. Only a robot can
-        // tell whether that is right, and this is the one place to change it.
-        chip: flat,
-        shoot: chip,
+        current_angle: command.angle.rad(),
+        target_angle: command.target_angle.rad(),
         dribbler_speed: dribbler.speed / MM_PER_M,
         dribbler_force: dribbler.force,
-    };
-    (Some(zmq::MikonaCommand { charge: true, ..Default::default() }), robot)
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]

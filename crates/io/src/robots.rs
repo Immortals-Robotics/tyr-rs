@@ -1,0 +1,309 @@
+//! The stack's end of the link to the newer robots: what `docs/robot-link.md` asks of the
+//! program that commands them, beyond the datagrams themselves. The sockets are the shell's.
+//!
+//! A command names its kick by an id, and a robot fires once for each id. [`Peer`] chooses the
+//! ids, so that a kick that is commanded tick after tick is one kick, and a copy or a late
+//! datagram cannot make it two.
+
+use base::{Duration, Timestamp};
+use proto::robot::udp::{self, Command, Status};
+
+/// A kick that is still commanded after the robot reported it is armed again this much later.
+/// A ball that was kicked is gone by then; one that is still there was not kicked hard enough.
+pub const REARM: Duration = Duration::from_millis(100);
+
+const LINK_TIMEOUT: Duration = Duration::from_millis(udp::LINK_TIMEOUT_MS as i64);
+
+/// One robot, as the program that commands it knows it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Peer {
+    /// Of the kick that is armed, or of the last one that was.
+    kick_id: u8,
+    armed: bool,
+    /// When the robot was first known to have fired `kick_id`.
+    fired_at: Option<Timestamp>,
+    /// The newest status of our session: when it came, its `seq`, and the kick it reports.
+    heard: Option<(Timestamp, u32, u8)>,
+}
+
+impl Peer {
+    /// Completes a command from [`robot_command`](crate::convert::robot_command) with what the
+    /// link adds. `seq` has to be one more than in the last command to this robot.
+    pub fn stamp(&mut self, command: &mut Command, session: u32, seq: u32, now: Timestamp) {
+        command.session = session;
+        command.seq = seq;
+        command.kick_id = 0;
+        if command.halt || command.kick_speed.is_nan() || command.kick_speed <= 0.0 {
+            self.armed = false;
+            return;
+        }
+        let fired = self.heard.map_or(0, |(_, _, fired)| fired);
+        if !self.armed {
+            self.arm(fired);
+        } else if fired == self.kick_id {
+            let since = *self.fired_at.get_or_insert(now);
+            if now - since >= REARM {
+                self.arm(fired);
+            }
+        }
+        command.kick_id = self.kick_id;
+    }
+
+    /// The next id: not 0, which is no kick, and not the one the robot fired last, which it
+    /// would take for done.
+    fn arm(&mut self, fired: u8) {
+        loop {
+            self.kick_id = self.kick_id.wrapping_add(1);
+            if self.kick_id != 0 && self.kick_id != fired {
+                break;
+            }
+        }
+        self.armed = true;
+        self.fired_at = None;
+    }
+
+    /// Takes in a status from this robot. False when it is to be ignored: it answers another
+    /// program's session, or it is a copy, or a newer one overtook it.
+    ///
+    /// After [`udp::LINK_TIMEOUT_MS`] without a status any number is new: a robot that restarted
+    /// counts from the start again.
+    pub fn on_status(&mut self, status: &Status, session: u32, now: Timestamp) -> bool {
+        if status.session != session {
+            return false;
+        }
+        let new =
+            self.heard.is_none_or(|(at, seq, _)| udp::newer(status.seq, seq) || now - at > LINK_TIMEOUT);
+        if new {
+            self.heard = Some((now, status.seq, status.kick_id));
+        }
+        new
+    }
+
+    /// When the newest status came.
+    pub fn heard_at(&self) -> Option<Timestamp> {
+        self.heard.map(|(at, _, _)| at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base::rng::Rng;
+    use proto::robot::udp::Firmware;
+    use testkit::for_seeds;
+
+    use super::*;
+
+    const SESSION: u32 = 77;
+
+    fn at(ms: i64) -> Timestamp {
+        Timestamp::ZERO + Duration::from_millis(ms)
+    }
+
+    fn kicking() -> Command {
+        Command { robot: 3, charge: true, kick_speed: 4.0, vx: 1.0, ..Command::default() }
+    }
+
+    fn stamped(peer: &mut Peer, mut command: Command, seq: u32, ms: i64) -> Command {
+        peer.stamp(&mut command, SESSION, seq, at(ms));
+        command
+    }
+
+    fn fired(peer: &mut Peer, seq: u32, kick_id: u8, ms: i64) -> bool {
+        peer.on_status(
+            &Status { robot: 3, session: SESSION, seq, kick_id, ..Status::default() },
+            SESSION,
+            at(ms),
+        )
+    }
+
+    #[test]
+    fn a_kick_keeps_its_id_while_it_is_commanded() {
+        let mut peer = Peer::default();
+        let quiet = Command { kick_speed: 0.0, ..kicking() };
+        assert_eq!(stamped(&mut peer, quiet, 1, 0).kick_id, 0);
+        let first = stamped(&mut peer, kicking(), 2, 10);
+        assert_eq!((first.session, first.seq, first.kick_id), (SESSION, 2, 1));
+        for tick in 0..50 {
+            assert_eq!(stamped(&mut peer, kicking(), 3 + tick, 20 + i64::from(tick)).kick_id, 1);
+        }
+        assert_eq!(stamped(&mut peer, quiet, 60, 100).kick_id, 0);
+        assert_eq!(stamped(&mut peer, kicking(), 61, 110).kick_id, 2, "asked for again: another kick");
+        assert_eq!(stamped(&mut peer, Command { halt: true, ..kicking() }, 62, 120).kick_id, 0);
+        assert_eq!(stamped(&mut peer, Command { kick_speed: f32::NAN, ..kicking() }, 63, 130).kick_id, 0);
+        assert_eq!(stamped(&mut peer, kicking(), 64, 140).kick_id, 3);
+    }
+
+    #[test]
+    fn a_kick_that_was_fired_and_is_still_wanted_is_armed_again() {
+        let mut peer = Peer::default();
+        assert_eq!(stamped(&mut peer, kicking(), 1, 0).kick_id, 1);
+        assert!(fired(&mut peer, 1, 0, 5));
+        assert_eq!(stamped(&mut peer, kicking(), 2, 10).kick_id, 1, "not fired yet");
+        assert!(fired(&mut peer, 2, 1, 15));
+        assert_eq!(stamped(&mut peer, kicking(), 3, 20).kick_id, 1, "the ball is just leaving");
+        assert_eq!(stamped(&mut peer, kicking(), 4, 119).kick_id, 1);
+        assert_eq!(stamped(&mut peer, kicking(), 5, 120).kick_id, 2);
+        assert_eq!(stamped(&mut peer, kicking(), 6, 500).kick_id, 2, "and that one has not been fired");
+    }
+
+    #[test]
+    fn an_id_is_never_the_one_the_robot_has_done() {
+        let mut peer = Peer::default();
+        assert!(fired(&mut peer, 1, 2, 0), "from before this program had armed anything");
+        assert_eq!(stamped(&mut peer, kicking(), 1, 0).kick_id, 1);
+        let quiet = Command { kick_speed: 0.0, ..kicking() };
+        stamped(&mut peer, quiet, 2, 1);
+        assert_eq!(stamped(&mut peer, kicking(), 3, 2).kick_id, 3, "2 would never fire");
+        // Around the end of the range, where 0 is no kick.
+        let mut peer = Peer { kick_id: 254, ..Peer::default() };
+        let ids: Vec<u8> = (0..3)
+            .map(|i| {
+                stamped(&mut peer, quiet, 2 * i, 0);
+                stamped(&mut peer, kicking(), 2 * i + 1, 0).kick_id
+            })
+            .collect();
+        assert_eq!(ids, [255, 1, 2]);
+    }
+
+    #[test]
+    fn a_status_counts_once_and_in_order() {
+        let mut peer = Peer::default();
+        assert_eq!(peer.heard_at(), None);
+        assert!(fired(&mut peer, 10, 0, 0));
+        assert!(!fired(&mut peer, 10, 0, 1), "a copy");
+        assert!(!fired(&mut peer, 9, 0, 2), "overtaken");
+        assert!(fired(&mut peer, 12, 0, 3));
+        assert_eq!(peer.heard_at(), Some(at(3)));
+        let foreign = Status { robot: 3, session: SESSION + 1, seq: 13, ..Status::default() };
+        assert!(!peer.on_status(&foreign, SESSION, at(4)), "it obeys somebody else");
+        assert!(!fired(&mut peer, 1, 0, 103), "100 ms is not yet silence");
+        assert!(fired(&mut peer, 1, 0, 104), "a robot that restarted counts from the start");
+    }
+
+    /// One datagram on its way.
+    struct InFlight {
+        due: i64,
+        bytes: Vec<u8>,
+    }
+
+    /// A network that loses, copies and delays datagrams, so that they also overtake each other.
+    fn deliver(rng: &mut Rng, loss: f32, now: i64, bytes: &[u8], queue: &mut Vec<InFlight>) {
+        if rng.f32() < loss {
+            return;
+        }
+        let copies = if rng.f32() < 0.05 { 2 } else { 1 };
+        for _ in 0..copies {
+            queue.push(InFlight { due: now + (rng.next_u64() % 30) as i64, bytes: bytes.to_vec() });
+        }
+    }
+
+    fn arrived(now: i64, queue: &mut Vec<InFlight>) -> Vec<Vec<u8>> {
+        let (due, later) = std::mem::take(queue).into_iter().partition(|datagram| datagram.due <= now);
+        *queue = later;
+        due.into_iter().map(|datagram| datagram.bytes).collect()
+    }
+
+    /// The program and the firmware's rules, each at one end of a bad network, a millisecond at a
+    /// time. The program ticks every 10 ms, kicks in episodes, and halts at the end.
+    #[test]
+    fn a_bad_network_only_costs_time() {
+        for_seeds(200, |seed| {
+            let mut rng = Rng::new(seed);
+            let loss = [0.0, 0.1, 0.5][(seed % 3) as usize];
+            let (mut peer, mut robot) = (Peer::default(), Firmware::new(3));
+            let (mut down, mut up) = (vec![], vec![]);
+            let mut seq = 0;
+            let (mut armed, mut kicks) = (0u32, 0u32);
+            let mut last_id = 0;
+            // What the robot last accepted, and the newest halt that it must not go back behind.
+            let (mut obeyed, mut halted_from) = (0, None);
+            for now in 0..3000 {
+                let halting = now >= 2500;
+                let wants_kick = !halting && (now / 400) % 2 == 1;
+                if now % 10 == 0 {
+                    let command = Command {
+                        halt: halting,
+                        kick_speed: if wants_kick { 4.0 } else { 0.0 },
+                        ..kicking()
+                    };
+                    seq += 1;
+                    let command = stamped(&mut peer, command, seq, now);
+                    if command.kick_id != 0 && command.kick_id != last_id {
+                        armed += 1;
+                        last_id = command.kick_id;
+                    }
+                    if halting {
+                        halted_from.get_or_insert(seq);
+                    }
+                    let mut bytes = [0; Command::LEN];
+                    command.encode(&mut bytes);
+                    deliver(&mut rng, loss, now, &bytes, &mut down);
+                }
+                for bytes in arrived(now, &mut down) {
+                    if robot.on_datagram(now as u64, &bytes) {
+                        let accepted = Command::decode(&bytes).unwrap().seq;
+                        assert!(accepted > obeyed, "seed {seed}: {accepted} after {obeyed}");
+                        obeyed = accepted;
+                    }
+                }
+                if halted_from.is_some_and(|from| obeyed >= from) {
+                    assert!(robot.command(now as u64).is_none(), "seed {seed}: it moves after a halt");
+                }
+                // The ball is at the kicker all the time.
+                kicks += u32::from(robot.kick(now as u64).is_some());
+                assert!(kicks <= armed, "seed {seed}: {kicks} kicks for {armed} that were armed");
+                if now % 10 == 5
+                    && let Some(status) = robot.status(now as u64, &Status::default())
+                {
+                    let mut bytes = [0; Status::LEN];
+                    status.encode(&mut bytes);
+                    deliver(&mut rng, loss, now, &bytes, &mut up);
+                }
+                for bytes in arrived(now, &mut up) {
+                    peer.on_status(&Status::decode(&bytes).unwrap(), SESSION, at(now));
+                }
+            }
+            // Three episodes of 400 ms. In each the first kick fires as soon as one command gets
+            // through, and more follow only after the robot's report came back.
+            assert!(kicks >= 3, "seed {seed}: {kicks} kicks");
+            assert!(robot.command(3000).is_none(), "seed {seed}");
+        });
+    }
+
+    #[test]
+    fn either_end_can_restart() {
+        let mut robot = Firmware::new(3);
+        let mut peer = Peer::default();
+        let send = |robot: &mut Firmware, peer: &mut Peer, session: u32, seq: u32, ms: i64| {
+            let mut command = kicking();
+            peer.stamp(&mut command, session, seq, at(ms));
+            let mut bytes = [0; Command::LEN];
+            command.encode(&mut bytes);
+            robot.on_datagram(ms as u64, &bytes)
+        };
+        let report = |robot: &mut Firmware, peer: &mut Peer, session: u32, ms: i64| {
+            let status = robot.status(ms as u64, &Status::default()).unwrap();
+            peer.on_status(&status, session, at(ms))
+        };
+        for tick in 0..100 {
+            assert!(send(&mut robot, &mut peer, SESSION, 1000 + tick, i64::from(tick) * 10));
+            assert!(report(&mut robot, &mut peer, SESSION, i64::from(tick) * 10));
+        }
+        assert!(robot.kick(990).is_some());
+
+        // The robot restarts and is back after a second. It knows nothing, and counts from 1.
+        let mut robot = Firmware::new(3);
+        assert!(send(&mut robot, &mut peer, SESSION, 1200, 2000));
+        assert!(report(&mut robot, &mut peer, SESSION, 2000), "its first status is new again");
+        assert!(robot.kick(2000).is_some(), "and the kick that is armed is one it has not fired");
+
+        // The program restarts at once, with another session that counts from 1, while the robot
+        // still obeys the old one.
+        let mut peer = Peer::default();
+        assert!(!send(&mut robot, &mut peer, SESSION + 1, 1, 2050));
+        assert!(!send(&mut robot, &mut peer, SESSION + 1, 2, 2100));
+        assert!(send(&mut robot, &mut peer, SESSION + 1, 3, 2101), "from the timeout on");
+        assert!(report(&mut robot, &mut peer, SESSION + 1, 2101));
+        assert!(robot.kick(2101).is_some(), "the ids of the old session mean nothing");
+    }
+}
