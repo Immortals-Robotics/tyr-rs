@@ -57,6 +57,9 @@ pub enum Request {
     /// `Manual` for the same team that has an order for each and may have more, or to free all of them
     /// with one that has no orders. Any other is refused. [`Status::held`] says which they are. The
     /// silent holder itself may go on with fewer, as before.
+    ///
+    /// One that would free a robot, and waited in the stack's socket for longer than the manual timeout
+    /// because the stack hung, is refused like a late [`Request::Rearm`]: give it again.
     Manual { manual: Manual },
     /// Starts or stops the AI of one team. A stopped team's robots halt, except those that a person
     /// holds: orders by hand are carried out either way. A start that waited in the stack's socket

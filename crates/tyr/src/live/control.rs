@@ -109,6 +109,11 @@ impl Housekeeper {
             Request::Manual { manual } => {
                 let held = |manual: &Manual| (manual.team, manual.orders.mask());
                 let (before, after) = (held(&self.manual), held(manual));
+                // The person who let go, seconds ago, has not seen what the robots did since.
+                let frees = before.1 != 0 && (after.0 != before.0 || before.1 & !after.1 != 0);
+                if let Some(why) = self.waited(arrived).filter(|_| frees) {
+                    return refuse(why);
+                }
                 match self.holder(arrived, shared.clock.now()) {
                     Holder::Other => return refuse("another client holds robots by hand"),
                     // Leaving a robot out gives it to the AI, and it drives off. Only its own holder can
@@ -612,6 +617,35 @@ mod tests {
             assert_eq!(hands.moving(), all_but(&[]));
             hands.holds(B, &[3]);
         }
+    }
+
+    #[test]
+    fn a_release_that_waited_while_the_stack_hung_frees_nobody() {
+        let mut hands = hands();
+        let late = |hands: &mut Hands, connection, team, robots: &[usize]| {
+            let mut manual = Manual { team, ..Manual::default() };
+            robots
+                .iter()
+                .for_each(|&i| drop(manual.orders.insert(RobotId::from_index(i), ManualOrder::Hold)));
+            let time = hands.housekeeper.shared.clock.now() - Duration::from_secs(10);
+            hands.housekeeper.handle(Arrived { connection, time }, &Request::Manual { manual })
+        };
+        hands.holds(A, &[2, 5]);
+        hands.silence();
+        for (connection, team, robots) in [
+            (B, TeamColor::Blue, &[][..]),
+            (A, TeamColor::Blue, &[]),
+            (A, TeamColor::Blue, &[5]),
+            (A, TeamColor::Yellow, &[2, 5]),
+        ] {
+            let reply = late(&mut hands, connection, team, robots);
+            assert!(matches!(reply, Reply::Refused { .. }), "{connection} {team} {robots:?}");
+            assert_eq!(hands.moving(), all_but(&[2, 5]), "{connection} {team} {robots:?}");
+        }
+        // One that frees nobody is taken, and moves nothing because it is old.
+        assert_eq!(late(&mut hands, A, TeamColor::Blue, &[2, 5]), Reply::Done);
+        assert_eq!(hands.moving(), all_but(&[2, 5]));
+        assert_eq!(hands.send(B, TeamColor::Blue, &[]), Reply::Done, "given again");
     }
 
     #[test]
