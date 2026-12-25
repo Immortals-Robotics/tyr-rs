@@ -15,6 +15,11 @@
 //! ground.
 //!
 //! Predicting in two steps therefore gives the same state as predicting in one.
+//!
+//! The first bounce gives a ball without spin all the spin of rolling, whatever that costs. With
+//! `chip_damping_xy_first_hop² * (1 + inertia_factor)` above 1 (a damping above 0.816 at an
+//! inertia of 0.5) the ball gains horizontal energy there. That is a limit of the league's
+//! model, not of a real ball.
 
 use glam::{DVec2, Vec2};
 
@@ -542,7 +547,9 @@ mod tests {
     }
 
     #[test]
-    fn energy_never_increases() {
+    fn energy_never_increases_with_the_default_model() {
+        // Only the default: a first bounce that keeps more than 0.816 of the speed adds energy,
+        // see the module doc.
         for_seeds(2000, |seed| {
             let mut rng = Rng::new(seed);
             let model = BallModel::default();
