@@ -29,7 +29,7 @@ use crate::planner::{Memory, PlannerCfg};
 use crate::traj::{Chained, Path, Profile, Traj2, bang_bang, full_stop};
 
 /// Everything that can be tuned in navigation.
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Config {
     pub planner: PlannerCfg,
     pub trace: TraceCfg,
@@ -45,7 +45,7 @@ pub struct Config {
 }
 
 /// Braking hard when the robot is about to run into something.
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct BrakeCfg {
     /// Brake when the planned trajectory hits a robot, the ball or a goal wall. Off, as in
     /// the last matches TyrSharp played

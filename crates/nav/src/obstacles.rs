@@ -18,7 +18,7 @@ const CLOSING_SPEED_RANGE: f32 = 1500.0;
 /// How thick the walls of a goal are, mm.
 const GOAL_WALL: f32 = 20.0;
 
-#[derive(Config, Clone, PartialEq, Debug)]
+#[derive(Config, Clone, Copy, PartialEq, Debug)]
 pub struct ObstacleCfg {
     /// Distance to keep from the ball while the rules forbid being near it. The rules say
     /// 500 mm; the rest is slack
