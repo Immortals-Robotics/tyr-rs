@@ -69,10 +69,10 @@ recording, recorded time) and the in-process simulator (virtual time).
 | module crates | `vision`, `referee`, `nav`, `soccer` | base, config, record, jobs (soccer also nav and playbook) |
 | `sim` | the simulator: robots, ball and cameras in SI units and `f64`, and `sim::adapter`, its face in the stack's units | base, config |
 | `sim-net`, `sim-cli`, `sim-logtool` | the simulator's league protocols over UDP, its binary, and the tool that fits it to recorded games | sim, proto, io, base, config |
-| `tyr-gui` | the viewer and the controls of a running stack | base, config, record, io, the egui crates |
+| `tyr-gui` | the viewer, the controls of a running stack and the editor for plays | base, config, record, io, playbook, the egui crates |
 
 `tyr-gui` never links a module crate or `tyr`; `io` is for `io::control`, its socket to the
-stack. It is not part of the deterministic stack, so it uses std maths, threads and clocks
+stack. To try a play it starts `tyr try`, the program beside its own. It is not part of the deterministic stack, so it uses std maths, threads and clocks
 freely, and the no-allocation rule does not apply to it. Shared widgets are plain functions
 in `tyr_gui::widgets`; a pane is a `State` struct and `ui`, `save` and `load` functions.
 Only `tyr_gui::link` touches the control socket: a pane sends through `Cx::stack`, and a

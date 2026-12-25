@@ -130,20 +130,12 @@ impl fmt::Display for Report {
     }
 }
 
-/// Where the free kick is when nobody says: near the middle of the part of the area that is on the
-/// field.
-pub fn default_ball(play: &Play, field: &FieldGeometry) -> Vec2 {
-    let lines = field.playing_area(0.0);
-    let low = play.area.min.max(Vec2::new(lines.min.x, 0.0));
-    free_kick_spot(field, (low + play.area.max.min(lines.max)) * 0.5)
-}
-
 pub fn run(options: &Options, jobs: Jobs) -> Result<Report, Error> {
     let field = FieldGeometry::DIVISION_A;
     if let Some(fault) = faults(&options.play, &field).iter().next() {
         return Err(Error::Faulty(*fault));
     }
-    let ball = options.ball.map_or(default_ball(&options.play, &field), |ball| free_kick_spot(&field, ball));
+    let ball = options.ball.map_or(options.play.spot(&field, None), |ball| free_kick_spot(&field, ball));
     if !options.play.covers(ball) {
         return Err(Error::BallElsewhere(ball));
     }

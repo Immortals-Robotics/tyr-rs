@@ -1996,6 +1996,7 @@ version = "0.1.0"
 dependencies = [
  "base",
  "config",
+ "testkit",
 ]
 
 [[package]]
@@ -2882,8 +2883,10 @@ dependencies = [
  "gilrs",
  "io",
  "log",
+ "playbook",
  "record",
  "rfd",
+ "testkit",
  "toml_edit",
 ]
 
