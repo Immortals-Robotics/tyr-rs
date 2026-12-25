@@ -221,13 +221,16 @@ fn sim_command(commands: &Commands, id: RobotId, cfg: &LinkCfg) -> SimCommand {
     }
 }
 
-/// Fills `out` with the commands for all 16 robots, for a simulator with the league's
-/// simulation protocol. The packet does not name the team: each has its own port.
+/// Fills `out` with the commands for a simulator with the league's simulation protocol. The
+/// packet does not name the team: each has its own port.
 ///
-/// A simulator may answer that it does not know some of the robots.
-pub fn sim_control(commands: &Commands, cfg: &LinkCfg, out: &mut sim::RobotControl) {
+/// Bit `i` of `robots` says whether to address robot `i`, as in [`RobotArray::mask`]. A robot
+/// that is addressed and not in `commands` gets a halt. Pass the robots that are on the field:
+/// a simulator answers every command for one that is not with an error.
+pub fn sim_control(commands: &Commands, robots: u16, cfg: &LinkCfg, out: &mut sim::RobotControl) {
     out.robot_commands.clear();
-    out.robot_commands.extend(RobotId::all().map(|id| {
+    let addressed = RobotId::all().filter(|id| robots & (1 << id.index()) != 0);
+    out.robot_commands.extend(addressed.map(|id| {
         let command = sim_command(commands, id, cfg);
         let velocity =
             sim::MoveLocalVelocity { forward: command.forward, left: command.left, angular: command.turn };
@@ -345,8 +348,8 @@ mod tests {
     fn sim_wire(commands: &Commands) -> Vec<sim::RobotCommand> {
         let mut out = sim::RobotControl::default();
         // Filled before, as the caller reuses it.
-        sim_control(&one(driving()), &LinkCfg::default(), &mut out);
-        sim_control(commands, &LinkCfg::default(), &mut out);
+        sim_control(&one(driving()), u16::MAX, &LinkCfg::default(), &mut out);
+        sim_control(commands, u16::MAX, &LinkCfg::default(), &mut out);
         assert!(out.robot_commands.iter().map(|c| c.id).eq(0..16));
         out.robot_commands
     }
@@ -415,6 +418,18 @@ mod tests {
                 assert!(halted_everywhere(&one(command)), "{command:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_simulator_gets_commands_for_the_robots_it_has() {
+        let mut out = sim::RobotControl::default();
+        // Robots 0, 3 and 15, of which only 3 has a command.
+        sim_control(&one(driving()), 0b1000_0000_0000_1001, &LinkCfg::default(), &mut out);
+        assert!(out.robot_commands.iter().map(|c| c.id).eq([0, 3, 15]));
+        let moves = out.robot_commands.iter().map(|c| local(c).forward != 0.0);
+        assert!(moves.eq([false, true, false]));
+        sim_control(&one(driving()), 0, &LinkCfg::default(), &mut out);
+        assert!(out.robot_commands.is_empty());
     }
 
     #[test]

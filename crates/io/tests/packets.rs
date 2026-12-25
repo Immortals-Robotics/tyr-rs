@@ -145,7 +145,7 @@ fn sending_does_not_allocate() {
     let mut control = sim::RobotControl::default();
     let mut bytes = Vec::with_capacity(2048);
     let mut tick = || {
-        convert::sim_control(&commands, &cfg, &mut control);
+        convert::sim_control(&commands, commands.robots.mask(), &cfg, &mut control);
         bytes.clear();
         control.encode(&mut bytes).unwrap();
 

@@ -231,8 +231,10 @@ calibration (`LinkCfg`) whose defaults send what TyrSharp sent.
 - TyrSharp: `Soccer/Ai.cs:138`, `Sender/Simulator.cs:45` at 568d84c
 - What C# does: sends nothing to a robot that vision does not see, and ignores `Halted` in simulation.
 - What Rust does: on every link a robot that is absent, halted, or has a number that is not finite in
-  any field gets a halt. A simulator can answer that it does not know some of the 16 robots.
-- Test: `io::convert::command::tests::everything_that_is_not_a_good_command_is_a_halt`
+  any field gets a halt. A simulator only gets commands for the robots that the caller names, because
+  it answers a command for a robot it does not have with an error.
+- Test: `io::convert::command::tests::{everything_that_is_not_a_good_command_is_a_halt,
+  a_simulator_gets_commands_for_the_robots_it_has}`
 - Parity: mask robots that C# sends nothing to.
 
 ### Open: flat and chip are crossed over ZeroMQ
