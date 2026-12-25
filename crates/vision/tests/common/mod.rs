@@ -77,6 +77,9 @@ pub(crate) struct Scene {
     pub(crate) false_balls: Vec<Vec2>,
     /// Detections are off by up to this, mm.
     pub(crate) noise: f32,
+    /// The share of the frames in which a camera misses a robot or a ball that is in its
+    /// view.
+    pub(crate) dropout: f32,
     /// Arrival of the packet delivered last.
     pub(crate) now: Timestamp,
     rng: Rng,
@@ -96,6 +99,7 @@ impl Scene {
             ball: None,
             false_balls: vec![],
             noise: 2.0,
+            dropout: 0.0,
             now: START,
             rng: Rng::new(seed),
         }
@@ -152,6 +156,11 @@ impl Scene {
         Vec2::new(self.rng.range(-noise, noise), self.rng.range(-noise, noise))
     }
 
+    /// Whether the camera misses something this time.
+    fn drops(&mut self) -> bool {
+        self.dropout > 0.0 && self.rng.f32() < self.dropout
+    }
+
     /// The next packet to arrive from any camera. Moves `now` to its arrival.
     pub(crate) fn next_frame(&mut self) -> CameraFrame {
         loop {
@@ -188,7 +197,7 @@ impl Scene {
 
         for robot in 0..self.robots.len() {
             let (truth, angle) = self.robot_at(robot, captured);
-            if !view.contains(truth) {
+            if !view.contains(truth) || self.drops() {
                 continue;
             }
             let detection = RobotDetection {
@@ -202,14 +211,14 @@ impl Scene {
         if let Some(ball) = self.ball_at(captured) {
             // A ball in the air is seen where the line through it meets the ground.
             let seen = vision::kick::project_to_ground(ball.position, position);
-            if view.contains(seen) {
+            if view.contains(seen) && !self.drops() {
                 let position = seen + self.noise();
                 assert!(frame.balls.push(BallDetection { position, confidence: 1.0 }));
             }
         }
         for index in 0..self.false_balls.len() {
             let truth = self.false_balls[index];
-            if view.contains(truth) {
+            if view.contains(truth) && !self.drops() {
                 let position = truth + self.noise();
                 assert!(frame.balls.push(BallDetection { position, confidence: 0.6 }));
             }

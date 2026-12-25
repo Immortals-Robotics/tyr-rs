@@ -156,6 +156,62 @@ fn things_that_look_like_balls_do_not_take_the_ball() {
 }
 
 #[test]
+fn detections_that_drop_out_change_little() {
+    // Real cameras miss things: one frame in ten here, for every robot and ball on its own.
+    for_seeds(6, |seed| {
+        let mut scene = Scene::new(seed);
+        scene.dropout = 0.1;
+        scene.add_robot(YELLOW, 1, Vec2::new(-2500.0, -1500.0), Vec2::new(1500.0, 800.0));
+        scene.add_robot(BLUE, 2, Vec2::new(1500.0, 1000.0), Vec2::new(-1000.0, -300.0));
+        // The ball rolls from one camera to the other, 150 mm past something orange that
+        // lies on its way and is seen in every frame the ball is not.
+        scene.set_ball(rolling(Vec2::new(-2000.0, 150.0), Vec2::new(1800.0, 0.0)));
+        let mut vision = Vision::new(&scene);
+        // Once it is known which one the ball is: before that nothing tells them apart.
+        vision.watch(&mut scene, START + ms(300), |_, _| {});
+        scene.false_balls.push(Vec2::new(-800.0, 0.0));
+        scene.false_balls.push(Vec2::new(900.0, 300.0));
+        vision.watch(&mut scene, START + ms(2000), |scene, world| {
+            let what = format!("seed {seed} at {}", world.time - START);
+            let (seen, truth) = (world.ball.unwrap(), scene.ball_at(world.time).unwrap());
+            let error = seen.position.distance(truth.position);
+            assert!(error < 40.0, "{what}: the ball is {error} mm off, {seen:?}");
+            for (index, robot) in scene.robots.iter().enumerate() {
+                let seen = world.team(robot.team).get(robot.id).unwrap_or_else(|| panic!("{what}: no robot"));
+                let error = seen.position.distance(scene.robot_at(index, world.time).0);
+                assert!(error < 25.0, "{what}: robot {index} is {error} mm off");
+            }
+        });
+    });
+}
+
+#[test]
+fn time_does_not_go_back_when_a_camera_starts_again() {
+    use base::msg::raw::{CameraFrame, SourceTime};
+    let frame = |camera: u32, number: u32, captured: i64, delay: i64| CameraFrame {
+        camera,
+        number,
+        captured: SourceTime::from_nanos((START + ms(captured)).as_nanos()),
+        sent: SourceTime::from_nanos((START + ms(captured)).as_nanos()),
+        arrival: START + ms(captured + delay),
+        ..Default::default()
+    };
+    let mut vision = Box::<Vision>::default();
+    // The first packet of camera 0 waited 80 ms in the socket while the stack started, so
+    // for now its frames are taken to be 80 ms newer than they are.
+    vision.see(&frame(0, 500, 0, 80));
+    vision.see(&frame(1, 900, 76, 1));
+    let before = vision.world.time;
+    assert_eq!(before, START + ms(80));
+    // The vision software starts again and counts from zero. Its clock is estimated anew,
+    // and well this time: the newest frame of any camera is now older than the last world.
+    vision.see(&frame(0, 0, 78, 1));
+    assert_eq!(vision.world.time, before);
+    vision.see(&frame(1, 901, 90, 1));
+    assert_eq!(vision.world.time, START + ms(91));
+}
+
+#[test]
 fn a_lost_ball_stays_where_it_was_seen_last() {
     let mut scene = Scene::new(3);
     scene.set_ball(rolling(Vec2::new(-1500.0, 0.0), Vec2::new(1000.0, 0.0)));
