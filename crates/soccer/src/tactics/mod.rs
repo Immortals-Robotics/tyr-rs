@@ -196,3 +196,87 @@ pub fn penalty_wait_position(ctx: &Ctx<'_>, index: u8, count: u8, ours: bool) ->
 pub fn must_stay_in_own_half(game: &Game) -> bool {
     matches!(game, Game::Kickoff { .. })
 }
+
+#[cfg(test)]
+mod tests {
+    use base::msg::{GameState, PenaltyPhase};
+
+    use super::*;
+    use crate::know;
+    use crate::testing::{Scene, US};
+
+    #[test]
+    fn penalty_waiters_stand_behind_the_ball_on_the_field() {
+        for ours in [true, false] {
+            // Up to a whole team less the keeper, also on the narrow field.
+            for field in [base::field::FieldGeometry::DIVISION_A, base::field::FieldGeometry::DIVISION_B] {
+                let mut scene = Scene::new();
+                scene.world.field = field;
+                let team = if ours { US } else { US.opposite() };
+                scene.game(GameState::Penalty { team, phase: PenaltyPhase::Prepare });
+                // The mark is in front of the goal that is shot at.
+                let shot_at = if ours { field.opp_goal() } else { field.own_goal() };
+                let ball = shot_at * 0.3;
+                scene.ball(ball, Vec2::ZERO);
+                let ctx = scene.ctx();
+                for count in 1..=15_u8 {
+                    let places: [Vec2; 15] =
+                        core::array::from_fn(|index| penalty_wait_position(&ctx, index as u8, count, ours));
+                    let places = &places[..count as usize];
+                    for place in places {
+                        assert!(field.playing_area(-field.robot_radius).contains(*place), "{place}");
+                        // 1 m behind the ball as seen from the goal, to the robot's edge.
+                        let behind = (ball - *place).dot((shot_at - ball).normalize());
+                        assert!(
+                            behind - field.robot_radius >= 1000.0,
+                            "ours {ours}: {place} with the ball at {ball}"
+                        );
+                    }
+                    for (index, place) in places.iter().enumerate() {
+                        for other in &places[index + 1..] {
+                            assert!(
+                                place.distance(*other) > 2.0 * field.robot_radius,
+                                "{count} robots overlap"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_defensive_supporter_goes_to_the_defence_point() {
+        let mut scene = Scene::new();
+        scene.us(1, 0.0, 0.0);
+        let ctx = scene.ctx();
+        let mut know = know::update(&mut know::Memory::default(), &ctx, 1);
+        // Two points that cannot be mistaken for each other.
+        let zone = 5;
+        know.zones.all[zone].best_offence = Vec2::new(1000.0, 500.0);
+        know.zones.all[zone].best_defence = Vec2::new(-1000.0, -500.0);
+        let me = scene.me(1);
+        for defensive in [true, false] {
+            let role = Role::Supporter { zone: zone as u8, defensive };
+            let mut order = Order::new(&me);
+            tick(&ctx, &know, &me, &role, &mut Tactic::start(&role), &mut order);
+            let wanted =
+                if defensive { know.zones.all[zone].best_defence } else { know.zones.all[zone].best_offence };
+            assert_eq!(order.target(), Some(wanted));
+        }
+    }
+
+    #[test]
+    fn the_stop_wall_keeps_the_stop_distance() {
+        let mut scene = Scene::new();
+        scene.game(GameState::Stop);
+        for ball in [Vec2::new(2000.0, 1500.0), Vec2::new(-4000.0, -2500.0), Vec2::ZERO] {
+            scene.ball(ball, Vec2::ZERO);
+            let ctx = scene.ctx();
+            let wall = stop_wall_target(&ctx);
+            assert!(wall.distance(ball) - ctx.robot_radius() >= 500.0);
+            // Between the ball and our goal.
+            assert!(wall.distance(ctx.field.own_goal()) < ball.distance(ctx.field.own_goal()));
+        }
+    }
+}

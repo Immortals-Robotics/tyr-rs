@@ -71,7 +71,7 @@ pub fn formation(ctx: &Ctx<'_>, know: &Know) -> Formation {
             }
             formation
         }
-        Game::Kickoff { ours: true, ready } => our_kickoff(ctx, ready, robots),
+        Game::Kickoff { ours: true, ready } => our_kickoff(ctx, know, ready, robots),
         Game::Kickoff { ours: false, .. } => {
             let mut formation = with(Role::DefenceWall { kickoff: true });
             block_kickoff_lanes(&mut formation, ctx, robots);
@@ -153,7 +153,7 @@ fn defend(formation: &mut Formation, know: &Know, robots: usize, keep_one_forwar
     support(formation, know, robots, true);
 }
 
-fn our_kickoff(ctx: &Ctx<'_>, ready: bool, robots: usize) -> Formation {
+fn our_kickoff(ctx: &Ctx<'_>, know: &Know, ready: bool, robots: usize) -> Formation {
     let ball = ctx.ball_pos();
     let goal = ctx.field.own_goal();
     // Two receivers just behind the halfway line near the touch lines, two straight behind
@@ -175,6 +175,8 @@ fn our_kickoff(ctx: &Ctx<'_>, ready: bool, robots: usize) -> Formation {
     for (slot, target) in waiters.into_iter().enumerate() {
         formation.desire(Role::Waiter { slot: slot as u8, target, look_at: None }, robots);
     }
+    // Whoever is left must be in our half too, so it needs a place there.
+    support(&mut formation, know, robots, true);
     formation
 }
 
@@ -214,5 +216,114 @@ fn free_kick_is_due(ctx: &Ctx<'_>) -> bool {
     match ctx.world.referee.action_time_left {
         Some(left) => left < FREE_KICK_LATEST,
         None => ctx.game_elapsed() > FREE_KICK_WAIT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base::msg::GameState;
+
+    use super::*;
+    use crate::know;
+    use crate::testing::{Scene, US};
+
+    /// The formation for `robots` of ours in `scene`.
+    fn formation_of(scene: &Scene, robots: usize) -> Formation {
+        let ctx = scene.ctx();
+        let know = know::update(&mut know::Memory::default(), &ctx, robots);
+        formation(&ctx, &know)
+    }
+
+    fn full_field() -> Scene {
+        let mut scene = Scene::new();
+        for robot in 0..11 {
+            scene.us(robot, -5000.0 + 400.0 * robot as f32, -2000.0 + 350.0 * robot as f32);
+            scene.them(robot, 800.0 + 400.0 * robot as f32, 2000.0 - 350.0 * robot as f32);
+        }
+        scene
+    }
+
+    #[test]
+    fn no_two_supporters_share_a_zone() {
+        let target = Vec2::new(500.0, 500.0);
+        let games = [
+            GameState::Running,
+            GameState::Stop,
+            GameState::Kickoff { team: US, ready: false },
+            GameState::Kickoff { team: US.opposite(), ready: false },
+            GameState::FreeKick { team: US },
+            GameState::FreeKick { team: US.opposite() },
+            GameState::BallPlacement { team: US, target },
+            GameState::BallPlacement { team: US.opposite(), target },
+        ];
+        for game in games {
+            // The ball in either half, since a play may attack with one and defend with the other.
+            for ball_x in [-2500.0, 2500.0] {
+                let mut scene = full_field();
+                scene.ball(Vec2::new(ball_x, 300.0), Vec2::ZERO);
+                scene.game(game);
+                // More robots than any play has other roles for.
+                let formation = formation_of(&scene, 16);
+                let zones = formation.roles.iter().filter_map(|role| match role {
+                    Role::Supporter { zone, .. } => Some(*zone),
+                    _ => None,
+                });
+                let mut seen = [false; know::zones::MAX_ZONES];
+                for zone in zones {
+                    assert!(!seen[zone as usize], "{game:?}: two supporters in zone {zone}");
+                    seen[zone as usize] = true;
+                }
+                assert!(seen.iter().any(|seen| *seen), "{game:?}: no supporter at all");
+            }
+        }
+    }
+
+    #[test]
+    fn roles_differ_and_the_required_come_first() {
+        for robots in 1..=16 {
+            let mut scene = full_field();
+            scene.game(GameState::Running);
+            let formation = formation_of(&scene, robots);
+            assert!(formation.required <= formation.roles.len());
+            assert!(formation.roles.len() <= robots.max(formation.required));
+            for (index, role) in formation.roles.iter().enumerate() {
+                let twice = formation.roles.iter().skip(index + 1).any(|other| other.key() == role.key());
+                assert!(!twice, "{:?} twice with {robots} robots", role.key());
+            }
+        }
+    }
+
+    #[test]
+    fn a_free_kick_is_taken_without_a_countdown() {
+        let kick_of = |scene: &Scene| {
+            let formation = formation_of(scene, 8);
+            let kicker = formation.roles.iter().find_map(|role| match role {
+                Role::CircleBall { kick, .. } => Some(*kick),
+                _ => None,
+            });
+            kicker.expect("our free kick has a kicker")
+        };
+        let mut scene = full_field();
+        scene.game(GameState::FreeKick { team: US });
+
+        // No countdown from the referee: only the time in the state tells.
+        scene.world.referee.action_time_left = None;
+        scene.world.referee.since = scene.world.time;
+        assert_eq!(kick_of(&scene), Kick::None);
+        scene.world.referee.since = scene.world.time - FREE_KICK_WAIT - Duration::from_millis(100);
+        assert!(matches!(kick_of(&scene), Kick::Chip { .. }));
+
+        // With one, it decides.
+        scene.world.referee.action_time_left = Some(Duration::from_secs(4));
+        assert_eq!(kick_of(&scene), Kick::None);
+        scene.world.referee.action_time_left = Some(Duration::from_secs(1));
+        assert!(matches!(kick_of(&scene), Kick::Chip { .. }));
+    }
+
+    #[test]
+    fn nobody_has_a_role_in_a_halt() {
+        let mut scene = full_field();
+        scene.game(GameState::Halt);
+        assert!(formation_of(&scene, 11).roles.is_empty());
     }
 }

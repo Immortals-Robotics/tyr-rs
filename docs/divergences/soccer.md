@@ -19,7 +19,7 @@ section "Open questions" at the end lists what looks doubtful in C# and was kept
   tactic's memory is one enum per robot, skills are free functions that fill an `Order`,
   knowledge is computed once per tick into `Know`. `soccer::State` derives `Record`, so the
   AI can be reloaded with its state.
-- Test: `soccer/tests/tick.rs::the_same_inputs_give_the_same_outputs`
+- Test: `soccer/tests/game.rs::the_same_inputs_give_the_same_outputs`
 - Parity: none by itself.
 
 ### Navigation runs inside the soccer tick
@@ -94,7 +94,7 @@ section "Open questions" at the end lists what looks doubtful in C# and was kept
 - What Rust does: each robot has an owner. Soccer computes a command for AI and manual
   robots alike and gives no role to a manual one; a benched robot gets no command from
   soccer. `tyr::safety` decides what is sent.
-- Test: `soccer/tests/rules.rs::manual_and_benched_robots_take_no_role`
+- Test: `soccer/tests/game.rs::manual_and_benched_robots_take_no_role`
 - Parity: none.
 
 ### The older interception is gone
@@ -120,7 +120,7 @@ section "Open questions" at the end lists what looks doubtful in C# and was kept
 - What C# does: closes the opponent half only in their kickoff. C++ closed it in ours too.
 - What Rust does: every robot but the one circling the ball gets `avoid_opp_half` in any
   kickoff.
-- Test: `soccer/tests/rules.rs::at_a_kickoff_everyone_stays_in_our_half`
+- Test: `soccer/tests/game.rs::at_a_kickoff_everyone_stays_in_our_half`
 - Parity: our kickoff only.
 
 ### No kick while the ball may not be touched
@@ -129,7 +129,7 @@ section "Open questions" at the end lists what looks doubtful in C# and was kept
 - What C# does: each tactic checks the referee state where its author thought of it.
 - What Rust does: the frame removes the kick of every robot while `Game::may_touch_ball()`
   is false, and removes kick and dribbler that the robot's hardware lacks.
-- Test: `soccer/tests/rules.rs::nobody_kicks_while_the_ball_may_not_be_touched`
+- Test: `soccer/tests/game.rs::nobody_kicks_while_the_ball_may_not_be_touched`
 - Parity: none where C# was right.
 
 ### Gaps towards the goal are computed, not sampled
@@ -295,7 +295,7 @@ section "Open questions" at the end lists what looks doubtful in C# and was kept
 
 ## Bugs
 
-### The frame
+In the order of the layers: the frame, knowledge, skills, tactics.
 
 ### A sent command counts from the tick after it and the last one not at all
 - Kind: bug
@@ -359,7 +359,17 @@ section "Open questions" at the end lists what looks doubtful in C# and was kept
 - Test: `soccer::plays::tests::no_two_supporters_share_a_zone`
 - Parity: only with more supporters than usable zones.
 
-### Knowledge
+### At our kickoff the ninth to eleventh robot had no role
+- Kind: bug
+- TyrSharp: `Soccer/Plays/OurKickoff.cs:42-51` at 568d84c
+- What C# does: the play names eight roles; the supporters that would take the other robots
+  are commented out. A robot without a role stands where it is, which after a stop can be
+  in the opponent half, where no robot of ours may be at our kickoff.
+- What Rust does: the robots that are left get the zones of our half that defend best.
+- Test: `soccer/tests/game.rs::every_robot_on_the_field_gets_one_role_and_no_role_is_given_twice`,
+  `soccer/tests/game.rs::at_a_kickoff_everyone_stays_in_our_half`
+- Parity: only with more than eight robots.
+
 
 ### Robots block what lies between their tangents
 - Kind: bug
@@ -531,7 +541,6 @@ section "Open questions" at the end lists what looks doubtful in C# and was kept
 - Test: `soccer::know::attack::tests::clearing_chips_over_a_blocker_and_shoots_without_one`
 - Parity: the first tick after a change of attacker.
 
-### Skills
 
 ### A ball that has passed, or flies overhead, is no imminent impact
 - Kind: bug
@@ -612,7 +621,6 @@ section "Open questions" at the end lists what looks doubtful in C# and was kept
 - Test: `soccer::skills::defend::tests::a_marker_does_not_stand_behind_the_ball`
 - Parity: only with an opponent within 220 mm of the ball.
 
-### Tactics
 
 ### Circling: the approach was too fast to stop at the ball
 - Kind: bug
