@@ -734,20 +734,13 @@ pub fn load(table: &Table) -> State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cfg::tests::demo_session;
-    use base::{Duration, Timestamp};
-
-    fn at(seconds: f64) -> Timestamp {
-        Timestamp::from_nanos(1_000_000_000_000) + Duration::from_secs_f64(seconds)
-    }
+    use crate::testing::{Recording, at};
 
     /// The state of the pane over a demo session, `seconds` into it.
     fn demo(name: &str, seconds: f64) -> State {
-        let (reader, dir) = demo_session(name, 30.0);
+        let recording = Recording::demo(name, 30.0);
         let mut state = State::default();
-        state.recorded.update(&reader, 1, at(seconds));
-        drop(reader);
-        std::fs::remove_dir_all(dir).unwrap();
+        state.recorded.update(&recording.reader, 1, at(seconds));
         rebuild(&mut state);
         state
     }

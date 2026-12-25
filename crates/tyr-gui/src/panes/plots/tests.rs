@@ -1,35 +1,19 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 use base::Timestamp;
-use record::reader::{Reader, State as SessionState};
 
 use super::browser::{Row, rows};
 use super::*;
-use crate::index::{Ingest, TickStream};
+use crate::index::TickStream;
 use crate::sites::SiteFilter;
+use crate::testing::Recording;
 use crate::transport::Transport;
 use crate::widgets::search::Query;
 
-/// A demo session, opened, and the index of all of it.
-fn demo(name: &str, seconds: f64) -> (Reader, Index, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("tyr-gui-plots-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    crate::demo::write(&dir, Timestamp::from_nanos(1_000_000_000_000), seconds).unwrap();
-    let reader = Reader::open(&dir).unwrap();
-    let (mut ingest, mut index) = (Ingest::default(), Index::default());
-    while !index.complete {
-        index.apply(ingest.run(&reader, u64::MAX, true));
-    }
-    (reader, index, dir)
-}
-
 /// Runs frames of the pane without a window, and tessellates what they paint.
-fn show(state: &mut State, sites: &mut SiteFilter, reader: &Reader, index: &Index, dir: &std::path::Path) {
+fn show(state: &mut State, sites: &mut SiteFilter, session: Session<'_>) {
     let ctx = egui::Context::default();
-    let range = reader.time_range();
-    let session = Session { serial: 1, reader, index, name: "test", dir, state: SessionState::Closed, range };
-    let mut transport = Transport { cursor: range.1, ..Default::default() };
+    let mut transport = Transport { cursor: session.range.1, ..Default::default() };
     for _ in 0..3 {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let mut cx = Cx {
@@ -39,7 +23,7 @@ fn show(state: &mut State, sites: &mut SiteFilter, reader: &Reader, index: &Inde
                 sites,
                 actions: &mut Vec::new(),
                 gl: None,
-                root: dir,
+                root: session.dir,
             };
             super::ui(ui, &mut cx, state);
         });
@@ -58,7 +42,8 @@ fn members(model: &Model, stream: &str, name: &str) -> Picked {
 
 #[test]
 fn the_browser_lists_streams_plots_and_families() {
-    let (reader, index, dir) = demo("browser", 1.0);
+    let recording = Recording::demo("browser", 1.0);
+    let (reader, index) = (&recording.reader, recording.index());
     let mut sites = SiteFilter::default();
     let model = Model::build(&index, reader.sites(), &sites);
     assert!(!model.unnamed);
@@ -93,8 +78,6 @@ fn the_browser_lists_streams_plots_and_families() {
     // A call site hidden in the filter is not offered.
     sites.set_visible(speed.key.1, false);
     assert_eq!(Model::build(&index, reader.sites(), &sites).total, model.total - 12);
-    drop(reader);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Everything that identifies and styles the open plots.
@@ -106,10 +89,11 @@ fn outline(state: &State) -> String {
 
 #[test]
 fn open_plots_survive_a_restart_and_find_their_series_again() {
-    let (reader, index, dir) = demo("restart", 1.0);
+    let recording = Recording::demo("restart", 1.0);
+    let index = recording.index();
     let mut sites = SiteFilter::default();
     let mut state = State::default();
-    show(&mut state, &mut sites, &reader, &index, &dir);
+    show(&mut state, &mut sites, recording.session(&index));
     let picked =
         [("soccer blue", "robot speed"), ("soccer yellow", "robot speed"), ("vision", "ball position")];
     for (stream, name) in picked {
@@ -130,10 +114,10 @@ fn open_plots_survive_a_restart_and_find_their_series_again() {
 
     // Before the session has any series all of them wait, also when drawn.
     let empty = Index::default();
-    show(&mut loaded, &mut sites, &reader, &empty, &dir);
+    show(&mut loaded, &mut sites, recording.session(&empty));
     assert!(loaded.plots.iter().flat_map(|plot| &plot.series).all(|series| series.at.is_none()));
     // Then each is attached to the series it was.
-    show(&mut loaded, &mut sites, &reader, &index, &dir);
+    show(&mut loaded, &mut sites, recording.session(&index));
     for series in loaded.plots.iter().flat_map(|plot| &plot.series) {
         let at = series.at.expect("the session has them all");
         assert_eq!(series_id(&index, &index.series[at as usize]), series.id);
@@ -142,9 +126,7 @@ fn open_plots_survive_a_restart_and_find_their_series_again() {
     assert_eq!(outline(&loaded).lines().last(), text.lines().last(), "and drawing changes nothing");
 
     // A shorter index of the same session (reopened) must not be read out of bounds.
-    show(&mut loaded, &mut sites, &reader, &empty, &dir);
-    drop(reader);
-    std::fs::remove_dir_all(dir).unwrap();
+    show(&mut loaded, &mut sites, recording.session(&empty));
 }
 
 #[test]
@@ -193,8 +175,8 @@ plots = [1, {}, { range = [5, 1], series = [{}, { site = -1 }, { module = 4, sit
 /// Whatever is plotted, the pane must come out of it alive.
 #[test]
 fn hostile_values_and_times_are_drawn_without_a_panic() {
-    let (reader, _, dir) = demo("hostile", 0.5);
-    let start = reader.time_range().0;
+    let recording = Recording::demo("hostile", 0.5);
+    let start = recording.reader.time_range().0;
     let values = [
         vec![f64::NAN; 50],
         vec![f64::MAX, f64::MIN, f64::INFINITY, 0.0, f64::NEG_INFINITY],
@@ -230,9 +212,7 @@ fn hostile_values_and_times_are_drawn_without_a_panic() {
             for plot in &mut state.plots {
                 plot.values = values;
             }
-            show(&mut state, &mut SiteFilter::default(), &reader, &index, &dir);
+            show(&mut state, &mut SiteFilter::default(), recording.session(&index));
         }
     }
-    drop(reader);
-    std::fs::remove_dir_all(dir).unwrap();
 }

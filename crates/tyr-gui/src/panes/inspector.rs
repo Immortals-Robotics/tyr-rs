@@ -630,7 +630,7 @@ pub fn load(table: &Table) -> State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cfg::tests::demo_session;
+    use crate::testing::Recording;
     use base::msg::WorldFrame;
 
     /// The rows of the world frame `seconds` into a demo session.
@@ -640,10 +640,11 @@ mod tests {
         search: &str,
         opened: Option<&[&str]>,
     ) -> (Vec<Field>, usize, usize) {
-        let (reader, dir) = demo_session(name, seconds + 0.01);
+        let recording = Recording::demo(name, seconds + 0.01);
+        let reader = &recording.reader;
         let start = reader.time_range().0;
         let id = reader.streams().find(|id| id.kind == Kind::Message).unwrap();
-        assert_eq!(stream_label(&reader, id).as_deref(), Some("vision WorldFrame"));
+        assert_eq!(stream_label(reader, id).as_deref(), Some("vision WorldFrame"));
         let record = reader.at(id, start + Duration::from_secs_f64(seconds)).unwrap();
         let query = Query::parse(search);
         let opened: Option<BTreeSet<String>> =
@@ -654,10 +655,7 @@ mod tests {
             Row::Field(field) => field.clone(),
             other => panic!("{other:?}"),
         });
-        let result = (fields.collect(), walk.passing, walk.fields);
-        drop(reader);
-        std::fs::remove_dir_all(dir).unwrap();
-        result
+        (fields.collect(), walk.passing, walk.fields)
     }
 
     fn find<'a>(rows: &'a [Field], path: &str) -> &'a Field {
@@ -721,9 +719,10 @@ mod tests {
 
     #[test]
     fn a_tick_is_shown_like_a_message() {
-        let (reader, dir) = demo_session("tick", 1.0);
+        let recording = Recording::demo("tick", 1.0);
+        let reader = &recording.reader;
         let id = StreamId::tick(4, Some(TeamColor::Blue));
-        assert_eq!(stream_label(&reader, id).as_deref(), Some("soccer blue tick"));
+        assert_eq!(stream_label(reader, id).as_deref(), Some("soccer blue tick"));
         let start = reader.time_range().0;
         let record = reader.at(id, start + Duration::from_millis(505)).unwrap();
         let query = Query::default();
@@ -742,13 +741,12 @@ mod tests {
         );
         assert_eq!((text("config_version"), text("commands_sent")), ("1".into(), "none".into()));
         assert_eq!((text("debug lost"), text("feedback")), ("no".into(), "none".into()));
-        drop(reader);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn copying_a_branch_copies_the_values_in_it() {
-        let (reader, dir) = demo_session("copy", 0.1);
+        let recording = Recording::demo("copy", 0.1);
+        let reader = &recording.reader;
         let start = reader.time_range().0;
         let id = reader.streams().find(|id| id.kind == Kind::Message).unwrap();
         let record = reader.at(id, start);
@@ -757,15 +755,13 @@ mod tests {
             _ => panic!("not a message"),
         };
         let field = Field { path: "robots[0][1]".into(), open: Some(false), ..Field::default() };
-        let text = copy_of(&reader, record, &field, start);
+        let text = copy_of(reader, record, &field, start);
         let position = world.robots[0].iter().nth(1).unwrap().1.position;
         assert_eq!(
             text.lines().next().unwrap(),
             format!("robots[0][1].position = ({}, {})", position.x, position.y)
         );
         assert!(text.lines().all(|line| line.starts_with("robots[0][1].")), "not robot 11: {text}");
-        drop(reader);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

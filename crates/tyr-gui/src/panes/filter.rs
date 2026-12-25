@@ -609,25 +609,16 @@ fn short(count: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::demo;
-    use crate::index::Ingest;
+    use crate::testing::Recording;
     use record::item::Level;
 
     fn demo_tree(name: &str) -> Tree {
-        let dir = std::env::temp_dir().join(format!("tyr-gui-filter-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        demo::write(&dir, Timestamp::from_nanos(1_000_000_000_000), 6.5).unwrap();
-        let reader = Reader::open(&dir).unwrap();
-        let (mut ingest, mut index) = (Ingest::default(), Index::default());
-        while !index.complete {
-            index.apply(ingest.run(&reader, 4096, true));
-        }
-        let tree = Tree::build(&reader, &index);
+        let recording = Recording::demo(name, 6.5);
+        let (reader, index) = (&recording.reader, recording.index());
+        let tree = Tree::build(reader, &index);
         assert_eq!(tree.leaves().count(), reader.sites().iter().count());
         let used: u64 = index.site_use.values().map(|used| used.count).sum();
         assert_eq!(tree.leaves().map(|(_, _, leaf)| leaf.count).sum::<u64>(), used);
-        drop(reader);
-        std::fs::remove_dir_all(dir).unwrap();
         tree
     }
 

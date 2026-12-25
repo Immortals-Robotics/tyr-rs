@@ -382,45 +382,25 @@ fn config_text(reader: &Reader, record: u64) -> Result<(u64, &str), String> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use std::path::PathBuf;
-
+mod tests {
     use super::*;
-    use crate::demo;
+    use crate::testing::{Recording, START, TempDir, at};
     use base::containers::FixedVec;
     use base::{Duration, RobotArray, Vec2};
     use config::Config;
     use record::store::{SegmentSize, Writer};
 
     const SIZE: SegmentSize = SegmentSize { bytes: 1 << 20, rows: 1 << 10 };
-    const START: Timestamp = Timestamp::from_nanos(1_000_000_000_000);
-
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tyr-gui-cfg-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
-    }
-
-    fn at(seconds: f64) -> Timestamp {
-        START + Duration::from_secs_f64(seconds)
-    }
-
-    /// A finished demo session of `seconds` seconds and its directory.
-    pub(crate) fn demo_session(name: &str, seconds: f64) -> (Reader, PathBuf) {
-        let dir = temp(name);
-        demo::write(&dir, START, seconds).unwrap();
-        (Reader::open(&dir).unwrap(), dir)
-    }
-
     fn value<'a>(recorded: &'a Recorded, path: &str) -> &'a str {
         recorded.values[recorded.by_path[path]].as_deref().unwrap()
     }
 
     #[test]
     fn the_demo_configuration_is_read_back_at_every_moment() {
-        let (reader, dir) = demo_session("demo", 30.0);
+        let recording = Recording::demo("config", 30.0);
+        let reader = &recording.reader;
         let mut recorded = Recorded::default();
-        assert!(!recorded.update(&reader, 1, at(1.0)));
+        assert!(!recorded.update(reader, 1, at(1.0)));
         assert_eq!(recorded.problems().count(), 0, "{:?}", recorded.problems().collect::<Vec<_>>());
         assert_eq!(recorded.entries.len(), 12);
         assert!(recorded.values.iter().all(Option::is_some));
@@ -448,24 +428,23 @@ pub(crate) mod tests {
 
         assert_eq!(recorded.changes.len(), 3, "also those after the cursor");
         let generation = recorded.generation;
-        recorded.update(&reader, 1, at(7.9));
+        recorded.update(reader, 1, at(7.9));
         assert_eq!(recorded.generation, generation, "no change was crossed");
-        recorded.update(&reader, 1, at(8.0));
+        recorded.update(reader, 1, at(8.0));
         assert_eq!(value(&recorded, "soccer.goalie.box_notch"), "900.0");
         assert_eq!((recorded.version, recorded.generation), (Some(2), generation + 1));
-        recorded.update(&reader, 1, at(29.0));
+        recorded.update(reader, 1, at(29.0));
         assert_eq!(value(&recorded, "soccer.attack.aggressive"), "true");
         assert_eq!(value(&recorded, "soccer.attack.shot_cone"), "30.0");
         assert_eq!(recorded.version, Some(3));
-        recorded.update(&reader, 1, at(1.0));
+        recorded.update(reader, 1, at(1.0));
         assert_eq!(value(&recorded, "soccer.goalie.box_notch"), "600.0", "back in time");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn newer_values_replace_the_changes_before_them() {
-        let dir = temp("values");
-        let mut writer = Writer::create(&dir, START, START, "test", SIZE).unwrap();
+        let dir = TempDir::new("values");
+        let mut writer = Writer::create(dir.path(), START, START, "test", SIZE).unwrap();
         let schema = r#"values = [{ path = "a", type = "int", default = 0, restart = "process" }]"#;
         let mut put = |part, version, seconds, text: &str| {
             writer.config(part, version, at(seconds), text.as_bytes()).unwrap();
@@ -477,29 +456,29 @@ pub(crate) mod tests {
         put(ConfigPart::Change, 4, 3.0, "changes = [{ path = 'a', old = 3, new = 4, source = 'edit' }]");
         put(ConfigPart::Change, 5, 4.0, "changes = [");
         writer.close();
-        let reader = Reader::open(&dir).unwrap();
+        let recording = Recording::open(dir);
+        let reader = &recording.reader;
         let mut recorded = Recorded::default();
         for (seconds, now, version, pending) in
             [(0.5, "1", 1, false), (1.5, "2", 2, true), (2.5, "3", 3, false), (3.5, "4", 4, true)]
         {
-            recorded.update(&reader, 1, at(seconds));
+            recorded.update(reader, 1, at(seconds));
             assert_eq!((value(&recorded, "a"), recorded.version), (now, Some(version)));
             assert_eq!(recorded.is_pending(0), pending, "{seconds}");
         }
         assert_eq!(recorded.problems().count(), 1, "the broken change is reported");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_session_without_config_has_no_entries() {
-        let dir = temp("none");
-        Writer::create(&dir, START, START, "test", SIZE).unwrap().close();
-        let reader = Reader::open(&dir).unwrap();
+        let dir = TempDir::new("none");
+        Writer::create(dir.path(), START, START, "test", SIZE).unwrap().close();
+        let recording = Recording::open(dir);
+        let reader = &recording.reader;
         let mut recorded = Recorded::default();
-        recorded.update(&reader, 1, at(0.0));
+        recorded.update(reader, 1, at(0.0));
         assert!(recorded.entries.is_empty() && recorded.changes.is_empty());
         assert_eq!((recorded.version, recorded.problems().count()), (None, 0));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

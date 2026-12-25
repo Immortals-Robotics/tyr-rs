@@ -293,13 +293,12 @@ mod tests {
 
     use super::*;
     use crate::demo;
+    use crate::testing::TempDir;
 
     /// Newest first, as they are listed.
     fn sessions(test: &str) -> Vec<Session> {
         // The version this build reads is only known from a session it wrote.
-        let (dir, listed) = two_demos(test);
-        let readable = listed[0].version;
-        std::fs::remove_dir_all(dir).unwrap();
+        let readable = two_demos(test).1[0].version;
         let session = |name: &str, hour: i64, bytes, version, live| Session {
             path: Path::new("/sessions").join(name),
             created: Timestamp::from_nanos(hour * 3_600_000_000_000),
@@ -315,14 +314,15 @@ mod tests {
         ]
     }
 
-    fn two_demos(name: &str) -> (PathBuf, Vec<Session>) {
-        let dir = std::env::temp_dir().join(format!("tyr-gui-sessions-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    /// A directory with two sessions and a directory that is none.
+    fn two_demos(label: &str) -> (TempDir, Vec<Session>) {
+        let dir = TempDir::new(label);
         for (name, start) in [("first", 1_000), ("second", 2_000)] {
-            demo::write(&dir.join(name), Timestamp::from_nanos(start * 1_000_000_000), 0.2).unwrap();
+            let start = Timestamp::from_nanos(start * 1_000_000_000);
+            demo::write(&dir.path().join(name), start, 0.2).unwrap();
         }
-        std::fs::create_dir(dir.join("not a session")).unwrap();
-        let listed = list(dir.clone()).sessions.unwrap();
+        std::fs::create_dir(dir.path().join("not a session")).unwrap();
+        let listed = list(dir.path().to_path_buf()).sessions.unwrap();
         (dir, listed)
     }
 
@@ -364,9 +364,9 @@ mod tests {
         let (dir, listed) = two_demos("list");
         assert_eq!(listed.iter().map(name).collect::<Vec<_>>(), ["second", "first"]);
         assert!(listed.iter().all(|session| is_readable(session) && !session.live && session.bytes > 0));
-        std::fs::remove_dir_all(&dir).unwrap();
-        let gone = list(dir.clone()).sessions.err().unwrap();
-        assert_eq!(gone, format!("The directory {} does not exist.", dir.display()));
+        std::fs::remove_dir_all(dir.path()).unwrap();
+        let gone = list(dir.path().to_path_buf()).sessions.err().unwrap();
+        assert_eq!(gone, format!("The directory {} does not exist.", dir.path().display()));
     }
 
     #[test]

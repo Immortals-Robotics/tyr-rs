@@ -549,12 +549,12 @@ fn clip_line(through: Vec2, direction: Angle, half: Vec2) -> Option<[Vec2; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::demo;
     use crate::panes::field::world;
+    use crate::testing::{Recording, at};
     use base::{Module, Timestamp};
     use record::buffer::Buffer;
     use record::draw;
-    use record::reader::{Body as RecordBody, Reader, StreamId};
+    use record::reader::{Body as RecordBody, StreamId};
     use record::sink::{Context, install};
 
     const TEXTS: TextView = TextView { min_size: 0.0, flip: false };
@@ -596,12 +596,9 @@ mod tests {
 
     #[test]
     fn a_demo_tick_shows_every_kind_of_shape() {
-        let dir = std::env::temp_dir().join(format!("tyr-gui-field-scene-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let start = Timestamp::from_nanos(1_000_000_000_000);
-        demo::write(&dir, start, 1.0).unwrap();
-        let reader = Reader::open(&dir).unwrap();
-        let cursor = start + Duration::from_millis(900);
+        let recording = Recording::demo("scene", 1.0);
+        let reader = &recording.reader;
+        let cursor = at(0.9);
         let record =
             reader.at(StreamId::tick(Module::Soccer as u8, Some(TeamColor::Yellow)), cursor).unwrap();
         let RecordBody::Tick(tick) = reader.get(record).unwrap().body else { panic!() };
@@ -636,8 +633,8 @@ mod tests {
         assert_eq!(rest.len(), all.len() - 6);
 
         // The world comes in between the field and the drawings.
-        let frame = reader.at(world::stream(&reader).unwrap(), cursor).unwrap();
-        let world = world::read(&reader, frame).unwrap();
+        let frame = reader.at(world::stream(reader).unwrap(), cursor).unwrap();
+        let world = world::read(reader, frame).unwrap();
         let selected = Some((TeamColor::Blue, RobotId::from_index(2)));
         let layer = WorldLayer { world: &world, freshness: Freshness::Fresh, selected };
         let tick = TickLayer { stream: 0, debug: tick.debug, freshness: Freshness::Fresh };
@@ -652,8 +649,6 @@ mod tests {
         assert!(scene.prims.is_sorted_by_key(rank));
         let robots = scene.prims.iter().filter(|prim| prim.origin == Origin::Robot);
         assert_eq!(robots.count(), 12 * 2 + 1, "a body and an id each, and a ring around one");
-        drop(reader);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

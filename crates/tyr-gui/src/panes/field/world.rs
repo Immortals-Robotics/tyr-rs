@@ -166,20 +166,17 @@ fn nanos(value: &Value<'_>) -> Option<Timestamp> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::demo;
+    use crate::testing::{Recording, at};
     use base::msg::WorldFrame;
 
     #[test]
     fn a_demo_frame_reads_the_same_by_name_as_by_type() {
-        let dir = std::env::temp_dir().join(format!("tyr-gui-field-world-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let start = Timestamp::from_nanos(1_000_000_000_000);
-        demo::write(&dir, start, 1.0).unwrap();
-        let reader = Reader::open(&dir).unwrap();
-        let stream = stream(&reader).unwrap();
-        let record = reader.at(stream, start + Duration::from_millis(500)).unwrap();
+        let recording = Recording::demo("world", 1.0);
+        let reader = &recording.reader;
+        let stream = stream(reader).unwrap();
+        let record = reader.at(stream, at(0.5)).unwrap();
 
-        let world = read(&reader, record).unwrap();
+        let world = read(reader, record).unwrap();
         let Body::Message(message) = reader.get(record).unwrap().body else { panic!() };
         let typed: WorldFrame = message.read().unwrap();
         assert_eq!(world.field, FieldGeometry::DIVISION_B);
@@ -194,10 +191,8 @@ mod tests {
         assert_eq!(ball.unseen, Duration::ZERO);
 
         // A record that is no world frame, and one that is not there yet.
-        assert_eq!(read(&reader, 0), None);
-        assert_eq!(read(&reader, u64::MAX), None);
-        drop(reader);
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(read(reader, 0), None);
+        assert_eq!(read(reader, u64::MAX), None);
     }
 
     fn point(x: f32, y: f32) -> Value<'static> {

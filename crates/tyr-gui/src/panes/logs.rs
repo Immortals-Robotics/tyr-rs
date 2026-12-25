@@ -769,62 +769,9 @@ fn menu(ui: &Ui, cx: &mut Cx<'_>, state: &mut State, session: &Session<'_>) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
-    use crate::demo;
     use crate::index::Ingest;
-    use record::reader::State as SessionState;
-
-    const START: Timestamp = Timestamp::from_nanos(1_000_000_000_000);
-
-    struct Demo {
-        reader: Reader,
-        index: Index,
-        ingest: Ingest,
-        dir: PathBuf,
-    }
-
-    impl Demo {
-        /// A demo session of `seconds` seconds, opened but not indexed yet.
-        fn new(name: &str, seconds: f64) -> Self {
-            let dir = std::env::temp_dir().join(format!("tyr-gui-logs-{}-{name}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            demo::write(&dir, START, seconds).unwrap();
-            let reader = Reader::open(&dir).unwrap();
-            Self { reader, index: Index::default(), ingest: Ingest::default(), dir }
-        }
-
-        fn grow(&mut self, records: u64) {
-            self.index.apply(self.ingest.run(&self.reader, records, true));
-        }
-
-        fn whole(name: &str, seconds: f64) -> Self {
-            let mut demo = Self::new(name, seconds);
-            while !demo.index.complete {
-                demo.grow(4096);
-            }
-            demo
-        }
-
-        fn session(&self) -> Session<'_> {
-            Session {
-                serial: 1,
-                reader: &self.reader,
-                index: &self.index,
-                name: "demo",
-                dir: &self.dir,
-                state: SessionState::Closed,
-                range: self.reader.time_range(),
-            }
-        }
-    }
-
-    impl Drop for Demo {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
+    use crate::testing::{Recording, at};
 
     fn filter(level: Level, search: &str, sites: &SiteFilter, index: &Index) -> Filter {
         let query = Query::parse(search);
@@ -833,12 +780,12 @@ mod tests {
 
     /// The filter written the plain way.
     fn expected(
-        demo: &Demo,
+        demo: &Recording,
+        index: &Index,
         sites: &SiteFilter,
         level: Level,
         passes: impl Fn(&str, &str) -> bool,
     ) -> Vec<u32> {
-        let index = &demo.index;
         let stream = |log: &LogRef| {
             let stream = &index.streams[log.stream as usize];
             stream_name(stream.module, stream.team)
@@ -853,24 +800,25 @@ mod tests {
 
     #[test]
     fn filtering_as_the_session_grows_gives_the_same_as_filtering_all_of_it() {
-        let mut demo = Demo::new("grow", 6.0);
+        let demo = Recording::demo("grow", 6.0);
+        let (mut ingest, mut index) = (Ingest::default(), Index::default());
         let sites = SiteFilter::default();
         let mut lines = Lines::default();
-        while !demo.index.complete {
-            demo.grow(97);
-            let data = Data::new(&demo.session(), &sites);
+        while !index.complete {
+            index.apply(ingest.run(&demo.reader, 97, true));
+            let data = Data::new(&demo.session(&index), &sites);
             let mut chunks = 3;
-            lines.update(&data, filter(Level::Debug, "ROBOT -blue -goalie", &sites, &demo.index), || {
+            lines.update(&data, filter(Level::Debug, "ROBOT -blue -goalie", &sites, &index), || {
                 chunks -= 1;
                 chunks > 0
             });
         }
-        let data = Data::new(&demo.session(), &sites);
-        lines.update(&data, filter(Level::Debug, "robot -blue -goalie", &sites, &demo.index), || true);
+        let data = Data::new(&demo.session(&index), &sites);
+        lines.update(&data, filter(Level::Debug, "robot -blue -goalie", &sites, &index), || true);
         let passes = |text: &str, stream: &str| {
             text.contains("robot") && !text.contains("goalie") && !stream.contains("blue")
         };
-        let expected = expected(&demo, &sites, Level::Debug, passes);
+        let expected = expected(&demo, &index, &sites, Level::Debug, passes);
         assert!(expected.len() > 1000);
         assert_eq!(lines.shown.rows, expected);
         assert_eq!(lines.version, 1, "growing never starts over");
@@ -879,44 +827,46 @@ mod tests {
 
     #[test]
     fn a_new_filter_replaces_the_lines_once_it_is_through() {
-        let demo = Demo::whole("change", 6.0);
+        let demo = Recording::demo("change", 6.0);
+        let index = demo.index();
         let mut sites = SiteFilter::default();
         let mut lines = Lines::default();
         lines.update(
-            &Data::new(&demo.session(), &sites),
-            filter(Level::Info, "", &sites, &demo.index),
+            &Data::new(&demo.session(&index), &sites),
+            filter(Level::Info, "", &sites, &index),
             || true,
         );
         let before = lines.shown.rows.clone();
-        assert_eq!(before, expected(&demo, &sites, Level::Info, |_, _| true));
+        assert_eq!(before, expected(&demo, &index, &sites, Level::Info, |_, _| true));
 
-        let noisy = demo.index.logs.iter().find(|log| log.level == Level::Debug).unwrap().site;
-        let other = filter(Level::Debug, "", &sites, &demo.index);
+        let noisy = index.logs.iter().find(|log| log.level == Level::Debug).unwrap().site;
+        let other = filter(Level::Debug, "", &sites, &index);
         let mut chunks = 2;
-        lines.update(&Data::new(&demo.session(), &sites), other.clone(), || {
+        lines.update(&Data::new(&demo.session(&index), &sites), other.clone(), || {
             chunks -= 1;
             chunks > 0
         });
         assert_eq!(lines.shown.rows, before, "the old lines stay while the new ones are looked for");
         assert_eq!(lines.done(), CHUNK);
-        lines.update(&Data::new(&demo.session(), &sites), other, || true);
-        assert_eq!(lines.shown.rows.len(), demo.index.logs.len());
+        lines.update(&Data::new(&demo.session(&index), &sites), other, || true);
+        assert_eq!(lines.shown.rows.len(), index.logs.len());
 
         sites.set_visible(noisy, false);
-        let hiding = filter(Level::Debug, "", &sites, &demo.index);
-        lines.update(&Data::new(&demo.session(), &sites), hiding, || true);
-        assert_eq!(lines.shown.rows, expected(&demo, &sites, Level::Debug, |_, _| true));
-        assert_eq!(lines.shown.rows.len() + lines.shown.hidden, demo.index.logs.len());
+        let hiding = filter(Level::Debug, "", &sites, &index);
+        lines.update(&Data::new(&demo.session(&index), &sites), hiding, || true);
+        assert_eq!(lines.shown.rows, expected(&demo, &index, &sites, Level::Debug, |_, _| true));
+        assert_eq!(lines.shown.rows.len() + lines.shown.hidden, index.logs.len());
     }
 
     #[test]
     fn the_cursor_row_is_the_last_line_at_or_before_it() {
-        let demo = Demo::whole("cursor", 6.0);
+        let demo = Recording::demo("cursor", 6.0);
+        let index = demo.index();
         let sites = SiteFilter::default();
         let mut lines = Lines::default();
-        let warnings = filter(Level::Warn, "", &sites, &demo.index);
-        lines.update(&Data::new(&demo.session(), &sites), warnings, || true);
-        let logs = &demo.index.logs;
+        let warnings = filter(Level::Warn, "", &sites, &index);
+        lines.update(&Data::new(&demo.session(&index), &sites), warnings, || true);
+        let logs = &index.logs;
         let times: Vec<Timestamp> = lines.shown.rows.iter().map(|at| logs[*at as usize].time).collect();
         assert!(times.len() > 3);
         assert_eq!(lines.until(logs, times[0] - base::Duration::from_nanos(1)), 0, "none yet");
@@ -928,15 +878,16 @@ mod tests {
 
     #[test]
     fn groups_count_up_to_the_cursor_wherever_it_comes_from() {
-        let demo = Demo::whole("groups", 7.0);
+        let demo = Recording::demo("groups", 7.0);
+        let index = demo.index();
         let sites = SiteFilter::default();
         let mut lines = Lines::default();
-        let all = filter(Level::Debug, "", &sites, &demo.index);
-        lines.update(&Data::new(&demo.session(), &sites), all, || true);
-        let logs = &demo.index.logs;
+        let all = filter(Level::Debug, "", &sites, &index);
+        lines.update(&Data::new(&demo.session(&index), &sites), all, || true);
+        let logs = &index.logs;
         // There and back again.
         for tenth in [0, 3, 20, 55, 70, 31, 5, 0] {
-            let cursor = START + base::Duration::from_millis(100 * tenth);
+            let cursor = at(f64::from(tenth) / 10.0);
             let mut expected: HashMap<(u16, u32, &str), GroupRow> = HashMap::new();
             for log in logs.iter().filter(|log| log.time <= cursor) {
                 let key = (log.stream, log.site, log_text(&demo.reader, log).unwrap());
@@ -955,12 +906,13 @@ mod tests {
 
     #[test]
     fn groups_sort_by_count_and_level() {
-        let demo = Demo::whole("sort", 7.0);
+        let demo = Recording::demo("sort", 7.0);
+        let index = demo.index();
         let sites = SiteFilter::default();
-        let data = Data::new(&demo.session(), &sites);
+        let data = Data::new(&demo.session(&index), &sites);
         let mut lines = Lines::default();
-        lines.update(&data, filter(Level::Debug, "", &sites, &demo.index), || true);
-        let mut rows = lines.shown.groups.at(&demo.index.logs, Timestamp::MAX);
+        lines.update(&data, filter(Level::Debug, "", &sites, &index), || true);
+        let mut rows = lines.shown.groups.at(&index.logs, Timestamp::MAX);
         sort_groups(&mut rows, Some((1, true)), &data);
         assert!(rows.is_sorted_by_key(|row| std::cmp::Reverse(row.count)));
         sort_groups(&mut rows, Some((2, true)), &data);
@@ -970,21 +922,22 @@ mod tests {
 
     #[test]
     fn at_the_cursor_are_the_lines_of_the_tick_each_stream_was_in() {
-        let demo = Demo::whole("tick", 15.0);
+        let demo = Recording::demo("tick", 15.0);
+        let index = demo.index();
         let sites = SiteFilter::default();
-        let session = demo.session();
+        let session = demo.session(&index);
         let data = Data::new(&session, &sites);
-        let all = filter(Level::Debug, "", &sites, &demo.index);
+        let all = filter(Level::Debug, "", &sites, &index);
         let mut found = 0;
         // The referee is silent from 12 s on, and has no tick at the cursor 2 s later.
         for (ms, referee) in [(3, true), (2005, true), (5000, true), (11_999, true), (14_500, false)] {
-            let cursor = START + base::Duration::from_millis(ms);
+            let cursor = at(f64::from(ms) / 1000.0);
             let mut expected = Vec::new();
-            for (at, stream) in demo.index.streams.iter().enumerate() {
+            for (at, stream) in index.streams.iter().enumerate() {
                 let last = stream.starts.iter().rfind(|start| **start <= cursor).unwrap();
                 let of_tick = |log: &&LogRef| usize::from(log.stream) == at && log.time == *last;
                 if stream.module != 2 || referee {
-                    expected.extend(demo.index.logs.iter().filter(of_tick).copied());
+                    expected.extend(index.logs.iter().filter(of_tick).copied());
                 }
             }
             expected.sort_by_key(|log| (log.time, log.record, log.offset));

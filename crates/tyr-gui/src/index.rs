@@ -501,25 +501,13 @@ fn game_label(game: Value<'_>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::demo;
+    use crate::testing::Recording;
     use record::item::SiteKind;
-
-    /// A demo session of `seconds` seconds, opened, and the index of all of it.
-    fn indexed(name: &str, seconds: f64, batch: u64) -> (Reader, Index, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("tyr-gui-index-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        demo::write(&dir, Timestamp::from_nanos(1_000_000_000_000), seconds).unwrap();
-        let reader = Reader::open(&dir).unwrap();
-        let (mut ingest, mut index) = (Ingest::default(), Index::default());
-        while !index.complete {
-            index.apply(ingest.run(&reader, batch, true));
-        }
-        (reader, index, dir)
-    }
 
     #[test]
     fn a_session_is_indexed_whole() {
-        let (reader, index, dir) = indexed("whole", 9.0, 100);
+        let recording = Recording::demo("whole", 9.0);
+        let (reader, index) = (&recording.reader, recording.index_in_batches(100));
         assert_eq!(index.records_done, reader.records());
 
         // Vision and referee at 60 Hz, soccer twice at 100 Hz.
@@ -532,7 +520,7 @@ mod tests {
         // Logs are in time order although four streams wrote them, and each can be read.
         assert!(index.logs.len() > 1000, "{}", index.logs.len());
         assert!(index.logs.is_sorted_by_key(|log| (log.time, log.record, log.offset)));
-        let texts: Vec<_> = index.logs.iter().map(|log| log_text(&reader, log).unwrap()).collect();
+        let texts: Vec<_> = index.logs.iter().map(|log| log_text(reader, log).unwrap()).collect();
         assert!(texts.contains(&"game state is now Stop"), "{:?}", &texts[..5]);
         assert!(texts.contains(&"robot 3 keeps the role supporter"));
         for (at, log) in index.logs.iter().enumerate() {
@@ -579,25 +567,18 @@ mod tests {
                 (MarkerKind::Config, "soccer.goalie.box_notch = 900.0"),
             ]
         );
-        drop(reader);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The same session gives the same index whatever the size of the batches.
     #[test]
     fn batches_do_not_change_the_result() {
-        let (reader, whole, dir) = indexed("batches", 3.0, u64::MAX);
-        let (mut ingest, mut index) = (Ingest::default(), Index::default());
-        while !index.complete {
-            index.apply(ingest.run(&reader, 7, true));
-        }
+        let recording = Recording::demo("batches", 3.0);
+        let (whole, index) = (recording.index_in_batches(u64::MAX), recording.index_in_batches(7));
         assert_eq!(index.logs, whole.logs);
         assert_eq!(index.alerts, whole.alerts);
         assert_eq!(index.markers, whole.markers);
         assert_eq!(index.site_use, whole.site_use);
         assert_eq!(index.logs_epoch, 0, "the logs of a healthy session only ever grow at the end");
-        drop(reader);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
