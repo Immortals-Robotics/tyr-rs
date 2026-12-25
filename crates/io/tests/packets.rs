@@ -143,15 +143,11 @@ fn decoding_a_packet_allocates_little() {
 fn sending_does_not_allocate() {
     let (commands, cfg) = (commands(), LinkCfg::default());
     let mut control = sim::RobotControl::default();
-    let mut legacy = proto::grsim::Packet { commands: Some(Default::default()), replacement: None };
     let mut bytes = Vec::with_capacity(2048);
     let mut tick = || {
         convert::sim_control(&commands, &cfg, &mut control);
         bytes.clear();
         control.encode(&mut bytes).unwrap();
-        convert::grsim_commands(&commands, &cfg, legacy.commands.as_mut().unwrap());
-        bytes.clear();
-        legacy.encode(&mut bytes).unwrap();
 
         let mut datagram = [0; nrf::MAX_DATAGRAM];
         convert::nrf_datagram(&commands, &cfg, &mut datagram);

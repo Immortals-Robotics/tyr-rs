@@ -24,8 +24,8 @@
 //! sends. On all of them a robot that is not in the array, is halted, or has a command with a
 //! number that is not finite gets a halt.
 //!
-//! None of these functions allocates, except that [`sim_control`] and [`grsim_commands`] grow
-//! the caller's vector the first time.
+//! None of these functions allocates, except that [`sim_control`] grows the caller's vector
+//! the first time.
 
 mod command;
 mod feedback;
@@ -33,8 +33,7 @@ mod referee;
 mod vision;
 
 pub use command::{
-    KickCurve, KickerCfg, LinkCfg, NrfCfg, SimCfg, ZmqCfg, grsim_commands, nrf_datagram, sim_control,
-    zmq_commands,
+    KickCurve, KickerCfg, LinkCfg, NrfCfg, SimCfg, ZmqCfg, nrf_datagram, sim_control, zmq_commands,
 };
 pub use feedback::{expire, robot_status, sim_feedback};
 pub use referee::referee;

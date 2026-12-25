@@ -1,8 +1,8 @@
 use base::msg::{Commands, Kick, RobotCommand};
-use base::{Angle, RobotArray, RobotId, TeamColor};
+use base::{Angle, RobotArray, RobotId};
 use config::Config;
 use proto::robot::{nrf, zmq};
-use proto::{grsim, sim};
+use proto::sim;
 
 const MM_PER_M: f32 = 1000.0;
 
@@ -30,7 +30,7 @@ pub struct LinkCfg {
     pub zmq: ZmqCfg,
 }
 
-/// Both simulator protocols.
+/// The simulators, all of which take the league's simulation protocol.
 #[derive(Config, Clone, PartialEq, Debug)]
 pub struct SimCfg {
     /// Turning rate per radian of heading error, since simulators take a rate and no heading.
@@ -190,7 +190,7 @@ impl KickerCfg {
     }
 }
 
-/// A command as both simulator protocols want it. The default is a halt: brake, kicker and
+/// A command as the simulators want it. The default is a halt: brake, kicker and
 /// dribbler off.
 #[derive(Default)]
 struct SimCommand {
@@ -239,29 +239,6 @@ pub fn sim_control(commands: &Commands, cfg: &LinkCfg, out: &mut sim::RobotContr
             kick_speed: Some(command.kick_speed),
             kick_angle: Some(command.kick_angle.deg()),
             dribbler_speed: Some(command.dribbler_rpm),
-        }
-    }));
-}
-
-/// Fills `out` with the commands for all 16 robots, for grSim's own protocol.
-pub fn grsim_commands(commands: &Commands, cfg: &LinkCfg, out: &mut grsim::Commands) {
-    // What C++ Tyr sends.
-    out.timestamp = 0.0;
-    out.isteamyellow = commands.team == TeamColor::Yellow;
-    out.robot_commands.clear();
-    out.robot_commands.extend(RobotId::all().map(|id| {
-        let command = sim_command(commands, id, cfg);
-        let kick = command.kick_angle.to_vec() * command.kick_speed;
-        grsim::RobotCommand {
-            id: id.get().into(),
-            kickspeedx: kick.x,
-            kickspeedz: kick.y,
-            veltangent: command.forward,
-            velnormal: command.left,
-            velangular: command.turn,
-            spinner: command.dribbler_rpm > 0.0,
-            wheelsspeed: false,
-            ..Default::default()
         }
     }));
 }
@@ -331,8 +308,8 @@ pub fn zmq_commands(
 
 #[cfg(test)]
 mod tests {
-    use base::Vec2;
     use base::msg::Dribbler;
+    use base::{TeamColor, Vec2};
     use testkit::assert_close;
 
     use super::*;
@@ -381,13 +358,6 @@ mod tests {
         }
     }
 
-    fn grsim_wire(commands: &Commands) -> grsim::Commands {
-        let mut out = grsim::Commands::default();
-        grsim_commands(commands, &LinkCfg::default(), &mut out);
-        assert!(out.robot_commands.iter().map(|c| c.id).eq(0..16));
-        out
-    }
-
     /// The frames of a datagram, without the heartbeat.
     fn nrf_wire(commands: &Commands) -> Vec<nrf::Frame> {
         let mut out = [0xaa; nrf::MAX_DATAGRAM];
@@ -419,13 +389,11 @@ mod tests {
         let sim = sim_wire(commands)[ID.index()];
         let zero = sim::MoveLocalVelocity { forward: 0.0, left: 0.0, angular: 0.0 };
         let sim_halt = local(&sim) == zero && sim.kick_speed == Some(0.0) && sim.dribbler_speed == Some(0.0);
-        let grsim = grsim_wire(commands).robot_commands[ID.index()];
-        let grsim_halt = grsim == grsim::RobotCommand { id: 3, ..Default::default() };
         let nrf_halt = nrf_wire(commands)[ID.index()] == nrf::Frame::Halt { robot: 3 };
         let (mikona, robot) = zmq_commands(commands, ID, &LinkCfg::default());
         let zmq_halt = robot == zmq::RobotCommand { halted: true, ..Default::default() }
             && mikona == zmq::MikonaCommand { discharge: true, ..Default::default() };
-        assert!(sim_halt == grsim_halt && sim_halt == nrf_halt && sim_halt == zmq_halt, "{commands:?}");
+        assert!(sim_halt == nrf_halt && sim_halt == zmq_halt, "{commands:?}");
         sim_halt
     }
 
@@ -463,14 +431,6 @@ mod tests {
         assert_close!(sim.left, -1.0, 1e-6);
         // Ten degrees clockwise.
         assert_close!(sim.angular, -1.0, 1e-5);
-        let packet = grsim_wire(&one(command));
-        assert!(!packet.isteamyellow);
-        let grsim = packet.robot_commands[3];
-        assert_eq!(
-            (grsim.veltangent, grsim.velnormal, grsim.velangular),
-            (sim.forward, sim.left, sim.angular)
-        );
-        assert!(!grsim.wheelsspeed && !grsim.spinner);
 
         // The short way round.
         let command = RobotCommand {
@@ -526,12 +486,6 @@ mod tests {
         assert_close!(speed, 4.429_447, 1e-5);
         assert_close!(angle, 45.0, 1e-4);
         assert_eq!(kick(Kick::Chip { distance: 10_000.0 }).0, 6.5);
-
-        let flat = grsim_wire(&kicking(Kick::Flat { speed: 3000.0 })).robot_commands[3];
-        assert_eq!((flat.kickspeedx, flat.kickspeedz), (3.0, 0.0));
-        let chip = grsim_wire(&kicking(Kick::Chip { distance: 2000.0 })).robot_commands[3];
-        assert_close!(chip.kickspeedx, 3.132_092, 1e-5);
-        assert_close!(chip.kickspeedz, 3.132_092, 1e-5);
     }
 
     /// Flies the ball in small steps at several angles.
@@ -557,11 +511,6 @@ mod tests {
         let commands = one(RobotCommand { dribbler, ..driving() });
         // 2000 mm/s over a circumference of 43.98 mm. TyrSharp asks for 2 rpm.
         assert_close!(sim_wire(&commands)[3].dribbler_speed.unwrap(), 2728.37, 0.05);
-        assert!(grsim_wire(&commands).robot_commands[3].spinner);
-        let reversed = Some(Dribbler { speed: -2000.0, force: 2.0 });
-        assert!(
-            !grsim_wire(&one(RobotCommand { dribbler: reversed, ..driving() })).robot_commands[3].spinner
-        );
     }
 
     /// Worked out by hand from `Sender/Nrf.cs`.
