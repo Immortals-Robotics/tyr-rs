@@ -1,0 +1,103 @@
+//! The real vision, referee and AI of both teams against the simulator, in one process. These
+//! check that the pieces fit: what the game should look like is for the tests of the rules.
+
+#![allow(clippy::unwrap_used)]
+
+use base::field::Division;
+use base::ids::TeamColor;
+use base::msg::GameState;
+use base::time::Duration;
+use jobs::Jobs;
+use tyr::simdrive::{Event, RefereeOrder, Run, Scenario, events, hash, line_up, panics, start, step, truth};
+
+const YELLOW: TeamColor = TeamColor::Yellow;
+
+fn kickoff(seed: u64) -> Scenario {
+    Scenario {
+        seed,
+        division: Division::B,
+        robots: line_up(Division::B, 6),
+        referee: vec![
+            (Duration::ZERO, RefereeOrder::Halt),
+            (Duration::from_secs(1), RefereeOrder::Stop),
+            (Duration::from_secs(3), RefereeOrder::Kickoff(YELLOW)),
+            (Duration::from_secs(6), RefereeOrder::NormalStart),
+        ],
+        duration: Duration::from_secs(20),
+        ..Scenario::default()
+    }
+}
+
+/// What a run came to, for comparing two of them.
+#[derive(Debug, PartialEq)]
+struct Summary {
+    hash: u64,
+    kicks: [u32; 2],
+    goals: u32,
+    collisions: u32,
+    /// The fastest any robot went while the referee said halt, mm/s, after a second to brake.
+    fastest_in_halt: f32,
+    /// How far all robots went together, mm.
+    travelled: f32,
+    running: bool,
+}
+
+fn play(scenario: &Scenario) -> (Run, Summary) {
+    let mut run = start(scenario, Jobs::inline(), None);
+    let mut summary = Summary {
+        hash: 0,
+        kicks: [0; 2],
+        goals: 0,
+        collisions: 0,
+        fastest_in_halt: 0.0,
+        travelled: 0.0,
+        running: false,
+    };
+    let mut before = truth(&run);
+    let began = before.time;
+    while step(&mut run) {
+        let now = truth(&run);
+        for event in events(&run) {
+            match event {
+                Event::Kick { team, .. } => summary.kicks[team.index()] += 1,
+                Event::Goal { .. } => summary.goals += 1,
+                Event::Collision { .. } => summary.collisions += 1,
+                _ => {}
+            }
+        }
+        for team in TeamColor::BOTH {
+            for (id, robot) in now.robots[team.index()].iter() {
+                if let Some(was) = before.robots[team.index()].get(id) {
+                    summary.travelled += (robot.position - was.position).length();
+                }
+                let halted = now.time - began < Duration::from_secs(1);
+                if halted && now.time - began > Duration::from_millis(500) {
+                    summary.fastest_in_halt = summary.fastest_in_halt.max(robot.velocity.length());
+                }
+            }
+        }
+        summary.running |= run.headless.world.frame.referee.game == GameState::Running;
+        before = now;
+    }
+    summary.hash = hash(&run);
+    (run, summary)
+}
+
+#[test]
+fn both_teams_play_a_kickoff_against_the_simulator() {
+    let (run, summary) = play(&kickoff(1));
+    assert_eq!(panics(&run), 0, "{summary:?}");
+    assert!(summary.fastest_in_halt < 50.0, "{summary:?}");
+    assert!(summary.kicks[YELLOW.index()] > 0, "yellow never took its kickoff: {summary:?}");
+    assert!(summary.running, "the game never ran: {summary:?}");
+    assert!(summary.travelled > 10_000.0, "{summary:?}");
+}
+
+#[test]
+fn the_same_game_comes_out_the_same() {
+    let (_, first) = play(&kickoff(2));
+    let (_, again) = play(&kickoff(2));
+    assert_eq!(first, again);
+    let (_, other) = play(&kickoff(3));
+    assert_ne!(first.hash, other.hash);
+}
