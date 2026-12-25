@@ -754,6 +754,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7dd6e30e90baa6f72411720665d41d89b9a3d039dc45b8faea1ddd07f617f6af"
 
 [[package]]
+name = "vision"
+version = "0.1.0"
+dependencies = [
+ "base",
+ "config",
+ "io",
+ "proto",
+ "record",
+ "testkit",
+]
+
+[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
