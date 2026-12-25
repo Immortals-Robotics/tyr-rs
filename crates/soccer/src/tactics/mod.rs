@@ -54,7 +54,6 @@ pub enum Tactic {
     #[default]
     None,
     Goalie(goalie::State),
-    Defender(defender::State),
     Attacker(attacker::State),
     CircleBall(circle_ball::State),
     Placer(placement::State),
@@ -66,12 +65,12 @@ impl Tactic {
     pub fn start(role: &Role) -> Self {
         match role {
             Role::Goalie => Self::Goalie(Default::default()),
-            Role::Defender { .. } => Self::Defender(Default::default()),
             Role::Attacker { .. } => Self::Attacker(Default::default()),
             Role::CircleBall { .. } => Self::CircleBall(Default::default()),
             Role::BallPlacer { .. } => Self::Placer(Default::default()),
             Role::PenaltyKicker => Self::PenaltyKicker(Default::default()),
-            Role::Supporter { .. }
+            Role::Defender { .. }
+            | Role::Supporter { .. }
             | Role::Mark { .. }
             | Role::StopWall
             | Role::DefenceWall { .. }
@@ -86,9 +85,7 @@ pub fn tick(ctx: &Ctx<'_>, know: &Know, me: &Me, role: &Role, tactic: &mut Tacti
     let normal = ctx.cfg.profiles.normal;
     match (*role, tactic) {
         (Role::Goalie, Tactic::Goalie(state)) => goalie::tick(ctx, know, me, state, order),
-        (Role::Defender { slot }, Tactic::Defender(state)) => {
-            defender::tick(ctx, know, me, slot, state, order)
-        }
+        (Role::Defender { slot }, _) => defender::tick(ctx, know, me, slot, order),
         (Role::Attacker { defending, allow_passing }, Tactic::Attacker(state)) => {
             attacker::tick(ctx, know, me, defending, allow_passing, state, order)
         }
@@ -126,7 +123,6 @@ pub fn tick(ctx: &Ctx<'_>, know: &Know, me: &Me, role: &Role, tactic: &mut Tacti
         // Standing still for a tick is the safe answer.
         (
             Role::Goalie
-            | Role::Defender { .. }
             | Role::Attacker { .. }
             | Role::CircleBall { .. }
             | Role::BallPlacer { .. }

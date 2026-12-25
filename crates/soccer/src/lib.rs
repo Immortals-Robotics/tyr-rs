@@ -80,6 +80,7 @@ pub struct State {
     pub sent: [predict::History; MAX_ROBOTS],
     pub frame_age: predict::FrameAge,
     pub ball_moving: bool,
+    pub defenders: tactics::defender::State,
     /// See [`Ctx::restart_kicker`].
     pub restart_kicker: Option<RobotId>,
     /// How many required roles had no robot last tick, to report a change once.
@@ -110,6 +111,7 @@ impl State {
             sent: [predict::History::new(); MAX_ROBOTS],
             frame_age: predict::FrameAge::default(),
             ball_moving: false,
+            defenders: tactics::defender::State::default(),
             restart_kicker: None,
             unfilled: 0,
             not_normalised: false,
@@ -191,7 +193,8 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
     }
 
     let keeper_plays = ctx.our_keeper().is_some_and(|keeper| ai_robots & (1 << keeper.index()) != 0);
-    let know = know::update(&mut state.know, &ctx, ai_robots.count_ones() as usize, keeper_plays);
+    let mut know = know::update(&mut state.know, &ctx, ai_robots.count_ones() as usize, keeper_plays);
+    know.diver = tactics::defender::choose_diver(&ctx, &know, &mut state.defenders);
     let formation = plays::formation(&ctx, &know);
     let assignment = assign::solve(&ctx, &know, &formation, ai_robots);
     if assignment.unfilled.len() != state.unfilled as usize {

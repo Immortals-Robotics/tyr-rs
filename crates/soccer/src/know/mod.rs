@@ -35,6 +35,9 @@ pub struct Know {
     pub threats: FixedVec<threats::Threat, MAX_ROBOTS>,
     pub zones: zones::Zones,
     pub attack: attack::Attack,
+    /// The defender slot that throws itself into a shot at our goal, while there is one. The
+    /// frame fills it in once per tick, for both defenders.
+    pub diver: Option<u8>,
 }
 
 /// What knowledge remembers between ticks.
@@ -52,7 +55,7 @@ pub fn update(memory: &mut Memory, ctx: &Ctx<'_>, own_count: usize, keeper_plays
     let threats = threats::update(ctx);
     let zones = zones::update(ctx);
     let attack = attack::update(&mut memory.attack, ctx, &zones);
-    Know { own_count, keeper_plays, defense, threats, zones, attack }
+    Know { own_count, keeper_plays, defense, threats, zones, attack, diver: None }
 }
 
 /// The opponent closest to the ball within `max_distance` of it: the one about to kick.

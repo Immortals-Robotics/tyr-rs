@@ -196,6 +196,26 @@ mod tests {
     }
 
     #[test]
+    fn an_interception_remembers_its_plan() {
+        let mut scene = Scene::new();
+        scene.us(1, -2000.0, 0.0);
+        scene.ball(Vec2::ZERO, Vec2::new(0.0, 2000.0));
+        let mut state = State::default();
+        let first = run(&scene, 1, false, &mut state);
+        assert_eq!(state.phase, Phase::Intercept);
+        // What the skill keeps to steady its choice is still there for the next tick.
+        let remembered = state.intercept;
+        assert_ne!(remembered, InterceptMem::default());
+        let tick = base::Duration::from_millis(10);
+        scene.world.ball = Some(scene.ctx().ball_in(tick));
+        scene.world.time += tick;
+        let second = run(&scene, 1, false, &mut state);
+        assert_eq!(state.phase, Phase::Intercept);
+        let (first, second) = (first.target().unwrap(), second.target().unwrap());
+        assert!(first.distance(second) < 1.0, "the meeting point moved from {first} to {second}");
+    }
+
+    #[test]
     fn a_ball_at_rest_is_kicked_and_a_rolling_one_is_met() {
         let mut scene = Scene::new();
         scene.us(1, -2000.0, 0.0);

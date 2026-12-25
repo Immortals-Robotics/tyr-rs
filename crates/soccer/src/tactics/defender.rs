@@ -41,13 +41,15 @@ pub struct Cfg {
 /// Room between the two defenders when they stand side by side, mm. Less than a ball.
 const PAIR_GAP: f32 = 20.0;
 
+/// What the two defenders remember together. They have to agree on who goes for a shot, so
+/// it is decided once per tick for both, in [`choose_diver`].
 #[derive(Record, Clone, Copy, PartialEq, Debug, Default)]
 #[repr(C)]
 pub struct State {
     dive: Option<Dive>,
 }
 
-/// A shot being blocked. Both defenders come to the same answer, each for itself.
+/// A shot being blocked.
 #[derive(Record, Clone, Copy, PartialEq, Debug, Default)]
 #[repr(C)]
 struct Dive {
@@ -66,11 +68,10 @@ pub fn static_position(ctx: &Ctx<'_>, know: &Know, slot: u8) -> Vec2 {
     if slot == 1 { first } else { second }
 }
 
-pub fn tick(ctx: &Ctx<'_>, know: &Know, me: &Me, slot: u8, state: &mut State, order: &mut Order) {
-    update_dive(ctx, know, state);
+pub fn tick(ctx: &Ctx<'_>, know: &Know, me: &Me, slot: u8, order: &mut Order) {
     let path = Line::along(ctx.ball_pos(), ctx.ball_vel());
-    if let (Some(dive), Some(path)) = (&mut state.dive, path) {
-        block_shot(ctx, know, me, slot, path, dive, order);
+    if let (Some(diver), Some(path)) = (know.diver, path) {
+        block_shot(ctx, know, me, slot, path, diver, order);
         return;
     }
     draw::circle(know.defense.ball_predicted, 100.0, Style::outline(Color::RED, 10.0));
@@ -80,39 +81,48 @@ pub fn tick(ctx: &Ctx<'_>, know: &Know, me: &Me, slot: u8, state: &mut State, or
     drive.avoid_placement_line = true;
 }
 
-fn update_dive(ctx: &Ctx<'_>, know: &Know, state: &mut State) {
+/// Where defender `slot` is, or would stand if nobody plays it.
+fn position(ctx: &Ctx<'_>, know: &Know, slot: u8) -> Vec2 {
+    let robot = ctx.robot_with_role(|role| *role == Role::Defender { slot });
+    let robot = robot.and_then(|id| ctx.own().get(id));
+    robot.map_or_else(|| static_position(ctx, know, slot), |robot| robot.position)
+}
+
+/// The slot that throws itself into a shot at our goal this tick: the defender closer to the
+/// ball's path, held for a while so that the two do not swap in the middle of a shot. `None`
+/// while nothing is shot at the goal.
+pub fn choose_diver(ctx: &Ctx<'_>, know: &Know, state: &mut State) -> Option<u8> {
+    let cfg = &ctx.cfg.tactics.defender;
     if ctx.game != Game::Running {
         // The ball is not ours to touch, or it rolls because we place it.
         state.dive = None;
     } else if know.defense.ball_is_goaling {
         state.dive.get_or_insert_default().needed = ctx.now;
     } else if let Some(dive) = state.dive
-        && ctx.now - dive.needed >= ctx.cfg.tactics.defender.dive_hold
+        && ctx.now - dive.needed >= cfg.dive_hold
     {
         state.dive = None;
     }
-}
+    let dive = state.dive.as_mut()?;
+    let path = Line::along(ctx.ball_pos(), ctx.ball_vel())?;
 
-/// The defender closer to the ball's path throws itself into it, the other one closes up to
-/// that one's side.
-fn block_shot(ctx: &Ctx<'_>, know: &Know, me: &Me, slot: u8, path: Line, dive: &mut Dive, order: &mut Order) {
-    let cfg = &ctx.cfg.tactics.defender;
-    let position = |slot: u8| {
-        let robot = ctx.robot_with_role(|role| *role == Role::Defender { slot });
-        let robot = robot.and_then(|id| ctx.own().get(id));
-        robot.map_or_else(|| static_position(ctx, know, slot), |robot| robot.position)
-    };
-    let closer = if path.distance(position(1)) < path.distance(position(2)) { 1 } else { 2 };
+    let distance = |slot: u8| path.distance(position(ctx, know, slot));
+    let closer = if distance(1) < distance(2) { 1 } else { 2 };
     if dive.diver == closer {
         dive.closest = ctx.now;
     } else if dive.diver == 0 || ctx.now - dive.closest >= cfg.diver_hold {
         dive.diver = closer;
         dive.closest = ctx.now;
     }
+    Some(dive.diver)
+}
 
+/// The diver throws itself into the ball's path, the other defender closes up to its side.
+fn block_shot(ctx: &Ctx<'_>, know: &Know, me: &Me, slot: u8, path: Line, diver: u8, order: &mut Order) {
+    let cfg = &ctx.cfg.tactics.defender;
     let closed = ctx.field.own_penalty_area(ctx.robot_radius(), ctx.field.boundary_width_goal_line);
-    let touch = meeting_point(path, ctx.ball_pos(), position(dive.diver), closed);
-    let (target, kick) = if slot == dive.diver {
+    let touch = meeting_point(path, ctx.ball_pos(), position(ctx, know, diver), closed);
+    let (target, kick) = if slot == diver {
         draw::circle(touch, 180.0, Style::outline(Color::RED, 10.0));
         (touch, Kick::Chip { distance: cfg.clear_distance })
     } else {
@@ -372,11 +382,12 @@ mod tests {
             scene.roles[robot + 1] = Some(Role::Defender { slot: robot as u8 + 1 });
         }
         scene.ball(from, (to - from).normalize() * 4000.0);
-        let know = know(&scene, true);
+        let mut know = know(&scene, true);
+        know.diver = choose_diver(&scene.ctx(), &know, &mut State::default());
         [1, 2].map(|slot| {
             let me = scene.me(slot);
             let mut order = Order::new(&me);
-            tick(&scene.ctx(), &know, &me, slot as u8, &mut State::default(), &mut order);
+            tick(&scene.ctx(), &know, &me, slot as u8, &mut order);
             order
         })
     }
@@ -450,11 +461,7 @@ mod tests {
         scene.roles[1] = Some(Role::Defender { slot: 1 });
         scene.roles[2] = Some(Role::Defender { slot: 2 });
         let mut state = State::default();
-        let mut diver = |scene: &Scene| {
-            let me = scene.me(1);
-            tick(&scene.ctx(), &know(scene, true), &me, 1, &mut state, &mut Order::new(&me));
-            state.dive.unwrap().diver
-        };
+        let mut diver = |scene: &Scene| choose_diver(&scene.ctx(), &know(scene, true), &mut state).unwrap();
         scene.ball(Vec2::ZERO, Vec2::new(-3000.0, 0.0));
         assert_eq!(diver(&scene), 1);
         scene.ball(Vec2::new(0.0, -200.0), Vec2::new(-3000.0, 0.0));
