@@ -708,6 +708,40 @@ Questions for whoever tunes vision on the field. None of them blocks the port.
 - **Two kicks within 100 ms**, with no fit for the first: the second is taken for the same
   kick, and the chip estimator goes on with the old detections. It takes a pass of less than
   half a metre that is chipped on at once.
-- **No real recording yet.** Everything above was measured on simulated detections, which
-  follow the same ball model that the estimators fit. A league log, or one of ours, is the
-  next thing to run through it.
+
+## Real matches
+
+`cargo run --release -p vision --example gamelog -- <log.gz> a ref=1` runs vision over a league
+log and compares it with the league trackers recorded in it (ER-FORCE's and TIGERs'). A log
+has no ground truth, so a difference is a question, not an error. Three matches were run:
+RoboCup 2023 division A (TIGERs Mannheim against ZJUNlict) and RoboCup 2026 division A
+(RoboCIn against TIGERs Mannheim) and B (Warthog Robotics against TRAPS).
+
+- No error in 1.0 million camera frames. A tick takes 6 µs on average and 0.4 ms at worst.
+- Robots are 0.0 mm from TIGERs' tracker at the median and 17 mm at 99 %; the ball 0.4 to
+  1 mm at the median.
+- Every flight of that tracker longer than 0.2 s is a flight of ours, but one of 0.21 s in
+  2023 that it puts 764 mm high, which no flight of 0.21 s is.
+- It has a kick where we slide or fly in 99.5 % of the cases, and we slide or fly at 93 to
+  96 % of its kicks. With the capture times as sent it was 96 % in 2023 too, with six times
+  as many of ours that it has no kick at: a late frame looks like a ball that speeds up.
+- Capture times are on a beat in 98 to 99 % of the frames, and after it by more than 1 ms in
+  4 to 6 % of them, by 13 ms at worst.
+
+What they leave open:
+
+- **Flights shorter than 0.1 s.** 28 in the 2026 division A match and 14 in 2023: a chip fit
+  that is believed for a few frames of a flat kick, most of them under 60 mm high. TIGERs'
+  tracker has one of them too.
+- **The height of a chip in one camera** is a tenth to a fifth short of what two cameras
+  give, and the ball lands 50 ms early (`clips::either_camera_alone_sees_the_same_chip`). The
+  fit is within 2 mm of the detections, so it is what the camera's calibrated position is
+  good for, or a model of the image that misses something.
+- **After the first bounce** the published ball is up to 140 mm from its image. How much a
+  bounce keeps is a config value that no log was fitted to.
+- **Jumps.** The ball is published more than 150 mm from where it was going 5, 24 and 74 times
+  a match, by 0.8 m at worst. Most are where a kick fit takes over from the trackers. Not
+  looked at one by one.
+- **A ball hidden at a dribbler** is lost after a moment, as in TIGERs' tracker. ER-FORCE's
+  keeps it at the robot, which is what the AI wants to know.
+- **No recording of our own cameras**, and no numeric run against C#.
