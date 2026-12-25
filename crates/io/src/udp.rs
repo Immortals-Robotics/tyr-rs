@@ -338,8 +338,11 @@ mod tests {
     fn a_refused_interface_is_reported() {
         let to = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 9), free_port());
         let mut receiver = Receiver::open_unjoined(to, None, SHORT).unwrap();
-        // Listed and already gone again.
-        let ghost: Vec<_> = loopback().into_iter().map(|i| Interface { index: 1 << 20, ..i }).collect();
+        // Listed and already gone again: a number that Linux and Windows refuse, and an address that
+        // macOS, which goes by the address, refuses.
+        let nowhere = Ipv4Addr::new(192, 0, 2, 1);
+        let ghost: Vec<_> =
+            loopback().into_iter().map(|i| Interface { index: 1 << 20, addr: nowhere, ..i }).collect();
         assert!(!receiver.follow(&ghost) && receiver.refused());
         receiver.follow(&[]);
         assert!(!receiver.refused());

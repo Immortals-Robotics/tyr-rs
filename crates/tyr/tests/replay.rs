@@ -228,6 +228,15 @@ fn copy_edited(from: &Path, to: &Path, keep: impl Fn(&Entry<'_>) -> bool, edit: 
             }
         }
     }
+    drop(writer);
+    // A program that another test starts at this moment holds a copy of the writer's lock until it
+    // has begun, and the session counts as live for that long.
+    let copy = Reader::open(to).unwrap();
+    let start = std::time::Instant::now();
+    while copy.state() == State::Live {
+        assert!(start.elapsed().as_secs() < 10, "the lock of the copy is never free");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 fn is_message(entry: &Entry<'_>, name: &str) -> bool {
