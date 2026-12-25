@@ -92,7 +92,8 @@ pub struct Place {
     pub module: Module,
     pub team: Option<TeamColor>,
     pub tick: u64,
-    pub time: Timestamp,
+    /// `None` when the tick itself is missing, and with it its time.
+    pub time: Option<Timestamp>,
 }
 
 impl fmt::Display for Place {
@@ -101,7 +102,8 @@ impl fmt::Display for Place {
         if let Some(team) = self.team {
             write!(f, "{team} ")?;
         }
-        write!(f, "tick {} at {}", self.tick, self.time)
+        write!(f, "tick {}", self.tick)?;
+        self.time.map_or(Ok(()), |time| write!(f, " at {time}"))
     }
 }
 
@@ -142,6 +144,8 @@ pub struct Report {
     pub hash: u64,
     /// The new session.
     pub recorded: Option<(PathBuf, Stats)>,
+    /// Why that one ended early. The replay itself is complete all the same.
+    pub record_error: Option<String>,
 }
 
 impl Report {
@@ -251,6 +255,9 @@ impl fmt::Display for Report {
                 writeln!(f, "that recording is not complete: {stats:?}")?;
             }
         }
+        if let Some(error) = &self.record_error {
+            writeln!(f, "that recording ended early: {error}")?;
+        }
         writeln!(f, "output hash {:016x}", self.hash)?;
         match &self.first_mismatch {
             Some(place) => {
@@ -293,15 +300,14 @@ impl Run {
         })
     }
 
-    fn finish(self, report: &mut Report) -> Result<(), Error> {
+    fn finish(self, report: &mut Report) {
         report.packets = self.headless.perception.counts;
         report.hash = self.headless.hash();
         if let Some((dir, recorder)) = self.recorder {
             let (stats, result) = recorder.stop();
-            result?;
             report.recorded = Some((dir, stats));
+            report.record_error = result.err().map(|error| error.to_string());
         }
-        Ok(())
     }
 }
 
@@ -330,7 +336,7 @@ impl<'r> Ticks<'r> {
             Body::Tick(tick) => Some(tick.record),
             _ => None,
         })?;
-        let first_lost = Place { tick: self.expected, ..self.place("tick", &tick) };
+        let first_lost = Place { tick: self.expected, time: None, ..self.place("tick", &tick) };
         report.miss(tick.index.saturating_sub(self.expected), first_lost);
         self.expected = tick.index.saturating_add(1);
         Some(tick)
@@ -343,7 +349,7 @@ impl<'r> Ticks<'r> {
     }
 
     fn place(&self, what: &'static str, tick: &TickRecord) -> Place {
-        Place { what, module: self.module, team: self.team, tick: tick.index, time: tick.time }
+        Place { what, module: self.module, team: self.team, tick: tick.index, time: Some(tick.time) }
     }
 }
 
@@ -658,8 +664,37 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
             report.compare(team.arbitrated.get(tick.index), Some(&out.arbitrated), place("Arbitrated"));
         }
     }
-    Run { headless, recorder }.finish(&mut report)?;
+    Run { headless, recorder }.finish(&mut report);
     Ok(report)
+}
+
+/// When the teams tick.
+struct Rate {
+    /// `None` when time has run out: it saturates at its end, and the next tick is never later.
+    due: Option<Timestamp>,
+    period: Duration,
+}
+
+impl Rate {
+    /// The first tick is one period after `now`.
+    fn start(&mut self, now: Timestamp) {
+        self.due = Some(now + self.period).filter(|due| *due > now);
+    }
+
+    /// The next tick, if it is due by `until`.
+    fn next(&mut self, until: Timestamp) -> Option<Timestamp> {
+        let due = self.due.filter(|due| *due <= until)?;
+        self.start(due);
+        Some(due)
+    }
+
+    /// Leaves out the ticks up to `now`.
+    fn skip(&mut self, now: Timestamp) {
+        if let Some(due) = self.due.filter(|due| *due <= now) {
+            let since = Duration::from_nanos((now - due).as_nanos() % self.period.as_nanos());
+            self.start(now - since);
+        }
+    }
 }
 
 fn replay_log(path: &Path, options: &Options, jobs: Jobs) -> Result<Report, Error> {
@@ -676,7 +711,7 @@ fn replay_log(path: &Path, options: &Options, jobs: Jobs) -> Result<Report, Erro
     // Started by the first message, whose time it needs.
     let mut run: Option<Run> = None;
     let mut now = Timestamp::ZERO;
-    let mut due = Timestamp::ZERO;
+    let mut rate = Rate { due: None, period };
     loop {
         let message = match log.next() {
             Ok(Some(message)) => message,
@@ -695,7 +730,8 @@ fn replay_log(path: &Path, options: &Options, jobs: Jobs) -> Result<Report, Erro
             }
         };
         if let Some(jobs) = jobs.take() {
-            (now, due) = (message.time, message.time + period);
+            now = message.time;
+            rate.start(now);
             run = Some(Run::start(options, &cfg, 1, now, jobs)?);
         }
         let Some(Run { headless, .. }) = &mut run else { break };
@@ -703,26 +739,78 @@ fn replay_log(path: &Path, options: &Options, jobs: Jobs) -> Result<Report, Erro
         let quiet = now + QUIET;
         // Two loggers can disagree about the time, and a joined log can go back in it.
         now = now.max(message.time);
-        while due <= now.min(quiet) {
+        while let Some(due) = rate.next(now.min(quiet)) {
             for team in TeamColor::BOTH.into_iter().filter(|&team| teams.contains(team)) {
                 let feedback = Feedback { team, ..Feedback::default() };
                 let out = headless.tick_team(team, due, &Operator::playing(team), &feedback);
                 report.panics += u64::from(out.panic.is_some());
                 report.team_ticks[team.index()] += 1;
             }
-            due += period;
         }
-        if due <= now {
-            let periods = (now - due).as_nanos() / period.as_nanos() + 1;
-            due += Duration::from_nanos(period.as_nanos() * periods);
-        }
+        rate.skip(now);
 
         headless.feed(source, now, message.bytes);
         report.panics += u64::from(headless.perceive(now).is_err());
         report.perception_ticks += 1;
     }
     if let Some(run) = run {
-        run.finish(&mut report)?;
+        run.finish(&mut report);
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Prevents: near the end of time the next tick is always due, and replay never ends.
+    #[test]
+    fn a_rate_ends_with_time() {
+        let period = Duration::from_millis(10);
+        let ms = |ms| Timestamp::ZERO + Duration::from_millis(ms);
+        let mut rate = Rate { due: None, period };
+        assert_eq!(rate.next(Timestamp::MAX), None, "not started");
+        rate.start(ms(5));
+        let ticks: Vec<_> = std::iter::from_fn(|| rate.next(ms(35))).collect();
+        assert_eq!(ticks, [ms(15), ms(25), ms(35)]);
+        rate.skip(ms(40));
+        assert_eq!(rate.next(ms(45)), Some(ms(45)), "nothing to leave out");
+        rate.skip(ms(75));
+        assert_eq!((rate.next(ms(84)), rate.next(ms(85))), (None, Some(ms(85))), "it keeps the beat");
+
+        let start = Timestamp::MAX - Duration::from_millis(25);
+        rate.start(start);
+        let mut left = || std::iter::from_fn(|| rate.next(Timestamp::MAX)).take(10).count();
+        assert_eq!((left(), left()), (3, 0), "10 and 20 ms later, and once at the very end");
+        rate.start(start);
+        rate.skip(Timestamp::MAX);
+        assert!(std::iter::from_fn(|| rate.next(Timestamp::MAX)).take(10).count() <= 1);
+    }
+
+    /// Prevents: an hour of replay is lost because the disk is full.
+    #[test]
+    fn a_recording_that_fails_does_not_cost_the_report() {
+        let root = std::env::temp_dir().join(format!("tyr-replay-fails-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg = Cfg::default();
+        let zero = Timestamp::ZERO;
+        let size = SegmentSize { bytes: 2 << 20, rows: 64 };
+        let new = session::begin(&root, &cfg, 1, zero, zero, [HEADLESS_ROOM], size).unwrap();
+        // The next segment cannot be created over this one.
+        std::fs::write(new.dir.join("000001.seg"), b"in the way").unwrap();
+        let [rec] = new.producers;
+        let mut headless = Headless::new(&cfg, 1, Jobs::inline(), Some(rec));
+        for i in 0..100 {
+            headless.perceive(zero + Duration::from_millis(i)).unwrap();
+        }
+        let hash = headless.hash();
+        let mut report = Report { compared: 7, ..Report::default() };
+        Run { headless, recorder: Some((new.dir, new.recorder)) }.finish(&mut report);
+        assert_eq!((report.compared, report.hash), (7, hash));
+        assert!(
+            report.record_error.is_some() && report.recorded.as_ref().is_some_and(|(_, stats)| stats.failed)
+        );
+        assert!(report.to_string().contains("that recording ended early"), "{report}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

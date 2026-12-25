@@ -184,7 +184,7 @@ fn another_configuration_gives_other_results() {
     let first = report.first_mismatch.unwrap();
     // The person holds a robot of yellow, and the timeout got shorter 3.2 s after the start.
     assert_eq!((first.what, first.module, first.team), ("Arbitrated", Module::Soccer, Some(YELLOW)));
-    assert_eq!((first.tick, first.time), (320, at(3200)));
+    assert_eq!((first.tick, first.time), (320, Some(at(3200))));
     assert_ne!(report.hash, hash);
     assert!(!report.passed());
 }
@@ -250,7 +250,7 @@ fn a_panic_on_one_side_only_is_no_gap() {
             report
         };
     let is = |tick: &TickRecord, module: Module, index| tick.module == module as u8 && tick.index == index;
-    let place = |module, team, tick, ms| Some(Place { what: "tick", module, team, tick, time: at(ms) });
+    let place = |module, team, tick, ms| Some(Place { what: "tick", module, team, tick, time: Some(at(ms)) });
 
     let yellow = Some(YELLOW);
     let report = replay_edited(
@@ -320,6 +320,7 @@ fn a_session_with_gaps_replays_the_rest() {
     });
     let first = report.first_missing.unwrap();
     assert_eq!((report.missing, first.what, first.tick), (3, "input", 140));
+    assert_eq!(first.time, Some(at(700)));
     assert_eq!(
         (report.first_mismatch.unwrap().what, report.first_mismatch.unwrap().tick),
         ("WorldFrame", 140)
@@ -333,6 +334,8 @@ fn a_session_with_gaps_replays_the_rest() {
     });
     let first = report.first_missing.unwrap();
     assert_eq!((report.missing, first.what, first.tick), (3, "tick", 210));
+    assert_eq!(first.time, None, "nobody knows");
+    assert!(report.to_string().contains("the first is the tick of vision tick 210\n"), "{report}");
     assert_eq!((report.perception_ticks, report.team_ticks), (STEPS - 1, [TICKS; 2]));
     // The robots seem faster in the next step, since replay does not know where they were in between.
     assert_eq!((report.compared, report.mismatches), (OUTPUTS - 1, 1));
