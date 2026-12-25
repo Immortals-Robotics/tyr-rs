@@ -36,6 +36,7 @@ use record::recorder::{Recorder, Stats};
 use record::store::{self, ConfigPart, SegmentSize, TickRecord};
 
 use crate::headless::{Headless, Moments};
+use crate::modules::Modules;
 use crate::pipeline::{PacketCounts, World};
 use crate::session;
 use crate::shell_cfg::{Cfg, Teams};
@@ -53,6 +54,8 @@ pub struct Options {
     pub record: Option<PathBuf>,
     /// The wall clock's time, which names that session.
     pub created: Timestamp,
+    /// Those that made the recording, or the outputs differ. A recording does not say which.
+    pub modules: Modules,
 }
 
 #[derive(Debug)]
@@ -289,13 +292,16 @@ impl Run {
         jobs: Jobs,
     ) -> Result<Self, Error> {
         let Some(root) = &options.record else {
-            return Ok(Self { headless: Headless::new(cfg, version, jobs, None), recorder: None });
+            return Ok(Self {
+                headless: Headless::new(cfg, version, jobs, None, options.modules),
+                recorder: None,
+            });
         };
         let size = SegmentSize::default();
         let new = session::begin(root, cfg, version, options.created, started, [HEADLESS_ROOM], size)?;
         let [rec] = new.producers;
         Ok(Self {
-            headless: Headless::new(cfg, version, jobs, Some(rec)),
+            headless: Headless::new(cfg, version, jobs, Some(rec), options.modules),
             recorder: Some((new.dir, new.recorder)),
         })
     }
@@ -799,7 +805,7 @@ mod tests {
         // The next segment cannot be created over this one.
         std::fs::write(new.dir.join("000001.seg"), b"in the way").unwrap();
         let [rec] = new.producers;
-        let mut headless = Headless::new(&cfg, 1, Jobs::inline(), Some(rec));
+        let mut headless = Headless::new(&cfg, 1, Jobs::inline(), Some(rec), Modules::StandIn);
         for i in 0..100 {
             headless.perceive(zero + Duration::from_millis(i)).unwrap();
         }

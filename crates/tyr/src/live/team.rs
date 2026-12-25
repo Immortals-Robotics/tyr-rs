@@ -87,7 +87,7 @@ impl Player {
         const NEVER: Timestamp = Timestamp::ZERO;
         Self {
             color,
-            team: Team::new(color, rec.as_ref()),
+            team: Team::new(color, rec.as_ref(), shared.modules),
             jobs,
             rec,
             wire,

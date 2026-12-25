@@ -39,6 +39,7 @@ use tyr::cli::{Args, Record};
 use tyr::clock::Clock;
 use tyr::headless::{referee_packet, vision_packet};
 use tyr::live::{self, Outcome};
+use tyr::modules::Modules;
 use tyr::shell_cfg::{Cfg, Teams};
 use tyr::{logging, replay};
 
@@ -112,7 +113,7 @@ struct Field {
 }
 
 impl Field {
-    fn start(vision_to: SocketAddrV4, referee_to: SocketAddrV4) -> Self {
+    fn start(vision_to: SocketAddrV4, referee_to: SocketAddrV4, sends: bool) -> Self {
         let vision = Arc::new(AtomicBool::new(true));
         let command = Arc::new(AtomicU32::new(Command::ForceStart as u32));
         let peer = Peer::start({
@@ -127,7 +128,7 @@ impl Field {
                     .flat_map(|team| (0..4).map(move |i| (team, id(i), position(team, i), Angle::ZERO)))
                     .collect();
                 let (mut number, mut counter, mut since, mut last) = (0, 0, start, 0);
-                while !stop.load(Ordering::Relaxed) {
+                while sends && !stop.load(Ordering::Relaxed) {
                     let now = clock.now();
                     if vision.load(Ordering::Relaxed) {
                         let packet = vision_packet(number % 2, number, now, &[Vec2::ZERO], &robots);
@@ -286,11 +287,21 @@ struct Setup {
     more: String,
     /// The groups of vision and referee instead of unicast.
     groups: Option<[Ipv4Addr; 2]>,
+    modules: Modules,
+    /// Whether there are cameras and a game controller from the start.
+    peers: bool,
 }
 
 impl Default for Setup {
     fn default() -> Self {
-        Self { teams: Teams::Yellow, record: false, more: String::new(), groups: None }
+        Self {
+            teams: Teams::Yellow,
+            record: false,
+            more: String::new(),
+            groups: None,
+            modules: Modules::StandIn,
+            peers: true,
+        }
     }
 }
 
@@ -317,8 +328,9 @@ impl Rig {
             teams: Some(setup.teams),
             record: if setup.record { Record::To(dir.0.join("sessions")) } else { Record::Off },
             control_port: Some(control_port),
+            modules: setup.modules,
         };
-        let field = Field::start(vision, referee);
+        let field = Field::start(vision, referee, setup.peers);
         let (stop, log) = (Arc::new(AtomicBool::new(false)), Page::default());
         let run = thread::spawn({
             let (stop, page) = (stop.clone(), log.clone());
@@ -950,17 +962,72 @@ fn the_last_thing_the_robots_hear_is_a_halt() {
 
 /// Runs a session again and checks that everything is there and comes out the same.
 fn replays(dir: &Path) -> replay::Report {
-    let options = replay::Options { cfg: None, teams: None, record: None, created: Timestamp::ZERO };
+    replays_with(dir, Modules::StandIn)
+}
+
+fn replays_with(dir: &Path, modules: Modules) -> replay::Report {
+    let options = replay::Options { cfg: None, teams: None, record: None, created: Timestamp::ZERO, modules };
     let report = replay::run(dir, &options, Jobs::inline()).unwrap();
     assert_eq!((report.mismatches, report.missing), (0, 0), "{report}");
     assert!(report.passed(), "{report}");
     report
 }
 
+/// Prevents: the real modules only work in virtual time, or move a robot that they cannot see.
+#[test]
+fn the_real_modules_halt_without_vision_and_referee() {
+    let setup = Setup { modules: Modules::Real, peers: false, record: true, ..Setup::default() };
+    let mut rig = Rig::start("live-real-halt", setup);
+    // The driver commands only robots that are seen or held.
+    let hand = hold(&rig, holding(YELLOW, 1, go_ahead(YELLOW, 1)));
+    wait_until("half a second of commands", || rig.yellow.count() > 50);
+    rig.wait_cause(1, HaltCause::StaleWorld);
+    drop(hand);
+    let (dir, _) = rig.finish().session.unwrap();
+    let heard = rig.yellow.heard.lock().unwrap();
+    assert!(heard.iter().all(halts_all));
+    assert!(!rig.log.has("panicked"), "{}", rig.log.text());
+    assert_eq!(rig.blue.count(), 0);
+    replays_with(&dir, Modules::Real);
+}
+
+/// A team that is switched off and on starts afresh in the middle of the run, and its random
+/// numbers with it.
+#[test]
+fn a_run_of_the_real_modules_replays_without_a_difference() {
+    let setup = Setup {
+        teams: Teams::Both,
+        record: true,
+        more: "shell.workers = 1\n".into(),
+        modules: Modules::Real,
+        ..Setup::default()
+    };
+    let mut rig = Rig::start("live-real-replay", setup);
+    let moves = |sim: &Simulator| {
+        wait_until("a robot moves", || (0..4).any(|i| sim.newest(i).is_some_and(|v| !is_halt(&v))));
+    };
+    moves(&rig.yellow);
+    moves(&rig.blue);
+    let mut client = rig.client();
+    order(&mut client, Request::Team { team: BLUE, run: false });
+    rig.blue.wait_quiet(100);
+    order(&mut client, Request::Team { team: BLUE, run: true });
+    moves(&rig.blue);
+    let (dir, _) = rig.finish().session.unwrap();
+    assert!(!rig.log.has("panicked"), "{}", rig.log.text());
+    replays_with(&dir, Modules::Real);
+}
+
 /// What proves that the live driver feeds the pipeline in the way that replay assumes.
 #[test]
 fn a_run_replays_without_a_difference() {
-    let setup = Setup { teams: Teams::Both, record: true, more: "shell.workers = 1\n".into(), groups: None };
+    let setup = Setup {
+        teams: Teams::Both,
+        record: true,
+        more: "shell.workers = 1\n".into(),
+        groups: None,
+        ..Setup::default()
+    };
     let mut rig = Rig::start("live-replay", setup);
     let mut client = rig.client();
     let hand = hold(&rig, holding(YELLOW, 0, go_ahead(YELLOW, 0)));
@@ -1028,7 +1095,8 @@ fn a_real_robot() {
         robot.commands.port(),
         robot.status.port()
     );
-    let mut rig = Rig::start("live-robot", Setup { teams: Teams::Both, record: true, more, groups: None });
+    let mut rig =
+        Rig::start("live-robot", Setup { teams: Teams::Both, record: true, more, ..Setup::default() });
     let beacon = || {
         Peer::start(move |stop| {
             let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1131,6 +1199,7 @@ fn what_cannot_start_says_so() {
         teams: None,
         record: Record::Off,
         control_port: Some(taken.local_addr().unwrap().port()),
+        modules: Modules::StandIn,
     };
     let run = |args: &Args| live::run(args, Clock::start(), Arc::default(), &log);
     assert!(matches!(run(&args), Err(live::Error::Config)), "there is no file");

@@ -38,7 +38,7 @@ use record::sink::{Context, install};
 use record::store::TickRecord;
 
 use crate::guard::{self, Panic};
-use crate::modules::{self, AiInput, PerceptionDebug, RefereeInput, VisionInput};
+use crate::modules::{self, AiInput, Modules, PerceptionDebug, RefereeInput, VisionInput};
 use crate::safety::{AiTick, Sources, arbitrate};
 use crate::shell_cfg::Cfg;
 use crate::streams::{PERCEPTION_DEBUG, Source, TEAM_DEBUG};
@@ -132,11 +132,11 @@ pub struct Perception {
 
 impl Perception {
     /// `rec` is where the steps will be recorded, if there is a recording already.
-    pub fn new(rec: Option<&Producer>) -> Self {
+    pub fn new(rec: Option<&Producer>, modules: Modules) -> Self {
         let buffer = || debug_buffer(PERCEPTION_DEBUG, rec);
         Self {
-            vision: modules::Vision::default(),
-            referee: modules::Referee::default(),
+            vision: modules::Vision::new(modules),
+            referee: modules::Referee::new(modules),
             frames: Vec::with_capacity(MAX_FRAMES),
             geometry: None,
             packets: Vec::with_capacity(MAX_REFEREE),
@@ -282,7 +282,7 @@ pub fn perception_step(
         Err(panic) => {
             // The fresh state must not forget the field and the cameras. It gets them the way it
             // always does, as input of the next step.
-            p.vision = modules::Vision::default();
+            p.vision.reset();
             p.geometry = p.good_geometry;
             log_panic(&mut p.debug.vision, &ctx, panic);
             world.frame.ball
@@ -301,7 +301,7 @@ pub fn perception_step(
         Ok(()) => p.good_packet = packet.or(p.good_packet),
         Err(panic) => {
             // Nor a halt.
-            p.referee = modules::Referee::default();
+            p.referee.reset();
             p.packets.extend(p.good_packet);
             log_panic(&mut p.debug.referee, &ctx, panic);
         }
@@ -365,7 +365,7 @@ fn log_panic(debug: &mut Buffer, ctx: &Context, panic: &Panic) {
 pub struct Team {
     pub color: TeamColor,
     ai: modules::Ai,
-    /// `ai` has not ticked yet.
+    /// `ai` has to be reset before it ticks.
     fresh: bool,
     /// Whether the AI was switched on in the last tick.
     run: bool,
@@ -389,10 +389,10 @@ pub struct Team {
 
 impl Team {
     /// `rec` is where the ticks will be recorded, if there is a recording already.
-    pub fn new(color: TeamColor, rec: Option<&Producer>) -> Self {
+    pub fn new(color: TeamColor, rec: Option<&Producer>, modules: Modules) -> Self {
         Self {
             color,
-            ai: modules::Ai::default(),
+            ai: modules::Ai::new(modules),
             fresh: true,
             run: false,
             arena: arena(),
@@ -411,13 +411,6 @@ impl Team {
     /// Makes the next tick the recorded one, which matters only after a gap.
     pub(crate) fn resume(&mut self, tick: &TickRecord) {
         self.ticks.resume(tick);
-    }
-
-    fn restart_ai(&mut self) {
-        if !self.fresh {
-            self.ai = modules::Ai::default();
-            self.fresh = true;
-        }
     }
 }
 
@@ -483,14 +476,14 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
     if operator.run != team.run || !runs {
         // Nothing of the AI outlasts the switch, neither its last commands nor its state.
         team.good = None;
-        team.restart_ai();
+        team.fresh = true;
     }
     team.run = operator.run;
     if runs && let Some(world) = world {
         let mirror = world.frame.referee.defends_positive_x(color);
         if mirror != team.mirror {
             team.mirror = mirror;
-            team.restart_ai();
+            team.fresh = true;
         }
         team.view = world.frame;
         team.manual = manual;
@@ -510,7 +503,9 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
         };
         let ctx = context(Module::Soccer, Some(color), &tick, mirror);
         let mut commands = Commands { team: color, time: now, ..Commands::default() };
-        team.fresh = false;
+        if std::mem::take(&mut team.fresh) {
+            team.ai.reset(modules::ai_seed(cfg.shell.seed, color, tick.index));
+        }
         let result = guard::run(|| {
             let _sink = install(&mut team.debug, ctx);
             modules::think(&mut team.ai, &input, cfg, jobs, &team.arena, &mut commands);
@@ -526,7 +521,7 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
                 out.commands = Some(commands);
             }
             Err(panic) => {
-                team.restart_ai();
+                team.fresh = true;
                 team.record.panicked = true;
                 log_panic(&mut team.debug, &ctx, &panic);
                 out.panic = Some(panic);
@@ -653,7 +648,7 @@ mod tests {
     /// Prevents: the arena grows with every tick until the memory is full.
     #[test]
     fn a_tick_starts_with_an_empty_arena() {
-        let mut team = Team::new(TeamColor::Blue, None);
+        let mut team = Team::new(TeamColor::Blue, None, Modules::StandIn);
         let empty = team.arena.chunk_capacity();
         tick(&mut team, 0, base::Vec2::ONE);
         let left = team.arena.chunk_capacity();
@@ -669,7 +664,7 @@ mod tests {
     #[test]
     fn the_arena_outlives_a_panic() {
         guard::install_hook();
-        let mut team = Team::new(TeamColor::Blue, None);
+        let mut team = Team::new(TeamColor::Blue, None, Modules::StandIn);
         let bytes = team.arena.allocated_bytes();
         assert!((ARENA_BYTES..ARENA_BYTES + 4096).contains(&bytes), "{bytes}");
         let place = |team: &mut Team| {
