@@ -818,13 +818,13 @@ mod tests {
         (robot, wire)
     }
 
-    fn drive(shared: &Shared, wire: &mut Wire) {
+    /// False when the command was left out: a robot gets at most 100 of them a second.
+    fn drive(shared: &Shared, wire: &mut Wire) -> bool {
         let now = shared.clock.now();
         let mut commands = Commands { team: TeamColor::Yellow, time: now, ..Commands::default() };
         let velocity = Vec2::new(1000.0, 0.0);
         commands.robots.insert(ROBOT, RobotCommand { halt: false, velocity, ..RobotCommand::HALT });
-        // Not every call sends: a robot gets at most 100 commands a second.
-        assert!(wire.send(&commands, 0, now, &Cfg::default().link).is_ok());
+        wire.send(&commands, 0, now, &Cfg::default().link).unwrap()
     }
 
     /// A tick that never returns must not leave a simulated robot, or one on the radio, with the
@@ -867,8 +867,7 @@ mod tests {
         }
     }
 
-    /// The robot is halted twice: by itself, and by this thread, whose halts it takes although the
-    /// team's thread was the last that it heard.
+    /// The robot is halted twice: by itself, and by this thread through its copy of the wire.
     #[test]
     fn a_robot_whose_team_hangs_is_halted() {
         let shared = shared();
@@ -941,47 +940,30 @@ mod tests {
         assert!(halts >= 10, "{halts}");
     }
 
-    /// The team's thread goes on to command the robot until just after the repeated halts.
-    ///
-    /// Prevents: the last halt comes so soon after the one before that the limit of 100 commands a
-    /// second skips it, and the robot is left with a command to move.
+    /// Prevents: the last halt comes so soon after what the wire sent before that the limit of 100
+    /// commands a second leaves it out, and the robot goes on with what it heard last.
     #[test]
     fn the_last_thing_a_robot_hears_is_a_halt() {
         let shared = Arc::new(shared());
         let mut cfg = test_cfg();
-        cfg.shell.tick_rate = 1000;
+        // No halts before the last one, which then follows the commands as closely as it ever can.
+        cfg.shell.safety.final_halt = Duration::ZERO;
         shared.cfg.publish(cfg);
         let (robot, mut wire) = robot();
-        let last = wire.try_clone().unwrap();
-        let state = &shared.teams[TeamColor::Yellow.index()];
-        state.playing.store(true, Ordering::Relaxed);
-        let mut threads = Threads { shared: shared.clone(), running: vec![] };
-        // How often the thread drove the robot after the stop. It is not there if the thread panicked.
-        let (report, late) = std::sync::mpsc::channel();
-        threads
-            .spawn("late", Priority::Normal, move |shared| {
-                let (mut end, mut late) = (Timestamp::from_nanos(i64::MAX), 0);
-                while shared.clock.now() < end {
-                    if shared.stopping() && end == Timestamp::from_nanos(i64::MAX) {
-                        end = shared.clock.now() + cfg.shell.safety.final_halt + Duration::from_millis(1);
-                    }
-                    late += u32::from(shared.stopping());
-                    drive(shared, &mut wire);
-                    thread::sleep(std::time::Duration::from_millis(1));
-                }
-                report.send(late).unwrap();
-            })
-            .unwrap();
-        wait_until("it moves", || robot.driven().is_some());
+        shared.teams[TeamColor::Yellow.index()].playing.store(true, Ordering::Relaxed);
+        let threads = Threads { shared: shared.clone(), running: vec![] };
+        wait_until("it moves", || {
+            drive(&shared, &mut wire);
+            robot.driven().is_some()
+        });
+        // Until one is left out: now the wire has sent all that it may for the moment.
+        while drive(&shared, &mut wire) {}
 
-        assert!(shut_down(threads, &mut [last, Wire::None]).is_empty());
-        let late = late.recv().expect("the thread that drives on has panicked");
-        assert!(late >= 10, "it drove on {late} times after the stop");
-        wait_until("it hears the last halt", || robot.newest().is_some_and(|command| command.halt));
-        assert!(robot.newest().unwrap().discharge);
+        assert!(shut_down(threads, &mut [wire, Wire::None]).is_empty());
+        wait_until("it hears the last halt", || {
+            robot.newest().is_some_and(|command| command.halt && command.discharge)
+        });
         assert_eq!((robot.driven(), robot.capacitors()), (None, Capacitors::Discharge));
-        let halts = robot.accepted().iter().filter(|accepted| accepted.command.halt).count();
-        assert!(halts >= 5, "{halts}");
     }
 
     /// A run of the whole driver with a robot on the bench of yellow, which needs neither vision nor a

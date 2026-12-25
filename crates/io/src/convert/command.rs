@@ -304,7 +304,8 @@ pub fn nrf_datagram(commands: &Commands, cfg: &LinkCfg, out: &mut [u8; nrf::MAX_
 /// The capacitors charge while the robot plays and discharge when its halt says so
 /// ([`RobotCommand::discharge`]). Any other halt, and a robot without a command, leaves them
 /// as they are, so a robot on the field can kick as soon as it plays on and one on a table is
-/// not charged. When a halt discharges is the shell's rule, not this function's.
+/// not charged. The robot itself ends that after a second and discharges. When a halt discharges
+/// is the shell's rule, not this function's.
 pub fn robot_command(commands: &Commands, id: RobotId, cfg: &LinkCfg) -> udp::Command {
     let robot = id.get();
     let Some(command) = active(commands, id, cfg) else {

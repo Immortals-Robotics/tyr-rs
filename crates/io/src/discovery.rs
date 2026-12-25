@@ -13,21 +13,11 @@ use proto::robot::udp::Beacon;
 pub struct Robot {
     pub addr: Ipv4Addr,
     pub last_seen: Timestamp,
-    /// When a sender at another address last claimed the id of this robot.
-    pub contested: Option<Timestamp>,
 }
 
 impl Default for Robot {
     fn default() -> Self {
-        Self { addr: Ipv4Addr::UNSPECIFIED, last_seen: Timestamp::ZERO, contested: None }
-    }
-}
-
-impl Robot {
-    /// No other address has claimed its id within `timeout`. Of two robots with one id nobody
-    /// knows which is on the field, so neither is to be commanded.
-    pub fn alone(&self, now: Timestamp, timeout: Duration) -> bool {
-        self.contested.is_none_or(|at| now - at > timeout)
+        Self { addr: Ipv4Addr::UNSPECIFIED, last_seen: Timestamp::ZERO }
     }
 }
 
@@ -38,8 +28,7 @@ pub enum Sighting {
     Known,
     /// This robot can be commanded from now on.
     New(RobotId),
-    /// The sender claims the id of a robot that is alive at another address. The robot keeps the
-    /// id, and is [contested](Robot::contested).
+    /// The sender claims the id of a robot that is alive at another address. Nothing has changed.
     Conflict(RobotId),
 }
 
@@ -59,20 +48,11 @@ pub fn on_datagram(
     let IpAddr::V4(addr) = from.ip() else {
         return Err(proto::Error::Value("beacon sender"));
     };
-    match robots.get_mut(id) {
-        Some(robot) if robot.addr != addr => {
-            robot.contested = Some(now);
-            Ok(Sighting::Conflict(id))
-        }
-        Some(robot) => {
-            robot.last_seen = now;
-            Ok(Sighting::Known)
-        }
-        None => {
-            robots.insert(id, Robot { addr, last_seen: now, contested: None });
-            Ok(Sighting::New(id))
-        }
+    if robots.get(id).is_some_and(|robot| robot.addr != addr) {
+        return Ok(Sighting::Conflict(id));
     }
+    let known = robots.insert(id, Robot { addr, last_seen: now }).is_some();
+    Ok(if known { Sighting::Known } else { Sighting::New(id) })
 }
 
 /// Removes the robots that have been silent for longer than `timeout` and returns them as a mask,
@@ -120,13 +100,9 @@ mod tests {
         for ms in 0..100 {
             assert_eq!(hear(b"IM\x01\x01\x03", from(9), 800 + ms), Sighting::Conflict(robot(3)));
         }
-        let first = Robot { addr: Ipv4Addr::new(10, 0, 0, 1), last_seen: at(700), contested: Some(at(899)) };
+        let first = Robot { addr: Ipv4Addr::new(10, 0, 0, 1), last_seen: at(700) };
         assert_eq!(robots.get(robot(3)), Some(&first));
         assert_eq!(robots.len(), 2);
-        // Neither of the two is to be commanded until one of them has gone.
-        assert!(!first.alone(at(899), TIMEOUT) && !first.alone(at(3899), TIMEOUT));
-        assert!(first.alone(at(3900), TIMEOUT), "the second one is silent");
-        assert!(robots.get(robot(7)).unwrap().alone(at(900), TIMEOUT));
 
         // Once the first is silent for long enough, the other one gets the id.
         assert_eq!(expire(&mut robots, at(3701), TIMEOUT), 1 << 3 | 1 << 7);

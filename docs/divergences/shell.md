@@ -82,7 +82,8 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
   nothing can stop the robots, and nothing notices.
 - What Rust does: one thread takes the orders of the GUI and looks after the others. The threads that
   send commands watch it, and halt every robot that would move when it has not run for
-  `shell.safety.housekeeping_timeout`. They keep the kicker's charge. It ends by itself.
+  `shell.safety.housekeeping_timeout`. The halt says nothing about the kicker, so our own robots keep
+  their charge for a second. It ends by itself.
 - Test: `tyr::live::tests::robots_halt_while_housekeeping_hangs`,
   `tyr::safety::tests::a_robot_that_nobody_could_stop_halts`,
   `tyr/tests/live.rs::orders_that_waited_while_the_driver_hung_move_nothing`

@@ -26,8 +26,8 @@ by the next one a few milliseconds later. Four rules make that safe:
 2. **Sessions.** A robot obeys one program at a time.
 3. **Timeouts.** A robot that hears no command for 100 ms stops by itself, and one that is not
    told to charge for 1 s discharges by itself.
-4. **Kick ids.** A kick is named by a number and fired once for that number, however many
-   commands carry it.
+4. **Kick ids.** A kick is named by a number, and the robot does not fire again while that
+   number is the one it fired last, however many commands carry it.
 
 ## Rules for every datagram
 
@@ -47,6 +47,7 @@ by the next one a few milliseconds later. Four rules make that safe:
   the version is not 1; the type is not the one expected on that port; the robot id is above 15;
   any number in it is NaN or infinite; or, for a status, `kicker` is above 3. A robot also drops
   a command whose robot id is not its own.
+- No datagram is longer than 1023 bytes.
 - **Accept a datagram that is longer** than its type's length and ignore the rest. Fields can
   then be added at the end without a new version. A new version means that existing fields
   changed.
@@ -61,13 +62,12 @@ has a network, whether or not anybody commands it. The id is the one set on the 
 switches.
 
 Tyr takes the sender's IP address as the robot's. It forgets a robot 3 s after it last heard
-from it, a beacon or a status, and then stops sending to it. It reads at most 64 bytes of a
-beacon.
+from it, a beacon or a status, and then stops sending to it.
 
 **Two robots must not have the same id.** While Tyr hears beacons for one id from two addresses
 it commands neither of them, because it cannot know which one is on the field, and logs an
-error. Both then stop by their timeouts. 3 s after one of them has gone silent, the other one is
-commanded again.
+error. Both then stop by their timeouts. The one that is left is commanded again 3 to 6 s after
+the other one has gone silent.
 
 ## Command
 
@@ -137,7 +137,10 @@ was. For each valid command addressed to it:
 
 ```c
 bool     have_command;   // false after power-on
+Command  command;        // the last accepted one
+Address  reply_to;       // where it came from: IP address and UDP port
 uint32_t session, seq;   // of the last accepted command
+uint8_t  fired_kick_id;  // 0 after power-on. See "Kicking"
 uint32_t accepted_at_ms, charge_at_ms;
 bool     linked;         // a command was accepted within the last 100 ms
 bool     reporting;      // a command was accepted within the last 1 s
@@ -208,10 +211,13 @@ else if (command.flags & CHARGE)              charge();
 else                                          leave();   // neither charge nor discharge
 ```
 
-Tyr sends a command every 10 to 20 ms, so 100 ms is five to ten lost in a row. Tyr does not rely
-on the timeouts to stop a robot: it sends halts. The timeouts are for a cable that is pulled, a
-program that crashes, a network that fails, and a robot that is carried away while Tyr still
-sends it halts.
+Tyr sends a command every 10 to 20 ms, so 100 ms is five to ten lost in a row.
+
+**Both timeouts are safety functions that Tyr relies on.** Where it can, Tyr stops a robot with
+halts and empties it with `discharge`. But the timeouts are all there is for a program that
+crashes, a network that fails, a robot that Tyr stops sending to (it lost sight of it, or two
+robots have one id), every moment after the last halt of a run, and a robot that is carried
+away while Tyr still sends it halts that say nothing about the capacitors.
 
 ## Kicking
 
@@ -223,7 +229,8 @@ rules allow 6.5 m/s, and Tyr asks for no more.
 The kick is **armed**: the robot fires when the ball is at the kicker, which is when the light
 barrier is interrupted. It may wait for the capacitors to hold enough for the speed.
 
-The robot fires **once for each id**:
+The robot fires **once for an id**, and not again while that id is the one it fired last. Ids
+repeat after 255, so remember only the last one, not all that were ever fired:
 
 ```c
 // Run this while the ball interrupts the barrier. `linked` is the flag from above.
@@ -249,9 +256,14 @@ if (linked && !(command.flags & HALT) && command.kick_id != 0
 
 Tyr gives every kick it wants a new id: 1, 2, ... 255, 1, ..., leaving out 0 and the id the
 robot last reported as fired. A kick that is left out of a command and asked for again within
-100 ms keeps its id. Once the robot reports the kick, Tyr arms no other id for 100 ms, and then
-the next one if its AI still asks for a kick. So the firmware needs no rule of its own against
-kicking twice into a ball that is just leaving.
+100 ms keeps its id. From the moment the robot reports a kick, Tyr sends `kick_id` 0 for
+100 ms, and then a new id if its AI still asks for a kick. That keeps a robot from kicking twice
+into a ball that is just leaving, as long as its report arrives.
+
+One case is left to the firmware: a robot that restarts right after it fired, as when the kick
+makes the supply voltage dip, has forgotten `fired_kick_id`, and the commands may still carry
+that id because the report was lost with the restart. A firmware that can be back on the
+network within 100 ms of a restart must not fire in that time.
 
 ## Status
 

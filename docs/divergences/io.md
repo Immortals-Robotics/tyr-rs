@@ -120,9 +120,9 @@
 - What C# does: the last beacon wins. Two robots set to the same id take the connection from each other
   at every beacon, and each gets a part of the commands. Found by reading.
 - What Rust does: an address keeps its id until the robot expires. `on_datagram` reports a beacon with
-  that id from another address as `Sighting::Conflict` and marks the robot as contested. Nobody knows
-  which of the two is on the field, so the shell commands neither until one of them has been silent
-  for 3 s, and both stop by their own timeouts. A robot that really changes its address is found again
+  that id from another address as `Sighting::Conflict`. Nobody knows which of the two is on the
+  field, so the shell commands neither until 3 s after the last such beacon, and both stop by their
+  own timeouts. A robot that really changes its address is found again
   once the old one has expired.
 - Test: `io::discovery::tests::a_robot_is_new_once_and_keeps_its_id`,
   `tyr::live::robots::tests::two_robots_with_one_id_are_both_left_alone`

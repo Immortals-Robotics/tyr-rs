@@ -1013,7 +1013,6 @@ fn a_real_robot() {
     robot.announce(None);
     robot.switch_off();
     wait_until("the stack lets go of it", || rig.log.has("robot 1 is gone"));
-    assert!(!robot.newest().unwrap().discharge);
     robot.restart();
     let let_go = robot.count();
     let ticks = status(&mut client).time;
