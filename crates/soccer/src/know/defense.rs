@@ -198,40 +198,41 @@ mod tests {
         assert!(!at(600.0));
     }
 
-    /// Ticks through `games`, each for a second and with the ball in the other half, and says
-    /// after how long in open play the defending ends, in tenths of a second.
-    fn defends_for(games: &[GameState]) -> usize {
+    /// Goes through `games`, a second each and with the ball in the other half, and says for how
+    /// long we then defend in open play.
+    fn defends_for(games: &[GameState]) -> Duration {
+        const DT: Duration = Duration::from_millis(100);
         let mut memory = Memory::default();
         let mut scene = Scene::new();
         scene.ball(Vec2::new(2000.0, 0.0), Vec2::ZERO);
-        let mut tick = |scene: &mut Scene, game, tenths| {
-            scene.game(game);
-            scene.world.referee.since = scene.world.time;
-            (0..tenths)
-                .take_while(|_| {
-                    let defending = update(&mut memory, &scene.ctx()).is_defending;
-                    scene.world.time += Duration::from_millis(100);
-                    defending || game != GameState::Running
-                })
-                .count()
-        };
         for game in games {
-            tick(&mut scene, *game, 10);
+            scene.game(*game);
+            scene.world.referee.since = scene.world.time;
+            for _ in 0..10 {
+                update(&mut memory, &scene.ctx());
+                scene.world.time += DT;
+            }
         }
-        tick(&mut scene, GameState::Running, 100)
+        scene.game(GameState::Running);
+        scene.world.referee.since = scene.world.time;
+        while update(&mut memory, &scene.ctx()).is_defending {
+            scene.world.time += DT;
+            assert!(scene.ctx().game_elapsed() < Duration::from_secs(60), "{games:?}");
+        }
+        scene.ctx().game_elapsed()
     }
 
     #[test]
     fn after_their_restart_we_stay_in_defence_for_a_while() {
         let kickoff = |team| GameState::Kickoff { team, ready: true };
         let free_kick = |team| GameState::FreeKick { team };
+        let hold = crate::Config::default().know.defense.after_their_restart;
         for game in [kickoff(THEM), free_kick(THEM)] {
-            assert_eq!(defends_for(&[GameState::Stop, game]), 20, "{game:?}");
-            // The game was stopped before it went on: that restart is over.
-            assert_eq!(defends_for(&[game, GameState::Stop]), 0, "{game:?}");
-        }
-        for game in [kickoff(US), free_kick(US), GameState::Stop] {
-            assert_eq!(defends_for(&[free_kick(THEM), GameState::Stop, game]), 0, "{game:?}");
+            assert_eq!(defends_for(&[GameState::Stop, game]), hold, "{game:?}");
+            // Whatever came in between, that restart is over.
+            for between in [GameState::Stop, GameState::Halt, GameState::Lost, kickoff(US), free_kick(US)] {
+                assert_eq!(defends_for(&[game, between]), Duration::ZERO, "{game:?} {between:?}");
+            }
         }
     }
 

@@ -117,7 +117,8 @@ pub fn formation(ctx: &Ctx<'_>, know: &Know) -> Formation {
             formation
         }
         Game::Placement { ours: false, .. } => {
-            // Their free kick from the target comes next.
+            // Their free kick comes next. By the ball and not by the target: once the ball is
+            // on its way over the halfway line there is still time to change.
             let mut formation = with(Role::StopWall);
             support(&mut formation, know, robots, defending);
             formation
