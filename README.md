@@ -32,6 +32,14 @@ The stack goes on with the new AI from its next tick, and the robots do not stop
 change needs a restart, the stack says so and keeps the AI it has. A build without the
 feature, which is what plays matches, is one static program.
 
+A replay need not start at the beginning. This one starts at the last snapshot of the state before
+63.5 s, which is up to 2 s earlier, runs the AI from there to 66 s, and writes the result to a session
+of its own:
+
+```sh
+cargo run -p tyr -- replay PATH --from 63.5 --to 66 --record DIR
+```
+
 ## The GUI
 
 ```sh

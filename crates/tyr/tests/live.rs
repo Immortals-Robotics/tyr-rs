@@ -1024,10 +1024,25 @@ fn replays(dir: &Path) -> replay::Report {
 }
 
 fn replays_with(dir: &Path, modules: Modules) -> replay::Report {
-    let options = replay::Options { cfg: None, teams: None, record: None, created: Timestamp::ZERO, modules };
+    let options = replay::Options {
+        cfg: None,
+        teams: None,
+        from: None,
+        to: None,
+        record: None,
+        created: Timestamp::ZERO,
+        modules,
+    };
     let report = replay::run(dir, &options, Jobs::inline()).unwrap();
     assert_eq!((report.mismatches, report.missing), (0, 0), "{report}");
     assert!(report.passed(), "{report}");
+    // From the snapshots in the middle too, if it ran long enough to have any.
+    let (start, end) = Reader::open(dir).unwrap().time_range();
+    for from in [(end - start) * 0.5, end - start] {
+        let options = replay::Options { from: Some(from), ..options.clone() };
+        let part = replay::run(dir, &options, Jobs::inline()).unwrap();
+        assert!(part.passed(), "from {from:?}: {part}");
+    }
     report
 }
 

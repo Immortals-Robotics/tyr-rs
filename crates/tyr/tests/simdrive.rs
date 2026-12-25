@@ -130,8 +130,15 @@ fn a_recorded_run_replays_without_a_mismatch() {
         let mut unrecorded = begin(&scenario);
         assert_eq!((play(&mut unrecorded, seed), tyr::simdrive::hash(&unrecorded)), (end, hash));
 
-        let options =
-            Options { cfg: None, teams: None, record: None, created: START, modules: Modules::StandIn };
+        let options = Options {
+            cfg: None,
+            teams: None,
+            from: None,
+            to: None,
+            record: None,
+            created: START,
+            modules: Modules::StandIn,
+        };
         let report = replay::run(&dir, &options, Jobs::inline()).unwrap();
         assert!(report.passed(), "{report}");
         assert_eq!((report.hash, report.panics), (hash, 0));

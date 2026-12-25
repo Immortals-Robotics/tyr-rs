@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use base::Vec2;
+use base::time::Duration;
 
 use crate::modules::Modules;
 use crate::shell_cfg::Teams;
@@ -29,6 +30,8 @@ Runs a recording again and compares the results:
   RECORDING           the directory of a session, or a league log, gzipped or not
   --config <file>     use this configuration instead of the recorded one
   --team <team>       run only yellow or blue; for a league log, which teams play
+  --from <seconds>    start with the last snapshot before this time in the session
+  --to <seconds>      end at this time in the session
   --record <dir>      record the results to a new session in this directory
   --check             fail unless everything is there and comes out the same
   --watch             run it again each time the AI is built (needs the feature hot-reload)
@@ -84,6 +87,9 @@ pub struct ReplayArgs {
     /// Instead of the recorded configuration.
     pub config: Option<PathBuf>,
     pub teams: Option<Teams>,
+    /// Since the start of the session.
+    pub from: Option<Duration>,
+    pub to: Option<Duration>,
     pub record: Option<PathBuf>,
     pub check: bool,
     /// Runs again with each new build of the AI.
@@ -127,6 +133,7 @@ pub enum Error {
     ExtraArgument(String),
     NotAPlace(String),
     NotACount(String),
+    NotATime(String),
     /// `replay` alone.
     NoRecording,
     /// `try` alone.
@@ -144,6 +151,7 @@ impl fmt::Display for Error {
             Self::ExtraArgument(argument) => write!(f, "unexpected argument `{argument}`"),
             Self::NotAPlace(place) => write!(f, "`{place}` is not a place: use two numbers, as in 1500,-800"),
             Self::NotACount(count) => write!(f, "`{count}` is not a number that fits here"),
+            Self::NotATime(time) => write!(f, "`{time}` is not a time: use seconds, as in 63.5"),
             Self::NoPlay => write!(f, "`try` needs `--play` or `--play-file`"),
             Self::NoRecording => write!(f, "`replay` needs a session or a league log"),
         }
@@ -194,7 +202,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
 
 fn parse_replay(mut args: impl Iterator<Item = OsString>) -> Result<Command, Error> {
     let (mut recording, mut config, mut teams, mut record) = (None, None, None, None);
-    let (mut check, mut watch) = (None, None);
+    let (mut from, mut to, mut check, mut watch) = (None, None, None, None);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(Command::Help),
@@ -202,6 +210,8 @@ fn parse_replay(mut args: impl Iterator<Item = OsString>) -> Result<Command, Err
             Some("--config") => set(&mut config, "--config", value(&mut args, "--config")?.into())?,
             Some("--record") => set(&mut record, "--record", value(&mut args, "--record")?.into())?,
             Some("--team") => set(&mut teams, "--team", team(&value(&mut args, "--team")?)?)?,
+            Some("--from") => set(&mut from, "--from", seconds(&value(&mut args, "--from")?)?)?,
+            Some("--to") => set(&mut to, "--to", seconds(&value(&mut args, "--to")?)?)?,
             Some("--check") => set(&mut check, "--check", ())?,
             Some("--watch") => set(&mut watch, "--watch", ())?,
             _ if is_option(&arg) => return Err(Error::UnknownOption(arg.to_string_lossy().into())),
@@ -217,9 +227,12 @@ fn parse_replay(mut args: impl Iterator<Item = OsString>) -> Result<Command, Err
         // One answers with its exit code and the other does not end.
         return Err(Error::Conflict("--watch"));
     }
+    if to.is_some_and(|to| from.is_some_and(|from| to < from)) {
+        return Err(Error::Conflict("--to"));
+    }
     let recording = recording.ok_or(Error::NoRecording)?;
     let (check, watch) = (check.is_some(), watch.is_some());
-    Ok(Command::Replay(ReplayArgs { recording, config, teams, record, check, watch }))
+    Ok(Command::Replay(ReplayArgs { recording, config, teams, from, to, record, check, watch }))
 }
 
 fn parse_try(mut args: impl Iterator<Item = OsString>) -> Result<Command, Error> {
@@ -287,6 +300,11 @@ fn port(number: &OsString) -> Result<u16, Error> {
 fn number(text: &OsString, most: u32) -> Result<u32, Error> {
     let number = text.to_str().and_then(|text| text.parse().ok()).filter(|&number| number <= most);
     number.ok_or_else(|| Error::NotACount(text.to_string_lossy().into()))
+}
+
+fn seconds(text: &OsString) -> Result<Duration, Error> {
+    let seconds = text.to_str().and_then(|text| text.parse().ok()).filter(|time| (0.0..1e9).contains(time));
+    seconds.map(Duration::from_secs_f64).ok_or_else(|| Error::NotATime(text.to_string_lossy().into()))
 }
 
 fn place(text: &OsString) -> Result<Vec2, Error> {
@@ -392,6 +410,8 @@ mod tests {
             recording: "sessions/a".into(),
             config: None,
             teams: None,
+            from: None,
+            to: None,
             record: None,
             check: false,
             watch: false,
@@ -409,6 +429,11 @@ mod tests {
         expected.record = Some("out".into());
         let line = "replay sessions/a --team blue --config my.toml --record out";
         assert_eq!(replay(line), Ok(Command::Replay(expected)));
+        let line = "replay sessions/a --from 63.000000001 --to 70";
+        let Ok(Command::Replay(ReplayArgs { from: Some(from), to: Some(to), .. })) = parse_line(line) else {
+            panic!("{line}");
+        };
+        assert_eq!((from.as_nanos(), to), (63_000_000_001, Duration::from_secs(70)));
         assert_eq!(args("./replay").config, PathBuf::from("./replay"));
     }
 
@@ -447,6 +472,10 @@ mod tests {
             ("replay", Error::NoRecording),
             ("replay --check", Error::NoRecording),
             ("replay a b", Error::ExtraArgument("b".into())),
+            ("replay a --from 6 --to 5", Error::Conflict("--to")),
+            ("replay a --from", Error::MissingValue("--from")),
+            ("replay a --from 1:30", Error::NotATime("1:30".into())),
+            ("replay a --to NaN", Error::NotATime("NaN".into())),
             ("replay a --config", Error::MissingValue("--config")),
             ("replay a --no-record", Error::UnknownOption("--no-record".into())),
             ("replay a --check --check", Error::Conflict("--check")),

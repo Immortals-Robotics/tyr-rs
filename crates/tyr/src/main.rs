@@ -49,14 +49,32 @@ fn main() -> ExitCode {
     };
     let done = match &command {
         Command::Run(args) => run_live(args, clock, &log),
-        // Ctrl+C just ends it: there are no robots to halt.
-        Command::Replay(args) if args.watch => replay_again_and_again(args, clock, &log),
-        Command::Replay(args) => run_replay(args, clock.now(), &log, Modules::Real),
-        Command::Try(args) => run_try(args, clock.now(), &log),
+        // Ctrl+C just ends these: there are no robots to halt.
+        Command::Replay(args) if args.watch => {
+            on_large_stack(&log, || replay_again_and_again(args, clock, &log))
+        }
+        Command::Replay(args) => on_large_stack(&log, || run_replay(args, clock.now(), &log, Modules::Real)),
+        Command::Try(args) => on_large_stack(&log, || run_try(args, clock.now(), &log)),
         Command::Help | Command::Version => true,
     };
     printer.finish();
     if done { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// The main thread of Windows has 1 MB, and a state of 200 kB that is made or read is on the stack more
+/// than once.
+fn on_large_stack(log: &Log, run: impl FnOnce() -> bool + Send) -> bool {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().name("main".into()).stack_size(8 << 20);
+        match thread.spawn_scoped(scope, run) {
+            // A panic was printed by its thread.
+            Ok(thread) => thread.join().unwrap_or(false),
+            Err(error) => {
+                log.error(format_args!("cannot start a thread: {error}"));
+                false
+            }
+        }
+    })
 }
 
 fn run_live(args: &Args, clock: Clock, log: &Log) -> bool {
@@ -183,8 +201,15 @@ fn run_replay(args: &ReplayArgs, now: Timestamp, log: &Log, modules: Modules) ->
         Some(Some(cfg)) => Some(cfg),
         Some(None) => return false,
     };
-    let options =
-        replay::Options { cfg, teams: args.teams, record: args.record.clone(), created: now, modules };
+    let options = replay::Options {
+        cfg,
+        teams: args.teams,
+        from: args.from,
+        to: args.to,
+        record: args.record.clone(),
+        created: now,
+        modules,
+    };
     match replay::run(&args.recording, &options, workers()) {
         Ok(report) => {
             report.to_string().lines().for_each(|line| log.info(format_args!("{line}")));

@@ -8,8 +8,10 @@ mod common;
 mod example;
 
 use std::fs;
+use std::path::Path;
 
 use base::field::Division;
+use base::ids::Module;
 use base::time::Duration;
 use common::{BLUE, Dir, START, YELLOW, id, logs};
 use example::example;
@@ -181,19 +183,42 @@ fn a_library_is_loaded_when_it_is_complete() {
 #[test]
 fn a_recording_replays_with_a_loaded_ai() {
     let root = Dir::new("hot-replay");
+    let scenario = Scenario { duration: Duration::from_secs(7), ..a_game() };
     let (mut run, recorder, dir) =
-        simdrive::start_recorded(&a_game(), Jobs::inline(), &root.0, START, common::SIZE).unwrap();
+        simdrive::start_recorded(&scenario, Jobs::inline(), &root.0, START, common::SIZE).unwrap();
     while step(&mut run) {}
     drop(run);
     recorder.stop().1.unwrap();
 
-    let replay = |name| {
-        let modules = Modules::Loaded(code(name));
-        let options = Options { cfg: None, teams: None, record: None, created: START, modules };
-        replay::run(&dir, &options, Jobs::inline()).unwrap()
+    let replay = |dir: &Path, name, from: Option<i64>, record: bool| {
+        let options = Options {
+            cfg: None,
+            teams: None,
+            from: from.map(Duration::from_millis),
+            to: None,
+            record: record.then(|| root.0.join("again")),
+            created: START,
+            modules: Modules::Loaded(code(name)),
+        };
+        replay::run(dir, &options, Jobs::inline()).unwrap()
     };
-    let same = replay("hot_same");
+    let same = replay(&dir, "hot_same", None, false);
     assert!(same.passed(), "{same}");
-    let other = replay("hot_other");
+    let other = replay(&dir, "hot_other", None, false);
     assert!(other.mismatches > 0 && other.panics == 0, "{other}");
+
+    // From the middle: with the state that the linked AI had.
+    let same = replay(&dir, "hot_same", Some(3000), false);
+    assert!(same.passed() && same.began.is_some_and(|began| began > Duration::ZERO), "{same}");
+    assert_eq!(same.afresh, []);
+    let other = replay(&dir, "hot_other", Some(3000), false);
+    assert!(other.mismatches > 0 && other.panics == 0 && other.afresh.is_empty(), "{other}");
+    // An AI with another state starts afresh, and has its own in what it records.
+    let new = replay(&dir, "hot_new_state", Some(2500), true);
+    assert_eq!(new.afresh, [YELLOW, BLUE].map(|team| (Module::Soccer, Some(team))));
+    assert_eq!(new.panics, 0);
+    let new = new.recorded.unwrap().0;
+    let again = replay(&new, "hot_new_state", Some(3000), false);
+    assert!(again.passed() && again.afresh.is_empty(), "{again}");
+    assert_eq!(replay(&new, "hot_same", Some(3000), false).afresh.len(), 2);
 }

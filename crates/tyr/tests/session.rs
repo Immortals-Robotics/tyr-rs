@@ -19,7 +19,8 @@ use tyr::shell_cfg::{Cfg, Live};
 use tyr::streams::CONFIG_ROOM;
 
 const SIZE: SegmentSize = SegmentSize { bytes: 1 << 20, rows: 256 };
-const ROOM: Room = Room { records: 8, record_bytes: 8192, debug: 2, debug_bytes: 1024 };
+const ROOM: Room =
+    Room { records: 8, record_bytes: 8192, debug: 2, debug_bytes: 1024, states: 0, state_bytes: 0 };
 const NOW: Timestamp = Timestamp::from_nanos(1_735_689_600_000_000_000);
 
 struct Dir(PathBuf);

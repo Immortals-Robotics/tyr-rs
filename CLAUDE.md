@@ -25,6 +25,7 @@ cargo clippy --workspace --all-targets    # CI fails on any warning
 cargo fmt --all
 cargo run -p tyr-gui -- --demo            # the GUI on a made-up live session and stack
 cargo run -p tyr -- try --play <name>     # one free kick with a play, in the simulator
+cargo run -p tyr -- replay PATH --check   # a recording again; --from and --to (s) take a part of it
 cargo run -p tyr --features hot-reload    # a stack that takes over the AI when it is built again:
 cargo build -p soccer-hot                 #   this builds it
 BLESS=1 cargo test -p proto --test drift  # regenerate the committed protobuf code
@@ -107,6 +108,9 @@ field, and a step that allocates. `docs/sim/README.md` lists what is left to cha
   the AI can be hot-reloaded. Module state derives `Record`, and a reload keeps it only when
   `base::schema::state_hash` is unchanged. Recordings compare `layout_hash`, which does not
   depend on memory layout or platform.
+- **Snapshots.** A recording has the state of every module every two seconds, so that replay can
+  start in the middle. What the shell itself remembers from tick to tick, and replay cannot take
+  from the tick records, belongs in `pipeline::PerceptionMemory` or `TeamMemory`.
 - **Maths functions.** Outside `base`, call `base::math::{sin, cos, atan2, ...}` or the
   `Angle` methods instead of `f32::sin` and friends, so the implementation can be switched
   for bit-identical results across platforms. `sqrt` and arithmetic are fine as they are.
@@ -129,8 +133,8 @@ field, and a step that allocates. `docs/sim/README.md` lists what is left to cha
 ## Hot reload
 
 With the feature `hot-reload`, which match builds never have, `tyr` goes on with a new AI between two
-ticks when `cargo build -p soccer-hot` has built one. `tyr replay <recording> --watch` replays with it
-from the start. The AI keeps its state if `soccer::State` has the same layout, and starts afresh
+ticks when `cargo build -p soccer-hot` has built one. `tyr replay <recording> --watch` replays with it,
+from the start or from `--from`. The AI keeps its state if `soccer::State` has the same layout, and starts afresh
 otherwise. It is refused, and the stack has to be restarted, when something changed that both sides
 use: the messages, `soccer::Input`, `Output` or `Role`, the entries of `soccer::Config`, the job pool or
 the debug buffer. The stack keeps the configuration it has, so a new *default* is seen only after a

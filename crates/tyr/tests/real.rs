@@ -225,7 +225,15 @@ fn a_game_of_the_real_modules_comes_out_the_same() {
     assert!(game.driven.iter().all(|&driven| driven > 10_000.0), "{:?}", game.driven);
     eprintln!("hash {hash:016x}, driven {:?} mm, {} kicks", game.driven, game.kicks);
 
-    let options = Options { cfg: None, teams: None, record: None, created: START, modules: Modules::Real };
+    let options = Options {
+        cfg: None,
+        teams: None,
+        from: None,
+        to: None,
+        record: None,
+        created: START,
+        modules: Modules::Real,
+    };
     let workers = Jobs::new(2, "worker", Some(|_| guard::guard_worker()));
     for jobs in [Jobs::inline(), workers] {
         let report = replay::run(&dir, &options, jobs).unwrap();
@@ -235,6 +243,14 @@ fn a_game_of_the_real_modules_comes_out_the_same() {
         assert_eq!((report.perception_ticks, report.team_ticks), (2 * ticks, [ticks; 2]));
         // The worlds, and in every tick of a team its commands, its roles and what was sent.
         assert_eq!(report.compared, 2 * ticks + 2 * 3 * ticks);
+    }
+    // From the middle too: in play, in the kick before the penalty and right after it.
+    for (ms, began) in [(3000, 2000), (7990, 6000), (8000, 8000)] {
+        let from = Options { from: Some(Duration::from_millis(ms)), ..options.clone() };
+        let report = replay::run(&dir, &from, Jobs::inline()).unwrap();
+        assert!(report.passed(), "{ms}: {report}");
+        assert_eq!((report.began, report.afresh.len()), (Some(Duration::from_millis(began)), 0));
+        assert_eq!(report.perception_ticks as i64, (LENGTH - began) / STEP - 1);
     }
     assert_eq!(play(&root.0, seed).1, hash, "the same game from scratch");
 
@@ -331,8 +347,9 @@ fn the_real_ai_knows_which_robot_has_the_ball() {
     assert!(held.velocity.length() < 1.0, "it has the ball already: {held:?}");
 }
 
-/// How long the steps of perception and the ticks of the teams took.
-type Times = [Vec<std::time::Duration>; 2];
+/// How long the steps of perception and the ticks of the teams took, and then how long it took to record
+/// each.
+type Times = [Vec<std::time::Duration>; 4];
 
 /// Plays the game with the pipeline's own functions, as the threads of the live driver do. After
 /// the first ticks `tick` runs each step, to check it.
@@ -351,7 +368,7 @@ fn step_through(name: &str, workers: usize, mut check: impl FnMut(&mut dyn FnMut
     });
     let mut jobs = Jobs::new(workers, "worker", Some(|_| guard::guard_worker()));
     let mut game = Game::new();
-    let mut times: Times = [vec![], vec![]];
+    let mut times = Times::default();
     for ms in (0..LENGTH).step_by(STEP as usize) {
         let now = at(ms);
         for (source, bytes) in game.packets(ms) {
@@ -364,16 +381,17 @@ fn step_through(name: &str, workers: usize, mut check: impl FnMut(&mut dyn FnMut
             perception_step(&mut perception, now, now, &cfg, 1, &mut world).unwrap();
             let took = start.elapsed();
             perception_record(&mut perception, now, Some(&mut for_perception));
-            took
+            [took, start.elapsed() - took]
         };
-        let mut took = Default::default();
+        let mut took = <[std::time::Duration; 2]>::default();
         // Some systems set up locks and thread-locals at their first use.
         if ms == 0 {
             took = step()
         } else {
             check(&mut || took = step())
         }
-        times[0].push(took);
+        times[0].push(took[0]);
+        times[2].push(took[1]);
 
         if ms % (2 * STEP) == 0 {
             for (team, out, rec) in &mut teams {
@@ -395,15 +413,16 @@ fn step_through(name: &str, workers: usize, mut check: impl FnMut(&mut dyn FnMut
                     team_step(team, &input, &mut jobs, out);
                     let took = start.elapsed();
                     team_record(team, &input, out, now, Some(now), Some(rec));
-                    took
+                    [took, start.elapsed() - took]
                 };
-                let mut took = Default::default();
+                let mut took = <[std::time::Duration; 2]>::default();
                 if ms == 0 {
                     took = step()
                 } else {
                     check(&mut || took = step())
                 }
-                times[1].push(took);
+                times[1].push(took[0]);
+                times[3].push(took[1]);
                 assert_eq!(out.panic, None);
                 game.obey(&out.arbitrated.commands, Duration::from_millis(2 * STEP));
             }
@@ -433,11 +452,12 @@ fn timing() {
     eprintln!("configuration: {} bytes", size_of::<Cfg>());
     for workers in [0, 2] {
         let times = step_through("real-timing", workers, |step| step());
-        for (what, mut times) in ["perception", "team"].into_iter().zip(times) {
+        let what = ["perception", "team", "perception's recording", "a team's recording"];
+        for (what, mut times) in what.into_iter().zip(times) {
             times.sort();
             let at = |share: f64| times[((times.len() - 1) as f64 * share) as usize].as_nanos() as f64 / 1e3;
             let [median, high, most] = [0.5, 0.99, 1.0].map(at);
-            eprintln!("{workers} workers, {what:10} median {median:7.1}  99% {high:7.1}  max {most:7.1} us");
+            eprintln!("{workers} workers, {what:22} median {median:7.1}  99% {high:7.1}  max {most:7.1} us");
         }
     }
 }

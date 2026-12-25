@@ -16,11 +16,14 @@ pub mod standin;
 use base::Record;
 use base::RobotArray;
 use base::hash::Fnv;
-use base::ids::{RobotId, TeamColor};
+use base::ids::{Module, RobotId, TeamColor};
 use base::msg::raw;
 use base::msg::{Commands, RefereeState, TickInfo, WorldFrame};
+use base::time::Timestamp;
 use jobs::Jobs;
 use record::buffer::Buffer;
+use record::reader::Message;
+use record::recorder::Producer;
 use record::sink::{Context, install};
 use soccer::role::Role;
 
@@ -60,6 +63,23 @@ impl Vision {
         match self {
             Self::Real(state) => **state = vision::State::default(),
             Self::StandIn(state) => **state = standin::Vision::default(),
+        }
+    }
+
+    /// Puts the state into a snapshot. See [`Producer::state`] for the rest.
+    pub fn save(&self, rec: &mut Producer, key: u64, time: Timestamp) -> bool {
+        match self {
+            Self::Real(state) => save(rec, Module::Vision, key, time, &**state),
+            Self::StandIn(state) => save(rec, Module::Vision, key, time, &**state),
+        }
+    }
+
+    /// Goes on with the state in `message`. False when that is something else than this module's state;
+    /// then nothing changes.
+    pub fn restore(&mut self, message: &Message<'_>) -> bool {
+        match self {
+            Self::Real(state) => restore(&mut **state, message),
+            Self::StandIn(state) => restore(&mut **state, message),
         }
     }
 }
@@ -121,6 +141,23 @@ impl Referee {
             Self::StandIn(state) => *state = standin::Referee::default(),
         }
     }
+
+    /// Puts the state into a snapshot. See [`Producer::state`] for the rest.
+    pub fn save(&self, rec: &mut Producer, key: u64, time: Timestamp) -> bool {
+        match self {
+            Self::Real(state) => save(rec, Module::Referee, key, time, state),
+            Self::StandIn(state) => save(rec, Module::Referee, key, time, state),
+        }
+    }
+
+    /// Goes on with the state in `message`. False when that is something else than this module's state;
+    /// then nothing changes.
+    pub fn restore(&mut self, message: &Message<'_>) -> bool {
+        match self {
+            Self::Real(state) => restore(state, message),
+            Self::StandIn(state) => restore(state, message),
+        }
+    }
 }
 
 /// Brings the state of the game up to date, with or without packets.
@@ -162,6 +199,34 @@ impl Ai {
             Self::StandIn(state) => *state = standin::Ai::default(),
         }
     }
+
+    /// Puts the state into a snapshot, once there is one: after the first [`reset`](Self::reset). See
+    /// [`Producer::state`] for the rest.
+    pub fn save(&self, rec: &mut Producer, team: TeamColor, key: u64, time: Timestamp) -> bool {
+        let (soccer, team) = (Module::Soccer as u8, Some(team));
+        match self {
+            Self::Real(ai) => rec.state(soccer, team, key, time, ai.desc(), |out| ai.save(out)),
+            Self::StandIn(ai) => rec.state(soccer, team, key, time, standin::Ai::DESC, |out| ai.write(out)),
+        }
+    }
+
+    /// Goes on with the state in `message`. False when that is something else than a state of this AI;
+    /// then it has to be [`reset`](Self::reset).
+    pub fn restore(&mut self, message: &Message<'_>) -> bool {
+        match self {
+            Self::Real(ai) => ai.restore(message),
+            Self::StandIn(ai) => restore(ai, message),
+        }
+    }
+}
+
+/// For a module that has no team.
+fn save<T: Record>(rec: &mut Producer, module: Module, key: u64, time: Timestamp, state: &T) -> bool {
+    rec.state(module as u8, None, key, time, T::DESC, |out| state.write(out))
+}
+
+fn restore<T: Record>(state: &mut T, message: &Message<'_>) -> bool {
+    message.read().map(|read| *state = read).is_ok()
 }
 
 /// The seed of the AI of `team` in a run with `run_seed`, the same each time it starts afresh.

@@ -8,6 +8,11 @@
 //! moment it takes the newest world, for any number of steps of perception. All outputs are compared with the recorded ones,
 //! byte for byte, and any difference means that the code changed or is not deterministic.
 //!
+//! It can start in the middle, at the newest snapshots before a moment. With the code that made the
+//! recording everything comes out as if it had started at the beginning. With other code one sees what
+//! that would have done from there on. A module whose state has another type now cannot go on with the
+//! recorded one and starts afresh.
+//!
 //! **A league log** has only packets. Perception steps once for each, and the teams tick at the
 //! configured rate in the log's time, as if nobody touched anything. There is nothing to compare
 //! with; it is a way to look at a match, and to try code on it.
@@ -19,6 +24,7 @@
 //! damaged. Replay does what is left of it and reports what was missing. The ticks after a gap
 //! ran with state that replay cannot have, so expect them to differ.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -33,11 +39,11 @@ use io::gamelog::{self, MessageType};
 use jobs::Jobs;
 use record::reader::{Body, Entry, Message, Reader, State, StreamId};
 use record::recorder::{Recorder, Stats};
-use record::store::{self, ConfigPart, SegmentSize, TickRecord};
+use record::store::{self, ConfigPart, Kind, SegmentSize, TickRecord};
 
 use crate::headless::{Headless, Moments};
 use crate::modules::{Modules, Roles};
-use crate::pipeline::{PacketCounts, World};
+use crate::pipeline::{PacketCounts, PerceptionMemory, TeamMemory, World};
 use crate::session;
 use crate::shell_cfg::{Cfg, Teams};
 use crate::streams::{HEADLESS_ROOM, Source};
@@ -50,6 +56,11 @@ pub struct Options {
     /// Which teams tick. `None` means all that a session has, or those that the configuration
     /// names for a league log.
     pub teams: Option<Teams>,
+    /// Starts with the newest snapshots that are not later than this, counted from the start of the
+    /// session. `None` starts at the beginning. Not for league logs, and nor is `to`.
+    pub from: Option<Duration>,
+    /// Leaves out the ticks after this, counted in the same way.
+    pub to: Option<Duration>,
     /// Where to create a session with the results. Nothing in it is deleted.
     pub record: Option<PathBuf>,
     /// The wall clock's time, which names that session.
@@ -62,6 +73,8 @@ pub struct Options {
 pub enum Error {
     Session(store::Error),
     Log(gamelog::Error),
+    /// `from` or `to` with a league log.
+    NoSnapshots,
 }
 
 impl fmt::Display for Error {
@@ -69,6 +82,9 @@ impl fmt::Display for Error {
         match self {
             Self::Session(error) => write!(f, "{error}"),
             Self::Log(error) => write!(f, "{error}"),
+            Self::NoSnapshots => {
+                write!(f, "a league log can only be run whole: record that, and take a part of the session")
+            }
         }
     }
 }
@@ -112,6 +128,11 @@ impl fmt::Display for Place {
 
 #[derive(Debug, Default)]
 pub struct Report {
+    /// How far into the session the snapshot was that perception started with. Zero when there was none,
+    /// and `None` when nobody asked for a start in the middle.
+    pub began: Option<Duration>,
+    /// The modules that could not go on with what was in their snapshot, and started afresh.
+    pub afresh: Vec<(Module, Option<TeamColor>)>,
     pub perception_ticks: u64,
     /// By [`TeamColor::index`].
     pub team_ticks: [u64; 2],
@@ -160,6 +181,7 @@ impl Report {
             && self.missing == 0
             && self.panics_gone == 0
             && self.panics_new == 0
+            && self.afresh.is_empty()
             && self.corrupt == 0
             && self.damage.is_none()
     }
@@ -206,6 +228,15 @@ impl Report {
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let [yellow, blue] = self.team_ticks;
+        match self.began {
+            None => {}
+            Some(Duration::ZERO) => writeln!(f, "began at the start of the recording")?,
+            Some(began) => writeln!(f, "began with a snapshot at {:.3} s", began.as_secs_f64())?,
+        }
+        for (module, team) in &self.afresh {
+            let team = team.map_or(String::new(), |team| format!(" {team}"));
+            writeln!(f, "{module}{team} started afresh: the snapshot has no state that this build can use")?;
+        }
         writeln!(
             f,
             "replayed {} ticks of perception, {yellow} of yellow, {blue} of blue",
@@ -274,7 +305,13 @@ impl fmt::Display for Report {
 
 /// Replays a session's directory or a league log.
 pub fn run(path: &Path, options: &Options, jobs: Jobs) -> Result<Report, Error> {
-    if path.is_dir() { replay_session(path, options, jobs) } else { replay_log(path, options, jobs) }
+    if path.is_dir() {
+        replay_session(path, options, jobs)
+    } else if options.from.is_some() || options.to.is_some() {
+        Err(Error::NoSnapshots)
+    } else {
+        replay_log(path, options, jobs)
+    }
 }
 
 /// The headless driver, and the recorder when it records.
@@ -323,15 +360,25 @@ struct Ticks<'r> {
     records: std::slice::Iter<'r, u64>,
     module: Module,
     team: Option<TeamColor>,
+    /// No tick is taken after it.
+    until: Timestamp,
     next: Option<TickRecord>,
     /// The index that `next` has if nothing is missing before it.
     expected: u64,
 }
 
 impl<'r> Ticks<'r> {
-    fn new(reader: &'r Reader, module: Module, team: Option<TeamColor>, report: &mut Report) -> Self {
-        let records = reader.stream(StreamId::tick(module as u8, team)).iter();
-        let mut ticks = Self { reader, records, module, team, next: None, expected: 0 };
+    /// Those from the index `first` on.
+    fn new(
+        reader: &'r Reader,
+        module: Module,
+        team: Option<TeamColor>,
+        first: u64,
+        until: Timestamp,
+        report: &mut Report,
+    ) -> Self {
+        let records = reader.from_key(StreamId::tick(module as u8, team), first).iter();
+        let mut ticks = Self { reader, records, module, team, until, next: None, expected: first };
         ticks.next = ticks.read(report);
         ticks
     }
@@ -342,6 +389,9 @@ impl<'r> Ticks<'r> {
             Body::Tick(tick) => Some(tick.record),
             _ => None,
         })?;
+        if tick.time > self.until {
+            return None;
+        }
         let first_lost = Place { tick: self.expected, time: None, ..self.place("tick", &tick) };
         report.miss(tick.index.saturating_sub(self.expected), first_lost);
         self.expected = tick.index.saturating_add(1);
@@ -352,6 +402,16 @@ impl<'r> Ticks<'r> {
         let tick = self.next.take()?;
         self.next = self.read(report);
         Some(tick)
+    }
+
+    /// The worlds that are used before the world `end`.
+    fn worlds(&self, end: u64) -> impl Iterator<Item = u64> {
+        let later = self.records.clone().filter_map(|&number| match self.reader.get(number).ok()?.body {
+            Body::Tick(tick) => Some(tick.record.world),
+            _ => None,
+        });
+        let next = self.next.as_ref().map(|tick| tick.world);
+        next.into_iter().chain(later).map(|world| world.unwrap_or(0)).take_while(move |world| *world < end)
     }
 
     fn place(&self, what: &'static str, tick: &TickRecord) -> Place {
@@ -379,8 +439,10 @@ struct Inputs<'r> {
 }
 
 impl<'r> Inputs<'r> {
-    fn new(reader: &'r Reader) -> Self {
-        Self { reader, streams: Source::ALL.map(|source| reader.stream(StreamId::input(source as u8))) }
+    /// Those from the number `first` on. `next` would get there too, but slowly.
+    fn new(reader: &'r Reader, first: u64) -> Self {
+        let streams = Source::ALL.map(|source| reader.from_key(StreamId::input(source as u8), first));
+        Self { reader, streams }
     }
 
     /// The next packet in `range`. Those before it belong to a tick that is missing, and are
@@ -425,8 +487,12 @@ impl<'r> Messages<'r> {
         Self { reader, id }
     }
 
+    fn entry(&self, key: u64) -> Option<Entry<'r>> {
+        self.reader.get(self.reader.with_key(self.id?, key)?).ok()
+    }
+
     fn get(&self, key: u64) -> Option<Message<'r>> {
-        match self.reader.get(self.reader.with_key(self.id?, key)?).ok()?.body {
+        match self.entry(key)?.body {
             Body::Message(message) => Some(message),
             _ => None,
         }
@@ -437,6 +503,55 @@ impl<'r> Messages<'r> {
     }
 }
 
+/// What the shell remembered after the tick `key` of a thread. The states of its modules have the same key.
+struct Snapshot<T> {
+    key: u64,
+    time: Timestamp,
+    memory: T,
+}
+
+/// The snapshot that a thread starts with when the replay starts at `from`. `None` is the beginning.
+fn snapshot<T: Record>(
+    reader: &Reader,
+    ticks: StreamId,
+    from: Option<Timestamp>,
+    usable: impl Fn(&T) -> bool,
+) -> Option<Snapshot<T>> {
+    let ty = reader.type_of::<T>()?.number;
+    let id = StreamId::message(Module::Shell as u8, ticks.team, ty);
+    let read = |number: &u64| {
+        let Entry { key, time, body: Body::Message(message), .. } = reader.get(*number).ok()? else {
+            return None;
+        };
+        Some(Snapshot { key, time, memory: message.read().ok()? })
+    };
+    let mut all = reader.stream(id).iter().filter_map(read).filter(|snapshot| usable(&snapshot.memory));
+    let newest = from.and_then(|from| all.clone().rfind(|snapshot| snapshot.time <= from));
+    newest.or_else(|| {
+        // A session that began in the middle of another has no tick before its first snapshot, and none
+        // at all if it ended before the next one.
+        let is_first = |key| reader.from_key(ticks, key).len() == reader.stream(ticks).len();
+        all.next().filter(|first| is_first(first.key))
+    })
+}
+
+/// All messages of a module and team with this key. The state is the one of a type that the module can
+/// read.
+fn messages(
+    reader: &Reader,
+    module: Module,
+    team: Option<TeamColor>,
+    key: u64,
+) -> impl Iterator<Item = Message<'_>> {
+    let streams = reader
+        .streams()
+        .filter(move |id| id.kind == Kind::Message && id.source == module as u8 && id.team == team);
+    streams.filter_map(move |id| match reader.get(reader.with_key(id, key)?).ok()?.body {
+        Body::Message(message) => Some(message),
+        _ => None,
+    })
+}
+
 /// The recorded configurations.
 struct Configs<'r> {
     reader: &'r Reader,
@@ -444,6 +559,9 @@ struct Configs<'r> {
     all: Vec<(u64, Cfg)>,
     /// Replaces them all.
     fixed: Option<Cfg>,
+    /// When the replay starts. What was changed before counts from there in the new session, whose times
+    /// have to rise.
+    began: Timestamp,
     /// The version in force, `None` before the first tick.
     selected: Option<u64>,
     /// Values and changes that the new session does not have yet.
@@ -451,7 +569,7 @@ struct Configs<'r> {
 }
 
 impl<'r> Configs<'r> {
-    fn new(reader: &'r Reader, options: &Options, report: &mut Report) -> Self {
+    fn new(reader: &'r Reader, options: &Options, began: Timestamp, report: &mut Report) -> Self {
         let mut all: Vec<(u64, Cfg)> = vec![];
         let [values, changes] =
             [ConfigPart::Values, ConfigPart::Change].map(|part| reader.stream(StreamId::config(part)));
@@ -469,7 +587,7 @@ impl<'r> Configs<'r> {
             all.push((entry.key, cfg));
         }
         all.sort_by_key(|(version, _)| *version);
-        Self { reader, all, fixed: options.cfg, selected: None, not_copied: [values, changes] }
+        Self { reader, all, fixed: options.cfg, began, selected: None, not_copied: [values, changes] }
     }
 
     fn first(&self) -> (u64, Cfg) {
@@ -503,7 +621,7 @@ impl<'r> Configs<'r> {
                     if key > first
                         && let Some(rec) = headless.rec()
                     {
-                        rec.config(part, key, time, bytes);
+                        rec.config(part, key, time.max(self.began), bytes);
                     }
                 }
                 *records = rest;
@@ -534,24 +652,22 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
     report.corrupt = reader.corrupt();
     let reader = &reader;
 
-    let mut configs = Configs::new(reader, options, &mut report);
-    let (version, cfg) = configs.first();
-    let Run { mut headless, recorder } = Run::start(options, &cfg, version, reader.time_range().0, jobs)?;
-
-    let mut perception = Ticks::new(reader, Module::Vision, None, &mut report);
-    let mut inputs = Inputs::new(reader);
-    let recorded_worlds = Messages::new::<WorldFrame>(reader, Module::Vision, None);
-    // The number that the newest step of perception gave its world in the recording. Replay has
-    // that world too, unless its own step panicked.
-    let mut made = None;
+    let (started, _) = reader.time_range();
+    let from = options.from.map(|from| started + from);
+    let until = options.to.map_or(Timestamp::from_nanos(i64::MAX), |to| started + to);
     let wanted = |team: &TeamColor| options.teams.is_none_or(|teams| teams.contains(*team));
+    let mut team_starts = [None, None];
     let mut teams: Vec<TeamReplay<'_>> = TeamColor::BOTH
         .into_iter()
         .filter(wanted)
         .map(|color| {
             let team = Some(color);
+            let ticks = StreamId::tick(Module::Soccer as u8, team);
+            let start = snapshot::<TeamMemory>(reader, ticks, from, |_| true);
+            let first = start.as_ref().map_or(0, |start| start.key + 1);
+            team_starts[color.index()] = start;
             TeamReplay {
-                ticks: Ticks::new(reader, Module::Soccer, team, &mut report),
+                ticks: Ticks::new(reader, Module::Soccer, team, first, until, &mut report),
                 commands: Messages::new::<Commands>(reader, Module::Soccer, team),
                 roles: Messages::new::<Roles>(reader, Module::Soccer, team),
                 arbitrated: Messages::new::<Arbitrated>(reader, Module::Shell, team),
@@ -562,6 +678,55 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
             }
         })
         .collect();
+
+    let recorded_worlds = Messages::new::<WorldFrame>(reader, Module::Vision, None);
+    let start =
+        snapshot::<PerceptionMemory>(reader, StreamId::tick(Module::Vision as u8, None), from, |memory| {
+            memory.world == 0 || recorded_worlds.get(memory.world).is_some()
+        });
+    let first = start.as_ref().map_or(0, |start| start.key + 1);
+    let mut perception = Ticks::new(reader, Module::Vision, None, first, until, &mut report);
+    let mut inputs = Inputs::new(reader, perception.next.as_ref().map_or(0, |tick| tick.inputs.start));
+
+    let began = start.as_ref().map_or(started, |start| start.time);
+    let mut configs = Configs::new(reader, options, began, &mut report);
+    let (version, cfg) = configs.first();
+    report.began = from.map(|_| began - started);
+    let Run { mut headless, recorder } = Run::start(options, &cfg, version, began, jobs)?;
+
+    // The number that the newest step of perception gave its world in the recording. Replay has
+    // that world too, unless its own step panicked.
+    let mut made = None;
+    // The newest world when perception starts. A team can start earlier, above all one that has not
+    // played for a while, and gets the worlds up to there from the recording.
+    let mut given = 0;
+    if let Some(Snapshot { key, time, memory }) = start {
+        given = memory.world;
+        made = Some(given).filter(|world| *world != 0);
+        let mut worlds: BTreeSet<u64> = teams.iter().flat_map(|team| team.ticks.worlds(given)).collect();
+        worlds.extend(made);
+        for id in worlds {
+            let Some(Entry { time, body: Body::Message(message), .. }) = recorded_worlds.entry(id) else {
+                continue;
+            };
+            if let (Some(rec), Ok(frame)) = (headless.rec(), message.read::<WorldFrame>()) {
+                rec.message(Module::Vision as u8, None, id, time, &frame);
+            }
+        }
+        let frame = recorded_worlds.read(given).unwrap_or_default();
+        let modules = [Module::Vision, Module::Referee];
+        let states = modules.map(|module| messages(reader, module, None, key));
+        let restored = headless.restore_perception((key, time), &memory, &frame, states);
+        let afresh = modules.into_iter().zip(restored).filter(|(_, restored)| !restored);
+        report.afresh.extend(afresh.map(|(module, _)| (module, None)));
+    }
+    for (color, start) in TeamColor::BOTH.into_iter().zip(team_starts) {
+        let Some(Snapshot { key, time, memory }) = start else { continue };
+        let states = messages(reader, Module::Soccer, Some(color), key);
+        if !headless.restore_team(color, (key, time), &memory, states) {
+            report.afresh.push((Module::Soccer, Some(color)));
+        }
+    }
 
     loop {
         // The team that needs the oldest world goes next, and perception goes on only until it has
@@ -600,7 +765,7 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
             report.perception_ticks += 1;
             let world = headless.perceive_at(tick.time, &moments(&tick)).ok().copied();
             report.panics += u64::from(world.is_none());
-            let [vision, referee] = headless.perception.panicked;
+            let [vision, referee] = headless.perception.panicked();
             report.compare_panic(tick.panicked, vision, place("tick"));
             let of_referee = Place { module: Module::Referee, ..place("tick") };
             match tick_of(reader, StreamId::tick(Module::Referee as u8, None), tick.index) {
@@ -641,10 +806,11 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
             if let Some(id) = tick.world {
                 let mut frame = Some(headless.world.frame).filter(|f| made == Some(id) && f.id == id);
                 if frame.is_none() {
-                    // The step that made it is missing, or panicked in the replay, which is
-                    // reported there. The recorded one is as good.
-                    report.miss(u64::from(made != Some(id)), place("world"));
+                    // The step that made it is missing, or was before the start, or panicked in the
+                    // replay, which is reported there. The recorded one is as good.
                     frame = recorded_worlds.read(id);
+                    let missing = made != Some(id) && (id > given || frame.is_none());
+                    report.miss(u64::from(missing), place("world"));
                 }
                 // The arrivals as recorded: after a gap the replay has not seen every packet.
                 world = frame.map(|frame| World {
