@@ -45,3 +45,18 @@
 - What C# does: stamps each entry with the wall clock when it is published.
 - What Rust does: items belong to a tick, and the tick has the time.
 - Parity: compare by tick, not by timestamp.
+
+### A switch belongs to a name and not to a line
+- Kind: design
+- TyrSharp: `Gui/Data/DebugFilter.cs:18` and `Common/Debug/Meta.cs:12` at 568d84c
+- What C# does: identifies a call site by module, layer, file, member and line, and saves the
+  viewer's switches under that path. After an edit above a call its switch is gone, or applies
+  to the call that is now on that line.
+- What Rust does: a site is its file, its kind and its name: the format string of a log, the
+  name of a plot or layer, the path of layers and the shape of a draw. The agreed design asks
+  for module, path and function; Rust gives a call no function name for free. Calls with the
+  same three are one site to a viewer: circles outside of any layer in one file have one
+  switch, and the line shown for a site is that of one of its calls. Line and column are not
+  part of any site id.
+- Test: `record::emit::a_site_is_known_by_its_name_and_not_by_its_line`
+- Parity: none.

@@ -51,7 +51,8 @@ unreachable_pub = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 # The lists live in each crate's clippy.toml: module crates ban clocks, sockets,
-# threads and shared state there. See CLAUDE.md, "Module crates".
+# threads and shared state there, and raise these to `forbid` in their lib.rs. Not here:
+# generated code in `proto` allows `clippy::all`. See CLAUDE.md, "Module crates".
 disallowed_methods = "deny"
 disallowed_types = "deny"
 disallowed_macros = "deny"

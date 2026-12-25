@@ -4,7 +4,7 @@
 //! use base::Duration;
 //! use config::Config;
 //!
-//! #[derive(Config, Clone)]
+//! #[derive(Config, Clone, Copy)]
 //! pub struct GoalieCfg {
 //!     /// Depth of the notch in the goalie box
 //!     #[config(default = 600.0, unit = "mm", range = 0.0..=2000.0, step = 10.0)]
@@ -15,7 +15,7 @@
 //! }
 //!
 //! /// The TOML table of `goalie` is `[goalie]`.
-//! #[derive(Config, Clone)]
+//! #[derive(Config, Clone, Copy)]
 //! pub struct SoccerCfg {
 //!     pub goalie: GoalieCfg,
 //! }
@@ -40,9 +40,12 @@
 //! | `range = lo..=hi` | in [`Config::Scalar`]; a value outside it is rejected. Applies to every number in an array or vector |
 //! | `step = x` | for the editor, in [`Config::Scalar`] |
 //! | `user` | saved to the per-machine file by default |
-//! | `restart = "module"` or `"process"` | the value cannot change live |
+//! | `restart = "module"` or `"process"` | the value cannot change live: modules keep the one from startup, see [`Store::running`] |
 //!
-//! A value without a doc comment does not compile:
+//! In an array of structs, `restart` counts on the array and not on the fields of the struct.
+//!
+//! A range that is upside down or a step of zero does not compile when it is written in
+//! numbers. A value without a doc comment does not either:
 //!
 //! ```compile_fail
 //! #[derive(config::Config, Clone)]
@@ -89,17 +92,18 @@
 //! A [`Store`] belongs to one thread of the shell. It overlays the defaults with the project
 //! file, the per-machine file and the live edits, and holds the result. Nothing is global, so
 //! any number of stores can live in one process. Whenever it reports changes, the shell
-//! publishes the parts the modules need through a [`Shared`] each:
+//! publishes the parts the modules need through a [`Shared`] each. It takes them from
+//! [`Store::running`], which holds back the changes that need a restart:
 //!
 //! ```no_run
 //! # use config::{Config, Shared, Store};
-//! # #[derive(Config, Clone)] struct SoccerCfg {}
+//! # #[derive(Config, Clone, Copy)] struct SoccerCfg {}
 //! # #[derive(Config, Clone)] struct Root { soccer: SoccerCfg }
 //! let mut store = Store::<Root>::open("data/config.toml", "data/user.toml");
-//! let shared = Shared::new(store.value().soccer.clone());
+//! let shared = Shared::new(store.running().soccer);
 //! // On the config thread, every 200 ms:
 //! if store.poll().is_some_and(|changes| !changes.is_empty()) {
-//!     shared.publish(store.value().soccer.clone());
+//!     shared.publish(store.running().soccer);
 //! }
 //! // On the module's thread, once at the start and then at each tick:
 //! let mut snapshot = shared.snapshot();

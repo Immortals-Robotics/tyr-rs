@@ -26,7 +26,7 @@ fn a_tick_goes_from_emit_to_disk_and_back() {
     let team = Some(TeamColor::Blue);
     let start = Timestamp::from_nanos(5_000_000_000);
 
-    let writer = Writer::create(&dir, start, "end-to-end test", SegmentSize::default()).unwrap();
+    let writer = Writer::create(&dir, start, start, "end-to-end test", SegmentSize::default()).unwrap();
     let room = Room { records: 16, record_bytes: 4096, debug: 4, debug_bytes: 1 << 16 };
     let (recorder, [mut producer]) = recorder::start(writer, [room], || {}).unwrap();
 
@@ -57,7 +57,7 @@ fn a_tick_goes_from_emit_to_disk_and_back() {
         world: Some(world.id),
         ..Default::default()
     };
-    producer.tick(&tick, buffer.as_bytes());
+    producer.tick(&tick, &mut buffer);
 
     let (stats, result) = recorder.stop();
     result.unwrap();
@@ -71,7 +71,7 @@ fn a_tick_goes_from_emit_to_disk_and_back() {
     let entry = reader.get(number).unwrap();
     let Body::Tick(stored) = entry.body else { panic!("not a tick") };
     assert_eq!(stored.record, tick);
-    assert!(!stored.debug_lost);
+    assert!(!stored.debug_lost && !stored.debug_cut);
 
     let items: Vec<_> = decode(stored.debug).map(|item| item.body).collect();
     let circle = items.iter().find_map(|body| match body {
@@ -92,6 +92,15 @@ fn a_tick_goes_from_emit_to_disk_and_back() {
         })
         .collect();
     assert_eq!(logs, [(Level::Warn, "required role unfilled: goalie")], "trace is off until enabled");
+
+    let names: Vec<_> = decode(stored.debug)
+        .map(|item| reader.sites().get(item.site).expect("the site was recorded"))
+        .map(|site| (site.name, site.file))
+        .collect();
+    let file = "crates/record/tests/end_to_end.rs";
+    assert_eq!(names, [("circle", file), ("ball speed", file), ("required role unfilled: {}", file)]);
+    let switches = reader.sites().iter().filter(|(_, site)| site.name == "off by default: {}");
+    assert_eq!(switches.count(), 1, "a viewer can offer what is off");
 
     // The world frame the tick names, as its Rust type and without it.
     let ty = reader.type_of::<WorldFrame>().expect("the schema was recorded").number;
