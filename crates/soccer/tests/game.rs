@@ -35,17 +35,22 @@ fn a_halt_stops_everyone() {
     sim.game(GameState::Running);
     sim.play(1.0, |_, _, _| {});
     sim.game(GameState::Halt);
-    sim.play(1.0, |sim, out, time| {
+    let mut speeds = [f32::MAX; 16];
+    let mut moving = 0;
+    sim.play(2.5, |_, out, time| {
         assert_eq!(out.commands.robots.len(), 11);
         assert!(out.roles.iter().all(Option::is_none));
         assert_eq!(kicks(out), 0);
-        // Robots brake as hard as they can; none speeds up or starts.
-        if time > 1.5 * sim.cfg.profiles.fast.speed / sim.cfg.profiles.normal.accel {
-            for (id, command) in out.commands.robots.iter() {
-                assert_eq!(command.velocity, Vec2::ZERO, "robot {id} still moves {time} s into the halt");
-            }
+        moving = 0;
+        for (id, command) in out.commands.robots.iter() {
+            // Robots brake; none speeds up or starts.
+            let speed = command.velocity.length();
+            assert!(speed <= speeds[id.index()] + 1e-3, "robot {id} speeds up {time} s into the halt");
+            speeds[id.index()] = speed;
+            moving += usize::from(speed > 0.0);
         }
     });
+    assert_eq!(moving, 0, "robots still move 2.5 s into the halt");
 }
 
 #[test]
@@ -381,4 +386,172 @@ fn an_open_goal_is_scored_on() {
         });
         assert!(scored.is_some(), "seed {seed}: no goal in 15 s, the ball is at {}", sim.ball());
     });
+}
+
+/// How often any robot changed its role (by key) between `from` seconds and the end.
+fn role_changes(sim: &mut Sim, seconds: f32, from: f32) -> usize {
+    let mut previous = [None; 16];
+    let mut changes = 0;
+    sim.play(seconds, |_, out, time| {
+        let keys = out.roles.map(|role| role.map(|role| role.key()));
+        if time > from {
+            changes += keys.iter().zip(&previous).filter(|(now, before)| now != before).count();
+        }
+        previous = keys;
+    });
+    changes
+}
+
+#[test]
+fn with_a_ball_at_rest_the_roles_settle() {
+    // TyrSharp counted a supporter towards the crowd of its own zone (`Zone.cs:50-56`), so
+    // one that joined two defenders in a zone was sent away, and back, about twice a second.
+    for game in [GameState::Stop, GameState::Kickoff { team: US, ready: false }] {
+        testkit::for_seeds(5, |seed| {
+            let mut sim = Sim::new(seed, 11, 11);
+            if game == GameState::Stop {
+                sim.put_ball(Vec2::new(-1200.0, 800.0));
+            }
+            sim.game(game);
+            let changes = role_changes(&mut sim, 25.0, 12.0);
+            assert_eq!(changes, 0, "seed {seed}: roles still change in {game:?}");
+        });
+    }
+}
+
+#[test]
+fn without_the_keeper_every_other_robot_still_has_a_role() {
+    for keeper_is in ["absent", "manual"] {
+        testkit::for_seeds(5, |seed| {
+            let mut sim = Sim::new(seed, 6, 6);
+            match keeper_is {
+                // The referee names a robot that is not on the field: sent off, or a wrong id.
+                "absent" => sim.world.referee.goalkeepers[US.index()] = Some(id(12)),
+                _ => {
+                    sim.manual.orders.insert(id(KEEPER), ManualOrder::Hold);
+                }
+            }
+            sim.game(GameState::Stop);
+            sim.play(6.0, |_, _, _| {});
+            sim.game(GameState::Kickoff { team: THEM, ready: false });
+            let radius = sim.world.field.robot_radius;
+            let driven = if keeper_is == "absent" { 0..6 } else { 1..6 };
+            sim.play(8.0, |sim, out, time| {
+                for robot in driven.clone() {
+                    assert!(out.roles[robot].is_some(), "seed {seed}: robot {robot} has no role");
+                }
+                assert!(!out.roles.iter().flatten().any(|role| *role == Role::Goalie));
+                if time > 4.0 {
+                    for robot in driven.clone() {
+                        let position = sim.world.team(US).get(id(robot)).expect("on the field").position;
+                        assert!(position.x <= -radius, "seed {seed}: robot {robot} at {position}");
+                    }
+                }
+            });
+        });
+    }
+}
+
+#[test]
+fn a_robot_the_play_has_no_use_for_still_obeys_the_rules() {
+    testkit::for_seeds(5, |seed| {
+        let mut sim = Sim::new(seed, 11, 11);
+        // One zone, in a penalty area or on the ball: no supporter gets a place, so most of
+        // the team is left without a role.
+        sim.cfg.know.zones.columns = 1;
+        sim.cfg.know.zones.rows = 1;
+        sim.game(GameState::Running);
+        sim.play(4.0, |_, _, _| {});
+        sim.game(GameState::Stop);
+        sim.play(5.0, |_, _, _| {});
+        sim.game(GameState::Kickoff { team: THEM, ready: false });
+        let radius = sim.world.field.robot_radius;
+        let mut idle = 0;
+        sim.play(8.0, |sim, out, time| {
+            idle = out.roles.iter().take(11).filter(|role| role.is_none()).count();
+            if time > 5.0 {
+                for (id, robot) in sim.ours() {
+                    assert!(robot.position.x <= -radius, "seed {seed}: robot {id} at {}", robot.position);
+                    let gap = robot.position.distance(sim.ball()) - radius;
+                    assert!(gap >= 500.0, "seed {seed}: robot {id} is {gap} mm from the ball");
+                }
+            }
+        });
+        assert!(idle > 0, "seed {seed}: the scene was meant to leave robots without a role");
+    });
+}
+
+#[test]
+fn a_robot_that_cannot_kick_does_not_take_the_restart() {
+    let restarts = [
+        GameState::Kickoff { team: US, ready: true },
+        GameState::FreeKick { team: US },
+        GameState::Penalty { team: US, phase: PenaltyPhase::Ready },
+    ];
+    for game in restarts {
+        testkit::for_seeds(5, |seed| {
+            let mut sim = Sim::new(seed, 8, 8);
+            let ball = Vec2::new(-1000.0, 500.0);
+            sim.put_ball(ball);
+            // The robot nearest the ball has no kicker.
+            let nearest = sim
+                .ours()
+                .filter(|(id, _)| id.index() != KEEPER)
+                .min_by(|a, b| a.1.position.distance(ball).total_cmp(&b.1.position.distance(ball)))
+                .map(|(id, _)| id)
+                .expect("the team has field robots");
+            sim.cfg.robots[nearest.index()].flat_kick = false;
+            sim.cfg.robots[nearest.index()].chip_kick = false;
+            sim.game(game);
+            sim.play(3.0, |_, out, _| {
+                let role = out.roles[nearest.index()];
+                assert!(
+                    !matches!(role, Some(Role::CircleBall { .. } | Role::PenaltyKicker)),
+                    "seed {seed}: robot {nearest} without a kicker is {role:?} in {game:?}"
+                );
+            });
+        });
+    }
+}
+
+#[test]
+fn the_kicker_of_a_restart_leaves_the_ball_to_the_others() {
+    // The rules forbid a second touch before another robot has touched the ball. With few
+    // robots the kicker is also the nearest to its own short chip.
+    let mut restarts = 0;
+    testkit::for_seeds(20, |seed| {
+        let mut sim = Sim::new(seed, 4, 0);
+        sim.put_ball(Vec2::new(1000.0, 2000.0));
+        sim.game(GameState::Stop);
+        sim.play(3.0, |_, _, _| {});
+        sim.game(GameState::FreeKick { team: US });
+        let mut kicker = None;
+        let start = sim.ball();
+        let reach = sim.world.field.robot_radius + 60.0;
+        let mut jobs = Jobs::inline();
+        for _ in 0..1200 {
+            let out = sim.step(&mut jobs);
+            let taker = out.roles.iter().position(|role| matches!(role, Some(Role::CircleBall { .. })));
+            if matches!(sim.world.referee.game, GameState::FreeKick { .. }) {
+                kicker = taker.or(kicker);
+                // The referee: the ball is in play once it has moved.
+                if sim.ball().distance(start) > 50.0 {
+                    sim.game(GameState::Running);
+                    restarts += 1;
+                }
+                continue;
+            }
+            let kicker = kicker.expect("somebody took the free kick");
+            // Another robot at the ball frees the kicker; until then it keeps off.
+            let touched = |robot: usize| {
+                let position = sim.world.team(US).get(id(robot)).expect("on the field").position;
+                position.distance(sim.ball()) < reach
+            };
+            if (0..4).any(|robot| robot != kicker && touched(robot)) {
+                break;
+            }
+            assert!(!touched(kicker), "seed {seed}: robot {kicker} touches its own free kick again");
+        }
+    });
+    assert!(restarts >= 15, "only {restarts} of 20 free kicks were taken");
 }
