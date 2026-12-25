@@ -1,0 +1,151 @@
+# CLAUDE.md
+
+Guidance for anyone, human or agent, writing code in this repository.
+
+## What this is
+
+The Immortals RoboCup Small Size League stack in Rust: vision filtering, referee handling,
+navigation, the soccer AI, and the shell that connects them to cameras, the game controller
+and the robots. It is a ground-up rewrite of TyrSharp (C#, `Immortals-Robotics/TyrSharp`),
+which is the reference for intended behaviour and plays no more matches.
+
+The agreed design documents:
+
+- Architecture: https://claude.ai/artifact/DXoLoDWiRe4sWWwDqQ3fPP
+- Dependencies: https://claude.ai/artifact/6NaBHAREMWq5xmiyhhfNgS
+- TyrSharp GUI audit (what the stack must offer the GUI): https://claude.ai/artifact/PLyxpxcpgGpWdf7Z5XxWSK
+
+## Commands
+
+```sh
+cargo build                               # whole workspace
+cargo test                                # all tests
+cargo test -p base angle                  # one crate, tests matching "angle"
+cargo clippy --workspace --all-targets    # CI fails on any warning
+cargo fmt --all
+BLESS=1 cargo test -p proto               # regenerate the committed protobuf code
+```
+
+CI runs fmt and `cargo deny check` on Linux, and clippy with `-D warnings` and the tests on
+Linux and Windows. macOS costs ten times as much, so it runs only when the workflow is started
+by hand (Actions, "Run workflow"); run the tests on a Mac before merging what touches `io`,
+`record` or `tyr`.
+
+## The one rule
+
+Every module (vision, referee, nav, soccer) is plain data plus one deterministic step
+function. Sockets, clocks, threads and files live in the shell (`io`, `tyr`).
+
+```rust
+pub fn tick(state: &mut State, input: &Input, cfg: &Config, jobs: &Jobs, out: &mut Output);
+```
+
+- Time is data. A module sees only the timestamp and `dt` in its input. Hysteresis is a
+  `Duration`, never a tick count.
+- Randomness is state: a seeded generator in the module state, a stream per planner job.
+- Same inputs give the same outputs on the same binary, single-threaded or not.
+- No allocation inside a tick. State has fixed capacities, scratch data comes from the
+  per-tick bump arena, and a test with the counting allocator in `testkit` checks it.
+
+The same module code runs under three drivers: live (sockets, real time), replay (a
+recording, recorded time) and the in-process simulator (virtual time).
+
+## Crates
+
+| Crate | Holds | May depend on |
+|---|---|---|
+| `base` | time, ids, `Angle`, geometry, containers, messages, record schema, maths | `macros`, glam |
+| `macros` | `#[derive(Config)]`, `#[derive(Record)]` | syn, quote |
+| `config` | `Config` trait, TOML storage, reload, schema | base, macros, toml_edit |
+| `record` | draw, plot, log, per-thread buffers, the recording store and reader | base, memmap2 |
+| `proto` | league protobuf types, robot link protocol | prost |
+| `jobs` | parallel-for over a fixed worker pool | nothing |
+| `testkit` | allocation counter, bench harness, float compare | nothing |
+| `io` | sockets, wire-to-internal conversion, robot link, log reader | base, proto, config, record |
+| `tyr` | drivers, thread wiring, CLI | all of the above |
+| module crates | `vision`, `referee`, `nav`, `soccer` | base, config, record, jobs (soccer also nav) |
+
+`tyr-gui` will link `base`, `config`, `record` and `proto` only, never a module crate.
+
+## Conventions
+
+- **Units.** Millimetres and `f32` for distance, mm/s for speed, mm/s² for acceleration.
+  Angles are `base::Angle`; angular rates are `f32` rad/s. Times are `base::Timestamp` and
+  `base::Duration`. Wire units are converted in `io` and nowhere else.
+- **Coordinates.** The soccer AI always attacks +x. The shell mirrors on the way in and out.
+- **Style.** Plain structs, enums and free functions. No `dyn`, no async, no
+  `Rc<RefCell<_>>`, no inheritance-shaped trait hierarchies. A closed set is an enum and a
+  `match`. Entities are indices into fixed arrays, not references. A state machine is an
+  enum, a `since` timestamp and a `match`. Context is passed explicitly (`ctx: &Ctx`).
+- **Messages** between modules are `Copy`, `repr(C)` structs built from `FixedVec`,
+  `RobotArray` and friends, and derive `Record`. An `Option<T>` field has a layout the
+  compiler chooses. That is acceptable: the host and a reloaded library come from one
+  compiler, `Record::MEM` catches a change of size, and a recording stores the encoding,
+  not the memory.
+- **State and config** hold no `&'static str`, no function pointers, no trait objects, so
+  the AI can be hot-reloaded. Module state derives `Record`, and a reload keeps it only when
+  `base::schema::state_hash` is unchanged. Recordings compare `layout_hash`, which does not
+  depend on memory layout or platform.
+- **Maths functions.** Outside `base`, call `base::math::{sin, cos, atan2, ...}` or the
+  `Angle` methods instead of `f32::sin` and friends, so the implementation can be switched
+  for bit-identical results across platforms. `sqrt` and arithmetic are fine as they are.
+- **Errors.** Module ticks return no errors. Shell code uses small plain enums that
+  implement `Display`. No `anyhow`, no `thiserror`.
+- **Output.** No `println!` or `eprintln!` (clippy denies them). Modules log through
+  `record::log`; the `tyr` binary owns stderr. Arguments to draw, plot and log calls must be
+  free of side effects: a disabled site does not evaluate them.
+- **Panics.** `unwrap` is a clippy warning outside tests. Use `expect` with the reason it
+  cannot fail, or handle the case. Wire data and files are never trusted.
+- **Unsafe.** Denied workspace-wide. A crate that needs it (`jobs`, `record`, `io`, `tyr`)
+  allows it on the smallest module with a `// SAFETY:` comment per block. `base` and every
+  module crate forbid it.
+- **Comments** say why, or what is not obvious from the code. Doc comments on public items.
+  No history ("was moved from"), no restating the code.
+- **Tests.** Seeded loops instead of a property-test crate; print the seed on failure.
+  Compare floats with `testkit`. Soccer tests assert rules and safety, never tuned
+  behaviour.
+
+## Dependencies
+
+Every third-party crate is listed once in `[workspace.dependencies]`. Adding one needs: no C
+in its tree, no process-global state if a module crate links it, and `cargo deny check`
+passing. Not used by our code, by decision: serde, async runtimes, tracing, anyhow,
+thiserror, clap, rand, rayon, nalgebra, crossbeam, notify, criterion, proptest.
+
+## Module crates
+
+A module crate copies `docs/module-clippy.toml` to its own `clippy.toml` and starts with
+
+```rust
+#![forbid(unsafe_code)]
+#![forbid(clippy::disallowed_macros, clippy::disallowed_methods, clippy::disallowed_types)]
+```
+
+The file bans what would break purity: clocks, threads, sockets, files, atomics and locks,
+`thread_local!`, hash maps, and the maths methods of `f32`, `f64` and glam that end in a std
+transcendental. `forbid` makes an `#[allow]` further down an error. The workspace only denies
+the three lints, because generated code in `proto` needs `#[allow(clippy::all)]`.
+
+The lints match paths by name, so they do not catch everything:
+
+- Pointers in state (`&'static str`, `fn` pointers, trait objects). The type system does:
+  module state must be `Record`, which has no impl for any of them.
+- What a dependency does inside, a method added to std or glam after the list was written, a
+  `static` of a type of our own, and values that depend on an address. Review catches these,
+  and so do the golden tests, which replay a module and compare the hash of its outputs.
+
+## Porting from TyrSharp
+
+TyrSharp was finished in a hurry and tested in one competition. Port the intent, not the
+text:
+
+- Do not copy duplication; write the shared thing once.
+- Check the maths, the physics and the SSL rules as you port. When the C# is wrong, fix it
+  in Rust, add an entry to the matching file in `docs/divergences/` with the C# file and
+  line, and add a test that fails with the C# behaviour.
+- Deliberate design changes are in `docs/divergences/design.md`.
+
+## Pull requests
+
+Before asking Ali to review a pull request, have another Claude model review it first: Opus
+for a simple one, Fable for a complex one.

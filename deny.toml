@@ -1,0 +1,29 @@
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
+all-features = false
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "Zlib", "ISC", "BSD-2-Clause", "BSD-3-Clause", "Unicode-3.0"]
+# Our own crates carry no licence until one is chosen.
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+  { crate = "cc", reason = "no vendored C" },
+  { crate = "cmake", reason = "needs CMake" },
+  { crate = "pkg-config", reason = "needs system libraries" },
+  { crate = "bindgen", reason = "needs libclang" },
+  { crate = "openssl-sys", reason = "needs OpenSSL" },
+  { crate = "tokio", reason = "no async runtime" },
+]
+
+[advisories]
+yanked = "deny"
+unmaintained = "workspace"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
