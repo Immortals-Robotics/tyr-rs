@@ -1,6 +1,5 @@
 //! Behaviour of the pool: same results for any worker count, panics, drop, no allocation.
 
-use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Barrier, Mutex};
@@ -38,7 +37,7 @@ fn panic_message(f: impl FnOnce()) -> String {
 #[test]
 fn every_length_and_worker_count_matches_a_plain_loop() {
     for workers in 0..=4 {
-        let jobs = pool(workers);
+        let mut jobs = pool(workers);
         for len in 0..=40 {
             let mut expected: Vec<u64> = (0..len).collect();
             let mut actual = expected.clone();
@@ -58,7 +57,7 @@ fn many_calls_in_a_row() {
         Jobs::inline().for_each(&mut expected, mix);
     }
     for workers in 1..=4 {
-        let jobs = pool(workers);
+        let mut jobs = pool(workers);
         let mut actual = [7_u64; 16];
         for _ in 0..ROUNDS {
             jobs.for_each(&mut actual, mix);
@@ -69,7 +68,7 @@ fn many_calls_in_a_row() {
 
 #[test]
 fn jobs_can_borrow_from_the_caller_and_own_heap_data() {
-    let jobs = pool(3);
+    let mut jobs = pool(3);
     let names: Vec<String> = (0..16).map(|i| format!("robot {i}")).collect();
     let mut copies = vec![String::new(); 16];
     jobs.for_each(&mut copies, |i, copy| copy.push_str(&names[i]));
@@ -79,7 +78,7 @@ fn jobs_can_borrow_from_the_caller_and_own_heap_data() {
 /// The barrier opens only when all four jobs run at the same time.
 #[test]
 fn the_caller_and_all_workers_take_jobs() {
-    let jobs = pool(3);
+    let mut jobs = pool(3);
     let barrier = Barrier::new(4);
     let mut threads: [Option<ThreadId>; 4] = [None; 4];
     jobs.for_each(&mut threads, |_, thread| {
@@ -95,7 +94,7 @@ fn the_caller_and_all_workers_take_jobs() {
 #[test]
 fn a_panic_reaches_the_caller_after_the_other_jobs_ran() {
     for workers in 0..=4 {
-        let jobs = pool(workers);
+        let mut jobs = pool(workers);
         for round in 0..50 {
             let mut items = [0; 16];
             let message = panic_message(|| {
@@ -120,7 +119,7 @@ fn a_panic_reaches_the_caller_after_the_other_jobs_ran() {
 /// No worker may be lost to a panic: afterwards all of them must still meet at the barrier.
 #[test]
 fn workers_survive_when_every_job_panics() {
-    let jobs = pool(3);
+    let mut jobs = pool(3);
     let barrier = Barrier::new(4);
     let message = panic_message(|| {
         jobs.for_each(&mut [(); 4], |i, ()| {
@@ -144,7 +143,7 @@ fn a_payload_that_panics_on_drop_does_no_harm() {
         }
     }
     for workers in 0..=4 {
-        let jobs = pool(workers);
+        let mut jobs = pool(workers);
         let mut items = [0; 16];
         let result = catch_unwind(AssertUnwindSafe(|| {
             jobs.for_each(&mut items, |i, item| {
@@ -159,29 +158,51 @@ fn a_payload_that_panics_on_drop_does_no_harm() {
     }
 }
 
-/// The type system stops a job from capturing its pool, but a thread-local gets around it.
+/// Each worker must get its own scratch, and the caller the first one.
 #[test]
-fn a_nested_call_on_the_calling_thread_runs_inline() {
-    thread_local! {
-        static JOBS: RefCell<Option<Jobs>> = const { RefCell::new(None) };
+fn every_worker_has_its_own_scratch() {
+    for workers in 0..=4 {
+        let mut jobs = pool(workers);
+        let mut owners: [Option<ThreadId>; 5] = [None; 5];
+        let mut runs = [0; 5];
+        for _ in 0..200 {
+            let mut scratch: Vec<_> = owners.iter_mut().zip(&mut runs).collect();
+            jobs.for_each_with(&mut scratch, &mut [(); 16], |(owner, runs), _, ()| {
+                let thread = std::thread::current().id();
+                assert_eq!(*owner.get_or_insert(thread), thread);
+                **runs += 1;
+            });
+        }
+        assert_eq!(runs.iter().sum::<usize>(), 200 * 16);
+        assert!(owners[0].is_none_or(|owner| owner == std::thread::current().id()));
+        assert!(owners[workers + 1..].iter().all(Option::is_none));
     }
-    fn on_this_thread<T: Send>(items: &mut [T], f: impl Fn(usize, &mut T) + Sync) {
-        // The workers have no pool of their own, so their nested calls run inline too.
-        JOBS.with_borrow(|jobs| match jobs {
-            Some(jobs) => jobs.for_each(items, f),
-            None => Jobs::inline().for_each(items, f),
-        });
+}
+
+/// Also when the batch would run inline, so that the mistake shows up on the first call.
+#[test]
+fn too_little_scratch_is_an_error() {
+    let message = panic_message(|| pool(2).for_each_with(&mut [0; 2], &mut [0; 1], |_, _, _| ()));
+    assert!(message.contains("one scratch element per worker"), "{message}");
+}
+
+/// Overflowing the stack ends the test process.
+#[test]
+fn workers_have_room_for_large_stack_frames() {
+    #[inline(never)]
+    fn use_stack() -> u8 {
+        std::hint::black_box([1_u8; 6 << 20])[4321]
     }
-    JOBS.set(Some(pool(2)));
-    let mut outer = [0_usize; 8];
-    on_this_thread(&mut outer, |i, sum| {
-        let mut inner = [0; 5];
-        on_this_thread(&mut inner, |j, item| *item = i * j);
-        *sum = inner.iter().sum();
+    let caller = std::thread::current().id();
+    let barrier = Barrier::new(2);
+    let mut results = [0; 2];
+    pool(1).for_each(&mut results, |_, result| {
+        barrier.wait();
+        // The test's own thread has a smaller stack.
+        *result = if std::thread::current().id() == caller { 0 } else { use_stack() };
     });
-    // Not left to the thread-local's destructor: joining threads there deadlocks on Windows.
-    drop(JOBS.take());
-    assert_eq!(outer, std::array::from_fn(|i| i * 10));
+    results.sort();
+    assert_eq!(results, [0, 1]);
 }
 
 #[test]
@@ -219,7 +240,7 @@ fn init_runs_on_each_named_worker_and_drop_joins_them() {
 #[test]
 fn a_call_does_not_allocate() {
     for workers in 0..=4 {
-        let jobs = pool(workers);
+        let mut jobs = pool(workers);
         let mut items = [1_u64; 16];
         // On some platforms std allocates a mutex or condition variable at first use.
         jobs.for_each(&mut items, mix);
