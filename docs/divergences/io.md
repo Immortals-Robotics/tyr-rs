@@ -149,12 +149,24 @@
 - Test: `io::convert::referee::tests::what_is_not_sent_is_none`
 - Parity: none for packets that have it.
 
+### Absurd times are refused
+- Kind: design
+- TyrSharp: `Common/Data/Ssl/Gc/Referee.cs:29,58,106` at 568d84c
+- What C# does: takes any number as a time.
+- What Rust does: a vision or referee packet with a time before 1970 or after 2255 is an error, and an
+  action time of more than a day either way is `None`.
+- Test: `io::convert::referee::tests::{bad_required_values_are_errors,
+  an_action_time_beyond_a_day_is_none}`,
+  `io::convert::vision::tests::a_frame_without_a_usable_time_is_an_error`
+- Parity: none.
+
 ### Bad detections are left out
 - Kind: design
 - TyrSharp: `Vision/Camera.cs:152` at 568d84c
 - What C# does: passes on NaN and infinite coordinates, ids above 15, and robots without an id, which
-  share one tracker per team.
-- What Rust does: leaves them out and counts them in `CameraFrame::dropped`.
+  share one tracker per team. It takes any confidence and any orientation too.
+- What Rust does: leaves them out and counts them in `CameraFrame::dropped`, together with
+  detections with a confidence outside 0 to 1 or an orientation of more than two turns.
 - Test: `io::convert::vision::tests::{bad_detections_are_left_out_and_counted,
   too_many_detections_are_counted}`
 - Parity: mask robots without an id.
@@ -182,7 +194,7 @@ calibration (`LinkCfg`) whose defaults send what TyrSharp sent.
 | Flat kick | calibrated per robot (:85). Rust: same | m/s × 0.7, no limit, in the field `chip` (:92). Rust: same, limited to 6500 mm/s | **mm/s sent as m/s** (:55). Rust: m/s |
 | Chip | power up to 150, calibrated (:94). Rust: power from the distance | 5 or nothing, in the field `shoot` (:93). Rust: same | **power × 5 as m/s** (:59). Rust: m/s from the distance |
 | Dribbler | not sent. Rust: same, the format has no field | speed, and force **5 N when none was asked for** (:95). Rust: as asked | **the number sent as rpm** (:77). Rust: rpm from the surface speed |
-| Halt | a separate frame. Rust: same | `halted`, and the capacitors discharge (:81). Rust: same | **not sent**. Rust: everything zero |
+| Halt | a separate frame. Rust: same | `halted`, and the capacitors **discharge** (:82). Rust: `halted`, and they keep their charge | **not sent**. Rust: everything zero |
 
 ### Simulator kicks and dribbler are in the wrong units
 - Kind: bug
@@ -226,14 +238,44 @@ calibration (`LinkCfg`) whose defaults send what TyrSharp sent.
 - Test: `io::convert::command::tests::{simulated_kicks, radio_frames_match_tyrsharp}`
 - Parity: none, the AI asks for 6500 at most.
 
+### Speed and dribbler are limited
+- Kind: design
+- TyrSharp: `Sender/Nrf.cs:77`, `Sender/ZmqRobotSender.cs:88,94`, `Sender/Simulator.cs:48,70,77` at
+  568d84c
+- What C# does: sends any speed the AI asks for.
+- What Rust does: `max_speed` (6000 mm/s, by the length of the velocity, before the 1.2 of the ZeroMQ
+  link), `max_dribbler_speed` (10 m/s) and `max_dribbler_force` (20 N) hold on every link. A turning
+  rate is only sent to simulators and is limited by `max_angular_speed` (20 rad/s; half a turn of
+  error asks for 18). A dribbler force below 0 is sent as 0.
+- Test: `io::convert::command::tests::{huge_commands_are_limited_on_every_link,
+  the_limits_can_be_lowered}`
+- Parity: none while the AI asks for less than 6 m/s.
+
 ### A robot without a good command is told to halt
 - Kind: design
 - TyrSharp: `Soccer/Ai.cs:138`, `Sender/Simulator.cs:45` at 568d84c
 - What C# does: sends nothing to a robot that vision does not see, and ignores `Halted` in simulation.
 - What Rust does: on every link a robot that is absent, halted, or has a number that is not finite in
-  any field gets a halt. A simulator can answer that it does not know some of the 16 robots.
-- Test: `io::convert::command::tests::everything_that_is_not_a_good_command_is_a_halt`
+  any field gets a halt. A simulator only gets commands for the robots that the caller names, because
+  it answers a command for a robot it does not have with an error.
+- Test: `io::convert::command::tests::{everything_that_is_not_a_good_command_is_a_halt,
+  a_simulator_gets_commands_for_the_robots_it_has}`
 - Parity: mask robots that C# sends nothing to.
+
+### A halt does not discharge the kicker
+- Kind: design
+- TyrSharp: `Sender/ZmqRobotSender.cs:82` at 568d84c
+- What C# does: tells the capacitors to discharge for as long as a robot is halted, and to charge
+  otherwise. A robot that vision does not see is sent nothing and keeps its charge. A halt is the only
+  time it discharges, apart from the checkbox of the bench tool (`Gui/Views/RobotDebugView.cs:368`).
+  C++ Tyr skips halted robots before it fills the message (`source/sender/zmq_robot_sender.cpp:150`),
+  so it never discharges.
+- What Rust does: as C++ Tyr, `zmq_commands` has no message for the capacitors of a robot that halts
+  or is absent, so the last one, to charge, stands. Nothing in the stack discharges them. In Rust an
+  absent robot is told to halt, so discharging on a halt would empty the kicker at every occlusion.
+  What the firmware does with the charge when the messages stop is not known.
+- Test: `io::convert::command::tests::everything_that_is_not_a_good_command_is_a_halt`
+- Parity: mask `MikonaCommand` of halted robots.
 
 ### Open: flat and chip are crossed over ZeroMQ
 C++ Tyr does the same (`source/sender/zmq_robot_sender.cpp:165`), so it is probably deliberate, and
@@ -249,7 +291,8 @@ to say which name is wrong.
 - What C# does: with a wrong header it reads the file as messages from the first byte, and it does not
   look at the version. A damaged or cut file ends early with a log line.
 - What Rust does: a wrong header or version is an error. A cut or damaged file gives the messages
-  before the damage and then an error.
+  before the damage and then an error. A message whose only fault is a receive time before 1970 or
+  after 2255 is skipped.
 - Test: `io::gamelog::tests::{bad_headers, a_cut_file_gives_what_came_before,
-  a_length_field_is_not_trusted}`
+  a_length_field_is_not_trusted, a_message_with_a_bad_time_is_skipped}`
 - Parity: none for good logs.
