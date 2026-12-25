@@ -1,11 +1,17 @@
 //! Runs vision over a league game log and reports what it made of it.
 //!
 //! ```sh
-//! cargo run --release -p vision --example gamelog -- match.log.gz [a|b] [trace=FROM-TO]...
+//! cargo run --release -p vision --example gamelog -- match.log.gz [a|b] [trace=FROM-TO]... \
+//!     [clip=NAME:FROM-TO]... [clips=DIR] [ref=TRACKER]
 //! ```
 //!
 //! `trace=937.5-938.5` adds every tick between those seconds of the log to the report: the
 //! published ball, the raw ball detections and the trackers' balls.
+//!
+//! `clip=chip:937.4-938.7` writes what the cameras sent between those seconds to
+//! `DIR/chip.clip`, in the text format that `tests/common/clip.rs` reads: a piece of a real
+//! match small enough to keep as a test. It holds the ball detections and the robots near
+//! them, and with `ref=1` the ball of the log's second tracker to compare with.
 //!
 //! There is no ground truth in a log. The report has what can be judged without one (how
 //! often the ball is lost, jumps, flights, speeds no ball has) and, where the log holds the
@@ -21,6 +27,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use base::field::Division;
+use base::msg::raw::{CameraFrame, Geometry};
 use base::msg::{BallState, RobotState, WorldFrame};
 use base::{Duration, RobotId, TeamColor, Timestamp, Vec2, Vec3};
 use io::gamelog::{self, MessageType};
@@ -38,11 +45,15 @@ const TOO_FAST: f32 = 8000.0;
 const TOO_HIGH: f32 = 3000.0;
 /// A robot that is there for less than this has flickered.
 const FLICKER: f64 = 0.3;
+/// A clip keeps the robots this close to a ball detection, mm.
+const CLIP_ROBOTS: f32 = 1200.0;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(path) = args.first() else {
-        fail("usage: gamelog <file.log[.gz]> [a|b] [trace=FROM-TO]...");
+        fail(
+            "usage: gamelog <file.log[.gz]> [a|b] [trace=FROM-TO]... [clip=NAME:FROM-TO]... [clips=DIR] [ref=N]",
+        );
     };
     let division = match args.get(1).map(String::as_str) {
         Some("a" | "A") => Division::A,
@@ -53,10 +64,32 @@ fn main() {
         .filter_map(|arg| arg.strip_prefix("trace=")?.split_once('-'))
         .filter_map(|(from, to)| Some((from.parse().ok()?, to.parse().ok()?)))
         .collect();
-    let report = match run(Path::new(path), division, traces) {
-        Ok(report) => report,
+    let clips: Vec<Clip> = args
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("clip=")?.split_once(':'))
+        .filter_map(|(name, span)| {
+            let (from, to) = span.split_once('-')?;
+            Some(Clip {
+                name: name.to_owned(),
+                from: from.parse().ok()?,
+                to: to.parse().ok()?,
+                ..Clip::default()
+            })
+        })
+        .collect();
+    let clip_dir = args.iter().find_map(|arg| arg.strip_prefix("clips=")).unwrap_or(".");
+    let clip_reference = args.iter().find_map(|arg| arg.strip_prefix("ref=")?.parse().ok());
+    let stats = Stats { traces, clips, clip_reference, ..Stats::default() };
+    let (report, clips) = match run(Path::new(path), division, stats) {
+        Ok(done) => done,
         Err(error) => fail(&format!("{path}: {error}")),
     };
+    for clip in &clips {
+        let file = Path::new(clip_dir).join(format!("{}.clip", clip.name));
+        if let Err(error) = std::fs::write(&file, &clip.text) {
+            fail(&format!("{}: {error}", file.display()));
+        }
+    }
     let mut out = std::io::stdout().lock();
     if out.write_all(report.as_bytes()).is_err() {
         std::process::exit(1);
@@ -67,6 +100,21 @@ fn fail(message: &str) -> ! {
     // The only output channel a tool has.
     let _ = writeln!(std::io::stderr(), "{message}");
     std::process::exit(2)
+}
+
+/// A piece of the log to write out as a test.
+#[derive(Default)]
+struct Clip {
+    name: String,
+    /// Seconds from the start of the log.
+    from: f64,
+    to: f64,
+    text: String,
+    /// What the times in the clip count from: the camera computers' clock and the recorder's.
+    captured: i64,
+    arrival: Timestamp,
+    /// The tracker's own time of its newest frame written, to leave out the repeats.
+    reference: f64,
 }
 
 /// What vision published for one thing, to compare with the tracker later.
@@ -188,14 +236,17 @@ struct Stats {
     traces: Vec<(f64, f64)>,
     trace: Vec<String>,
     references: Vec<Reference>,
+    clips: Vec<Clip>,
+    /// The tracker whose ball goes into the clips.
+    clip_reference: Option<usize>,
+    geometry_seen: Option<Geometry>,
 }
 
-fn run(path: &Path, division: Division, traces: Vec<(f64, f64)>) -> Result<String, gamelog::Error> {
+fn run(path: &Path, division: Division, mut stats: Stats) -> Result<(String, Vec<Clip>), gamelog::Error> {
     let mut log = gamelog::open(path)?;
     let mut state = Box::<State>::default();
     let cfg = Config::default();
     let mut world = WorldFrame::default();
-    let mut stats = Stats { traces, ..Stats::default() };
 
     while let Some(message) = log.next()? {
         let start = *stats.start.get_or_insert(message.time);
@@ -211,6 +262,7 @@ fn run(path: &Path, division: Division, traces: Vec<(f64, f64)>) -> Result<Strin
                     match io::convert::geometry(wire, division) {
                         Ok(geometry) => {
                             stats.geometry += 1;
+                            stats.geometry_seen = Some(geometry);
                             let input = Input { geometry: Some(&geometry), detection: None };
                             vision::tick(&mut state, &input, &cfg, &mut world);
                         }
@@ -223,6 +275,7 @@ fn run(path: &Path, division: Division, traces: Vec<(f64, f64)>) -> Result<Strin
                         continue;
                     };
                     stats.camera(&frame);
+                    stats.clip(&frame, start);
                     let input = Input { detection: Some(&frame), geometry: None };
                     let before = Instant::now();
                     vision::tick(&mut state, &input, &cfg, &mut world);
@@ -242,7 +295,8 @@ fn run(path: &Path, division: Division, traces: Vec<(f64, f64)>) -> Result<Strin
             MessageType::Other(_) => *stats.packets.entry("other").or_default() += 1,
         }
     }
-    Ok(stats.report(&world))
+    let clips = std::mem::take(&mut stats.clips);
+    Ok((stats.report(&world), clips))
 }
 
 fn seconds(from: Timestamp, to: Timestamp) -> f64 {
@@ -278,6 +332,73 @@ impl Stats {
         camera.balls += frame.balls.len() as u64;
         let balls = frame.balls.iter().map(|ball| ball.position).collect();
         self.raw.insert(frame.camera, (frame.arrival, balls));
+    }
+
+    /// Adds a camera frame to the clips it falls into.
+    fn clip(&mut self, frame: &CameraFrame, start: Timestamp) {
+        use std::fmt::Write as _;
+        let at = seconds(start, frame.arrival);
+        // Robots far from every ball a camera has just seen do nothing to the ball.
+        let near = |position: Vec2| {
+            let mut balls = self.raw.values().flat_map(|(_, balls)| balls).peekable();
+            balls.peek().is_none() || balls.any(|ball| ball.distance(position) < CLIP_ROBOTS)
+        };
+        for clip in self.clips.iter_mut().filter(|clip| (clip.from..=clip.to).contains(&at)) {
+            let out = &mut clip.text;
+            if out.is_empty() {
+                clip.captured = frame.captured.as_nanos();
+                clip.arrival = frame.arrival;
+                if let Some(geometry) = &self.geometry_seen {
+                    let f = &geometry.field;
+                    let _ = writeln!(
+                        out,
+                        "field {} {} {} {} {} {} {} {} {} {} {}",
+                        f.length,
+                        f.width,
+                        f.goal_width,
+                        f.goal_depth,
+                        f.penalty_area_depth,
+                        f.penalty_area_width,
+                        f.boundary_width,
+                        f.boundary_width_goal_line,
+                        f.center_circle_radius,
+                        f.line_thickness,
+                        f.robot_radius
+                    );
+                    for camera in &geometry.cameras {
+                        let p = camera.position;
+                        let _ = writeln!(out, "camera {} {:.0} {:.0} {:.0}", camera.camera, p.x, p.y, p.z);
+                    }
+                }
+            }
+            let micros = |ns: i64| ns / 1000;
+            let _ = writeln!(
+                out,
+                "F {} {} {} {} {}",
+                frame.camera,
+                frame.number,
+                micros(frame.captured.as_nanos() - clip.captured),
+                micros((frame.sent - frame.captured).as_nanos()),
+                micros((frame.arrival - clip.arrival).as_nanos()),
+            );
+            for ball in &frame.balls {
+                let _ =
+                    writeln!(out, "B {:.1} {:.1} {:.2}", ball.position.x, ball.position.y, ball.confidence);
+            }
+            for (team, robots) in ["y", "b"].into_iter().zip(&frame.robots) {
+                for robot in robots.iter().filter(|robot| near(robot.position)) {
+                    let angle = robot.angle.map_or("-".to_owned(), |angle| format!("{:.3}", angle.rad()));
+                    let _ = writeln!(
+                        out,
+                        "R {team} {} {:.1} {:.1} {angle} {:.2}",
+                        robot.id.index(),
+                        robot.position.x,
+                        robot.position.y,
+                        robot.confidence
+                    );
+                }
+            }
+        }
     }
 
     fn traced(&self, at: f64) -> bool {
@@ -450,6 +571,19 @@ impl Stats {
                 their_ball.map_or("no ball".to_owned(), |ball| format!("{ball:.0}")),
                 kick.unwrap_or_default()
             ));
+        }
+
+        if self.clip_reference == Some(which)
+            && let Some(ball) = their_ball
+        {
+            use std::fmt::Write as _;
+            for clip in self.clips.iter_mut().filter(|clip| (clip.from..=clip.to).contains(&at)) {
+                if !clip.text.is_empty() && clip.reference != frame.timestamp {
+                    clip.reference = frame.timestamp;
+                    let arrival = (received - clip.arrival).as_nanos() / 1000;
+                    let _ = writeln!(clip.text, "T {arrival} {:.0} {:.0} {:.0}", ball.x, ball.y, ball.z);
+                }
+            }
         }
 
         let reference = &mut self.references[which];
@@ -763,6 +897,24 @@ impl Stats {
                 reference.robots_both, reference.robots_only_ours, reference.robots_only_theirs
             ));
             line(spread("  ball position", errors(&reference.ball_pairs, shift), "mm"));
+            let mut far: Vec<(f32, &Pair)> =
+                errors(&reference.ball_pairs, shift).into_iter().zip(&reference.ball_pairs).collect();
+            far.sort_by(|a, b| b.0.total_cmp(&a.0));
+            // One line per second of the log: the worst of a bad stretch stands for it.
+            let mut shown: Vec<i64> = Vec::new();
+            for (error, pair) in far {
+                let at = pair.our_time - start.as_nanos() as f64 * 1e-9;
+                if shown.len() == 8 || error < 1000.0 {
+                    break;
+                }
+                if !shown.contains(&(at as i64)) {
+                    shown.push(at as i64);
+                    line(format!(
+                        "    {error:.0} mm apart at {at:8.2} s: ours {:.0}, the tracker's {:.0}",
+                        pair.ours, pair.theirs
+                    ));
+                }
+            }
             line(spread("  ball velocity", velocity_errors(&reference.ball_pairs), "mm/s"));
             line(format!(
                 "  ball on the ground more than 300 mm from the tracker's: {} samples; a camera had just detected a ball at the tracker's in {}, at ours in {}",
