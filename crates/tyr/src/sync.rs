@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver as ChannelReceiver, SyncSender, TryRecvError, sync_channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 
 pub use std::sync::mpsc::RecvTimeoutError;
 
@@ -17,9 +17,9 @@ fn std_duration(time: Duration) -> std::time::Duration {
 /// The newest value of something, such as the world: one thread publishes, any number of
 /// others copy it out. What a reader was too slow for is gone.
 ///
-/// Both sides take a lock for the length of one copy. Publish and read from threads of the
-/// same priority where possible: a low one can be interrupted while it holds the lock, and
-/// the other side waits until it runs again.
+/// Both sides take a lock for the length of one copy. [`read`](Self::read) never waits for it,
+/// but [`publish`](Self::publish) and [`wait`](Self::wait) do, so a thread of low priority that
+/// is interrupted in the middle of its copy holds them up until it runs again.
 pub struct Slot<T> {
     value: Mutex<T>,
     /// Counts the published values. Written with the lock held.
@@ -30,7 +30,12 @@ pub struct Slot<T> {
 impl<T: Copy> Slot<T> {
     /// No reader ever sees `initial`; it only fills the room until the first publish.
     pub fn new(initial: T) -> Self {
-        Self { value: Mutex::new(initial), version: AtomicU64::new(0), published: Condvar::new() }
+        let slot = Self { value: Mutex::new(initial), version: AtomicU64::new(0), published: Condvar::new() };
+        // On macOS a std mutex or condition variable allocates at its first use. Do that
+        // here, not on a real-time thread.
+        drop(slot.value.lock());
+        slot.published.notify_all();
+        slot
     }
 
     fn lock(&self) -> MutexGuard<'_, T> {
@@ -48,11 +53,19 @@ impl<T: Copy> Slot<T> {
 
     /// Copies the newest value to `out` if it is newer than the one this reader saw last, and
     /// returns whether it did. `seen` belongs to the reader and starts at 0.
+    ///
+    /// Never waits: when another thread has the lock, the reader keeps the value it has, for
+    /// one tick, and the next call takes the newest.
     pub fn read(&self, seen: &mut u64, out: &mut T) -> bool {
         if self.version.load(Ordering::Acquire) == *seen {
             return false;
         }
-        self.take(&self.lock(), seen, out)
+        let slot = match self.value.try_lock() {
+            Ok(slot) => slot,
+            Err(TryLockError::Poisoned(slot)) => slot.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        self.take(&slot, seen, out)
     }
 
     /// Like [`read`](Self::read), but waits up to `timeout` for a newer value.
@@ -160,6 +173,19 @@ mod tests {
 
         let (mut other, mut out) = (0, 0);
         assert!(slot.read(&mut other, &mut out), "every reader has its own `seen`");
+    }
+
+    #[test]
+    fn a_read_does_not_wait_for_an_interrupted_writer() {
+        let slot = Slot::new(0);
+        slot.publish(&1);
+        let (mut seen, mut out) = (0, 7);
+        let writing = slot.lock();
+        assert!(!slot.read(&mut seen, &mut out));
+        assert_eq!((seen, out), (0, 7), "keeps what it has");
+        drop(writing);
+        assert!(slot.read(&mut seen, &mut out));
+        assert_eq!(out, 1);
     }
 
     #[test]

@@ -91,7 +91,8 @@ pub fn robot_status(
         Status::Info(_) => {}
     }
     // The barrier alone also trips when a ball rolls past, and the force alone when the
-    // dribbler rubs on something.
+    // dribbler rubs on something. Each keeps its last value, however old, while any other status
+    // still arrives, as in TyrSharp.
     robot.ball_contact = robot.ir_blocked == Some(true)
         && robot.dribbler_force.is_some_and(|force| force >= cfg.contact_force);
     robot.time = arrival;

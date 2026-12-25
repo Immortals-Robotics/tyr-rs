@@ -24,23 +24,38 @@ impl Default for Robot {
     }
 }
 
-/// Takes in one datagram. Returns the robot when it is new or has moved to another address, which
-/// is when a connection to it has to be opened.
+/// What a beacon says that was not known before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sighting {
+    /// The robot is still where it was.
+    Known,
+    /// Open a connection to this robot.
+    New(RobotId),
+    /// The sender claims the id of a robot that is alive at another address. Nothing has changed.
+    Conflict(RobotId),
+}
+
+/// Takes in one datagram.
 ///
-/// Two robots set to the same id take turns here, so the caller sees one robot moving all the time.
+/// An address keeps its id until [`expire`] removes the robot. So two robots set to one id do not take
+/// the connection from each other, and one that really has a new address waits for the old one to
+/// expire.
 pub fn on_datagram(
     robots: &mut RobotArray<Robot>,
     datagram: &[u8],
     from: SocketAddr,
     now: Timestamp,
-) -> Result<Option<RobotId>, proto::Error> {
+) -> Result<Sighting, proto::Error> {
     let beacon = Beacon::decode(datagram)?;
     let id = RobotId::new(beacon.robot.into()).ok_or(proto::Error::Value("robot id"))?;
     let IpAddr::V4(addr) = from.ip() else {
         return Err(proto::Error::Value("beacon sender"));
     };
-    let old = robots.insert(id, Robot { addr, last_seen: now });
-    Ok(old.is_none_or(|old| old.addr != addr).then_some(id))
+    if robots.get(id).is_some_and(|robot| robot.addr != addr) {
+        return Ok(Sighting::Conflict(id));
+    }
+    let known = robots.insert(id, Robot { addr, last_seen: now }).is_some();
+    Ok(if known { Sighting::Known } else { Sighting::New(id) })
 }
 
 /// Removes the robots that have been silent for longer than `timeout` and returns them as a mask,
@@ -75,19 +90,27 @@ mod tests {
     }
 
     #[test]
-    fn a_robot_is_new_once_and_again_when_it_moves() {
+    fn a_robot_is_new_once_and_keeps_its_id() {
         let mut robots = RobotArray::new();
-        assert_eq!(on_datagram(&mut robots, b"RBCN\x03", from(1), at(0)).unwrap(), Some(robot(3)));
-        assert_eq!(on_datagram(&mut robots, b"RBCN\x03", from(1), at(500)).unwrap(), None);
-        assert_eq!(on_datagram(&mut robots, b"RBCN\x07", from(2), at(600)).unwrap(), Some(robot(7)));
-        assert_eq!(on_datagram(&mut robots, b"RBCN\x03", from(9), at(700)).unwrap(), Some(robot(3)));
-        let expected = Robot { addr: Ipv4Addr::new(10, 0, 0, 9), last_seen: at(700) };
-        assert_eq!(robots.get(robot(3)), Some(&expected));
+        let mut hear = |datagram: &[u8], from, ms| on_datagram(&mut robots, datagram, from, at(ms)).unwrap();
+        assert_eq!(hear(b"RBCN\x03", from(1), 0), Sighting::New(robot(3)));
+        assert_eq!(hear(b"RBCN\x03", from(1), 500), Sighting::Known);
+        assert_eq!(hear(b"RBCN\x07", from(2), 600), Sighting::New(robot(7)));
+        // The port a beacon is sent from says nothing: a rebooted robot picks another one.
+        assert_eq!(hear(b"RBCN\x03", SocketAddr::from(([10, 0, 0, 1], 1)), 700), Sighting::Known);
+
+        // Another robot with the same id, however often it calls.
+        for ms in 0..100 {
+            assert_eq!(hear(b"RBCN\x03", from(9), 800 + ms), Sighting::Conflict(robot(3)));
+        }
+        let first = Robot { addr: Ipv4Addr::new(10, 0, 0, 1), last_seen: at(700) };
+        assert_eq!(robots.get(robot(3)), Some(&first));
         assert_eq!(robots.len(), 2);
 
-        // The port a beacon is sent from says nothing: a rebooted robot picks another one.
-        let other_port = SocketAddr::from(([10, 0, 0, 9], 1));
-        assert_eq!(on_datagram(&mut robots, b"RBCN\x03", other_port, at(800)).unwrap(), None);
+        // Once the first is silent for long enough, the other one gets the id.
+        assert_eq!(expire(&mut robots, at(3701), TIMEOUT), 1 << 3 | 1 << 7);
+        let sighting = on_datagram(&mut robots, b"RBCN\x03", from(9), at(3702)).unwrap();
+        assert_eq!(sighting, Sighting::New(robot(3)));
     }
 
     #[test]
@@ -101,7 +124,10 @@ mod tests {
         assert_eq!(expire(&mut robots, at(3001), TIMEOUT), 0, "reported once");
         assert_eq!(expire(&mut robots, at(5001), TIMEOUT), 1 << 15);
         assert!(robots.is_empty());
-        assert_eq!(on_datagram(&mut robots, b"RBCN\x00", from(1), at(9000)).unwrap(), Some(robot(0)));
+        assert_eq!(
+            on_datagram(&mut robots, b"RBCN\x00", from(1), at(9000)).unwrap(),
+            Sighting::New(robot(0))
+        );
     }
 
     #[test]
@@ -127,7 +153,7 @@ mod tests {
         let mut buf = [0; 64];
         let (len, source) = udp::recv(&listener, &mut buf).unwrap().unwrap();
         let mut robots = RobotArray::new();
-        assert_eq!(on_datagram(&mut robots, &buf[..len], source, at(0)).unwrap(), Some(robot(4)));
+        assert_eq!(on_datagram(&mut robots, &buf[..len], source, at(0)).unwrap(), Sighting::New(robot(4)));
         assert_eq!(robots.get(robot(4)).unwrap().addr, Ipv4Addr::LOCALHOST);
     }
 }
