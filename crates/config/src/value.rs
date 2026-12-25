@@ -554,7 +554,8 @@ impl<T: Config + Copy + Default, const N: usize> Config for FixedVec<T, N> {
         for (i, item) in items.iter().enumerate() {
             let mut value = T::default();
             loader.below(format_args!("[{i}]"), |loader| value.load(item, loader));
-            self.push(value);
+            // Fits: the length was checked above.
+            let _ = self.push(value);
         }
     }
     fn to_toml(&self) -> Value {
