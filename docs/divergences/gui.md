@@ -24,8 +24,10 @@ are built.
 - What C# does: six windows follow the playback control, six show live state whatever it
   says, and the league log player has a transport of its own.
 - What Rust does: one cursor and one transport (follow, pause, play at a speed, step by a
-  chosen module's ticks). Every pane shows the session at the cursor and nothing else. The
-  status line always says whether that is live, behind live, or a recording.
+  chosen module's ticks). Every pane shows the session at the cursor. What a pane shows
+  of the time after it is marked as such: later log lines and config changes are dimmed.
+  The timeline and the use counts of the call-site filter are about the whole session. The
+  status line always says whether the cursor is live, behind live, or in a recording.
 
 ### The age of what is shown
 - Kind: design
@@ -97,10 +99,24 @@ are built.
 - What Rust does: play and pause, follow, step by tick and by second, start and end, speed
   and open have keys, listed under Help.
 
-### The viewer deletes nothing
+### The viewer deletes no recording
 - Kind: design
 - TyrSharp: `Gui/Data/PlaybackSessionManager.cs:254,309`
 - What C# does: sessions are compacted automatically, which can delete one that another
   process is writing, and delete asks no confirmation.
 - What Rust does: the sessions pane lists and opens. Pruning old sessions is the stack's
-  job (`shell.max_sessions`), which skips a session that is open for writing.
+  job (`shell.max_sessions`), which skips a session that is open for writing. The only
+  directories the viewer removes are the made-up sessions that its own `--demo` wrote into
+  the temp directory.
+
+## Known limits
+
+- The index of plots and logs is built by walking every tick once and is kept in memory, so
+  it grows with the session: about 300 MB for an hour of the demo's four streams (1.35
+  million records, 4.3 million log lines, 10 million plot samples), indexed in about 3 s.
+  The recording has no plot or log records of its own; an index file beside a closed
+  session is the next step if this becomes too much.
+- A session is opened on the UI thread: 0.12 s for that hour with a warm file cache.
+- A table of more than about a million rows scrolls in steps of several pixels, because the
+  scroll offset is an `f32`.
+- One record with a wild timestamp stretches the timeline's range; nothing detects it.

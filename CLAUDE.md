@@ -65,8 +65,7 @@ recording, recorded time) and the in-process simulator (virtual time).
 | `io` | sockets, wire-to-internal conversion, robot link, log reader | base, proto, config, record |
 | `tyr` | drivers, thread wiring, CLI | all of the above |
 | module crates | `vision`, `referee`, `nav`, `soccer` | base, config, record, jobs (soccer also nav) |
-
-| `tyr-gui` | the viewer: panes, timeline, field renderer | base, config, record, proto, io, egui |
+| `tyr-gui` | the viewer: panes, timeline, field renderer | base, config, record, the egui crates; proto and io once it talks to a running stack |
 
 `tyr-gui` never links a module crate or `tyr`. It is not part of the deterministic stack, so
 it uses std maths, threads and clocks freely, and the no-allocation rule does not apply to
