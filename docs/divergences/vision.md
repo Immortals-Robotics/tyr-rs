@@ -751,8 +751,8 @@ RoboCup 2023 division A (TIGERs Mannheim against ZJUNlict) and RoboCup 2026 divi
   1 mm at the median.
 - Every flight of that tracker longer than 0.2 s is a flight of ours, but one of 0.21 s in
   2023 that it puts 764 mm high, which no flight of 0.21 s is.
-- It has a kick where we slide or fly in 99.5 % of the cases, and we slide or fly at 93 to
-  96 % of its kicks. With the capture times as sent it was 96 % in 2023 too, with six times
+- It has a kick where we slide or fly in 98.6 to 100 % of the cases, and we slide or fly at
+  93 to 96 % of its kicks. With the capture times as sent it was 96 % in 2023 too, with six times
   as many of ours that it has no kick at: a late frame looks like a ball that speeds up.
   Three of the 24 kicks of 2023 that we have only with the times as sent were looked at
   frame by frame (467.4 s, 2121.4 s, 3426.0 s): in each the detections move on at an even
@@ -767,7 +767,7 @@ RoboCup 2023 division A (TIGERs Mannheim against ZJUNlict) and RoboCup 2026 divi
 
 What they leave open:
 
-- **Flights shorter than 0.1 s.** 28 in the 2026 division A match and 14 in 2023: a chip fit
+- **Flights shorter than 0.1 s.** 28 in the 2026 division A match and 13 in 2023: a chip fit
   that is believed for a few frames of a flat kick, most of them under 60 mm high. TIGERs'
   tracker has one of them too.
 - **The height of a chip in one camera** is a tenth to a fifth short of what two cameras
@@ -776,9 +776,17 @@ What they leave open:
   calibrated position is good for, or a model of the image that misses something.
 - **After the first bounce** the published ball is up to 140 mm from its image. How much a
   bounce keeps is a config value that no log was fitted to.
-- **Jumps.** The ball is published more than 150 mm from where it was going 5, 24 and 74 times
+- **Jumps.** The ball is published more than 150 mm from where it was going 5, 25 and 76 times
   a match, by 0.8 m at worst. Most are where a kick fit takes over from the trackers. Not
   looked at one by one.
+- **Another ball than the tracker's.** In 2023 the ball on the ground is more than 300 mm
+  from that of TIGERs' tracker in 1.0 % of the samples, and in 0.8 % with the capture times
+  as sent, which moves the 99th percentile of the distance from 168 to 381 mm. In most of
+  the 0.2 % a camera has a detection at our ball too, so we are likely on another ball than
+  the tracker for a while. Not looked at. The 2026 matches hardly show it.
+- **Slides the tracker has no kick at.** 5 of 404 in 2023 and 2 of 143 in division B, where
+  it was 2 and 0 before a frame was left out after a stamp a period late: the frame before
+  it is given out a period late, which looks like a ball that stops and starts.
 - **A ball hidden at a dribbler** is lost after a moment, as in TIGERs' tracker. ER-FORCE's
   keeps it at the robot, which is what the AI wants to know.
 - **No recording of our own cameras**, and no numeric run against C#.
