@@ -16,6 +16,10 @@ jobs.workspace = true
 testkit.workspace = true
 
 [[bench]]
+name = "map"
+harness = false
+
+[[bench]]
 name = "plan"
 harness = false
 
