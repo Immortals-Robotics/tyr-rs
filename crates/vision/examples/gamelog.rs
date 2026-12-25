@@ -150,6 +150,8 @@ struct Spell {
     samples: u32,
     /// In how many of them a camera had just detected a ball at ours, and at the tracker's.
     detected: [u32; 2],
+    /// The stage and the referee's command when it began.
+    referee: String,
     /// Our ball and the tracker's.
     first: (Vec2, Vec2),
     last: (Vec2, Vec2),
@@ -280,6 +282,8 @@ struct Stats {
     captured: BTreeMap<u32, VecDeque<i64>>,
     /// The tracker whose ball goes into the clips.
     clip_reference: Option<usize>,
+    /// The stage of the game and the command in force.
+    referee: String,
     geometry_seen: Option<Geometry>,
 }
 
@@ -326,6 +330,12 @@ fn run(path: &Path, division: Division, mut stats: Stats) -> Result<(String, Vec
                     stats.fits(&state, &world, start);
                 }
             }
+            MessageType::Referee => {
+                *stats.packets.entry("referee").or_default() += 1;
+                if let Ok(packet) = proto::referee::decode(message.bytes) {
+                    stats.referee = format!("{:?}, {:?}", packet.stage(), packet.command());
+                }
+            }
             MessageType::Tracker => {
                 *stats.packets.entry("tracker").or_default() += 1;
                 match TrackerWrapperPacket::decode(message.bytes) {
@@ -333,7 +343,6 @@ fn run(path: &Path, division: Division, mut stats: Stats) -> Result<(String, Vec
                     Err(_) => stats.bad_packets += 1,
                 }
             }
-            MessageType::Referee => *stats.packets.entry("referee").or_default() += 1,
             MessageType::Vision2010 => *stats.packets.entry("vision 2010").or_default() += 1,
             MessageType::Other(_) => *stats.packets.entry("other").or_default() += 1,
         }
@@ -772,6 +781,7 @@ impl Stats {
                             to: at,
                             samples: 1,
                             detected: [u32::from(detected_ours), u32::from(detected_theirs)],
+                            referee: self.referee.clone(),
                             first: (ours, theirs),
                             last: (ours, theirs),
                         }),
@@ -1084,7 +1094,7 @@ impl Stats {
             spells.sort_by_key(|spell| std::cmp::Reverse(spell.samples));
             for spell in spells.iter().take(25) {
                 line(format!(
-                    "    A {:.2} s for {:.2} s, {} samples, ball seen at ours {} at theirs {}: ours {:.0} to {:.0}, the tracker's {:.0} to {:.0}",
+                    "    A {:.2} s for {:.2} s, {} samples, ball seen at ours {} at theirs {}: ours {:.0} to {:.0}, the tracker's {:.0} to {:.0} ({})",
                     spell.from,
                     spell.to - spell.from,
                     spell.samples,
@@ -1093,7 +1103,8 @@ impl Stats {
                     spell.first.0,
                     spell.last.0,
                     spell.first.1,
-                    spell.last.1
+                    spell.last.1,
+                    spell.referee
                 ));
             }
             let lost = reference.lost_distance.len();
