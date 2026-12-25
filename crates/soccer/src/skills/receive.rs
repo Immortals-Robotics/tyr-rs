@@ -59,7 +59,7 @@ pub struct CaptureCfg {
     pub push: f32,
 }
 
-/// What [`intercept`] remembers between ticks, so that it keeps to one plan. Start with a
+/// What [`intercept()`] remembers between ticks, so that it keeps to one plan. Start with a
 /// new one when the robot begins to intercept.
 #[derive(Record, Clone, Copy, PartialEq, Debug, Default)]
 #[repr(C)]
