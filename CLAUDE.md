@@ -14,6 +14,7 @@ The agreed design documents:
 - Architecture: https://claude.ai/artifact/DXoLoDWiRe4sWWwDqQ3fPP
 - Dependencies: https://claude.ai/artifact/6NaBHAREMWq5xmiyhhfNgS
 - TyrSharp GUI audit (what the stack must offer the GUI): https://claude.ai/artifact/PLyxpxcpgGpWdf7Z5XxWSK
+- The robot link, as the firmware has to implement it: `docs/robot-link.md`
 
 ## Commands
 
@@ -23,7 +24,8 @@ cargo test                                # all tests
 cargo test -p base angle                  # one crate, tests matching "angle"
 cargo clippy --workspace --all-targets    # CI fails on any warning
 cargo fmt --all
-BLESS=1 cargo test -p proto               # regenerate the committed protobuf code
+cargo run -p tyr-gui -- --demo            # the viewer on a made-up live session
+BLESS=1 cargo test -p proto --test drift  # regenerate the committed protobuf code
 ```
 
 CI runs fmt and `cargo deny check` on Linux, and clippy with `-D warnings` and the tests on
@@ -57,15 +59,27 @@ recording, recorded time) and the in-process simulator (virtual time).
 | `base` | time, ids, `Angle`, geometry, containers, messages, record schema, maths | `macros`, glam |
 | `macros` | `#[derive(Config)]`, `#[derive(Record)]` | syn, quote |
 | `config` | `Config` trait, TOML storage, reload, schema | base, macros, toml_edit |
-| `record` | draw, plot, log, per-thread buffers, the recording store and reader | base, memmap2 |
+| `record` | draw, plot, log, per-thread buffers, the recording store and reader | base, memmap2, libc |
 | `proto` | league protobuf types, robot link protocol | prost |
 | `jobs` | parallel-for over a fixed worker pool | nothing |
 | `testkit` | allocation counter, bench harness, float compare | nothing |
 | `io` | sockets, wire-to-internal conversion, robot link, log reader | base, proto, config, record |
 | `tyr` | drivers, thread wiring, CLI | all of the above |
 | module crates | `vision`, `referee`, `nav`, `soccer` | base, config, record, jobs (soccer also nav) |
+| `sim` | the simulator: robots, ball and cameras in SI units and `f64`, and `sim::adapter`, its face in the stack's units | base, config |
+| `sim-net`, `sim-cli`, `sim-logtool` | the simulator's league protocols over UDP, its binary, and the tool that fits it to recorded games | sim, proto, io, base, config |
+| `tyr-gui` | the viewer: panes, timeline, field renderer | base, config, record, the egui crates; proto and io once it talks to a running stack |
 
-`tyr-gui` will link `base`, `config`, `record` and `proto` only, never a module crate.
+`tyr-gui` never links a module crate or `tyr`. It is not part of the deterministic stack, so
+it uses std maths, threads and clocks freely, and the no-allocation rule does not apply to
+it. Shared widgets are plain functions in `tyr_gui::widgets`; a pane is a `State` struct and
+`ui`, `save` and `load` functions. `docs/divergences/gui.md` lists how it differs from the
+TyrSharp GUI.
+
+No module crate depends on a simulator crate; the in-process driver in `tyr` does. The
+simulator came from its own repository and is not yet written to all the rules below: it has
+its own units (converted in `sim::adapter` and `sim-net` and nowhere else), its own ids and
+field, and a step that allocates. `docs/sim/README.md` lists what is left to change.
 
 ## Conventions
 
@@ -97,8 +111,8 @@ recording, recorded time) and the in-process simulator (virtual time).
 - **Panics.** `unwrap` is a clippy warning outside tests. Use `expect` with the reason it
   cannot fail, or handle the case. Wire data and files are never trusted.
 - **Unsafe.** Denied workspace-wide. A crate that needs it (`jobs`, `testkit`, `record`, `io`,
-  `tyr`) allows it on the smallest module with a `// SAFETY:` comment per block. `base` and
-  every module crate forbid it.
+  `tyr`, and `tyr-gui` for its OpenGL calls) allows it on the smallest module with a
+  `// SAFETY:` comment per block. `base` and every module crate forbid it.
 - **Comments** say why, or what is not obvious from the code. Doc comments on public items.
   No history ("was moved from"), no restating the code.
 - **Tests.** Seeded loops instead of a property-test crate; print the seed on failure.
@@ -111,6 +125,7 @@ Every third-party crate is listed once in `[workspace.dependencies]`. Adding one
 in its tree, no process-global state if a module crate links it, and `cargo deny check`
 passing. Not used by our code, by decision: serde, async runtimes, tracing, anyhow,
 thiserror, clap, rand, rayon, nalgebra, crossbeam, notify, criterion, proptest.
+`deny.toml` bans those that have ever been in the tree.
 
 ## Module crates
 

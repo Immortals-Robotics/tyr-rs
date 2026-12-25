@@ -25,8 +25,8 @@ pub struct RobotCommand {
     /// Stop. The other fields but `discharge` are then ignored.
     pub halt: bool,
     /// With `halt`: also empty the kicker's capacitors, because people may now handle the
-    /// robot. The shell sets it when it halts a robot for the referee, the emergency stop or
-    /// the end of the run. A module that tells a robot to stand still leaves it false, so the
+    /// robot. The shell sets it when it halts a robot for the referee, the emergency stop, a
+    /// team that is switched off or the end of the run. A module that tells a robot to stand still leaves it false, so the
     /// robot keeps its charge and can kick as soon as it plays on.
     pub discharge: bool,
     /// mm/s, in the frame that `angle` is measured in (not the robot's own).

@@ -12,7 +12,7 @@ use prost_types::{DescriptorProto, EnumDescriptorProto, FileDescriptorProto, Fil
 
 /// Import directories, and the files compiled with them. The simulation files import the vision
 /// and common files by bare name; they get the game controller's copies, which are newer.
-const FAMILIES: [(&[&str], &[&str]); 2] = [
+const FAMILIES: [(&[&str], &[&str]); 3] = [
     (
         &["ssl-game-controller"],
         &[
@@ -23,8 +23,14 @@ const FAMILIES: [(&[&str], &[&str]); 2] = [
     ),
     (
         &["ssl-simulation-protocol", "ssl-game-controller/vision", "ssl-game-controller/state"],
-        &["ssl_simulation_control.proto", "ssl_simulation_synchronous.proto"],
+        &[
+            "ssl_simulation_control.proto",
+            "ssl_simulation_synchronous.proto",
+            "erforce/ssl_simulation_custom_erforce_realism.proto",
+            "erforce/ssl_simulation_custom_erforce_robot_spec.proto",
+        ],
     ),
+    (&["grsim"], &["grSim_Packet.proto", "grSim_Robotstatus.proto"]),
 ];
 
 /// The module a file's messages go to. The league files declare no package and reuse names, so
@@ -36,6 +42,7 @@ fn module(file: &str) -> Option<&'static str> {
         "ssl_vision_detection_tracked.proto" | "ssl_vision_wrapper_tracked.proto" => "tracker",
         name if name.starts_with("ssl_vision_") => "vision",
         name if name.starts_with("ssl_simulation_") => "sim",
+        name if name.starts_with("grSim_") => "grsim",
         _ => return None,
     })
 }

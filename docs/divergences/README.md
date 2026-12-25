@@ -42,5 +42,6 @@ down as a bug.
 - [vision.md](vision.md): cameras and their clocks, trackers, kick detection and estimators
 - [nav.md](nav.md): trajectories, obstacles, path planning
 - [soccer.md](soccer.md): the AI: plays, roles, knowledge, tactics, skills
+- [gui.md](gui.md): the viewer
 
 Module ports add `referee.md`.

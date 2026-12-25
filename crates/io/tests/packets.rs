@@ -10,8 +10,9 @@ use base::msg::raw::{CameraFrame, Geometry, Referee, SourceTime};
 use base::msg::{Commands, Dribbler, Feedback, Kick, RobotCommand, RobotFeedback};
 use base::rng::Rng;
 use base::{Angle, Duration, RobotId, Timestamp, Vec2, Vec3};
-use io::convert::{self, LinkCfg, ZmqCfg};
-use proto::robot::{nrf, zmq};
+use io::convert::{self, LinkCfg, UdpCfg};
+use io::robots::Peer;
+use proto::robot::{nrf, udp};
 use proto::vision::{
     BallModelStraightTwoPhase, DetectionBall, DetectionFrame, DetectionRobot, GeometryCameraCalibration,
     GeometryData, GeometryFieldSize, GeometryModels, WrapperPacket,
@@ -108,6 +109,37 @@ fn commands() -> Commands {
     commands
 }
 
+/// A robot that plays, as it reports itself.
+fn robot_status() -> Vec<u8> {
+    let status = udp::Status {
+        robot: 7,
+        session: 0x1122_3344,
+        seq: 5,
+        command_seq: 70,
+        ball: true,
+        kicker: udp::KickerState::Charged,
+        battery: 24.5,
+        kicker_voltage: 180.0,
+        dribbler_force: 1.5,
+        temperature: 41.5,
+        acceleration: [0.5, 0.25, 9.81],
+        motor_target: [100.0; 5],
+        motor_actual: [99.0; 5],
+        ..Default::default()
+    };
+    let mut out = vec![0; udp::Status::LEN];
+    status.encode(&mut out);
+    out
+}
+
+fn robot_command() -> Vec<u8> {
+    let mut command = convert::robot_command(&commands(), RobotId::from_index(2), &LinkCfg::default());
+    Peer::default().stamp(&mut command, 0x1122_3344, 70, ARRIVAL);
+    let mut out = vec![0; udp::Command::LEN];
+    command.encode(&mut out);
+    out
+}
+
 #[test]
 fn converting_a_packet_does_not_allocate() {
     let (vision, field) = (detection().detection.unwrap(), geometry().geometry.unwrap());
@@ -120,10 +152,13 @@ fn converting_a_packet_does_not_allocate() {
     assert_no_alloc(|| convert::referee(&referee, ARRIVAL)).unwrap();
     assert_no_alloc(|| convert::sim_feedback(&feedback, ARRIVAL, &mut known));
     assert_no_alloc(|| convert::expire(&mut known, ARRIVAL, Duration::ZERO));
-    let (mut robot, cfg) = (RobotFeedback::default(), ZmqCfg::default());
-    // `MikonaStatus` with `done` set.
-    let status = assert_no_alloc(|| zmq::Status::decode(&[3], &[0x18, 1])).unwrap();
-    assert_no_alloc(|| convert::robot_status(&status, ARRIVAL, &cfg, &mut robot)).unwrap();
+    let bytes = robot_status();
+    let mut peer = Peer::default();
+    assert_no_alloc(|| {
+        let status = udp::Status::decode(&bytes).unwrap();
+        assert!(peer.on_status(&status, status.session, ARRIVAL));
+        convert::robot_status(&status, ARRIVAL, &UdpCfg::default()).unwrap();
+    });
 }
 
 /// prost puts every repeated field in a vector that grows from 4. The numbers are upper limits,
@@ -147,7 +182,10 @@ fn sending_does_not_allocate() {
     let (commands, cfg) = (commands(), LinkCfg::default());
     let mut control = sim::RobotControl::default();
     let mut bytes = Vec::with_capacity(2048);
+    let mut peers = [Peer::default(); 16];
+    let mut seq = 0;
     let mut tick = || {
+        seq += 1;
         convert::sim_control(&commands, commands.robots.mask(), &cfg, &mut control);
         bytes.clear();
         control.encode(&mut bytes).unwrap();
@@ -155,11 +193,11 @@ fn sending_does_not_allocate() {
         let mut datagram = [0; nrf::MAX_DATAGRAM];
         convert::nrf_datagram(&commands, &cfg, &mut datagram);
         for id in RobotId::all() {
-            let (mikona, robot) = convert::zmq_commands(&commands, id, &cfg);
-            mikona.map(|m| m.encode(&mut [0; zmq::MikonaCommand::MAX_LEN]));
-            let mut out = [0; zmq::RobotCommand::MAX_LEN];
-            let len = robot.encode(&mut out);
-            assert_eq!(zmq::RobotCommand::decode(&out[..len]), Ok(robot));
+            let mut command = convert::robot_command(&commands, id, &cfg);
+            peers[id.index()].stamp(&mut command, 77, seq, ARRIVAL);
+            let mut out = [0; udp::Command::LEN];
+            command.encode(&mut out);
+            assert_eq!(udp::Command::decode(&out), Ok(command));
         }
     };
     tick();
@@ -231,6 +269,33 @@ fn check_geometry(geometry: &Geometry) {
     }
 }
 
+fn check_robot_command(command: &udp::Command, bytes: &[u8]) {
+    let numbers = [
+        command.vx,
+        command.vy,
+        command.current_angle,
+        command.target_angle,
+        command.kick_speed,
+        command.dribbler_speed,
+        command.dribbler_force,
+    ];
+    assert!(command.robot < 16 && numbers.iter().all(|v| v.is_finite()), "{command:?}");
+    let mut firmware = udp::Firmware::new(command.robot);
+    assert!(firmware.on_datagram(0, bytes));
+    assert_eq!(firmware.command(0).is_none(), command.halt);
+    let kick = firmware.kick(0);
+    assert!(kick.is_none_or(|kick| !command.halt && kick.speed > 0.0), "{command:?}");
+}
+
+fn check_robot(robot: &RobotFeedback) {
+    let imu = robot.imu.unwrap();
+    assert!([imu.acceleration, imu.angular_velocity].into_iter().all(Vec3::is_finite), "{robot:?}");
+    let scalars = [robot.battery, robot.temperature, robot.dribbler_force, robot.kicker.map(|k| k.voltage)];
+    assert!(scalars.iter().all(|v| v.unwrap().is_finite()), "{robot:?}");
+    assert_eq!(robot.motors.len(), udp::MOTORS);
+    assert!(robot.motors.iter().all(|m| m.target.is_finite() && m.actual.is_finite()), "{robot:?}");
+}
+
 /// Runs bytes through every way in. Returns how many of them accepted the bytes.
 fn receive(bytes: &[u8]) -> u32 {
     let mut accepted = 0;
@@ -254,16 +319,20 @@ fn receive(bytes: &[u8]) -> u32 {
         convert::sim_feedback(&packet, ARRIVAL, &mut Feedback::default());
         accepted += 1;
     }
-    for topic in 0..=8 {
-        let mut robot = RobotFeedback::default();
-        if let Ok(status) = zmq::Status::decode(&[topic], bytes)
-            && convert::robot_status(&status, ARRIVAL, &ZmqCfg::default(), &mut robot).is_ok()
-        {
-            let imu = robot.imu.unwrap_or_default();
-            assert!([imu.acceleration, imu.angular_velocity].into_iter().all(Vec3::is_finite));
-            assert!(robot.battery.is_none_or(f32::is_finite));
-            accepted += 1;
-        }
+    if let Ok(beacon) = udp::Beacon::decode(bytes) {
+        assert!(beacon.robot < 16, "{beacon:?}");
+        accepted += 1;
+    }
+    if let Ok(command) = udp::Command::decode(bytes) {
+        check_robot_command(&command, bytes);
+        accepted += 1;
+    }
+    if let Ok(status) = udp::Status::decode(bytes)
+        && let Ok(robot) = convert::robot_status(&status, ARRIVAL, &UdpCfg::default())
+    {
+        assert!(status.robot < 16, "{status:?}");
+        check_robot(&robot);
+        accepted += 1;
     }
     accepted
 }
@@ -277,6 +346,27 @@ fn random_bytes_never_panic() {
     });
 }
 
+/// Random bytes hardly ever begin with a header, so this puts one in front of them.
+#[test]
+fn random_robot_datagrams_never_panic() {
+    let mut accepted = [0; 3];
+    testkit::for_seeds(20_000, |seed| {
+        let mut rng = Rng::new(seed);
+        let which = seed as usize % 3;
+        let mut bytes: Vec<u8> = (0..5 + rng.below(140)).map(|_| rng.next_u64() as u8).collect();
+        bytes[..4].copy_from_slice(&[b'I', b'M', 1, 1 + which as u8]);
+        bytes[4] = rng.below(18) as u8;
+        // The state of the kicker in a status, of which only 0 to 3 exist.
+        if let Some(byte) = bytes.get_mut(7) {
+            *byte = rng.below(5) as u8;
+        }
+        accepted[which] += receive(&bytes);
+    });
+    if std::env::var_os("TESTKIT_SEED").is_none() {
+        assert!(accepted.iter().all(|&n| n > 200), "{accepted:?}");
+    }
+}
+
 #[test]
 fn damaged_packets_never_panic() {
     let packets = [
@@ -284,10 +374,12 @@ fn damaged_packets_never_panic() {
         geometry().encode_to_vec(),
         referee().encode_to_vec(),
         feedback().encode_to_vec(),
+        robot_status(),
+        robot_command(),
     ];
     // How many of each kind got through, to show that the damage reaches the converters.
-    let mut accepted = [0; 4];
-    testkit::for_seeds(20_000, |seed| {
+    let mut accepted = [0; 6];
+    testkit::for_seeds(30_000, |seed| {
         let mut rng = Rng::new(seed);
         let which = seed as usize % packets.len();
         let mut bytes = packets[which].clone();

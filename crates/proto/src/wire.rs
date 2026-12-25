@@ -57,31 +57,6 @@ pub(crate) fn field<'a>(buf: &mut &'a [u8]) -> Result<Option<(u32, Value<'a>)>, 
     Ok(Some((number, value)))
 }
 
-/// Appends to a caller's buffer. Panics when the buffer is too short.
-pub(crate) struct Writer<'a> {
-    pub(crate) out: &'a mut [u8],
-    pub(crate) len: usize,
-}
-
-impl Writer<'_> {
-    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
-        self.out[self.len..self.len + bytes.len()].copy_from_slice(bytes);
-        self.len += bytes.len();
-    }
-
-    pub(crate) fn varint(&mut self, mut value: u64) {
-        while value >= 0x80 {
-            self.bytes(&[value as u8 | 0x80]);
-            value >>= 7;
-        }
-        self.bytes(&[value as u8]);
-    }
-
-    pub(crate) fn key(&mut self, number: u32, wire_type: u32) {
-        self.varint(u64::from(number << 3 | wire_type));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,12 +64,14 @@ mod tests {
     #[test]
     fn varints_round_trip_and_stop_at_ten_bytes() {
         for value in [0, 1, 127, 128, 300, u64::from(u32::MAX), u64::MAX] {
-            let mut out = [0; 10];
-            let mut w = Writer { out: &mut out, len: 0 };
-            w.varint(value);
-            let len = w.len;
-            assert_eq!(varint(&mut &out[..len]), Ok(value));
-            assert!(varint(&mut &out[..len - 1]).is_err());
+            let (mut out, mut rest) = (vec![], value);
+            while rest >= 0x80 {
+                out.push(rest as u8 | 0x80);
+                rest >>= 7;
+            }
+            out.push(rest as u8);
+            assert_eq!(varint(&mut &out[..]), Ok(value));
+            assert!(varint(&mut &out[..out.len() - 1]).is_err());
         }
         assert!(varint(&mut &[0x80; 11][..]).is_err());
     }

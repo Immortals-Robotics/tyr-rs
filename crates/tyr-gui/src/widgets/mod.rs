@@ -1,0 +1,78 @@
+//! The widgets that more than one pane uses, each written once as a plain function over
+//! plain state.
+
+use base::TeamColor;
+use egui::{Align2, Color32, FontId, Label, Rect, RichText, Ui, UiBuilder, pos2};
+use record::item::Level;
+
+pub mod icons;
+pub mod search;
+pub mod table;
+
+/// The colour of a log level, the same in the logs, on the timeline and in the filter.
+pub fn level_color(level: Level) -> Color32 {
+    match level {
+        Level::Error => Color32::from_rgb(0xef, 0x44, 0x44),
+        Level::Warn => Color32::from_rgb(0xf5, 0x9e, 0x0b),
+        Level::Info => Color32::from_rgb(0xd1, 0xd5, 0xdb),
+        Level::Debug => Color32::from_rgb(0x9c, 0xa3, 0xaf),
+        Level::Trace => Color32::from_rgb(0x6b, 0x72, 0x80),
+    }
+}
+
+pub fn level_name(level: Level) -> &'static str {
+    match level {
+        Level::Error => "error",
+        Level::Warn => "warn",
+        Level::Info => "info",
+        Level::Debug => "debug",
+        Level::Trace => "trace",
+    }
+}
+
+pub const LEVELS: [Level; 5] = [Level::Error, Level::Warn, Level::Info, Level::Debug, Level::Trace];
+
+/// The colour a team is shown in everywhere outside the recorded drawings, which bring
+/// their own.
+pub fn team_color(team: TeamColor) -> Color32 {
+    match team {
+        TeamColor::Yellow => Color32::from_rgb(0xfd, 0xe0, 0x47),
+        TeamColor::Blue => Color32::from_rgb(0x3b, 0x82, 0xf6),
+    }
+}
+
+/// What a pane says in the middle of `rect` when it has nothing else to show there.
+pub fn centred_note(ui: &mut Ui, rect: Rect, text: &str) {
+    let mut middle = ui.new_child(UiBuilder::new().max_rect(rect));
+    let label = Label::new(RichText::new(text).weak()).selectable(false);
+    middle.centered_and_justified(|ui| ui.add(label));
+}
+
+/// An item of a context menu that copies a text. The text is made when it is clicked, since
+/// the menu is laid out every frame that it is open.
+pub fn copy_item(ui: &mut Ui, label: &str, text: impl FnOnce() -> String) {
+    if ui.button(label).clicked() {
+        ui.copy_text(text());
+        ui.close();
+    }
+}
+
+/// How far each level of a tree is indented. The triangle of a branch has this much room.
+const INDENT: f32 = 14.0;
+
+/// Begins a row of a tree in `rect`: paints the triangle of a branch that is open or closed,
+/// and returns where the content of a row at `depth` starts, with or without a triangle.
+pub fn tree_indent(ui: &Ui, rect: Rect, depth: usize, open: Option<bool>, color: Color32) -> f32 {
+    let left = rect.left() + INDENT * depth as f32;
+    if let Some(open) = open {
+        icons::disclosure(ui.painter(), pos2(left + 4.0, rect.center().y), open, color);
+    }
+    left + INDENT
+}
+
+/// A name in a tree, painted into the cell `ui`. The row it is in handles the clicks.
+pub fn tree_cell(ui: &Ui, depth: usize, open: Option<bool>, name: &str, font: &FontId, color: Color32) {
+    let rect = ui.max_rect();
+    let at = pos2(tree_indent(ui, rect, depth, open, color), rect.center().y);
+    ui.painter().text(at, Align2::LEFT_CENTER, name, font.clone(), color);
+}

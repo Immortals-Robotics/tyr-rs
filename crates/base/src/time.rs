@@ -227,9 +227,116 @@ impl Div for Duration {
     }
 }
 
+/// Year, month (1 to 12) and day (1 to 31) of a number of days since 1970-01-01, in UTC and the
+/// Gregorian calendar, which also counts for the dates before it was introduced.
+///
+/// Counts years from March, so that the leap day is the last of its year, and in cycles of
+/// 400 years, which all have the same length.
+pub const fn civil_from_days(days: i32) -> (i32, u32, u32) {
+    let days = days as i64 + TO_1970;
+    let day_of_cycle = days.rem_euclid(CYCLE);
+    // Takes the leap days out: one every 4 years, but not every 100, but every 400.
+    let year_of_cycle =
+        (day_of_cycle - day_of_cycle / 1460 + day_of_cycle / 36_524 - day_of_cycle / (CYCLE - 1)) / 365;
+    let day_of_year = day_of_cycle - (365 * year_of_cycle + year_of_cycle / 4 - year_of_cycle / 100);
+    // March is 0. Five months in a row always have 153 days.
+    let month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month + 2) / 5 + 1;
+    let (month, next_year) = if month < 10 { (month + 3, 0) } else { (month - 9, 1) };
+    let year = days.div_euclid(CYCLE) * 400 + year_of_cycle + next_year;
+    (year as i32, month as u32, day as u32)
+}
+
+/// The inverse of [`civil_from_days`]. `None` for a date that does not exist, such as
+/// 2100-02-29, and for one whose number of days does not fit.
+pub fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i32> {
+    // March is 0, and January and February belong to the year before.
+    let (march_month, last_year) = if month > 2 { (month as i64 - 3, 0) } else { (month as i64 + 9, 1) };
+    let march_year = year as i64 - last_year;
+    let year_of_cycle = march_year.rem_euclid(400);
+    let day_of_year = (153 * march_month + 2) / 5 + day as i64 - 1;
+    let day_of_cycle = 365 * year_of_cycle + year_of_cycle / 4 - year_of_cycle / 100 + day_of_year;
+    let days = i32::try_from(march_year.div_euclid(400) * CYCLE + day_of_cycle - TO_1970).ok()?;
+    // A month or day that is out of range lands on another date.
+    (civil_from_days(days) == (year, month, day)).then_some(days)
+}
+
+/// Days in 400 years.
+const CYCLE: i64 = 400 * 365 + 97;
+/// Days from 0000-03-01 to 1970-01-01.
+const TO_1970: i64 = 719_468;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_dates() {
+        // Checked with `date -u -d <date> +%s`.
+        for (days, date) in [
+            (0, (1970, 1, 1)),
+            (-1, (1969, 12, 31)),
+            (-25_509, (1900, 2, 28)),
+            (-25_508, (1900, 3, 1)),
+            (11_016, (2000, 2, 29)),
+            (11_017, (2000, 3, 1)),
+            (19_782, (2024, 2, 29)),
+            (47_540, (2100, 2, 28)),
+            (47_541, (2100, 3, 1)),
+        ] {
+            assert_eq!(civil_from_days(days), date);
+            let (year, month, day) = date;
+            assert_eq!(days_from_civil(year, month, day), Some(days));
+        }
+        let day_of = |time: Timestamp| time.as_nanos().div_euclid(86_400_000_000_000) as i32;
+        assert_eq!(civil_from_days(day_of(Timestamp::MAX)), (2262, 4, 11));
+        assert_eq!(civil_from_days(day_of(Timestamp::from_nanos(i64::MIN))), (1677, 9, 21));
+    }
+
+    #[test]
+    fn every_day_follows_the_one_before() {
+        let is_leap = |year| year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let (mut year, mut month, mut day) = (1600, 1, 1);
+        // 1600-01-01 to beyond 2400, every day.
+        for days in -135_140..160_000 {
+            assert_eq!(civil_from_days(days), (year, month, day));
+            assert_eq!(days_from_civil(year, month, day), Some(days));
+            let length = match month {
+                2 => 28 + u32::from(is_leap(year)),
+                4 | 6 | 9 | 11 => 30,
+                _ => 31,
+            };
+            day += 1;
+            if day > length {
+                assert_eq!(days_from_civil(year, month, day), None);
+                (month, day) = (month + 1, 1);
+            }
+            if month > 12 {
+                (year, month) = (year + 1, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn dates_that_do_not_exist_or_do_not_fit() {
+        for (year, month, day) in [
+            (2100, 2, 29),
+            (2024, 2, 30),
+            (2024, 4, 31),
+            (2024, 0, 1),
+            (2024, 13, 1),
+            (2024, 1, 0),
+            (2024, u32::MAX, u32::MAX),
+            (i32::MAX, 1, 1),
+            (i32::MIN, 1, 1),
+        ] {
+            assert_eq!(days_from_civil(year, month, day), None, "{year}-{month}-{day}");
+        }
+        for days in [i32::MIN, i32::MIN + 1, i32::MAX] {
+            let (year, month, day) = civil_from_days(days);
+            assert_eq!(days_from_civil(year, month, day), Some(days));
+        }
+    }
 
     #[test]
     fn arithmetic() {

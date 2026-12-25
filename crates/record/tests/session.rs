@@ -19,7 +19,7 @@ use record::recorder::{self, Room};
 use record::schema::Value;
 use record::sessions;
 use record::sink::{Context, install};
-use record::store::{ConfigPart, Error, SegmentSize, TickRecord, Writer};
+use record::store::{ConfigPart, Error, FORMAT_VERSION, SegmentSize, TickRecord, Writer};
 use record::{Color, draw, plot};
 
 /// A directory of its own, gone when the test ends.
@@ -65,6 +65,7 @@ fn tick(module: u8, team: Option<TeamColor>, index: u64, start: Timestamp) -> Ti
         dt: Duration::from_millis(10),
         packet_arrival: Some(start - Duration::from_millis(2)),
         world: Some(index * 4),
+        inputs: index * 3..index * 3 + 3,
         feedback: index..index + 2,
         config_version: 1,
         ..TickRecord::default()
@@ -91,7 +92,7 @@ fn every_kind_reads_back() {
     writer.message(1, Some(TeamColor::Blue), 7, at(2), &robots).unwrap();
     writer.message(1, Some(TeamColor::Blue), 8, at(3), &robots).unwrap();
     writer.config(ConfigPart::Change, 2, at(3), b"a = 2").unwrap();
-    let written = tick(4, Some(TeamColor::Blue), 9, at(4));
+    let written = TickRecord { panicked: true, ..tick(4, Some(TeamColor::Blue), 9, at(4)) };
     writer.tick(&written, b"debug bytes").unwrap();
     writer.input(2, 11, at(5), b"").unwrap();
     writer.sites(&written, b"no description").unwrap();
@@ -537,6 +538,37 @@ fn back_pressure_drops_debug_first_and_counts_it() {
     assert_eq!(lost, [false, false, false, false, true, true, true, true, true, true]);
 }
 
+/// A replay runs much faster than the recorder writes, and must not lose anything.
+#[test]
+fn a_producer_that_waits_for_room_loses_nothing() {
+    let temp = TempDir::new();
+    let (recorder, [mut producer]) = recorder::start(create(&temp.join("a"), SMALL), [ROOM], || {}).unwrap();
+    for i in 0..2000 {
+        producer.wait_for_room();
+        // The rings have 64 and 4 slots.
+        for part in 0..16 {
+            assert!(producer.message(1, None, i * 16 + part, at(i as i64), &(i as u32)));
+        }
+        producer.tick(&tick(1, None, i, at(i as i64)), &mut debug_items(100));
+    }
+    let (stats, result) = recorder.stop();
+    result.unwrap();
+    assert_eq!((stats.records_dropped, stats.debug_dropped), (0, 0));
+    assert_eq!(stats.records_written, 2000 * 17);
+
+    // Nobody empties the slots any more.
+    for i in 0..100 {
+        producer.wait_for_room();
+        producer.message(1, None, i, at(0), &1_u32);
+    }
+    let start = |name| recorder::start(create(&temp.join(name), SMALL), [ROOM], || {}).unwrap();
+    let ((b, [in_b]), (c, [in_c])) = (start("b"), start("c"));
+    assert!(producer.session() > 0 && producer.session() < in_b.session());
+    assert!(in_b.session() < in_c.session());
+    b.stop().1.unwrap();
+    c.stop().1.unwrap();
+}
+
 /// Gives `producer` ticks from `index` on until it has taken everything there is to say about
 /// the sites, and returns how many that took.
 fn hand_over_sites(producer: &mut recorder::Producer, buffer: &mut Buffer, index: u64) -> u64 {
@@ -696,7 +728,7 @@ fn pruning_takes_the_oldest_and_leaves_live_sessions() {
     };
     assert_eq!(names(), ["s4", "s3", "s2", "s1", "s0"]);
     let session = &sessions::list(&temp.0).unwrap()[4];
-    assert_eq!((session.live, session.bytes, session.version), (true, segment, 1));
+    assert_eq!((session.live, session.bytes, session.version), (true, segment, Some(FORMAT_VERSION)));
     assert_eq!(session.created, at(1_000));
 
     let pruned = sessions::prune(&temp.0, 10, u64::MAX).unwrap();
@@ -711,6 +743,47 @@ fn pruning_takes_the_oldest_and_leaves_live_sessions() {
     assert!(temp.join("not a session").exists());
     drop(live);
     wait_for("its writer to be gone", || sessions::prune(&temp.0, 0, 0).unwrap().deleted == 1);
+}
+
+/// Prevents: a session that cannot be opened is missing in the list, or looks like any other.
+#[test]
+fn listing_tells_which_sessions_can_be_read() {
+    let temp = TempDir::new();
+    create(&temp.join("ours"), SMALL).close();
+    let file = fs::read(temp.join("ours").join("000000.seg")).unwrap();
+    let session = |name: &str, bytes: &[u8]| {
+        fs::create_dir(temp.join(name)).unwrap();
+        fs::write(temp.join(name).join("000000.seg"), bytes).unwrap();
+    };
+    let mut newer = file.clone();
+    newer[8..12].copy_from_slice(&(FORMAT_VERSION + 1).to_le_bytes());
+    session("newer", &newer);
+    session("cut in the header", &file[..39]);
+    session("only a header", &file[..40]);
+    let damaged = [b"X", &file[1..]].concat();
+    session("no magic", &damaged);
+    session("being created", &[0; 4096]);
+    session("empty", b"");
+
+    let mut listed: Vec<_> = sessions::list(&temp.0)
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.path.file_name().unwrap().to_str().unwrap().to_owned(), s.version))
+        .collect();
+    listed.sort_unstable();
+    let expected = [
+        ("cut in the header", None),
+        ("newer", Some(FORMAT_VERSION + 1)),
+        ("no magic", None),
+        ("only a header", Some(FORMAT_VERSION)),
+        ("ours", Some(FORMAT_VERSION)),
+    ];
+    assert_eq!(listed, expected.map(|(name, version)| (name.to_owned(), version)));
+
+    // Nobody knows how old the damaged ones are, so they are not the first to go.
+    assert_eq!(sessions::prune(&temp.0, 0, 0).unwrap().deleted, 3);
+    let left: Vec<_> = sessions::list(&temp.0).unwrap().iter().map(|s| s.version).collect();
+    assert_eq!(left, [None, None]);
 }
 
 /// Names and contents.

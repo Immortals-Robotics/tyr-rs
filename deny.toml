@@ -6,18 +6,58 @@ all-features = false
 allow = ["MIT", "Apache-2.0", "Zlib", "ISC", "BSD-2-Clause", "BSD-3-Clause", "Unicode-3.0"]
 # Our own crates carry no licence until one is chosen.
 private = { ignore = true }
+# The fonts that egui draws with.
+exceptions = [{ crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] }]
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 deny = [
-  { crate = "cc", reason = "no vendored C" },
+  # Named exceptions for the window under `tyr-gui`, on Linux only. The Wayland client
+  # compiles one small C file for its log callback. The Wayland and X11 bindings have
+  # pkg-config as a build dependency but link nothing: both load their libraries at run
+  # time, if they are there.
+  { crate = "cc", reason = "no vendored C", wrappers = ["wayland-backend"] },
   { crate = "cmake", reason = "needs CMake" },
-  { crate = "pkg-config", reason = "needs system libraries" },
+  { crate = "pkg-config", reason = "needs system libraries", wrappers = ["wayland-sys", "x11-dl"] },
   { crate = "bindgen", reason = "needs libclang" },
   { crate = "openssl-sys", reason = "needs OpenSSL" },
   { crate = "tokio", reason = "no async runtime" },
+  # Not used by our code, by decision (CLAUDE.md, "Dependencies"). A wrapper is a
+  # third-party crate that may depend on one.
+  { crate = "rand", reason = "base::rng" },
+  { crate = "rand_core", reason = "base::rng" },
+  # The wrappers of serde, tracing and thiserror other than protox are egui, winit and what
+  # they stand on, which only `tyr-gui` links.
+  { crate = "serde", reason = "the config and record derives", wrappers = [
+    "accesskit",
+    "ahash",
+    "ecolor",
+    "eframe",
+    "egui",
+    "egui-winit",
+    "egui_tiles",
+    "emath",
+    "epaint",
+    "font-types",
+    "ron",
+    "smallvec",
+  ] },
+  { crate = "serde_json", reason = "a tool that writes JSON writes it itself" },
+  { crate = "toml", reason = "the config crate, on toml_edit" },
+  { crate = "clap", reason = "a binary parses its own command line" },
+  { crate = "tracing", reason = "no global logger", wrappers = ["winit"] },
+  { crate = "tracing-subscriber", reason = "no global logger" },
+  { crate = "crossbeam-channel", reason = "std::sync::mpsc" },
+  { crate = "thiserror", wrappers = [
+    "protox",
+    "protox-parse",
+    "calloop",
+    "smithay-client-toolkit",
+    "vello_common",
+  ] },
+  { crate = "anyhow", wrappers = ["prost-derive"] },
 ]
 
 [advisories]

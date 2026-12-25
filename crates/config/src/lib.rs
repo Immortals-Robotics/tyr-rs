@@ -116,12 +116,14 @@ mod edit;
 mod schema;
 mod shared;
 mod store;
+mod text;
 mod value;
 
 pub use macros::Config;
 pub use schema::{Entry, Kind, Meta, Restart, describe, enum_kind, schema, struct_kind};
 pub use shared::{Shared, Snapshot};
 pub use store::{Change, SaveTo, Store, from_text, to_text};
+pub use text::{TextError, changes_toml, parse_changes, parse_schema, schema_toml};
 pub use value::{Config, Loader, NoRange, Problem, ProblemKind, Scalar, Source, inline_table};
 
 /// The two TOML types that appear in [`Config`], for the generated code.

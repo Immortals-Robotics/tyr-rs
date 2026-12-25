@@ -6,8 +6,12 @@ use std::sync::Arc;
 
 use base::containers::FixedStr;
 use base::ids::TeamColor;
+use base::msg::control;
 use base::time::Duration;
-use config::{Change, Config, Shared, Store};
+use config::{Change, Config, Problem, SaveTo, Shared, Source, Store};
+
+use io::convert::LinkCfg;
+use proto::robot::udp;
 
 use crate::safety::MAX_PANIC_LIMIT;
 
@@ -17,6 +21,8 @@ use crate::safety::MAX_PANIC_LIMIT;
 #[derive(Config, Clone, Copy, Debug, PartialEq)]
 pub struct Cfg {
     pub shell: ShellCfg,
+    /// How commands are turned into what each kind of robot and simulator is sent
+    pub link: LinkCfg,
 }
 
 #[derive(Config, Clone, Copy, Debug, PartialEq)]
@@ -75,6 +81,9 @@ pub struct SafetyCfg {
     /// tick periods
     #[config(default = Duration::from_millis(100), range = Duration::from_millis(50)..=Duration::from_secs(1))]
     pub commands_timeout: Duration,
+    /// Robots halt when the thread that hears the stop button has not run for this long
+    #[config(default = Duration::from_millis(250), range = Duration::from_millis(50)..=Duration::from_secs(2))]
+    pub housekeeping_timeout: Duration,
     /// Lets manual and bench control move robots while the referee says halt, or went silent.
     /// For the lab only. When no referee was heard since the start they can move robots anyway
     #[config(default = false, user)]
@@ -108,15 +117,19 @@ pub struct RecordingCfg {
     pub max_size: u32,
 }
 
-/// The league's groups and ports, and TyrSharp's for our own robots.
+/// The league's groups and ports, and those of our own robots, which `docs/robot-link.md` names.
 #[derive(Config, Clone, Copy, Debug, PartialEq)]
 pub struct NetworkCfg {
-    /// Multicast group and port of SSL-Vision
+    /// Multicast group and port of SSL-Vision, or an address of this machine that it sends to
     #[config(default = SocketAddrV4::new(Ipv4Addr::new(224, 5, 23, 2), 10006), user, restart = "process")]
     pub vision: SocketAddrV4,
-    /// Multicast group and port of the game controller
+    /// Multicast group and port of the game controller, or an address of this machine that it
+    /// sends to
     #[config(default = SocketAddrV4::new(Ipv4Addr::new(224, 5, 23, 1), 10003), user, restart = "process")]
     pub referee: SocketAddrV4,
+    /// TCP port, on this machine only, that takes the orders of the GUI
+    #[config(default = control::PORT, range = 1..=65535, user, restart = "process")]
+    pub control_port: u16,
     /// Where commands go
     #[config(default = Link::Simulator, user, restart = "process")]
     pub link: Link,
@@ -152,14 +165,11 @@ pub struct RobotsCfg {
     #[config(default = TeamColor::Yellow, user, restart = "process")]
     pub team: TeamColor,
     /// UDP port on which robots announce themselves
-    #[config(default = 5669, range = 1..=65535, restart = "process")]
+    #[config(default = udp::DISCOVERY_PORT, range = 1..=65535, restart = "process")]
     pub discovery_port: u16,
-    /// TCP port of a robot that takes its commands
-    #[config(default = 5671, range = 1..=65535, restart = "process")]
+    /// UDP port on which a robot takes its commands
+    #[config(default = udp::COMMAND_PORT, range = 1..=65535, restart = "process")]
     pub command_port: u16,
-    /// TCP port of a robot that reports its status
-    #[config(default = 5670, range = 1..=65535, restart = "process")]
-    pub status_port: u16,
     /// Also send to the radio base station, for the older robots
     #[config(default = false, user, restart = "process")]
     pub radio: bool,
@@ -176,7 +186,7 @@ pub struct Live {
     version: u64,
 }
 
-/// Something was read from the files.
+/// Something was read from the files, or edited.
 #[derive(Debug, PartialEq)]
 pub struct Update {
     /// Of the configuration now in force: the one in a `Snapshot` and in the recording. It is
@@ -210,10 +220,38 @@ impl Live {
     /// change takes effect at the second call after it, when the file has settled.
     pub fn poll(&mut self) -> Option<Update> {
         let changes = self.store.poll()?;
+        Some(self.publish(changes))
+    }
+
+    /// [`Store::set`], published like a change of a file. So are the other edits.
+    pub fn set(&mut self, path: &str, toml_text: &str) -> Result<Update, Problem> {
+        let changes = self.store.set(path, toml_text)?;
+        Ok(self.publish(changes))
+    }
+
+    /// [`Store::reset`].
+    pub fn reset(&mut self, path: &str, layer: Source) -> Update {
+        let changes = self.store.reset(path, layer);
+        self.publish(changes)
+    }
+
+    /// [`Store::revert`].
+    pub fn revert(&mut self, path: &str) -> Update {
+        let changes = self.store.revert(path);
+        self.publish(changes)
+    }
+
+    /// [`Store::save`]. The update has what others changed in the files since the last poll.
+    pub fn save(&mut self, path: &str, to: SaveTo) -> (Update, Vec<Problem>) {
+        let (changes, problems) = self.store.save(path, to);
+        (self.publish(changes), problems)
+    }
+
+    fn publish(&mut self, changes: Vec<Change>) -> Update {
         if !changes.is_empty() {
             self.version = self.shared.publish(self.store.running());
         }
-        Some(Update { version: self.version, changes })
+        Update { version: self.version, changes }
     }
 }
 

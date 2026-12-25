@@ -10,7 +10,7 @@ publish.workspace = true
 base.workspace = true
 proto.workspace = true
 config.workspace = true
-# "all" is for SO_REUSEPORT, TCP_USER_TIMEOUT and the TCP keep-alive retry count.
+# "all" is for SO_REUSEPORT and IP_MULTICAST_ALL.
 socket2 = { workspace = true, features = ["all"] }
 flate2.workspace = true
 
