@@ -17,6 +17,17 @@ const MAX_CONTACTS: usize = 4;
 /// ER-Force `by_force` ball gain (`0.1` per 5 ms substep) as a stiffness [1/s^2].
 const BALL_FORCE_GAIN: f64 = 0.1 / 0.005;
 
+/// A contact is over once the ball is this far [m] from the circle around the robot. Within it a
+/// ball that bounces on the hull, or lies loose at the kicker, is still the same contact.
+const TOUCH_CLEARANCE: f64 = 0.01;
+
+/// The robot is in contact with the ball in this substep.
+fn touch(robot: &mut Robot, events: &mut Vec<Event>) {
+    if !std::mem::replace(&mut robot.touching, true) {
+        events.push(Event::BallTouch { robot: robot.id });
+    }
+}
+
 /// Robot phase: for every robot, compute the commanded twist (with timeout),
 /// rate-limit the setpoint, compute the wheel wrench (or ideal velocity), add
 /// the `by_force` mover force, integrate, then resolve robot-robot and
@@ -60,8 +71,8 @@ pub fn step_robots(
 /// sweep loop (advance to each contact by time of impact, resolve, repeat up
 /// to 4 times), then the free advance of the remaining time. A ball whose centre is over a robot top uses that
 /// top as its floor (`collision::support_height`). Updates every robot's
-/// `ball_contact`. Emits `Kick`, `DribblerSlip`, `Goal` and `BallLeftField`
-/// events.
+/// `ball_contact` and `touching`. Emits `Kick`, `BallTouch`, `DribblerSlip`,
+/// `Goal` and `BallLeftField` events.
 #[allow(clippy::too_many_arguments)]
 pub fn step_ball(
     ball: &mut Ball,
@@ -87,6 +98,7 @@ pub fn step_ball(
             && let Some(ev) =
                 kicker::try_kick(robot, &mut ball.state, &params, &config.realism, &mut rngs.physics)
         {
+            touch(robot, events);
             events.push(ev);
             robot.dribbler.holding = false;
             kicked_by = Some(robot.id);
@@ -106,6 +118,9 @@ pub fn step_ball(
         }
         if out.holding {
             held_by = Some(robot.id);
+        }
+        if out.holding || out.reaction_force != Vec2::ZERO {
+            touch(robot, events);
         }
         if out.reaction_force != Vec2::ZERO {
             // The rest snap would undo the push on a ball that starts moving.
@@ -148,6 +163,7 @@ pub fn step_ball(
         let impulse =
             collision::resolve_ball_contact(&mut ball.state, &contact, floor, &params, &config.contact);
         if let Some(robot) = contact.surface.robot().and_then(|id| robots.get_mut(&id)) {
+            touch(robot, events);
             let j = Vec2::new(impulse.x, impulse.y);
             let contact_point = ball.state.pos_xy() - contact.normal_xy() * params.radius;
             let r = contact_point - robot.pos;
@@ -163,6 +179,8 @@ pub fn step_ball(
     // 5. Feedback and events.
     for robot in robots.values_mut() {
         robot.ball_contact = dribbler::barrier_interrupted(robot, &ball.state);
+        let clear = robot.specs.radius + params.radius + TOUCH_CLEARANCE;
+        robot.touching &= ball.state.pos_xy().distance(robot.pos) <= clear;
     }
     let p = ball.state.pos_xy();
     let outside = field.is_outside_field(p);
@@ -302,6 +320,40 @@ mod tests {
     }
 
     #[test]
+    fn every_contact_with_the_ball_is_one_touch() {
+        let cfg = config();
+        let field = big_field();
+        // Two robots facing each other, 1 m apart, with the ball rolling at the first.
+        let ids = [0, 1].map(|number| RobotId::new(Team::Blue, number));
+        let mut robots: BTreeMap<RobotId, Robot> = BTreeMap::new();
+        robots.insert(ids[0], robot(0, Vec2::ZERO, 0.0));
+        robots.insert(ids[1], robot(1, Vec2::new(1.0, 0.0), std::f64::consts::PI));
+        let mut ball = ball_with(Vec3::new(0.5, 0.0, cfg.ball.radius), Vec3::new(-4.0, 0.0, 0.0));
+        ball.state.spin = ball.state.vel_xy();
+        let mut touches = Vec::new();
+        for _ in 0..3000 {
+            let mut events = Vec::new();
+            step(&mut ball, &mut robots, &field, &[], &cfg, &mut events);
+            touches.extend(events.iter().filter_map(|event| match event {
+                Event::BallTouch { robot } => Some(*robot),
+                _ => None,
+            }));
+        }
+        // It comes back from the first to the second.
+        assert!(touches.starts_with(&ids), "{touches:?}");
+
+        // A ball that rolls by within a centimetre touches nobody.
+        let mut ball = ball_with(Vec3::new(-1.0, 0.12, cfg.ball.radius), Vec3::new(4.0, 0.0, 0.0));
+        ball.state.spin = ball.state.vel_xy();
+        let mut events = Vec::new();
+        for _ in 0..300 {
+            step(&mut ball, &mut robots, &field, &[], &cfg, &mut events);
+        }
+        assert!(ball.state.pos.x > 0.0);
+        assert_eq!(events, []);
+    }
+
+    #[test]
     fn robots_step_and_collide() {
         let cfg = config();
         let field = big_field();
@@ -379,7 +431,7 @@ mod tests {
         assert!(r.dribbler.holding, "ball not held");
         assert!(r.ball_contact);
         assert!((ball.state.pos_xy() - dribbler::seat_point(r)).length() < 0.005);
-        assert!(!events.iter().any(|e| matches!(e, Event::DribblerSlip { .. })));
+        assert_eq!(events, [Event::BallTouch { robot: r.id }], "held all the way, and never lost");
     }
 
     #[test]
@@ -496,7 +548,7 @@ mod tests {
         // the drop converts height into speed: at most sqrt(v^2 + 2 g h) (no energy gain)
         let bound = (0.6f64 * 0.6 + 2.0 * crate::GRAVITY * h).sqrt();
         assert!(max_speed_after_edge <= bound + 1e-6, "{max_speed_after_edge} > {bound}");
-        assert!(events.is_empty());
+        assert_eq!(events, [Event::BallTouch { robot: RobotId::new(Team::Blue, 0) }], "one long contact");
     }
 
     #[test]

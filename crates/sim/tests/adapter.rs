@@ -237,12 +237,13 @@ fn a_robot_reports_the_ball_and_kicks_it() {
     let out = run(&mut sim, 60, |_| RobotCommand { halt: false, dribbler, ..RobotCommand::HALT });
     let report = out.feedback[TeamColor::Blue.index()].robots.get(BLUE_3.1).unwrap();
     assert!(report.ball_contact, "the ball is at the dribbler: {:?}", sim.truth().ball);
-    assert!(!out.events.iter().any(|e| matches!(e, Event::Kick { .. })));
+    let touch = Event::Touch { team: BLUE_3.0, robot: BLUE_3.1 };
+    assert_eq!(out.events, [touch], "once, however long it lies there");
 
     let kick = Kick::Flat { speed: 4000.0 };
     let out = run(&mut sim, 20, |_| RobotCommand { halt: false, kick, ..RobotCommand::HALT });
-    let kicks: Vec<_> = out.events.iter().filter(|e| matches!(e, Event::Kick { .. })).collect();
-    let [&Event::Kick { team, robot, speed, angle }] = kicks[..] else {
+    // The ball was there all the time, so the kick is no new touch.
+    let [Event::Kick { team, robot, speed, angle }] = out.events[..] else {
         panic!("one kick: {:?}", out.events)
     };
     assert_eq!((team, robot), BLUE_3);

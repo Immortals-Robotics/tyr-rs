@@ -63,6 +63,9 @@ pub struct Robot {
     pub force_target: Option<Vec2>,
     /// Ball currently seated on the dribbler (break beam), updated every substep.
     pub ball_contact: bool,
+    /// The robot kicked, dribbled or met the ball with any part of its hull, and the ball has not
+    /// got clear of it since.
+    pub touching: bool,
     /// This robot's dribbler holding budget [m/s^2] at full speed: drawn once
     /// per robot from `N(hold_accel, hold_accel_stddev)` clamped to
     /// `hold_accel_min` (`World` does the draw); defaults to the spec mean.
@@ -86,6 +89,7 @@ impl Robot {
             dribbler: dribbler::DribblerState::default(),
             force_target: None,
             ball_contact: false,
+            touching: false,
             hold_accel_actual: specs.dribbler.hold_accel,
             specs,
         }

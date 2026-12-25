@@ -75,13 +75,21 @@ fn play(scenario: &Scenario) -> (Run, Summary) {
         travelled: 0.0,
         running: false,
     };
+    let mut touched = [0_u16; 2];
     let mut before = truth(&run);
     let began = before.time;
     while step(&mut run) {
         let now = truth(&run);
         for event in events(&run) {
             match event {
-                Event::Kick { team, .. } => summary.kicks[team.index()] += 1,
+                Event::Touch { team, robot } => touched[team.index()] |= 1 << robot.index(),
+                Event::Kick { team, robot, .. } => {
+                    summary.kicks[team.index()] += 1;
+                    assert!(
+                        touched[team.index()] & 1 << robot.index() != 0,
+                        "{team} {robot} touched nothing"
+                    );
+                }
                 Event::Goal { .. } => summary.goals += 1,
                 Event::Collision { .. } => summary.collisions += 1,
                 _ => {}

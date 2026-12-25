@@ -160,6 +160,10 @@ pub enum Event {
     BallLeftField,
     /// A robot lost the ball from its dribbler because it moved too hard.
     DribblerSlip { team: TeamColor, robot: base::RobotId },
+    /// A robot and the ball came into contact: it kicked or dribbled the ball, or the ball met any part
+    /// of it. Once per contact, which is over when the ball is a centimetre clear of the circle around
+    /// the robot. A kick that begins a contact comes right after its touch.
+    Touch { team: TeamColor, robot: base::RobotId },
     /// Two robots that touch moved towards each other. The simulation reports it in every
     /// substep in which they do, so one collision can give several.
     Collision { a: (TeamColor, base::RobotId), b: (TeamColor, base::RobotId) },
@@ -604,6 +608,10 @@ fn event(event: &CoreEvent) -> Option<Event> {
         CoreEvent::DribblerSlip { robot } => {
             let (team, robot) = robot_to_stack(robot)?;
             Event::DribblerSlip { team, robot }
+        }
+        CoreEvent::BallTouch { robot } => {
+            let (team, robot) = robot_to_stack(robot)?;
+            Event::Touch { team, robot }
         }
         CoreEvent::RobotCollision { a, b } => {
             Event::Collision { a: robot_to_stack(a)?, b: robot_to_stack(b)? }
