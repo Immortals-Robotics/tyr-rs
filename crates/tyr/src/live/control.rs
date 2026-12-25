@@ -67,6 +67,15 @@ impl Housekeeper {
         }
     }
 
+    /// Why an order that lets robots move is not carried out: it waited while this thread hung, and
+    /// the person who gave it has not seen what happened since. An order that stops them is never
+    /// too old.
+    fn waited(&self, arrived: Arrived) -> Option<&'static str> {
+        let timeout = self.shared.cfg.snapshot().value.shell.safety.manual_timeout;
+        is_stale(arrived.time, self.shared.clock.now(), timeout)
+            .then_some("the order waited too long while the stack hung; give it again")
+    }
+
     pub(super) fn handle(&mut self, arrived: Arrived, request: &Request) -> Reply {
         let shared = self.shared.clone();
         let log = &shared.log;
@@ -81,6 +90,10 @@ impl Housekeeper {
                 }
             }
             Request::Rearm { stop } => {
+                if let Some(why) = self.waited(arrived) {
+                    log.warn(format_args!("rearm: {why}"));
+                    return refuse(why);
+                }
                 let before = shared.latch.get();
                 if !shared.latch.rearm(*stop) {
                     let why = match before.stop {
@@ -113,6 +126,10 @@ impl Housekeeper {
                 self.manual = manual;
             }
             Request::Team { team, run } => {
+                if let Some(why) = self.waited(arrived).filter(|_| *run) {
+                    log.warn(format_args!("the AI of {team} is not switched on: {why}"));
+                    return refuse(why);
+                }
                 let before = shared.teams[team.index()].run.swap(*run, Ordering::Relaxed);
                 let name = |run| if run { "on" } else { "off" };
                 log.info(format_args!("the AI of {team} is {}, before {}", name(*run), name(before)));
@@ -398,6 +415,34 @@ mod tests {
         assert_eq!(last.read::<Sites>().unwrap().switched.len(), clicks as usize);
         drop(reader);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Prevents: the stack hangs for seconds while a person presses "rearm" or switches a team on,
+    /// and when it is back it lets the robots go for a person who has looked away long ago.
+    #[test]
+    fn an_order_to_go_that_waited_is_refused_and_an_order_to_stop_is_not() {
+        let mut housekeeper = housekeeper();
+        let shared = housekeeper.shared.clone();
+        let team = TeamColor::Blue;
+        let runs = || shared.teams[team.index()].run.load(Ordering::Relaxed);
+        shared.teams[team.index()].run.store(false, Ordering::Relaxed);
+        let fresh = Arrived { connection: 1, time: shared.clock.now() };
+        let old = Arrived { connection: 1, time: shared.clock.now() - Duration::from_secs(1) };
+        let refused = |reply| matches!(reply, Reply::Refused { .. });
+
+        assert!(refused(housekeeper.handle(old, &Request::Team { team, run: true })));
+        assert!(!runs());
+        assert_eq!(housekeeper.handle(fresh, &Request::Team { team, run: true }), Reply::Done);
+        assert!(runs());
+        assert_eq!(housekeeper.handle(old, &Request::Team { team, run: false }), Reply::Done);
+        assert!(!runs());
+
+        assert_eq!(housekeeper.handle(old, &Request::Stop), Reply::Done);
+        let stop = shared.latch.get().stop.unwrap().time;
+        assert!(refused(housekeeper.handle(old, &Request::Rearm { stop })));
+        assert!(shared.latch.get().is_set());
+        assert_eq!(housekeeper.handle(fresh, &Request::Rearm { stop }), Reply::Done);
+        assert!(!shared.latch.get().is_set());
     }
 
     /// Prevents: a client that makes up numbers fills the memory of the stack.

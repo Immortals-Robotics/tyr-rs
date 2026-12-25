@@ -42,7 +42,8 @@ pub enum Request {
     Stop,
     /// Lifts the stop that was set at `stop`, whoever set it: the one in [`Status::stop`] that the
     /// person has seen. It is refused when another one is set by now, or none, so that it cannot undo
-    /// a stop that came after the person decided.
+    /// a stop that came after the person decided. It is also refused when it waited in the stack's
+    /// socket for longer than the manual timeout, because the stack hung: give it again.
     Rearm { stop: Timestamp },
     /// Which robots of one team a person holds, and what they are told to do. The stack
     /// stamps `manual.time` itself, with the earliest time at which it can have arrived. Send it at
@@ -53,7 +54,8 @@ pub enum Request {
     /// silence.
     Manual { manual: Manual },
     /// Starts or stops the AI of one team. A stopped team's robots halt, except those that a person
-    /// holds: orders by hand are carried out either way.
+    /// holds: orders by hand are carried out either way. A start that waited in the stack's socket
+    /// for longer than the manual timeout is refused, like a [`Request::Rearm`]; a stop never is.
     Team { team: TeamColor, run: bool },
     /// Applies a config value live, without saving it. `value` is TOML text.
     ConfigSet { path: FixedStr<PATH>, value: FixedStr<VALUE> },

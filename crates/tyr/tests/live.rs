@@ -678,6 +678,44 @@ fn orders_that_waited_while_the_driver_hung_move_nothing() {
     rig.finish();
 }
 
+/// Prevents: a person stops the robots while the stack hangs, their GUI gives up on the silent stack
+/// and closes its connection, and the stack comes back without the stop and lets the robots drive.
+#[cfg(unix)]
+#[test]
+fn a_stop_sent_while_the_driver_hung_holds_when_it_is_back() {
+    let mut rig = Rig::start("live-lost-stop", Setup::default());
+    let mut client = rig.client();
+    let go = |client: &mut Client| {
+        client.send(&Request::Manual { manual: holding(YELLOW, 0, go_ahead(YELLOW, 0)) }).unwrap();
+        client.replies(|_| {}).unwrap();
+    };
+    wait_until("it moves", || {
+        go(&mut client);
+        sleep(15);
+        rig.yellow.newest(0).is_some_and(|velocity| !is_halt(&velocity))
+    });
+    // Connected before the stack hangs: one that hangs shakes no hands.
+    let mut person = rig.client();
+    let stall = Stall::begin(&rig);
+    rig.yellow.wait_halted();
+    person.send(&Request::Stop).unwrap();
+    drop(person);
+    sleep(50);
+    let halted = rig.yellow.count();
+    drop(stall);
+    wait_until("the stop is set", || rig.log.has("EMERGENCY STOP by the operator"));
+    assert!(status(&mut rig.client()).stop.is_some());
+    // Somebody else still holds the stick down.
+    let back = rig.yellow.count();
+    wait_until("30 more ticks", || {
+        go(&mut client);
+        sleep(5);
+        rig.yellow.count() > back + 30
+    });
+    assert!(rig.yellow.heard.lock().unwrap()[halted..].iter().all(halts_all), "it never moved again");
+    rig.finish();
+}
+
 #[test]
 fn a_team_that_is_switched_off_halts_and_goes_quiet() {
     let mut rig = Rig::start("live-team", Setup { teams: Teams::None, ..Setup::default() });

@@ -152,9 +152,10 @@ impl Shared {
         self.stop.load(Ordering::Acquire)
     }
 
-    /// The housekeeping thread is alive.
-    fn keep_alive(&self) {
-        self.housekeeping.store(self.clock.now().as_nanos(), Ordering::Release);
+    /// The housekeeping thread was alive at `at` and has handled every order that had arrived by
+    /// then.
+    fn keep_alive(&self, at: Timestamp) {
+        self.housekeeping.store(at.as_nanos(), Ordering::Release);
     }
 
     /// Whether the housekeeping thread is stuck, so that nobody could stop the robots.
@@ -403,7 +404,7 @@ fn run_with(
     ));
 
     let mut threads = Threads { shared: shared.clone(), running: vec![] };
-    shared.keep_alive();
+    shared.keep_alive(shared.clock.now());
     let started = start_threads(&mut threads, &cfg, wires, for_perception, [for_yellow, for_blue]);
     let mut failure = None;
     let mut config_thread = None;
@@ -590,7 +591,6 @@ fn keep_house(
     let mut seen = [0; COUNTS.len()];
     let mut recorded = Stats::default();
     loop {
-        shared.keep_alive();
         let took = shared.clock.now() - last;
         if took > cfg.value.shell.safety.housekeeping_timeout {
             shared.log.warn(format_args!("housekeeping hung for {took}; no robot moved meanwhile"));
@@ -609,6 +609,10 @@ fn keep_house(
         }
         let now = shared.clock.now();
         server.poll(now, |arrived, request| housekeeper.handle(arrived, request));
+        // Only now, and with the time from before the poll: a stop that arrived while this thread
+        // hung is set before the robots may move again, and after a poll that took too long they
+        // wait for the next one, which reads what arrived during it.
+        shared.keep_alive(now);
         housekeeper.publish_filters();
         if now >= config_due {
             housekeeper.poll_config();
@@ -759,10 +763,14 @@ mod tests {
     }
 
     pub(super) fn shared_with_log(out: impl io::Write + Send + 'static) -> Shared {
+        shared_with(test_cfg(), out)
+    }
+
+    pub(super) fn shared_with(cfg: Cfg, out: impl io::Write + Send + 'static) -> Shared {
         let clock = Clock::start();
         // The thread that prints it lives as long as this.
         let (log, _) = logging::start_to(clock, Level::Info, out).unwrap();
-        Shared::new(clock, log, Arc::default(), Arc::new(config::Shared::new(test_cfg())))
+        Shared::new(clock, log, Arc::default(), Arc::new(config::Shared::new(cfg)))
     }
 
     /// The defaults, for a test in which nobody keeps house.

@@ -362,30 +362,32 @@ fn a_panic_in_vision_keeps_the_last_world_and_the_referee() {
     show(&mut h, 0, BLUE);
     let packet = proto::vision::WrapperPacket { geometry: Some(geometry(9000)), ..Default::default() };
     h.feed(Source::Vision, at(0), &packet.encode_to_vec());
-    let before = *h.perceive(at(0)).unwrap();
-    assert_eq!(before.frame.field.length, 9000.0);
+    assert_eq!(h.perceive(at(0)).unwrap().frame.field.length, 9000.0);
+    // The referee speaks in a step of its own, so that only its state can remember it afterwards.
+    h.feed(Source::Referee, at(5), &referee(Command::Halt, 2, 5));
+    let before = *h.perceive(at(5)).unwrap();
+    assert_eq!((before.frame.referee.game, before.frame.referee.since), (GameState::Halt, at(5)));
 
     let mut packet = vision_packet(PANIC_CAMERA, 1, at(10), &[Vec2::ONE], &[]);
     // It may be this that the module cannot stand, so it must not get it again.
     packet.geometry = Some(geometry(12_000));
     h.feed(Source::Vision, at(10), &packet.encode_to_vec());
-    h.feed(Source::Referee, at(10), &referee(Command::Halt, 2, 10));
     let panic = h.perceive(at(10)).err().unwrap();
     assert!(panic.message.contains("asked vision to panic"), "{panic}");
     assert_eq!(to_bytes(&h.world.frame), to_bytes(&before.frame));
     assert_eq!(logged(&h.perception.debug.vision).matches("the tick panicked").count(), 1);
-    assert_eq!(logged(&h.perception.debug.referee), "1 packets, Halt, ball true");
+    assert_eq!(logged(&h.perception.debug.referee), "0 packets, Halt, ball true");
 
     // Vision has fresh state then, but knows the field. The referee went on without a break.
     let after = *h.perceive(at(20)).unwrap();
     assert_eq!(after.frame.id, before.frame.id + 1);
     assert_eq!(after.frame.field, before.frame.field);
-    assert_eq!((after.frame.referee.game, after.frame.referee.since), (GameState::Halt, at(10)));
+    assert_eq!((after.frame.referee.game, after.frame.referee.since), (GameState::Halt, at(5)));
     assert_eq!(logged(&h.perception.debug.referee), "0 packets, Halt, ball false");
     assert_eq!(after.frame.time, before.frame.time, "time does not go back");
     assert!(after.frame.ball.is_none());
-    assert_eq!(h.perceive(at(1010)).unwrap().frame.referee.game, GameState::Halt);
-    assert_eq!(h.perceive(at(1011)).unwrap().frame.referee.game, GameState::Lost, "heard at 10");
+    assert_eq!(h.perceive(at(1005)).unwrap().frame.referee.game, GameState::Halt);
+    assert_eq!(h.perceive(at(1006)).unwrap().frame.referee.game, GameState::Lost, "heard at 5");
 }
 
 #[test]
