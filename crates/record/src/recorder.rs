@@ -154,7 +154,13 @@ pub fn start<const N: usize>(
             let head = Head::new(Kind::Session, Timestamp::ZERO, 0);
             Mutex::new(Slot { filled: false, head, desc: None, bytes: buffer })
         };
-        (0..slots).map(|_| slot()).collect()
+        let ring: Ring = (0..slots).map(|_| slot()).collect();
+        // On macOS a std mutex allocates when it is first locked. Do that here, not on a
+        // real-time thread.
+        for slot in &ring {
+            drop(slot.lock());
+        }
+        ring
     };
     let rings = rooms.iter().map(|room| Rings {
         records: ring(room.records, record_bytes(room)),

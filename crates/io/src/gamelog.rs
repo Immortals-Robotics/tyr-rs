@@ -21,6 +21,8 @@ use std::path::Path;
 use base::Timestamp;
 use flate2::bufread::MultiGzDecoder;
 
+use crate::convert::MAX_TIME;
+
 const MAGIC: &[u8; 12] = b"SSL_LOG_FILE";
 const VERSION: i32 = 1;
 
@@ -61,8 +63,6 @@ pub enum Error {
     Truncated,
     /// A length that is negative or that no packet has.
     Length(i32),
-    /// A time before 1970.
-    Time(i64),
 }
 
 impl fmt::Display for Error {
@@ -73,7 +73,6 @@ impl fmt::Display for Error {
             Self::Version(version) => write!(f, "game log version {version}, only {VERSION} is supported"),
             Self::Truncated => write!(f, "the game log ends inside a message"),
             Self::Length(length) => write!(f, "damaged game log: a message of {length} bytes"),
-            Self::Time(ns) => write!(f, "damaged game log: a message at {ns} ns"),
         }
     }
 }
@@ -140,7 +139,8 @@ impl<R: Read> Reader<R> {
     /// The next message, or `None` at the end. After an error there are no more, since nothing
     /// in the file says where the next one starts.
     ///
-    /// Blank messages and the index that some tools append are skipped.
+    /// Blank messages and the index that some tools append are skipped, and so is a message with
+    /// a receive time before 1970 or after 2255.
     #[allow(clippy::should_implement_trait)] // The message borrows from the reader.
     pub fn next(&mut self) -> Result<Option<Message<'_>>, Error> {
         if self.done {
@@ -190,11 +190,11 @@ impl<R: Read> Reader<R> {
             if size > MAX_PAYLOAD {
                 return Err(Error::Length(length));
             }
-            if time < 0 {
-                return Err(Error::Time(time));
-            }
             self.payload.resize(size, 0);
             self.input.read_exact(&mut self.payload)?;
+            if !(0..MAX_TIME).contains(&time) {
+                continue;
+            }
             return Ok(Some((Timestamp::from_nanos(time), kind)));
         }
     }
@@ -362,10 +362,23 @@ mod tests {
         message(&mut log, 1, 6, b"index");
         log.pop();
         assert!(matches!(Reader::new(&log[..]).unwrap().next(), Err(Error::Truncated)));
+    }
 
-        let mut log = header(1);
-        message(&mut log, -5, 4, b"x");
-        assert!(matches!(Reader::new(&log[..]).unwrap().next(), Err(Error::Time(-5))));
+    #[test]
+    fn a_message_with_a_bad_time_is_skipped() {
+        for bad in [-1, i64::MIN, 9_000_000_000_000_000_000, i64::MAX] {
+            let mut log = header(1);
+            message(&mut log, 0, 4, b"first");
+            message(&mut log, bad, 4, b"longer than the others");
+            message(&mut log, 8_999_999_999_999_999_999, 3, b"third");
+            let (messages, error) = read_all(&mut Reader::new(&log[..]).unwrap());
+            assert!(error.is_none(), "{error:?}");
+            let expected = [
+                (0, MessageType::Vision, b"first".to_vec()),
+                (8_999_999_999_999_999_999, MessageType::Referee, b"third".to_vec()),
+            ];
+            assert_eq!(messages, expected, "{bad}");
+        }
     }
 
     #[test]
@@ -385,7 +398,8 @@ mod tests {
                 log.extend((0..rng.below(200)).map(|_| rng.next_u64() as u8));
             }
             if let Ok(mut reader) = Reader::new(&log[..]) {
-                read_all(&mut reader);
+                let (messages, _) = read_all(&mut reader);
+                assert!(messages.iter().all(|&(time, ..)| (0..MAX_TIME).contains(&time)));
             }
         });
     }

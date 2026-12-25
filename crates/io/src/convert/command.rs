@@ -1,8 +1,8 @@
 use base::msg::{Commands, Kick, RobotCommand};
-use base::{Angle, RobotArray, RobotId, TeamColor};
+use base::{Angle, RobotArray, RobotId};
 use config::Config;
 use proto::robot::{nrf, zmq};
-use proto::{grsim, sim};
+use proto::sim;
 
 const MM_PER_M: f32 = 1000.0;
 
@@ -16,6 +16,21 @@ const GRAVITY: f32 = base::ball::GRAVITY / MM_PER_M;
 /// sent; they are not measurements.
 #[derive(Config, Clone, PartialEq, Debug)]
 pub struct LinkCfg {
+    /// Limit for the speed of a robot, on every link
+    #[config(default = 6000.0, unit = "mm/s", range = 0.0..=10000.0, step = 100.0)]
+    pub max_speed: f32,
+    /// Limit for the turning rate, where the link takes one: in simulation. A real robot is sent
+    /// the heading and turns by its own controller
+    #[config(default = 20.0, unit = "rad/s", range = 0.0..=100.0, step = 1.0)]
+    pub max_angular_speed: f32,
+    /// Limit for the surface speed of the dribbler, in both directions, on every link. The
+    /// default is the end of the slider in TyrSharp's bench tool
+    #[config(default = 10000.0, unit = "mm/s", range = 0.0..=10000.0, step = 100.0)]
+    pub max_dribbler_speed: f32,
+    /// Limit for the force of the dribbler, on every link. The default is the end of the slider
+    /// in TyrSharp's bench tool
+    #[config(default = 20.0, unit = "N", range = 0.0..=20.0, step = 0.5)]
+    pub max_dribbler_force: f32,
     /// Limit for the speed at which the ball leaves a robot, flat or chipped, on every link.
     /// The rules allow 6500
     #[config(default = 6500.0, unit = "mm/s", range = 0.0..=10000.0, step = 100.0)]
@@ -30,7 +45,7 @@ pub struct LinkCfg {
     pub zmq: ZmqCfg,
 }
 
-/// Both simulator protocols.
+/// The simulators, all of which take the league's simulation protocol.
 #[derive(Config, Clone, PartialEq, Debug)]
 pub struct SimCfg {
     /// Turning rate per radian of heading error, since simulators take a rate and no heading.
@@ -148,9 +163,10 @@ fn nrf_kickers() -> KickerCfg {
     }
 }
 
-/// The command to act on, or `None` when the robot has to halt.
-fn active(commands: &Commands, id: RobotId) -> Option<&RobotCommand> {
-    let command = commands.robots.get(id).filter(|command| !command.halt)?;
+/// The command to act on, within the limits for motion and dribbler, or `None` when the robot
+/// has to halt.
+fn active(commands: &Commands, id: RobotId, cfg: &LinkCfg) -> Option<RobotCommand> {
+    let mut command = *commands.robots.get(id).filter(|command| !command.halt)?;
     let kick = match command.kick {
         Kick::None => 0.0,
         Kick::Flat { speed } => speed,
@@ -158,20 +174,38 @@ fn active(commands: &Commands, id: RobotId) -> Option<&RobotCommand> {
     };
     let dribbler = command.dribbler.unwrap_or_default();
     let numbers = [command.velocity.x, command.velocity.y, kick, dribbler.speed, dribbler.force];
-    numbers.iter().all(|v| v.is_finite()).then_some(command)
+    if !numbers.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    // In `f64`, where the square of no `f32` overflows.
+    let max_speed = f64::from(cfg.max_speed.max(0.0));
+    command.velocity = command.velocity.as_dvec2().clamp_length_max(max_speed).as_vec2();
+    if let Some(dribbler) = &mut command.dribbler {
+        dribbler.speed = clamp_abs(dribbler.speed, cfg.max_dribbler_speed);
+        dribbler.force = dribbler.force.clamp(0.0, cfg.max_dribbler_force.max(0.0));
+    }
+    Some(command)
+}
+
+/// Limits the size of `value` and keeps its sign.
+fn clamp_abs(value: f32, max: f32) -> f32 {
+    let max = max.max(0.0);
+    value.clamp(-max, max)
 }
 
 /// The speed at which the ball should leave the robot, in m/s, as (flat, chip). At least one
 /// of them is 0.
 fn launch_speeds(kick: Kick, cfg: &LinkCfg) -> (f32, f32) {
-    let max = cfg.max_kick_speed / MM_PER_M;
+    let max = cfg.max_kick_speed.max(0.0) / MM_PER_M;
     match kick {
         Kick::None => (0.0, 0.0),
         Kick::Flat { speed } => ((speed / MM_PER_M).clamp(0.0, max), 0.0),
         Kick::Chip { distance } => {
-            let distance = distance.max(0.0) / MM_PER_M;
             let sin_2a = (cfg.chip_angle + cfg.chip_angle).sin();
-            (0.0, (GRAVITY * distance / sin_2a).sqrt().min(max))
+            // Along the ground or straight up no speed gives a distance. The sine of half a turn
+            // is not quite 0, hence the margin; the range of `chip_angle` stays above 0.34.
+            let possible = distance > 0.0 && sin_2a > 0.01;
+            (0.0, if possible { (GRAVITY * distance / MM_PER_M / sin_2a).sqrt().min(max) } else { 0.0 })
         }
     }
 }
@@ -190,7 +224,7 @@ impl KickerCfg {
     }
 }
 
-/// A command as both simulator protocols want it. The default is a halt: brake, kicker and
+/// A command as the simulators want it. The default is a halt: brake, kicker and
 /// dribbler off.
 #[derive(Default)]
 struct SimCommand {
@@ -206,28 +240,35 @@ struct SimCommand {
 }
 
 fn sim_command(commands: &Commands, id: RobotId, cfg: &LinkCfg) -> SimCommand {
-    let Some(command) = active(commands, id) else { return SimCommand::default() };
+    let Some(command) = active(commands, id, cfg) else { return SimCommand::default() };
     let facing = command.angle.to_vec();
     let velocity = command.velocity / MM_PER_M;
     let (flat, chip) = launch_speeds(command.kick, cfg);
     let bar = core::f32::consts::TAU * cfg.sim.dribbler_radius;
-    SimCommand {
+    let turn = (command.target_angle - command.angle).rad() * cfg.sim.turn_gain;
+    let sim = SimCommand {
         forward: velocity.dot(facing),
         left: velocity.dot(facing.perp()),
-        turn: (command.target_angle - command.angle).rad() * cfg.sim.turn_gain,
+        turn: clamp_abs(turn, cfg.max_angular_speed),
         kick_speed: flat + chip,
         kick_angle: if chip > 0.0 { cfg.chip_angle } else { Angle::ZERO },
         dribbler_rpm: command.dribbler.map_or(0.0, |dribbler| dribbler.speed / bar * 60.0),
-    }
+    };
+    // The encoders of the robots' links check this themselves; prost sends what it is given.
+    let numbers = [sim.forward, sim.left, sim.turn, sim.kick_speed, sim.dribbler_rpm];
+    if numbers.iter().all(|v| v.is_finite()) { sim } else { SimCommand::default() }
 }
 
-/// Fills `out` with the commands for all 16 robots, for a simulator with the league's
-/// simulation protocol. The packet does not name the team: each has its own port.
+/// Fills `out` with the commands for a simulator with the league's simulation protocol. The
+/// packet does not name the team: each has its own port.
 ///
-/// A simulator may answer that it does not know some of the robots.
-pub fn sim_control(commands: &Commands, cfg: &LinkCfg, out: &mut sim::RobotControl) {
+/// Bit `i` of `robots` says whether to address robot `i`, as in [`RobotArray::mask`]. A robot
+/// that is addressed and not in `commands` gets a halt. Pass the robots that are on the field:
+/// a simulator answers every command for one that is not with an error.
+pub fn sim_control(commands: &Commands, robots: u16, cfg: &LinkCfg, out: &mut sim::RobotControl) {
     out.robot_commands.clear();
-    out.robot_commands.extend(RobotId::all().map(|id| {
+    let addressed = RobotId::all().filter(|id| robots & (1 << id.index()) != 0);
+    out.robot_commands.extend(addressed.map(|id| {
         let command = sim_command(commands, id, cfg);
         let velocity =
             sim::MoveLocalVelocity { forward: command.forward, left: command.left, angular: command.turn };
@@ -243,35 +284,12 @@ pub fn sim_control(commands: &Commands, cfg: &LinkCfg, out: &mut sim::RobotContr
     }));
 }
 
-/// Fills `out` with the commands for all 16 robots, for grSim's own protocol.
-pub fn grsim_commands(commands: &Commands, cfg: &LinkCfg, out: &mut grsim::Commands) {
-    // What C++ Tyr sends.
-    out.timestamp = 0.0;
-    out.isteamyellow = commands.team == TeamColor::Yellow;
-    out.robot_commands.clear();
-    out.robot_commands.extend(RobotId::all().map(|id| {
-        let command = sim_command(commands, id, cfg);
-        let kick = command.kick_angle.to_vec() * command.kick_speed;
-        grsim::RobotCommand {
-            id: id.get().into(),
-            kickspeedx: kick.x,
-            kickspeedz: kick.y,
-            veltangent: command.forward,
-            velnormal: command.left,
-            velangular: command.turn,
-            spinner: command.dribbler_rpm > 0.0,
-            wheelsspeed: false,
-            ..Default::default()
-        }
-    }));
-}
-
 /// Writes the datagram for the radio base station, a frame for each of the 16 robots and the
 /// heartbeat, and returns its length. The protocol has no field for the dribbler.
 pub fn nrf_datagram(commands: &Commands, cfg: &LinkCfg, out: &mut [u8; nrf::MAX_DATAGRAM]) -> usize {
     let mut len = 0;
     for id in RobotId::all() {
-        let frame = match active(commands, id) {
+        let frame = match active(commands, id, cfg) {
             None => nrf::Frame::Halt { robot: id.get() },
             Some(command) => {
                 let velocity = command.velocity / cfg.nrf.velocity_unit;
@@ -294,20 +312,18 @@ pub fn nrf_datagram(commands: &Commands, cfg: &LinkCfg, out: &mut [u8; nrf::MAX_
     len + nrf::Frame::Heartbeat.encode(&mut out[len..])
 }
 
-/// The two messages for one of the newer robots, to be sent in this order. The capacitors
-/// charge while the robot plays and discharge when it halts.
+/// The messages for one of the newer robots, to be sent in this order. The capacitors charge
+/// while the robot plays. A halt says nothing about them, so they keep their charge and the
+/// robot can kick as soon as it plays on. Nothing here ever discharges them.
 pub fn zmq_commands(
     commands: &Commands,
     id: RobotId,
     cfg: &LinkCfg,
-) -> (zmq::MikonaCommand, zmq::RobotCommand) {
+) -> (Option<zmq::MikonaCommand>, zmq::RobotCommand) {
     /// The end of the slider in TyrSharp's bench tool. No limit is documented.
     const MAX_POWER: f32 = 16.0;
-    let Some(command) = active(commands, id) else {
-        return (
-            zmq::MikonaCommand { discharge: true, ..Default::default() },
-            zmq::RobotCommand { halted: true, ..Default::default() },
-        );
+    let Some(command) = active(commands, id, cfg) else {
+        return (None, zmq::RobotCommand { halted: true, ..Default::default() });
     };
     let velocity = command.velocity / MM_PER_M * cfg.zmq.velocity_gain;
     let (flat, chip) = cfg.zmq.kickers.powers(id, launch_speeds(command.kick, cfg), MAX_POWER);
@@ -326,13 +342,13 @@ pub fn zmq_commands(
         dribbler_speed: dribbler.speed / MM_PER_M,
         dribbler_force: dribbler.force,
     };
-    (zmq::MikonaCommand { charge: true, ..Default::default() }, robot)
+    (Some(zmq::MikonaCommand { charge: true, ..Default::default() }), robot)
 }
 
 #[cfg(test)]
 mod tests {
-    use base::Vec2;
     use base::msg::Dribbler;
+    use base::{TeamColor, Vec2};
     use testkit::assert_close;
 
     use super::*;
@@ -368,8 +384,8 @@ mod tests {
     fn sim_wire(commands: &Commands) -> Vec<sim::RobotCommand> {
         let mut out = sim::RobotControl::default();
         // Filled before, as the caller reuses it.
-        sim_control(&one(driving()), &LinkCfg::default(), &mut out);
-        sim_control(commands, &LinkCfg::default(), &mut out);
+        sim_control(&one(driving()), u16::MAX, &LinkCfg::default(), &mut out);
+        sim_control(commands, u16::MAX, &LinkCfg::default(), &mut out);
         assert!(out.robot_commands.iter().map(|c| c.id).eq(0..16));
         out.robot_commands
     }
@@ -379,13 +395,6 @@ mod tests {
             sim::MoveCommand::LocalVelocity(velocity) => velocity,
             other => panic!("{other:?}"),
         }
-    }
-
-    fn grsim_wire(commands: &Commands) -> grsim::Commands {
-        let mut out = grsim::Commands::default();
-        grsim_commands(commands, &LinkCfg::default(), &mut out);
-        assert!(out.robot_commands.iter().map(|c| c.id).eq(0..16));
-        out
     }
 
     /// The frames of a datagram, without the heartbeat.
@@ -419,13 +428,12 @@ mod tests {
         let sim = sim_wire(commands)[ID.index()];
         let zero = sim::MoveLocalVelocity { forward: 0.0, left: 0.0, angular: 0.0 };
         let sim_halt = local(&sim) == zero && sim.kick_speed == Some(0.0) && sim.dribbler_speed == Some(0.0);
-        let grsim = grsim_wire(commands).robot_commands[ID.index()];
-        let grsim_halt = grsim == grsim::RobotCommand { id: 3, ..Default::default() };
         let nrf_halt = nrf_wire(commands)[ID.index()] == nrf::Frame::Halt { robot: 3 };
         let (mikona, robot) = zmq_commands(commands, ID, &LinkCfg::default());
         let zmq_halt = robot == zmq::RobotCommand { halted: true, ..Default::default() }
-            && mikona == zmq::MikonaCommand { discharge: true, ..Default::default() };
-        assert!(sim_halt == grsim_halt && sim_halt == nrf_halt && sim_halt == zmq_halt, "{commands:?}");
+            // The capacitors are left alone.
+            && mikona.is_none();
+        assert!(sim_halt == nrf_halt && sim_halt == zmq_halt, "{commands:?}");
         sim_halt
     }
 
@@ -450,6 +458,110 @@ mod tests {
     }
 
     #[test]
+    fn huge_commands_are_limited_on_every_link() {
+        // 6000 mm/s at 45° is 4242.64 along each axis: 192.847 in the radio's unit of 22 mm/s,
+        // and 5.091 169 m/s with the ZeroMQ gain of 1.2. Half precision has steps of 0.125 there.
+        for huge in [5000.0, 1e7, 3e38] {
+            let commands = one(RobotCommand {
+                velocity: Vec2::new(huge, huge),
+                angle: Angle::ZERO,
+                dribbler: Some(Dribbler { speed: huge.max(2e4), force: huge }),
+                ..driving()
+            });
+            let sim = sim_wire(&commands)[3];
+            assert_close!(local(&sim).forward, 4.242_641, 1e-5);
+            assert_close!(local(&sim).left, 4.242_641, 1e-5);
+            // 10 m/s over a circumference of 43.9823 mm.
+            assert_close!(sim.dribbler_speed.unwrap(), 13_641.85, 0.05);
+            let nrf = nrf_move(&commands);
+            assert_close!(nrf.vx, 192.847, 0.07);
+            assert_close!(nrf.vy, 192.847, 0.07);
+            let zmq = zmq_wire(&commands);
+            assert!(!zmq.halted);
+            assert_close!(zmq.vx, 5.091_169, 1e-5);
+            assert_close!(zmq.vy, 5.091_169, 1e-5);
+            assert_eq!((zmq.dribbler_speed, zmq.dribbler_force), (10.0, 20.0));
+        }
+        // Along one axis, backwards, with the dribbler pushing.
+        let dribbler = Some(Dribbler { speed: -3e38, force: -3e38 });
+        let commands = one(RobotCommand { velocity: Vec2::new(-1e7, 0.0), dribbler, ..driving() });
+        let zmq = zmq_wire(&commands);
+        assert_close!(zmq.vx, -7.2, 1e-5);
+        assert_eq!((zmq.vy, zmq.dribbler_speed, zmq.dribbler_force), (0.0, -10.0, 0.0));
+    }
+
+    #[test]
+    fn the_limits_can_be_lowered() {
+        let cfg = LinkCfg {
+            max_speed: 1500.0,
+            max_angular_speed: 2.0,
+            max_dribbler_speed: 500.0,
+            max_dribbler_force: 1.0,
+            ..Default::default()
+        };
+        let command = RobotCommand {
+            velocity: Vec2::new(3000.0, -4000.0),
+            angle: Angle::ZERO,
+            target_angle: Angle::from_deg(-90.0),
+            dribbler: Some(Dribbler { speed: 2000.0, force: 5.0 }),
+            ..driving()
+        };
+        let mut sim = sim::RobotControl::default();
+        sim_control(&one(command), u16::MAX, &cfg, &mut sim);
+        // 3-4-5: 1500 mm/s is 900 and -1200. The turn would be 5.73 * -1.57 = -9 rad/s.
+        let velocity = local(&sim.robot_commands[3]);
+        assert_close!(velocity.forward, 0.9, 1e-6);
+        assert_close!(velocity.left, -1.2, 1e-6);
+        assert_eq!(velocity.angular, -2.0);
+        let zmq = zmq_commands(&one(command), ID, &cfg).1;
+        assert_close!(zmq.vx, 1.08, 1e-6);
+        assert_close!(zmq.vy, -1.44, 1e-6);
+        assert_eq!((zmq.dribbler_speed, zmq.dribbler_force), (0.5, 1.0));
+        // Below the limit nothing changes, to the bit.
+        let slow = RobotCommand { velocity: Vec2::new(123.456, -7.89), ..command };
+        assert_eq!(active(&one(slow), ID, &cfg).unwrap().velocity, slow.velocity);
+    }
+
+    /// Only a calibration built in code can do this: the config file has ranges.
+    #[test]
+    fn a_number_that_overflows_on_the_way_out_is_a_halt() {
+        let mut cfg = LinkCfg::default();
+        cfg.sim.dribbler_radius = 0.0;
+        cfg.nrf.velocity_unit = 0.0;
+        cfg.zmq.velocity_gain = f32::INFINITY;
+        let dribbler = Some(Dribbler { speed: 1000.0, force: 1.0 });
+        let commands = one(RobotCommand { dribbler, ..driving() });
+
+        let mut sim = sim::RobotControl::default();
+        sim_control(&commands, 1 << 3, &cfg, &mut sim);
+        let halt = sim::MoveLocalVelocity { forward: 0.0, left: 0.0, angular: 0.0 };
+        assert_eq!((local(&sim.robot_commands[0]), sim.robot_commands[0].dribbler_speed), (halt, Some(0.0)));
+
+        let mut datagram = [0; nrf::MAX_DATAGRAM];
+        let len = nrf_datagram(&commands, &cfg, &mut datagram);
+        let mut halts = [0; nrf::MAX_DATAGRAM];
+        let halts_len = nrf_datagram(&Commands::default(), &cfg, &mut halts);
+        assert_eq!(datagram[..len], halts[..halts_len]);
+
+        let mut out = [0; zmq::RobotCommand::MAX_LEN];
+        let len = zmq_commands(&commands, ID, &cfg).1.encode(&mut out);
+        let halt = zmq::RobotCommand { halted: true, ..Default::default() };
+        assert_eq!(zmq::RobotCommand::decode(&out[..len]), Ok(halt));
+    }
+
+    #[test]
+    fn a_simulator_gets_commands_for_the_robots_it_has() {
+        let mut out = sim::RobotControl::default();
+        // Robots 0, 3 and 15, of which only 3 has a command.
+        sim_control(&one(driving()), 0b1000_0000_0000_1001, &LinkCfg::default(), &mut out);
+        assert!(out.robot_commands.iter().map(|c| c.id).eq([0, 3, 15]));
+        let moves = out.robot_commands.iter().map(|c| local(c).forward != 0.0);
+        assert!(moves.eq([false, true, false]));
+        sim_control(&one(driving()), 0, &LinkCfg::default(), &mut out);
+        assert!(out.robot_commands.is_empty());
+    }
+
+    #[test]
     fn velocity_in_the_robot_frame() {
         // Facing +y, so field +x is to the right.
         let command = RobotCommand {
@@ -463,14 +575,6 @@ mod tests {
         assert_close!(sim.left, -1.0, 1e-6);
         // Ten degrees clockwise.
         assert_close!(sim.angular, -1.0, 1e-5);
-        let packet = grsim_wire(&one(command));
-        assert!(!packet.isteamyellow);
-        let grsim = packet.robot_commands[3];
-        assert_eq!(
-            (grsim.veltangent, grsim.velnormal, grsim.velangular),
-            (sim.forward, sim.left, sim.angular)
-        );
-        assert!(!grsim.wheelsspeed && !grsim.spinner);
 
         // The short way round.
         let command = RobotCommand {
@@ -526,12 +630,25 @@ mod tests {
         assert_close!(speed, 4.429_447, 1e-5);
         assert_close!(angle, 45.0, 1e-4);
         assert_eq!(kick(Kick::Chip { distance: 10_000.0 }).0, 6.5);
+    }
 
-        let flat = grsim_wire(&kicking(Kick::Flat { speed: 3000.0 })).robot_commands[3];
-        assert_eq!((flat.kickspeedx, flat.kickspeedz), (3.0, 0.0));
-        let chip = grsim_wire(&kicking(Kick::Chip { distance: 2000.0 })).robot_commands[3];
-        assert_close!(chip.kickspeedx, 3.132_092, 1e-5);
-        assert_close!(chip.kickspeedz, 3.132_092, 1e-5);
+    /// The config file cannot hold these values, but code can.
+    #[test]
+    fn a_kick_that_makes_no_sense_is_no_kick() {
+        let speeds = |degrees, max_kick_speed, kick| {
+            let chip_angle = Angle::from_deg(degrees);
+            launch_speeds(kick, &LinkCfg { chip_angle, max_kick_speed, ..Default::default() })
+        };
+        for degrees in [0.0, 90.0, 100.0, 180.0, -45.0] {
+            for distance in [0.0, 2000.0, 1e30] {
+                assert_eq!(speeds(degrees, 6500.0, Kick::Chip { distance }), (0.0, 0.0), "{degrees}");
+            }
+        }
+        assert_eq!(speeds(45.0, 6500.0, Kick::Chip { distance: 0.0 }), (0.0, 0.0));
+        for max in [-1.0, f32::NAN] {
+            assert_eq!(speeds(45.0, max, Kick::Flat { speed: 3000.0 }), (0.0, 0.0));
+            assert_eq!(speeds(45.0, max, Kick::Chip { distance: 2000.0 }), (0.0, 0.0));
+        }
     }
 
     /// Flies the ball in small steps at several angles.
@@ -557,11 +674,6 @@ mod tests {
         let commands = one(RobotCommand { dribbler, ..driving() });
         // 2000 mm/s over a circumference of 43.98 mm. TyrSharp asks for 2 rpm.
         assert_close!(sim_wire(&commands)[3].dribbler_speed.unwrap(), 2728.37, 0.05);
-        assert!(grsim_wire(&commands).robot_commands[3].spinner);
-        let reversed = Some(Dribbler { speed: -2000.0, force: 2.0 });
-        assert!(
-            !grsim_wire(&one(RobotCommand { dribbler: reversed, ..driving() })).robot_commands[3].spinner
-        );
     }
 
     /// Worked out by hand from `Sender/Nrf.cs`.
@@ -603,7 +715,7 @@ mod tests {
     fn network_robots_match_tyrsharp() {
         let commands = kicking(Kick::Flat { speed: 5000.0 });
         let (mikona, robot) = zmq_commands(&commands, ID, &LinkCfg::default());
-        assert_eq!(mikona, zmq::MikonaCommand { charge: true, ..Default::default() });
+        assert_eq!(mikona, Some(zmq::MikonaCommand { charge: true, ..Default::default() }));
         assert!(!robot.halted);
         assert_close!(robot.vx, 2.64, 1e-6);
         assert_close!(robot.vy, -0.66, 1e-6);

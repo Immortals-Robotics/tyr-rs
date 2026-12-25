@@ -1,10 +1,12 @@
 //! Whole packets through decoding and conversion: what they allocate, and that no bytes from
-//! the network can cause a panic or a number that is not finite.
+//! the network can cause a panic or a message that breaks what `base::msg::raw` promises.
 
 #![allow(clippy::unwrap_used)]
 
+use core::f32::consts::PI;
+
 use base::field::{Division, FieldGeometry};
-use base::msg::raw::{CameraFrame, Geometry};
+use base::msg::raw::{CameraFrame, Geometry, Referee, SourceTime};
 use base::msg::{Commands, Dribbler, Feedback, Kick, RobotCommand, RobotFeedback};
 use base::rng::Rng;
 use base::{Angle, Duration, RobotId, Timestamp, Vec2, Vec3};
@@ -143,21 +145,17 @@ fn decoding_a_packet_allocates_little() {
 fn sending_does_not_allocate() {
     let (commands, cfg) = (commands(), LinkCfg::default());
     let mut control = sim::RobotControl::default();
-    let mut legacy = proto::grsim::Packet { commands: Some(Default::default()), replacement: None };
     let mut bytes = Vec::with_capacity(2048);
     let mut tick = || {
-        convert::sim_control(&commands, &cfg, &mut control);
+        convert::sim_control(&commands, commands.robots.mask(), &cfg, &mut control);
         bytes.clear();
         control.encode(&mut bytes).unwrap();
-        convert::grsim_commands(&commands, &cfg, legacy.commands.as_mut().unwrap());
-        bytes.clear();
-        legacy.encode(&mut bytes).unwrap();
 
         let mut datagram = [0; nrf::MAX_DATAGRAM];
         convert::nrf_datagram(&commands, &cfg, &mut datagram);
         for id in RobotId::all() {
             let (mikona, robot) = convert::zmq_commands(&commands, id, &cfg);
-            mikona.encode(&mut [0; zmq::MikonaCommand::MAX_LEN]);
+            mikona.map(|m| m.encode(&mut [0; zmq::MikonaCommand::MAX_LEN]));
             let mut out = [0; zmq::RobotCommand::MAX_LEN];
             let len = robot.encode(&mut out);
             assert_eq!(zmq::RobotCommand::decode(&out[..len]), Ok(robot));
@@ -167,20 +165,68 @@ fn sending_does_not_allocate() {
     assert_no_alloc(tick);
 }
 
+fn near(p: Vec2) -> bool {
+    p.is_finite() && p.abs().max_element() <= 50_000.0
+}
+
+fn check_time(time: SourceTime) {
+    assert!((0..9_000_000_000_000_000_000).contains(&time.as_nanos()), "{time:?}");
+    // There is room to move it, so nothing saturates.
+    assert_eq!(time.on_stack_clock(time.offset_to(ARRIVAL)), ARRIVAL);
+}
+
 fn check_frame(frame: &CameraFrame) {
-    let near = |p: Vec2| p.is_finite() && p.abs().max_element() <= 50_000.0;
-    assert!(frame.balls.iter().all(|b| near(b.position) && b.confidence.is_finite()));
-    assert!(frame.robots.iter().flatten().all(|r| near(r.position) && r.confidence.is_finite()));
-    // Must not overflow, whatever the two clocks say.
-    let _ = (frame.sent - frame.captured, frame.captured.offset_to(frame.arrival));
+    let fraction = |v: f32| (0.0..=1.0).contains(&v);
+    assert!(frame.balls.iter().all(|b| near(b.position) && fraction(b.confidence)), "{frame:?}");
+    for robot in frame.robots.iter().flatten() {
+        assert!(near(robot.position) && fraction(robot.confidence), "{robot:?}");
+        assert!(robot.angle.is_none_or(|a| (-PI..PI).contains(&a.rad())), "{robot:?}");
+    }
+    check_time(frame.captured);
+    check_time(frame.sent);
+}
+
+fn check_referee(referee: &Referee) {
+    assert!(referee.designated_position.is_none_or(near), "{referee:?}");
+    check_time(referee.sent);
+    check_time(referee.command_time);
+    let day = Duration::from_secs(86_400);
+    assert!(referee.action_time_left.is_none_or(|left| left.abs() <= day), "{referee:?}");
 }
 
 fn check_geometry(geometry: &Geometry) {
-    let FieldGeometry { length, width, robot_radius, .. } = geometry.field;
-    assert!([length, width, robot_radius].iter().all(|v| v.is_finite() && *v > 0.0));
-    assert!(geometry.cameras.iter().all(|c| c.position.is_finite() && c.position.z > 0.0));
+    // No `..`, so that a new field is not forgotten.
+    let FieldGeometry {
+        length,
+        width,
+        goal_width,
+        goal_depth,
+        penalty_area_depth,
+        penalty_area_width,
+        boundary_width,
+        boundary_width_goal_line,
+        center_circle_radius,
+        line_thickness,
+        robot_radius,
+    } = geometry.field;
+    let mut positive = vec![length, width, goal_width, penalty_area_depth, penalty_area_width];
+    positive.extend([center_circle_radius, line_thickness, robot_radius]);
+    positive.extend(geometry.ball.radius);
+    assert!(positive.iter().all(|&v| v > 0.0 && v <= 50_000.0), "{geometry:?}");
+    let others = [goal_depth, boundary_width, boundary_width_goal_line];
+    assert!(others.iter().all(|v| (0.0..=50_000.0).contains(v)), "{geometry:?}");
+    for camera in &geometry.cameras {
+        let p = camera.position;
+        assert!(near(p.truncate()) && p.z > 0.0 && p.z <= 50_000.0, "{camera:?}");
+    }
     if let Some(m) = geometry.ball.straight {
-        assert!(m.slide_deceleration > 0.0 && m.roll_deceleration > 0.0 && m.k_switch < 1.0);
+        let decelerations = [m.slide_deceleration, m.roll_deceleration];
+        assert!(decelerations.iter().all(|v| v.is_finite() && *v > 0.0), "{m:?}");
+        assert!(m.k_switch > 0.0 && m.k_switch < 1.0, "{m:?}");
+    }
+    if let Some(m) = geometry.ball.chip {
+        let kept = [m.damping_xy_first_hop, m.damping_xy_other_hops, m.damping_z];
+        assert!(kept.iter().all(|v| (0.0..=1.0).contains(v)), "{m:?}");
     }
 }
 
@@ -200,7 +246,7 @@ fn receive(bytes: &[u8]) -> u32 {
     if let Ok(packet) = proto::referee::decode(bytes)
         && let Ok(referee) = convert::referee(&packet, ARRIVAL)
     {
-        assert!(referee.designated_position.is_none_or(Vec2::is_finite));
+        check_referee(&referee);
         accepted += 1;
     }
     if let Ok(packet) = proto::sim::decode_feedback(bytes) {
@@ -256,6 +302,27 @@ fn damaged_packets_never_panic() {
     });
     if std::env::var_os("TESTKIT_SEED").is_none() {
         assert!(accepted.iter().all(|&n| n > 200), "{accepted:?}");
+    }
+}
+
+/// Damage to single bytes hardly ever makes a time too large, so this puts numbers of every
+/// size in.
+#[test]
+fn referee_times_of_any_size() {
+    let mut accepted = 0;
+    testkit::for_seeds(20_000, |seed| {
+        let mut rng = Rng::new(seed);
+        let mut any = || rng.next_u64() >> rng.below(64);
+        let packet = gc::Referee {
+            packet_timestamp: any(),
+            command_timestamp: any(),
+            current_action_time_remaining: Some(any() as i64),
+            ..referee()
+        };
+        accepted += receive(&packet.encode_to_vec());
+    });
+    if std::env::var_os("TESTKIT_SEED").is_none() {
+        assert!(accepted > 200, "{accepted}");
     }
 }
 
