@@ -38,8 +38,14 @@ static ALLOCATOR: Counting = Counting;
 #[test]
 fn producers_do_not_allocate() {
     let dir = std::env::temp_dir().join(format!("tyr-record-alloc-{}", std::process::id()));
-    let writer =
-        Writer::create(&dir, Timestamp::ZERO, "", SegmentSize { bytes: 1 << 20, rows: 1024 }).unwrap();
+    let writer = Writer::create(
+        &dir,
+        Timestamp::ZERO,
+        Timestamp::ZERO,
+        "",
+        SegmentSize { bytes: 1 << 20, rows: 1024 },
+    )
+    .unwrap();
     let room = Room { records: 8, record_bytes: 256, debug: 2, debug_bytes: 4096 };
     let (recorder, [mut producer]) = recorder::start(writer, [room], || {}).unwrap();
     let mut buffer = Buffer::new(4096);

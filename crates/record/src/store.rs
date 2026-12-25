@@ -79,7 +79,6 @@ use std::fs::{self, File};
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use base::ids::TeamColor;
 use base::schema::{Record, TypeDesc, layout_hash};
@@ -322,9 +321,17 @@ pub struct Writer {
 }
 
 impl Writer {
-    /// Starts a session in the new directory `dir`, which must not exist yet. `build` says
-    /// which build writes it; `started` is the first timestamp on the stack's clock.
-    pub fn create(dir: &Path, started: Timestamp, build: &str, size: SegmentSize) -> Result<Self, Error> {
+    /// Starts a session in the new directory `dir`, which must not exist yet. `created` is the
+    /// Unix time now, by which sessions are listed and pruned; `started` is the first timestamp
+    /// on the stack's clock, which in a replay or a simulation is another one. `build` says
+    /// which build writes it.
+    pub fn create(
+        dir: &Path,
+        created: Timestamp,
+        started: Timestamp,
+        build: &str,
+        size: SegmentSize,
+    ) -> Result<Self, Error> {
         if segment::payload_start(size.rows) + build.len() > size.bytes as usize || size.rows == 0 {
             return Err(Error::TooLarge(build.len()));
         }
@@ -332,7 +339,7 @@ impl Writer {
             fs::create_dir_all(parent)?;
         }
         fs::create_dir(dir)?;
-        match Self::create_in(dir, size) {
+        match Self::create_in(dir, created.as_nanos() as u64, size) {
             Ok(mut writer) => {
                 writer.append(Head::new(Kind::Session, started, 0), 0, &[build.as_bytes()])?;
                 Ok(writer)
@@ -346,11 +353,10 @@ impl Writer {
         }
     }
 
-    fn create_in(dir: &Path, size: SegmentSize) -> Result<Self, Error> {
+    fn create_in(dir: &Path, created: u64, size: SegmentSize) -> Result<Self, Error> {
         // Locked before the first segment exists, so nobody sees a session without a writer.
         let lock = File::create_new(dir.join(LOCK_FILE))?;
         lock.lock()?;
-        let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos() as u64);
         let segment = SegmentWriter::create(dir, &header(size, created, 0, 0))?;
         Ok(Self {
             dir: dir.to_path_buf(),

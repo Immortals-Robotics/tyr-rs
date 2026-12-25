@@ -6,7 +6,7 @@
 #![allow(unsafe_code)]
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
@@ -121,6 +121,16 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
 
 pub(crate) fn path(dir: &Path, segment: u32) -> PathBuf {
     dir.join(format!("{segment:06}.seg"))
+}
+
+/// Whether the process that was creating a session died before the magic of its first segment
+/// was in place: the file is missing, or shorter than a magic, or starts with zeros.
+pub(crate) fn is_unfinished(session: &Path) -> bool {
+    let mut magic = [0; MAGIC.len()];
+    match File::open(path(session, 0)).and_then(|mut file| file.read_exact(&mut magic)) {
+        Ok(()) => magic == [0; MAGIC.len()],
+        Err(error) => matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof),
+    }
 }
 
 /// Where payloads start: after the header and the whole row table.

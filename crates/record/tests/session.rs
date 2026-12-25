@@ -51,7 +51,7 @@ fn at(ms: i64) -> Timestamp {
 }
 
 fn create(dir: &Path, size: SegmentSize) -> Writer {
-    Writer::create(dir, at(0), "test build", size).unwrap()
+    Writer::create(dir, at(0), at(0), "test build", size).unwrap()
 }
 
 fn tick(module: u8, team: Option<TeamColor>, index: u64, start: Timestamp) -> TickRecord {
@@ -429,7 +429,7 @@ fn a_session_never_writes_into_an_existing_directory() {
     let temp = TempDir::new();
     let dir = temp.join("a");
     create(&dir, SMALL).close();
-    assert!(matches!(error(Writer::create(&dir, at(0), "", SMALL)), Error::Io(_)));
+    assert!(matches!(error(Writer::create(&dir, at(0), at(0), "", SMALL)), Error::Io(_)));
     assert_eq!(Reader::open(&dir).unwrap().state(), State::Closed);
 }
 
@@ -680,11 +680,13 @@ fn a_panic_on_the_recorder_thread_shows_in_the_stats() {
 fn pruning_takes_the_oldest_and_leaves_live_sessions() {
     let temp = TempDir::new();
     let segment = SMALL.bytes as u64;
-    let live = create(&temp.join("s0"), SMALL);
-    for name in ["s1", "s2", "s3", "s4"] {
-        // So that the creation times differ whatever the clock's resolution.
-        std::thread::sleep(StdDuration::from_millis(20));
-        create(&temp.join(name), SMALL).close();
+    // Unix time is not the time of the records, which in a replay can be anything.
+    let create = |name: &str, created| {
+        Writer::create(&temp.join(name), created, at(-created.as_nanos()), "", SMALL).unwrap()
+    };
+    let live = create("s0", at(1_000));
+    for (name, ms) in [("s3", 4_000), ("s1", 2_000), ("s4", 5_000), ("s2", 3_000)] {
+        create(name, at(ms)).close();
     }
     fs::create_dir(temp.join("not a session")).unwrap();
     fs::create_dir(temp.join("half.deleting")).unwrap();
@@ -695,6 +697,7 @@ fn pruning_takes_the_oldest_and_leaves_live_sessions() {
     assert_eq!(names(), ["s4", "s3", "s2", "s1", "s0"]);
     let session = &sessions::list(&temp.0).unwrap()[4];
     assert_eq!((session.live, session.bytes, session.version), (true, segment, 1));
+    assert_eq!(session.created, at(1_000));
 
     let pruned = sessions::prune(&temp.0, 10, u64::MAX).unwrap();
     assert_eq!((pruned.deleted, pruned.failed), (0, 0));
@@ -708,6 +711,44 @@ fn pruning_takes_the_oldest_and_leaves_live_sessions() {
     assert!(temp.join("not a session").exists());
     drop(live);
     wait_for("its writer to be gone", || sessions::prune(&temp.0, 0, 0).unwrap().deleted == 1);
+}
+
+/// Names and contents.
+type Files = &'static [(&'static str, &'static [u8])];
+
+#[test]
+fn pruning_removes_what_a_writer_left_that_died_while_creating() {
+    let temp = TempDir::new();
+    let session = |name: &str, files: Files| {
+        fs::create_dir(temp.join(name)).unwrap();
+        for (file, bytes) in files {
+            fs::write(temp.join(name).join(file), bytes).unwrap();
+        }
+    };
+    session("locked", &[("lock", b"")]);
+    session("empty segment", &[("lock", b""), ("000000.seg", b"")]);
+    session("no magic", &[("lock", b""), ("000000.seg", &[0; 4096])]);
+    let keep: [(&str, Files); 5] = [
+        ("empty", &[]),
+        ("no lock", &[("000000.seg", &[0; 4096])]),
+        ("later segment", &[("lock", b""), ("000001.seg", &[0; 4096])]),
+        ("damaged", &[("lock", b""), ("000000.seg", b"XYRREC\r\n and more")]),
+        ("being created", &[("lock", b""), ("000000.seg", &[0; 4096])]),
+    ];
+    for (name, files) in keep {
+        session(name, files);
+    }
+    let lock = fs::File::open(temp.join("being created").join("lock")).unwrap();
+    lock.lock().unwrap();
+    assert_eq!(sessions::prune(&temp.0, 0, 0).unwrap().failed, 0);
+    let mut left: Vec<_> = fs::read_dir(&temp.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort_unstable();
+    let mut expected = keep.map(|(name, _)| name);
+    expected.sort_unstable();
+    assert_eq!(left, expected);
 }
 
 /// Out of file descriptors, for one. Here the lock is a link to itself, which works for root.

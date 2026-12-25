@@ -37,7 +37,7 @@ fn percentile(samples: &mut [StdDuration], percent: usize) -> StdDuration {
 fn paced() {
     let seconds = 10;
     let dir = session_dir("paced");
-    let writer = Writer::create(&dir, Timestamp::ZERO, "", SegmentSize::default()).unwrap();
+    let writer = Writer::create(&dir, Timestamp::ZERO, Timestamp::ZERO, "", SegmentSize::default()).unwrap();
     let ai = Room { records: 64, record_bytes: 4096, debug: 32, debug_bytes: 256 << 10 };
     let vision = Room { records: 256, record_bytes: 4096, debug: 0, debug_bytes: 0 };
     let (recorder, [mut yellow, mut blue, mut vision]) =
@@ -105,7 +105,8 @@ fn paced() {
 #[ignore = "writes 4 GB and measures"]
 fn five_minutes_unpaced() {
     let dir = session_dir("unpaced");
-    let mut writer = Writer::create(&dir, Timestamp::ZERO, "", SegmentSize::default()).unwrap();
+    let mut writer =
+        Writer::create(&dir, Timestamp::ZERO, Timestamp::ZERO, "", SegmentSize::default()).unwrap();
     let (debug, packet, world) = (vec![7; DEBUG_BYTES], [1; PACKET_BYTES], [2; 4096]);
     let ticks = 5 * 60 * 100;
     let time = |index: u64| Timestamp::ZERO + Duration::from_micros(index as i64 * 2500);
