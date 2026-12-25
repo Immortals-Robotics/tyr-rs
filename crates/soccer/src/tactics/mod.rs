@@ -90,7 +90,9 @@ pub fn tick(ctx: &Ctx<'_>, know: &Know, me: &Me, role: &Role, tactic: &mut Tacti
         (Role::Defender { slot }, Tactic::Defender(state)) => {
             defender::tick(ctx, know, me, slot, state, order)
         }
-        (Role::Attacker { .. }, Tactic::Attacker(state)) => attacker::tick(ctx, know, me, state, order),
+        (Role::Attacker { defending, allow_passing }, Tactic::Attacker(state)) => {
+            attacker::tick(ctx, know, me, defending, allow_passing, state, order)
+        }
         (Role::CircleBall { target, kick }, Tactic::CircleBall(state)) => {
             // The robot ends up behind the ball as seen from the target.
             let away_from = Angle::from_vec(ctx.ball_pos() - target);

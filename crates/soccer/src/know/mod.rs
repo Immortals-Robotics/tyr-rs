@@ -49,7 +49,7 @@ pub fn update(memory: &mut Memory, ctx: &Ctx<'_>, own_count: usize) -> Know {
     let defense = defense::update(&mut memory.defense, ctx);
     let threats = threats::update(ctx);
     let zones = zones::update(ctx);
-    let attack = attack::update(&mut memory.attack, ctx);
+    let attack = attack::update(&mut memory.attack, ctx, &zones);
     Know { own_count, defense, threats, zones, attack }
 }
 
