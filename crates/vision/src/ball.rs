@@ -53,6 +53,11 @@ pub struct BallCfg {
     /// with the time since it was seen
     #[config(default = 300.0, unit = "mm", range = 0.0..=20000.0)]
     pub min_search_radius: f32,
+    /// When a camera has several candidates for the ball, the nearest to where the ball was
+    /// is taken, and one counts as this much further away for every second since its last
+    /// detection
+    #[config(default = 3000.0, unit = "mm/s", range = 0.0..=50000.0)]
+    pub unseen_penalty: f32,
     /// How strongly the more certain tracker wins when cameras are merged. Between 1 and 2;
     /// more gives more jitter
     #[config(default = 1.5, range = 0.0..=8.0)]
@@ -309,7 +314,12 @@ pub fn merge<'a>(
 }
 
 /// The tracker of one camera that is the ball, as an index: grown up, where the ball can have
-/// got to since it was last seen, and of those the one seen last, then the nearest.
+/// got to since it was last seen, and of those the nearest to where the ball was.
+///
+/// A tracker without a detection in its camera's newest frames counts as further away, by
+/// [`BallCfg::unseen_penalty`]. Without that, a tracker that the ball has left behind would
+/// stay the nearest until it dies; with too much of it, one frame without the ball would
+/// hand the ball to whatever else is in reach.
 fn pick(view: &View<'_>, time: Timestamp, last: Option<&BallState>, cfg: &BallCfg) -> Option<usize> {
     let grown_up = view.trackers.iter().enumerate().filter(|(_, tracker)| tracker.is_grown_up(cfg));
     let Some(last) = last else {
@@ -330,10 +340,12 @@ fn pick(view: &View<'_>, time: Timestamp, last: Option<&BallState>, cfg: &BallCf
     grown_up
         .map(|(index, tracker)| (index, tracker, tracker.position_at(time).distance(expected)))
         .filter(|(.., distance)| *distance < radius)
-        .min_by(|(_, a, a_distance), (_, b, b_distance)| {
-            b.last.captured.cmp(&a.last.captured).then(a_distance.total_cmp(b_distance))
+        .map(|(index, tracker, distance)| {
+            let unseen = (tracker.filter.time() - tracker.last.captured).as_secs_f32();
+            (index, distance + unseen * cfg.unseen_penalty)
         })
-        .map(|(index, ..)| index)
+        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(index, _)| index)
 }
 
 #[cfg(test)]
@@ -449,14 +461,52 @@ mod tests {
         }
         let last = BallState { last_seen: T0 + FRAME * 9, ..Default::default() };
         assert!(merged(&trackers, 9, Some(&last)).unwrap().position.length() < 1.0);
-        // The ball is taken off the field. After 100 ms it can be 1.5 m away, not 2 m.
-        for step in 10..25 {
+        // The ball is taken off the field. After 100 ms it can be 1.5 m away, not 2 m, so the
+        // other thing is not even looked at.
+        for step in 10..20 {
             frame(&mut trackers, step, &[detection(2000.0, 0.0)]);
         }
         let ball = merged(&trackers, 19, Some(&last)).unwrap();
         assert!(ball.position.length() < 1.0, "the old tracker is still believed: {}", ball.position);
         assert_eq!(ball.last_seen, T0 + FRAME * 9);
-        assert_close!(merged(&trackers, 24, Some(&last)).unwrap().position.x, 2000.0, 1.0);
+        // Later it is in reach, but a ball that was just here is still more likely under a
+        // robot than 2 m away. At 3 m/s of doubt that changes after two thirds of a second.
+        for step in 20..75 {
+            frame(&mut trackers, step, &[detection(2000.0, 0.0)]);
+            let x = merged(&trackers, step, Some(&last)).unwrap().position.x;
+            assert_eq!(x > 1000.0, step > 9 + 67, "frame {step}: {x}");
+        }
+    }
+
+    #[test]
+    fn a_frame_without_the_ball_does_not_hand_it_to_something_else() {
+        let mut trackers = Trackers::new();
+        // The ball rolls along x at 1 m/s past something that lies 150 mm beside its path.
+        let ball = |step: i64| detection(-500.0 + 10.0 * step as f32, 0.0);
+        let other = detection(0.0, 150.0);
+        let mut last = None;
+        for step in 0..150 {
+            // Every seventh frame misses the ball, and around the other thing three in a row.
+            let missed = step % 7 == 3 || (49..52).contains(&step);
+            if step < 10 {
+                // Before the other thing appears, so that it is clear which one is the ball.
+                frame(&mut trackers, step, &[ball(step)]);
+            } else if missed {
+                frame(&mut trackers, step, &[other]);
+            } else {
+                frame(&mut trackers, step, &[other, ball(step)]);
+            }
+            let Some(merged) = merged(&trackers, step, last.as_ref()) else { continue };
+            if step > 10 {
+                assert!(merged.position.y.abs() < 20.0, "frame {step}: {}", merged.position);
+                assert_close!(merged.position.x, ball(step).position.x, 20.0, "frame {step}");
+            }
+            last = Some(BallState {
+                position: merged.position.extend(0.0),
+                last_seen: merged.last_seen,
+                ..Default::default()
+            });
+        }
     }
 
     #[test]

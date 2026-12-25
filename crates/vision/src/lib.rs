@@ -157,6 +157,8 @@ pub struct State {
     /// The time of the frame last published. It never goes back.
     time: Timestamp,
     ball: Option<BallState>,
+    /// Whether a tracker followed the ball in that frame.
+    ball_tracked: bool,
     robots: Robots,
 }
 
@@ -172,6 +174,7 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, out: &mut WorldF
         let scene = Scene {
             robots: &state.robots,
             ball: state.ball.as_ref(),
+            ball_tracked: state.ball_tracked,
             field: &state.field,
             ball_radius: model.radius,
         };
@@ -228,6 +231,7 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, out: &mut WorldF
         }
     }
 
+    state.ball_tracked = merged.is_some();
     state.ball = match (&merged, &state.ball) {
         (Some(merged), _) => Some(seen_ball(merged, fit.as_ref(), &model, time)),
         // A ball that was in the air when it was lost has come down by now, somewhere. Where

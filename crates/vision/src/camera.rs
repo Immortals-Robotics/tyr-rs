@@ -29,6 +29,9 @@ const SAME_ROBOT_RADII: f32 = 1.5;
 pub struct Scene<'a> {
     pub robots: &'a Robots,
     pub ball: Option<&'a BallState>,
+    /// Whether the cameras saw that ball. A lost ball is published at rest where it was, which
+    /// says nothing about how it moves.
+    pub ball_tracked: bool,
     pub field: &'a FieldGeometry,
     pub ball_radius: f32,
 }
@@ -219,7 +222,7 @@ impl Camera {
         };
         // A detection near the ball we know is that ball coming into this camera's view.
         let known = |position: Vec2| {
-            let ball = scene.ball?;
+            let ball = scene.ball.filter(|_| scene.ball_tracked)?;
             let near = ball.position.truncate().distance(position) < cfg.ball.min_search_radius;
             near.then_some(ball.velocity.truncate())
         };
@@ -307,6 +310,7 @@ mod tests {
     struct World {
         robots: Robots,
         ball: Option<BallState>,
+        tracked: bool,
         field: FieldGeometry,
         cfg: Config,
     }
@@ -316,6 +320,7 @@ mod tests {
             Self {
                 robots: Robots::default(),
                 ball: None,
+                tracked: true,
                 field: FieldGeometry::DIVISION_B,
                 cfg: Config::default(),
             }
@@ -325,6 +330,7 @@ mod tests {
             let scene = Scene {
                 robots: &self.robots,
                 ball: self.ball.as_ref(),
+                ball_tracked: self.tracked,
                 field: &self.field,
                 ball_radius: 21.0,
             };
@@ -430,6 +436,28 @@ mod tests {
         let later = camera.time() + Duration::from_millis(100);
         assert_eq!(balls[0].position_at(later), Vec2::new(230.0, 0.0));
         assert_eq!(balls[1].position_at(later), Vec2::new(4000.0, 2500.0));
+    }
+
+    #[test]
+    fn a_lost_ball_says_nothing_about_how_a_new_one_moves() {
+        // The ball was lost at the origin, where it is published at rest. It rolls back into
+        // view at 2 m/s. A tracker that took "at rest" for knowledge would be slow to give it up.
+        let speed_after = |tracked: bool| {
+            let mut world = World::new();
+            world.ball = Some(BallState::default());
+            world.tracked = tracked;
+            let mut camera = Camera::new(0);
+            for step in 0..6 {
+                let ball = Vec2::new(50.0 + 20.0 * step as f32, 0.0);
+                assert!(world.see(&mut camera, &with_ball(frame(step * 10), ball)));
+            }
+            let balls = camera.balls(None).trackers;
+            let later = camera.time() + Duration::from_secs(1);
+            balls[0].position_at(later).x - balls[0].position_at(camera.time()).x
+        };
+        let (lost, seen) = (speed_after(false), speed_after(true));
+        assert!(lost > 1800.0, "{lost} mm/s after six frames");
+        assert!(seen < lost - 500.0, "the test would not notice: {seen} against {lost}");
     }
 
     #[test]
