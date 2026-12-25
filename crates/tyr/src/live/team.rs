@@ -15,6 +15,8 @@ use record::sink::{Context, install};
 
 use super::link::{NotSent, Wire};
 use super::{Count, Shared};
+#[cfg(feature = "hot-reload")]
+use crate::pipeline::Reloaded;
 use crate::pipeline::{FEEDBACK_AGE, Team, TeamInput, TeamOutput, World, team_record, team_step};
 use crate::safety::{PanicCount, check_at_link, hold_still, is_stale};
 use crate::shell_cfg::Cfg;
@@ -121,7 +123,23 @@ impl Player {
             cfg,
             config_version: self.cfg.version,
         };
+        #[cfg(feature = "hot-reload")]
+        let reloaded = shared.code.newest().and_then(|code| self.team.play_with(code));
         team_step(&mut self.team, &input, &mut self.jobs, &mut self.out);
+        #[cfg(feature = "hot-reload")]
+        if let Some(reloaded) = reloaded {
+            // The log of the AI, so that a recording shows from where on it is another one.
+            let team = Some(self.color);
+            let ctx =
+                Context { module: Module::Soccer as u8, team, tick: self.ticks, time: now, mirror: false };
+            let _sink = install(&mut self.team.debug, ctx);
+            match reloaded {
+                Reloaded::StateKept => log::info!("new code from this tick on, with the old state"),
+                Reloaded::Afresh => {
+                    log::info!("new code from this tick on, afresh: its state has another type")
+                }
+            }
+        }
         if let Some(panic) = &self.out.panic {
             let who = if self.color == TeamColor::Yellow { "yellow" } else { "blue" };
             shared.tick_panicked(who, panic, &mut self.panics, safety);

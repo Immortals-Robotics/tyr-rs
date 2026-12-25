@@ -1,0 +1,20 @@
+[package]
+name = "soccer-hot"
+description = "Soccer and nav as a library that a running stack loads again"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+# Nothing in here can be tested or documented.
+test = false
+doctest = false
+doc = false
+
+[dependencies]
+hot.workspace = true
+
+[lints]
+workspace = true

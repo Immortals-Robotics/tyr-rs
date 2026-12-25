@@ -27,15 +27,19 @@ use jobs::Jobs;
 use proto::{referee, vision};
 use record::recorder::Producer;
 
-use crate::guard::Panic;
 use crate::modules::Modules;
+#[cfg(feature = "hot-reload")]
+use crate::pipeline::Reloaded;
 use crate::pipeline::{
     Perception, Team, TeamInput, TeamOutput, World, perception_packet, perception_record, perception_step,
     team_record, team_step,
 };
+#[cfg(feature = "hot-reload")]
+use crate::reload::Code;
 use crate::session;
 use crate::shell_cfg::Cfg;
 use crate::streams::Source;
+use guard::Panic;
 
 /// When a step happened on the clock of the run. Only the recording shows it.
 #[derive(Clone, Copy)]
@@ -165,6 +169,14 @@ impl Headless {
     pub(crate) fn team(&mut self, color: TeamColor) -> &mut Team {
         let new = || (Team::new(color, self.rec.as_ref(), self.modules), TeamOutput::default());
         &mut self.teams[color.index()].get_or_insert_with(new).0
+    }
+
+    /// Lets the AI of both teams go on with `code` from their next tick on. Returns by
+    /// [`TeamColor::index`] what became of their states; see [`Team::play_with`].
+    #[cfg(feature = "hot-reload")]
+    pub fn play_with(&mut self, code: Code) -> [Option<Reloaded>; 2] {
+        self.modules = Modules::Loaded(code);
+        self.teams.each_mut().map(|team| team.as_mut()?.0.play_with(code))
     }
 
     pub fn cfg(&self) -> &Cfg {

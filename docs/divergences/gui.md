@@ -236,6 +236,28 @@ tool, config edits and call-site switches.
   during a drag.
 - `panes::field::grab` does the dragging and knows nothing of regions.
 
+### The strategy maker is a pane
+
+- C#: TyrSharp has no scripted free kicks. The C++ stack had them, drawn in a separate WPF program
+  (`Immortals-Robotics/Startegy`), exported as a protobuf file and sent to the running AI over UDP.
+- What Rust does: the pane `Plays` edits `soccer.plays` in the configuration file. A stack that
+  runs with that file takes a save over by itself, as with any other change of the file. The pane
+  says so when the running stack uses other plays than the file has.
+- Everything on the field can be dragged: the points of a run, the target of the kick, the area
+  that the play is for, and the ball. No point can be put where the rules or the walls forbid it,
+  and mistakes are marked while they are made. The old program had one number per waypoint for time
+  and one for speed, and the AI ignored most of them. Here the times follow from the way, and the
+  timeline shows them.
+- The playback has two sources. "As drawn" moves the robots as `playbook::timing` works it out,
+  with the profile and the kicker delay of the same file. "As tried" is a run of the real AI in the
+  simulator: the pane starts `tyr try`, the program beside its own, and reads its recording. The
+  GUI still links neither the AI nor the simulator.
+- Edits that were not saved are kept in the GUI's settings and are there again in the next window.
+  When the plays in the file were changed by somebody else since the edits began, the pane says so,
+  and a save that would overwrite a change that was not shown yet is refused.
+- The names and defaults of the values that the pane reads are guarded by a test in
+  `soccer/src/cfg.rs`.
+
 ### Controls act on what is shown only when that is now
 - Kind: design
 - What C# does: config edits, manual control and the bench act on the live stack while the
@@ -262,6 +284,14 @@ tool, config edits and call-site switches.
 - In the dialog that lists what a save writes, the file column goes by where a value is
   declared to belong; the stack writes a value that the per-machine file overrides to that
   file.
+- The plays are drawn and tried on the field of division A, whatever field the stack sees.
+- The play as it is drawn has no opponents and no robot in another one's way. Only a try shows
+  those.
+- A try leaves a recording of 64 MB in the directory for temporary files. The one that is shown,
+  and each that was opened in the field pane, stay until the window is closed, or for good when
+  it is ended by a signal.
+- The file with the plays is opened from the directory that the GUI was started in, not from the
+  stack's. Its name is a button in the pane, which opens another file.
 - One gamepad is used at a time, the first one found. Its buttons cannot be assigned. On
   Windows and macOS a flight stick or a wheel with ten buttons or more can be taken for one:
   unplug it.

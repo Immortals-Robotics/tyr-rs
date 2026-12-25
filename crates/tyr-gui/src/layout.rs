@@ -22,7 +22,9 @@ pub fn default() -> Tree<Pane> {
     let (field, plots) = (pane(Pane::Field), pane(Pane::Plots));
     let (logs, inspector) = (pane(Pane::Logs), pane(Pane::Inspector));
     let (sessions, filter, config) = (pane(Pane::Sessions), pane(Pane::Filter), pane(Pane::Config));
-    let robots = pane(Pane::Robots);
+    let (robots, plays) = (pane(Pane::Robots), pane(Pane::Plays));
+    // Both need room, and nobody draws a play during a game.
+    let field = tiles.insert_tab_tile(vec![field, plays]);
     let left = linear(&mut tiles, LinearDir::Vertical, &[(field, 0.68), (plots, 0.32)]);
     let upper = tiles.insert_tab_tile(vec![logs, inspector]);
     let lower = tiles.insert_tab_tile(vec![sessions, robots, filter, config]);

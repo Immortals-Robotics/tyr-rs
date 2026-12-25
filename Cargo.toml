@@ -18,6 +18,7 @@ config = { path = "crates/config" }
 record = { path = "crates/record" }
 proto = { path = "crates/proto" }
 jobs = { path = "crates/jobs" }
+guard = { path = "crates/guard" }
 testkit = { path = "crates/testkit" }
 io = { path = "crates/io" }
 nav = { path = "crates/nav" }
@@ -25,6 +26,7 @@ playbook = { path = "crates/playbook" }
 vision = { path = "crates/vision" }
 referee = { path = "crates/referee" }
 soccer = { path = "crates/soccer" }
+hot = { path = "crates/hot" }
 sim = { path = "crates/sim" }
 sim-net = { path = "crates/sim-net" }
 

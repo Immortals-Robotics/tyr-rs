@@ -2,6 +2,8 @@
 
 use std::fs;
 use std::path::Path;
+#[cfg(feature = "hot-reload")]
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -14,8 +16,10 @@ use tyr::cli::{self, Args, Command, PlaySource, ReplayArgs, TryArgs};
 use tyr::clock::Clock;
 use tyr::logging::{self, Log};
 use tyr::modules::Modules;
+#[cfg(feature = "hot-reload")]
+use tyr::reload;
 use tyr::shell_cfg::Cfg;
-use tyr::{guard, live, os, replay, tryout};
+use tyr::{live, os, replay, tryout};
 
 fn main() -> ExitCode {
     let command = match cli::parse(std::env::args_os().skip(1)) {
@@ -46,7 +50,8 @@ fn main() -> ExitCode {
     let done = match &command {
         Command::Run(args) => run_live(args, clock, &log),
         // Ctrl+C just ends it: there are no robots to halt.
-        Command::Replay(args) => run_replay(args, clock.now(), &log),
+        Command::Replay(args) if args.watch => replay_again_and_again(args, clock, &log),
+        Command::Replay(args) => run_replay(args, clock.now(), &log, Modules::Real),
         Command::Try(args) => run_try(args, clock.now(), &log),
         Command::Help | Command::Version => true,
     };
@@ -55,6 +60,8 @@ fn main() -> ExitCode {
 }
 
 fn run_live(args: &Args, clock: Clock, log: &Log) -> bool {
+    #[cfg(feature = "hot-reload")]
+    let args = &Args { library: library(log), ..args.clone() };
     if let Err(error) = os::catch_stop_signals() {
         log.warn(format_args!("Ctrl+C will end the process without a final halt: {error}"));
     }
@@ -69,6 +76,41 @@ fn run_live(args: &Args, clock: Clock, log: &Log) -> bool {
             false
         }
     }
+}
+
+/// Where the AI is built, if that is known.
+#[cfg(feature = "hot-reload")]
+fn library(log: &Log) -> Option<PathBuf> {
+    reload::library()
+        .inspect_err(|error| log.warn(format_args!("the AI is not reloaded, its place is unknown: {error}")))
+        .ok()
+}
+
+/// Replays with the AI that is linked in, and then with each one that is built. Only Ctrl+C ends it.
+#[cfg(feature = "hot-reload")]
+fn replay_again_and_again(args: &ReplayArgs, clock: Clock, log: &Log) -> bool {
+    let Some(library) = library(log) else { return false };
+    let mut watcher = reload::Watcher::new(&library);
+    let mut modules = Modules::Real;
+    loop {
+        // What failed may be mended by the next one, or by an edit of the configuration.
+        run_replay(args, clock.now(), log, modules);
+        log.info(format_args!("this runs again when {} is built", library.display()));
+        modules = loop {
+            match watcher.poll() {
+                Some(Ok(code)) => break Modules::Loaded(code),
+                Some(Err(error)) => log.error(format_args!("{error}")),
+                None => {}
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+    }
+}
+
+#[cfg(not(feature = "hot-reload"))]
+fn replay_again_and_again(_: &ReplayArgs, _: Clock, log: &Log) -> bool {
+    log.error(format_args!("--watch needs a build with the AI in a library: --features hot-reload"));
+    false
 }
 
 /// The values in a file, or `None` when it cannot be used, which is logged like any problem in it.
@@ -135,19 +177,14 @@ fn run_try(args: &TryArgs, now: Timestamp, log: &Log) -> bool {
 }
 
 /// Returns whether the replay ran, and with `--check` whether it also passed.
-fn run_replay(args: &ReplayArgs, now: Timestamp, log: &Log) -> bool {
+fn run_replay(args: &ReplayArgs, now: Timestamp, log: &Log, modules: Modules) -> bool {
     let cfg = match args.config.as_deref().map(|path| read::<Cfg>(path, log)) {
         None => None,
         Some(Some(cfg)) => Some(cfg),
         Some(None) => return false,
     };
-    let options = replay::Options {
-        cfg,
-        teams: args.teams,
-        record: args.record.clone(),
-        created: now,
-        modules: Modules::Real,
-    };
+    let options =
+        replay::Options { cfg, teams: args.teams, record: args.record.clone(), created: now, modules };
     match replay::run(&args.recording, &options, workers()) {
         Ok(report) => {
             report.to_string().lines().for_each(|line| log.info(format_args!("{line}")));

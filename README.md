@@ -4,8 +4,8 @@ The Immortals RoboCup Small Size League stack in Rust. It replaces
 [TyrSharp](https://github.com/Immortals-Robotics/TyrSharp) (C#), which is now the reference
 for behaviour and no longer plays matches.
 
-Status: the workspace and core crates are being built. No module (vision, referee, nav,
-soccer) is ported yet.
+Status: vision, referee, nav, the soccer AI, the simulator and the GUI are in and play whole
+simulated games. Nothing has run on real robots yet.
 
 ## Build and test
 
@@ -19,6 +19,18 @@ cargo fmt --all
 `rust-toolchain.toml` pins the compiler, and rustup installs it on first use. No system
 packages are needed: no `protoc`, no C libraries, no CMake. Rust itself needs a linker: the
 MSVC Build Tools on Windows, the Xcode command line tools on macOS, `cc` on Linux.
+
+## Trying a change of the AI while it plays
+
+```sh
+cargo run -p tyr --features hot-reload                          # in one terminal
+cargo run -p tyr --features hot-reload -- replay PATH --watch   # or on a recording, again and again
+cargo build -p soccer-hot                                       # in another, after each edit
+```
+
+The stack goes on with the new AI from its next tick, and the robots do not stop. When a
+change needs a restart, the stack says so and keeps the AI it has. A build without the
+feature, which is what plays matches, is one static program.
 
 ## The GUI
 
@@ -50,13 +62,16 @@ with `libxkbcommon-x11`.
 | `record` | debug draw, plot and log, per-thread buffers, the memory-mapped recording and its reader |
 | `proto` | league protobuf types (generated code is committed) and the robot link protocol |
 | `jobs` | a small parallel-for over a fixed worker pool |
+| `guard` | turns a panic in a tick into a value |
+| `vision`, `referee`, `nav`, `soccer` | the modules: plain data and one step function each |
+| `hot`, `soccer-hot` | the AI as a library that a running stack can load again, for dev builds |
 | `io` | sockets, wire-to-internal conversion, robot link, league log reader |
+| `playbook` | the plays for our free kicks: what one is, what is wrong with it, when everything in it happens |
 | `testkit` | allocation counter, benchmark harness, float comparison |
 | `tyr` | the stack binary: drivers, thread wiring, command line |
 | `sim` | the simulator: a deterministic match of robots, ball and cameras, stepped in the stack's process or by `sim-cli` |
 | `sim-net`, `sim-cli`, `sim-logtool` | the simulator on the network (the league's simulation protocol and grSim's), its binary `sim`, and the tool that fits it to recorded games |
-| `tyr-gui` | the GUI: a separate program that reads a recording, live or finished, and controls a running stack |
+| `tyr-gui` | the GUI: a separate program that reads a recording, live or finished, controls a running stack, and edits the plays for free kicks |
 
-The module crates (`vision`, `referee`, `nav`, `soccer`) come next. The design is in the
-architecture document linked from `CLAUDE.md`, and every difference from TyrSharp is listed
+The design is in the architecture document linked from `CLAUDE.md`, and every difference from TyrSharp is listed
 in `docs/divergences/`. The simulator has its own documents in `docs/sim/`.

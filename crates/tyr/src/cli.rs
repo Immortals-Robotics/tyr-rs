@@ -31,6 +31,7 @@ Runs a recording again and compares the results:
   --team <team>       run only yellow or blue; for a league log, which teams play
   --record <dir>      record the results to a new session in this directory
   --check             fail unless everything is there and comes out the same
+  --watch             run it again each time the AI is built (needs the feature hot-reload)
 
 Takes one free kick with a play in the simulator:
 
@@ -71,6 +72,9 @@ pub struct Args {
     pub control_port: Option<u16>,
     /// There is no option for it: only tests play with stand-ins.
     pub modules: Modules,
+    /// The library with the AI, to go on with whenever it is built. Only a build with the
+    /// `hot-reload` feature looks at it, and there is no option for it either.
+    pub library: Option<PathBuf>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -82,6 +86,8 @@ pub struct ReplayArgs {
     pub teams: Option<Teams>,
     pub record: Option<PathBuf>,
     pub check: bool,
+    /// Runs again with each new build of the AI.
+    pub watch: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -182,11 +188,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
         record: record.unwrap_or(Record::AsConfigured),
         control_port: control,
         modules: Modules::Real,
+        library: None,
     }))
 }
 
 fn parse_replay(mut args: impl Iterator<Item = OsString>) -> Result<Command, Error> {
-    let (mut recording, mut config, mut teams, mut record, mut check) = (None, None, None, None, None);
+    let (mut recording, mut config, mut teams, mut record) = (None, None, None, None);
+    let (mut check, mut watch) = (None, None);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(Command::Help),
@@ -195,6 +203,7 @@ fn parse_replay(mut args: impl Iterator<Item = OsString>) -> Result<Command, Err
             Some("--record") => set(&mut record, "--record", value(&mut args, "--record")?.into())?,
             Some("--team") => set(&mut teams, "--team", team(&value(&mut args, "--team")?)?)?,
             Some("--check") => set(&mut check, "--check", ())?,
+            Some("--watch") => set(&mut watch, "--watch", ())?,
             _ if is_option(&arg) => return Err(Error::UnknownOption(arg.to_string_lossy().into())),
             _ if recording.is_none() && !arg.is_empty() => recording = Some(PathBuf::from(arg)),
             _ => return Err(Error::ExtraArgument(arg.to_string_lossy().into())),
@@ -204,8 +213,13 @@ fn parse_replay(mut args: impl Iterator<Item = OsString>) -> Result<Command, Err
         // With other values the results are meant to differ.
         return Err(Error::Conflict("--check"));
     }
+    if check.is_some() && watch.is_some() {
+        // One answers with its exit code and the other does not end.
+        return Err(Error::Conflict("--watch"));
+    }
     let recording = recording.ok_or(Error::NoRecording)?;
-    Ok(Command::Replay(ReplayArgs { recording, config, teams, record, check: check.is_some() }))
+    let (check, watch) = (check.is_some(), watch.is_some());
+    Ok(Command::Replay(ReplayArgs { recording, config, teams, record, check, watch }))
 }
 
 fn parse_try(mut args: impl Iterator<Item = OsString>) -> Result<Command, Error> {
@@ -319,6 +333,7 @@ mod tests {
             record: Record::AsConfigured,
             control_port: None,
             modules: Modules::Real,
+            library: None,
         };
         assert_eq!(args(""), expected);
     }
@@ -333,6 +348,7 @@ mod tests {
             record: Record::To("/tmp/rec".into()),
             control_port: Some(5700),
             modules: Modules::Real,
+            library: None,
         };
         assert_eq!(all, expected);
         assert_eq!(args("--team yellow").teams, Some(Teams::Yellow));
@@ -362,6 +378,7 @@ mod tests {
             "--control-port",
             "--config",
             "--check",
+            "--watch",
             "--help",
             "--version",
         ] {
@@ -377,12 +394,16 @@ mod tests {
             teams: None,
             record: None,
             check: false,
+            watch: false,
         };
         let replay = |line| parse_line(line).map_err(|error| panic!("{line}: {error}"));
         assert_eq!(replay("replay sessions/a"), Ok(Command::Replay(expected.clone())));
         expected.check = true;
         assert_eq!(replay("replay --check sessions/a"), Ok(Command::Replay(expected.clone())));
         expected.check = false;
+        expected.watch = true;
+        assert_eq!(replay("replay sessions/a --watch"), Ok(Command::Replay(expected.clone())));
+        expected.watch = false;
         expected.config = Some("my.toml".into());
         expected.teams = Some(Teams::Blue);
         expected.record = Some("out".into());
@@ -430,6 +451,7 @@ mod tests {
             ("replay a --no-record", Error::UnknownOption("--no-record".into())),
             ("replay a --check --check", Error::Conflict("--check")),
             ("replay a --check --config b", Error::Conflict("--check")),
+            ("replay a --check --watch", Error::Conflict("--watch")),
             ("try", Error::NoPlay),
             ("try --play a --play-file b", Error::Conflict("--play-file")),
             ("try --play a --ball", Error::MissingValue("--ball")),
