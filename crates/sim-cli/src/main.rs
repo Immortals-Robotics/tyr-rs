@@ -2,7 +2,7 @@
 //!
 //! See `docs/sim/design.md` §7.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::io::Write as _;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -25,8 +25,7 @@ mod args;
 /// Why the program stops.
 #[derive(Debug)]
 enum Error {
-    /// The command line asks for something that does not exist. One line for the user.
-    Usage(String),
+    Usage(args::Error),
     Read {
         path: PathBuf,
         error: std::io::Error,
@@ -42,19 +41,30 @@ enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Usage(message) => f.write_str(message),
+            Error::Usage(error) => error.fmt(f),
             Error::Read { path, error } => write!(f, "cannot read {}: {error}", path.display()),
             Error::Settings { path, problems } => {
                 write!(f, "{} has mistakes:", path.display())?;
-                problems.iter().try_for_each(|problem| write!(f, "\n  {problem}"))
+                problems.iter().try_for_each(|problem| {
+                    // Not through its `Display`, which names the stack's project file.
+                    f.write_str("\n  ")?;
+                    if problem.line > 0 {
+                        write!(f, "line {} column {}, ", problem.line, problem.column)?;
+                    }
+                    if !problem.path.is_empty() {
+                        write!(f, "`{}`: ", problem.path)?;
+                    }
+                    f.write_str(&problem.message)
+                })
             }
             Error::Run(error) => error.fmt(f),
         }
     }
 }
 
-fn usage<T>(message: impl Into<String>) -> Result<T, Error> {
-    Err(Error::Usage(message.into()))
+/// A value that the command line could hold and that names or means nothing.
+fn bad_value<T>(option: &'static str, value: impl ToString, takes: impl Into<String>) -> Result<T, Error> {
+    Err(Error::Usage(args::Error::BadValue { option, value: value.to_string(), takes: takes.into() }))
 }
 
 fn main() -> ExitCode {
@@ -62,15 +72,15 @@ fn main() -> ExitCode {
         args::parse(std::env::args_os().skip(1)).map_err(Error::Usage).and_then(|command| match command {
             Command::Run(args) => run(&args),
             Command::Presets => {
-                presets();
+                answer(&presets());
                 Ok(())
             }
             Command::Help(text) => {
-                print(text);
+                answer(text);
                 Ok(())
             }
             Command::Version => {
-                print(concat!("sim ", env!("CARGO_PKG_VERSION"), "\n"));
+                answer(concat!("sim ", env!("CARGO_PKG_VERSION"), "\n"));
                 Ok(())
             }
         });
@@ -84,14 +94,14 @@ fn main() -> ExitCode {
     }
 }
 
-#[allow(clippy::print_stdout)] // what the user asked to see
-fn print(text: &str) {
-    print!("{text}");
+/// Prints what the user asked for. Into a pipe that has closed, nobody is left to read it.
+fn answer(text: &str) {
+    let _ = std::io::stdout().lock().write_all(text.as_bytes());
 }
 
 fn write_log(level: Level, text: std::fmt::Arguments<'_>) {
     // Formatted first, because stderr is not buffered and would get the line in pieces.
-    let line = format!("{level:>5} {text}\n");
+    let line = format!("{level} {text}\n");
     // When stderr is gone there is nowhere left to say so, and the simulation goes on.
     let _ = std::io::stderr().lock().write_all(line.as_bytes());
 }
@@ -111,13 +121,13 @@ fn run(args: &RunArgs) -> Result<(), Error> {
     };
     if let Some(n) = args.robots {
         if n > 16 {
-            return usage("`--robots` takes a whole number from 0 to 16");
+            return bad_value("--robots", n, "a whole number from 0 to 16");
         }
         config.initial_robots_per_team = n;
     }
     if let Some(ms) = args.step_ms {
         if !(ms.is_finite() && ms > 0.0) {
-            return usage("`--step-ms` takes a number of milliseconds above 0");
+            return bad_value("--step-ms", ms, "a number of milliseconds above 0");
         }
         config.substep = ms / 1000.0;
     }
@@ -126,20 +136,20 @@ fn run(args: &RunArgs) -> Result<(), Error> {
     }
     if let Some(name) = &args.ball_preset {
         let Some(ball) = BallParams::preset(name) else {
-            return usage(format!("`{name}` is not a ball preset ({})", preset_names(BALL)));
+            return bad_value("--ball-preset", name, preset_names(BALL));
         };
         config.ball = ball;
     }
     if let Some(name) = &args.robot_limits {
         let Some(limits) = RobotLimits::preset(name) else {
-            return usage(format!("`{name}` is not a set of robot limits ({})", preset_names(LIMITS)));
+            return bad_value("--robot-limits", name, preset_names(LIMITS));
         };
         config.blue_specs.limits = limits;
         config.yellow_specs.limits = limits;
     }
     if let Some(n) = args.cameras {
         if ![1, 2, 4].contains(&n) {
-            return usage("`--cameras` takes 1, 2 or 4");
+            return bad_value("--cameras", n, "1, 2 or 4");
         }
         // An explicit rig in the config file would win over the count, so drop
         // it and let the auto-placement run.
@@ -153,18 +163,18 @@ fn run(args: &RunArgs) -> Result<(), Error> {
     let mode = args.mode.unwrap_or_default();
     let speed = args.speed.unwrap_or(1.0);
     if !(speed.is_finite() && speed >= 0.0) {
-        return usage("`--speed` takes a number, 0 or more");
+        return bad_value("--speed", speed, "a number, 0 or more");
     }
     // `Duration` has no negative lengths.
     let Ok(max_duration) = args.duration.map(Duration::try_from_secs_f64).transpose() else {
-        return usage("`--duration` takes a number of seconds, 0 or more");
+        return bad_value("--duration", args.duration.unwrap_or_default(), "a number of seconds, 0 or more");
     };
 
     let mut vision_addr = match &args.vision_addr {
         Some(a) => parse_addr(a)?,
         None => sim_net::default_vision_addr(),
     };
-    if args.localhost {
+    if args.localhost.is_some() {
         vision_addr.set_ip(std::net::IpAddr::from([127, 0, 0, 1]));
     }
 
@@ -172,12 +182,20 @@ fn run(args: &RunArgs) -> Result<(), Error> {
         control: CONTROL_PORT,
         blue: BLUE_PORT,
         yellow: YELLOW_PORT,
-        legacy: (!args.no_legacy_grsim).then_some(LEGACY_COMMAND_PORT),
+        legacy: args.no_legacy_grsim.is_none().then_some(LEGACY_COMMAND_PORT),
         localhost: false,
     };
 
-    let options =
-        RunOptions { mode, speed, division, ports, vision_addr, truth: args.truth, max_duration, log };
+    let options = RunOptions {
+        mode,
+        speed,
+        division,
+        ports,
+        vision_addr,
+        truth: args.truth.is_some(),
+        max_duration,
+        log,
+    };
 
     log.info(format_args!(
         "starting sim: division {division:?}, robots {}, substep {} ms, seed {}",
@@ -221,46 +239,51 @@ const LIMITS: &[(&str, &str)] = &[
     ("grsim", "grSim's unconstrained defaults"),
 ];
 
+/// The names in `list`, as in "it takes a, b or c".
 fn preset_names(list: &[(&str, &str)]) -> String {
     let names: Vec<&str> = list.iter().map(|(n, _)| *n).collect();
-    format!("known: {}", names.join(", "))
+    let (last, rest) = names.split_last().expect("no list of presets is empty");
+    format!("{} or {last}", rest.join(", "))
 }
 
-#[allow(clippy::print_stdout)] // part of what `presets` prints
-fn print_preset_table(title: &str, flag: &str, list: &[(&str, &str)]) {
-    println!("# {title} (`{flag}`):");
+fn preset_table(out: &mut String, title: &str, flag: &str, list: &[(&str, &str)]) {
     let width = list.iter().map(|(n, _)| n.len()).max().unwrap_or(0);
+    // Writing to a `String` cannot fail.
+    let _ = writeln!(out, "# {title} (`{flag}`):");
     for (name, description) in list {
-        println!("#   {name:<width$}  {description}");
+        let _ = writeln!(out, "#   {name:<width$}  {description}");
     }
-    println!("#");
+    out.push_str("#\n");
 }
 
-#[allow(clippy::print_stdout)] // the TOML on stdout is the result of the command
-fn presets() {
-    let text = config::to_text(&SimConfig::default());
-    println!("# sim default configuration (`sim presets`)");
-    println!("# Save this to a file and pass it with `sim run --config <file>`.");
-    println!("#");
-    print_preset_table("Realism presets", "--realism", REALISM);
-    print_preset_table("Ball presets", "--ball-preset", BALL);
-    print_preset_table("Robot limit presets", "--robot-limits", LIMITS);
-    println!("# Field presets (`--division`):");
-    println!("#   a  12 x 9 m, division A");
-    println!("#   b  9 x 6 m, division B");
-    println!("#");
-    println!("# Camera rigs (`--cameras`): 1 (centre), 2 (measured default), 4 (quadrants).");
-    println!("# Every preset is also expressible in this file; the flags only swap");
-    println!("# whole tables. Measurements and their evidence: docs/sim/calibration/.");
-    println!();
-    print!("{text}");
+/// The default settings as a file, under a comment that lists the presets.
+fn presets() -> String {
+    let mut out = String::from(
+        "# sim default configuration (`sim presets`)\n\
+         # Save this to a file and pass it with `sim run --config <file>`.\n\
+         #\n",
+    );
+    preset_table(&mut out, "Realism presets", "--realism", REALISM);
+    preset_table(&mut out, "Ball presets", "--ball-preset", BALL);
+    preset_table(&mut out, "Robot limit presets", "--robot-limits", LIMITS);
+    out.push_str(
+        "# Field presets (`--division`):\n\
+         #   a  12 x 9 m, division A\n\
+         #   b  9 x 6 m, division B\n\
+         #\n\
+         # Camera rigs (`--cameras`): 1 (centre), 2 (measured default), 4 (quadrants).\n\
+         # Every preset is also expressible in this file; the flags only swap\n\
+         # whole tables. Measurements and their evidence: docs/sim/calibration/.\n\
+         \n",
+    );
+    out + &config::to_text(&SimConfig::default())
 }
 
 fn parse_division(s: &str) -> Result<Division, Error> {
     match s.to_ascii_lowercase().as_str() {
         "a" | "diva" | "div_a" => Ok(Division::A),
         "b" | "divb" | "div_b" => Ok(Division::B),
-        other => usage(format!("`{other}` is not a division: `--division` takes a or b")),
+        _ => bad_value("--division", s, "a or b"),
     }
 }
 
@@ -279,7 +302,7 @@ fn parse_seed(s: &str) -> Result<u64, Error> {
         x ^= x >> 31;
         return Ok(x);
     }
-    s.parse().or_else(|_| usage(format!("`{s}` is not a seed: `--seed` takes a whole number or `random`")))
+    s.parse().or_else(|_| bad_value("--seed", s, "a whole number or `random`"))
 }
 
 fn load_realism(spec: &str) -> Result<Realism, Error> {
@@ -288,7 +311,7 @@ fn load_realism(spec: &str) -> Result<Realism, Error> {
     }
     let path = Path::new(spec);
     if !path.exists() {
-        return usage(format!("`{spec}` is neither a realism preset ({}) nor a file", preset_names(REALISM)));
+        return bad_value("--realism", spec, format!("{}, or a file that exists", preset_names(REALISM)));
     }
     load_settings(path)
 }
@@ -311,8 +334,7 @@ fn parse_addr(s: &str) -> Result<SocketAddr, Error> {
     // A host name: the first address it has.
     match s.to_socket_addrs().map(|mut addrs| addrs.next()) {
         Ok(Some(addr)) => Ok(addr),
-        Ok(None) => usage(format!("`{s}` has no address")),
-        Err(error) => usage(format!("`{s}` is not an address: {error}")),
+        Ok(None) | Err(_) => bad_value("--vision-addr", s, "an address and a port, as in 224.5.23.2:10020"),
     }
 }
 

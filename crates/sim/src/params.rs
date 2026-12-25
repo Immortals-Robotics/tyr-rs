@@ -481,9 +481,6 @@ macro_rules! complete_item {
             fn to_toml(&self) -> Value {
                 $table::from(*self).to_toml()
             }
-            fn describe(&self, path: &str, out: &mut Vec<config::Entry>) {
-                $table::from(*self).describe(path, out);
-            }
         }
     };
 }
@@ -866,8 +863,8 @@ pub struct SimConfig {
     /// Seed for every random stream.
     #[config(default = 0)]
     pub seed: u64,
-    /// Seconds without a command before a robot coasts to a stop.
-    #[config(default = 0.1)]
+    /// Time without a command before a robot coasts to a stop.
+    #[config(default = 0.1, unit = "s")]
     pub command_timeout: f64,
     /// Ball parameters.
     pub ball: BallParams,

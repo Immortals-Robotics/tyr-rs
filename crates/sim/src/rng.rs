@@ -23,7 +23,10 @@ pub struct Rngs {
 impl Rngs {
     /// Every stream from one seed, each independent of the others.
     pub fn from_seed(seed: u64) -> Self {
-        let mk = |stream| Rng::stream(seed, stream);
+        // `Rng::stream(seed, n)` is also what job `n` of a planner gets. A simulator that runs
+        // in the stack's process on the stack's seed must not draw the planner's numbers.
+        const SIMULATOR: u64 = 0x5349_4d55_4c41_5445;
+        let mk = |stream| Rng::stream(seed ^ SIMULATOR, stream);
         Self {
             vision_noise: mk(1),
             vision_dropout: mk(2),
@@ -44,7 +47,7 @@ pub fn normal(rng: &mut Rng, stddev: f64) -> f64 {
     if stddev <= 0.0 {
         return 0.0;
     }
-    // `random::<f64>()` yields [0, 1); reject 0 so `ln` stays finite.
+    // `f64()` is in [0, 1); reject 0 so `ln` stays finite.
     let mut u1 = rng.f64();
     while u1 <= f64::MIN_POSITIVE {
         u1 = rng.f64();

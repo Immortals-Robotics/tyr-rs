@@ -1,6 +1,7 @@
 //! The command line.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -89,148 +90,208 @@ pub(crate) struct RunArgs {
     pub cameras: Option<u32>,
     pub seed: Option<String>,
     pub vision_addr: Option<String>,
-    pub localhost: bool,
-    pub truth: bool,
-    pub no_legacy_grsim: bool,
+    pub localhost: Option<()>,
+    pub truth: Option<()>,
+    pub no_legacy_grsim: Option<()>,
     pub duration: Option<f64>,
     pub log_level: Option<Level>,
 }
 
-/// The arguments after the program's name. The error is one line for the user.
-pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
-    let mut words = Words { rest: args.into_iter() };
-    let Some(command) = words.rest.next() else {
-        return Err("no command given: use run, presets or help".to_owned());
-    };
-    match command.to_str() {
-        Some("run") => run(words),
-        Some("presets") => presets(words),
-        Some("help") => Ok(Command::Help(match words.rest.next().as_ref().and_then(|word| word.to_str()) {
-            Some("run") => RUN_USAGE,
-            Some("presets") => PRESETS_USAGE,
-            _ => USAGE,
-        })),
-        Some("-h" | "--help") => Ok(Command::Help(USAGE)),
-        Some("-V" | "--version") => Ok(Command::Version),
-        _ => Err(format!("unknown command `{}`: use run, presets or help", command.display())),
+/// A mistake on the command line.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Error {
+    NoCommand,
+    UnknownCommand(String),
+    UnknownOption(String),
+    /// A word that is no option, where none is expected.
+    ExtraArgument(String),
+    MissingValue(String),
+    /// A value for a switch.
+    ExtraValue(String),
+    Twice(String),
+    BadValue {
+        option: &'static str,
+        value: String,
+        /// What the option takes, to end the sentence "it takes ...".
+        takes: String,
+    },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::NoCommand => f.write_str("no command given: use run, presets or help"),
+            Error::UnknownCommand(command) => {
+                write!(f, "unknown command `{command}`: use run, presets or help")
+            }
+            Error::UnknownOption(option) => write!(f, "unknown option `{option}`, try `--help`"),
+            Error::ExtraArgument(argument) => write!(f, "unexpected argument `{argument}`"),
+            Error::MissingValue(option) => write!(f, "`{option}` needs a value"),
+            Error::ExtraValue(option) => write!(f, "`{option}` takes no value"),
+            Error::Twice(option) => write!(f, "`{option}` is given twice"),
+            Error::BadValue { option, value, takes } => {
+                write!(f, "`{value}` is not a value for `{option}`: it takes {takes}")
+            }
+        }
     }
 }
 
-fn run<I: Iterator<Item = OsString>>(mut words: Words<I>) -> Result<Command, String> {
+/// The arguments after the program's name.
+pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error> {
+    let mut args = args.into_iter();
+    let command = args.next().ok_or(Error::NoCommand)?;
+    match command.to_str() {
+        Some("run") => run(&mut args),
+        Some("presets") => presets(&mut args),
+        Some("help") => match args.next() {
+            None => Ok(Command::Help(USAGE)),
+            Some(command) => match command.to_str() {
+                Some("run") => Ok(Command::Help(RUN_USAGE)),
+                Some("presets") => Ok(Command::Help(PRESETS_USAGE)),
+                _ => Err(Error::UnknownCommand(lossy(&command))),
+            },
+        },
+        Some("-h" | "--help") => Ok(Command::Help(USAGE)),
+        Some("-V" | "--version") => Ok(Command::Version),
+        _ => Err(Error::UnknownCommand(lossy(&command))),
+    }
+}
+
+fn run(words: &mut impl Iterator<Item = OsString>) -> Result<Command, Error> {
     let mut args = RunArgs::default();
-    while let Some(word) = words.rest.next() {
+    while let Some(word) = words.next() {
         let (name, inline) = option(&word)?;
         match name {
-            "--config" => once(&mut args.config, name, PathBuf::from(words.value(name, inline)?))?,
-            "--division" => once(&mut args.division, name, words.text(name, inline)?)?,
+            "--config" => once(&mut args.config, name, PathBuf::from(value(words, name, inline)?))?,
+            "--division" => once(&mut args.division, name, text(words, name, inline)?)?,
             "--robots" => {
-                once(&mut args.robots, name, words.parsed(name, inline, "a whole number from 0 to 16")?)?;
+                let robots = parsed(words, "--robots", inline, "a whole number from 0 to 16")?;
+                once(&mut args.robots, name, robots)?;
             }
-            "--mode" => once(&mut args.mode, name, words.parsed(name, inline, "realtime, fast or sync")?)?,
-            "--speed" => once(&mut args.speed, name, words.parsed(name, inline, "a number")?)?,
-            "--step-ms" => once(&mut args.step_ms, name, words.parsed(name, inline, "a number")?)?,
-            "--realism" => once(&mut args.realism, name, words.text(name, inline)?)?,
-            "--ball-preset" => once(&mut args.ball_preset, name, words.text(name, inline)?)?,
-            "--robot-limits" => once(&mut args.robot_limits, name, words.text(name, inline)?)?,
-            "--cameras" => once(&mut args.cameras, name, words.parsed(name, inline, "1, 2 or 4")?)?,
-            "--seed" => once(&mut args.seed, name, words.text(name, inline)?)?,
-            "--vision-addr" => once(&mut args.vision_addr, name, words.text(name, inline)?)?,
-            "--localhost" => args.localhost = flag(name, inline)?,
-            "--truth" => args.truth = flag(name, inline)?,
-            "--no-legacy-grsim" => args.no_legacy_grsim = flag(name, inline)?,
-            "--duration" => once(&mut args.duration, name, words.parsed(name, inline, "a number")?)?,
-            "--log-level" => once(&mut args.log_level, name, level(&words.text(name, inline)?)?)?,
+            "--mode" => {
+                once(&mut args.mode, name, parsed(words, "--mode", inline, "realtime, fast or sync")?)?
+            }
+            "--speed" => once(&mut args.speed, name, parsed(words, "--speed", inline, "a number")?)?,
+            "--step-ms" => once(&mut args.step_ms, name, parsed(words, "--step-ms", inline, "a number")?)?,
+            "--realism" => once(&mut args.realism, name, text(words, name, inline)?)?,
+            "--ball-preset" => once(&mut args.ball_preset, name, text(words, name, inline)?)?,
+            "--robot-limits" => once(&mut args.robot_limits, name, text(words, name, inline)?)?,
+            "--cameras" => once(&mut args.cameras, name, parsed(words, "--cameras", inline, "1, 2 or 4")?)?,
+            "--seed" => once(&mut args.seed, name, text(words, name, inline)?)?,
+            "--vision-addr" => once(&mut args.vision_addr, name, text(words, name, inline)?)?,
+            "--localhost" => once(&mut args.localhost, name, switch(name, inline)?)?,
+            "--truth" => once(&mut args.truth, name, switch(name, inline)?)?,
+            "--no-legacy-grsim" => once(&mut args.no_legacy_grsim, name, switch(name, inline)?)?,
+            "--duration" => once(&mut args.duration, name, parsed(words, "--duration", inline, "a number")?)?,
+            "--log-level" => once(&mut args.log_level, name, level(&text(words, name, inline)?)?)?,
             "-h" | "--help" => return Ok(Command::Help(RUN_USAGE)),
-            _ => return Err(format!("unknown option `{name}`, try `sim run --help`")),
+            _ => return Err(unknown(&word)),
         }
     }
     Ok(Command::Run(Box::new(args)))
 }
 
-fn presets<I: Iterator<Item = OsString>>(mut words: Words<I>) -> Result<Command, String> {
-    while let Some(word) = words.rest.next() {
-        let (name, inline) = option(&word)?;
-        match name {
-            // As in `run`, and without effect: this command logs nothing.
-            "--log-level" => drop(level(&words.text(name, inline)?)?),
-            "-h" | "--help" => return Ok(Command::Help(PRESETS_USAGE)),
-            _ => return Err(format!("unknown option `{name}`, try `sim presets --help`")),
-        }
+fn presets(words: &mut impl Iterator<Item = OsString>) -> Result<Command, Error> {
+    match words.next() {
+        None => Ok(Command::Presets),
+        Some(word) => match option(&word)?.0 {
+            "-h" | "--help" => Ok(Command::Help(PRESETS_USAGE)),
+            _ => Err(unknown(&word)),
+        },
     }
-    Ok(Command::Presets)
 }
 
-/// `trace` is from when the log had such a level, and is the same as `debug`.
-fn level(text: &str) -> Result<Level, String> {
+/// `trace` is accepted as another name for `debug`.
+fn level(text: &str) -> Result<Level, Error> {
     match text.to_ascii_lowercase().as_str() {
         "error" => Ok(Level::Error),
         "warn" => Ok(Level::Warn),
         "info" => Ok(Level::Info),
         "debug" | "trace" => Ok(Level::Debug),
-        _ => Err(format!("`{text}` is not a value for `--log-level`: it takes error, warn, info or debug")),
+        _ => Err(Error::BadValue {
+            option: "--log-level",
+            value: text.into(),
+            takes: "error, warn, info or debug".into(),
+        }),
     }
 }
 
-/// An option as written: its name, and its value when that came as `--name=value`.
-fn option(word: &OsString) -> Result<(&str, Option<&str>), String> {
-    let Some(text) = word.to_str() else {
-        return Err(format!("unexpected argument `{}`", word.display()));
-    };
+/// A word as an option: its name, and its value when that came as `--name=value`.
+///
+/// Every option is ASCII, so a word that is not Unicode is none. A path that is not Unicode
+/// has to follow `--config` as a word of its own: std has no safe way to split an `OsString`.
+fn option(word: &OsStr) -> Result<(&str, Option<&str>), Error> {
+    let text = word.to_str().ok_or_else(|| unknown(word))?;
     Ok(match text.split_once('=') {
-        Some((name, value)) if name.starts_with("--") => (name, Some(value)),
+        Some((name, value)) if is_option(word) => (name, Some(value)),
         _ => (text, None),
     })
 }
 
-/// A switch that was given. It takes no value.
-fn flag(name: &str, inline: Option<&str>) -> Result<bool, String> {
+fn is_option(word: &OsStr) -> bool {
+    word.len() > 1 && word.as_encoded_bytes().starts_with(b"-")
+}
+
+fn unknown(word: &OsStr) -> Error {
+    if is_option(word) { Error::UnknownOption(lossy(word)) } else { Error::ExtraArgument(lossy(word)) }
+}
+
+fn lossy(word: &OsStr) -> String {
+    word.to_string_lossy().into_owned()
+}
+
+fn switch(name: &str, inline: Option<&str>) -> Result<(), Error> {
+    if inline.is_some() { Err(Error::ExtraValue(name.into())) } else { Ok(()) }
+}
+
+fn once<T>(slot: &mut Option<T>, name: &str, value: T) -> Result<(), Error> {
+    if slot.replace(value).is_some() { Err(Error::Twice(name.into())) } else { Ok(()) }
+}
+
+/// The value of an option: what followed its `=`, or the next word unless that looks like an
+/// option, which is a forgotten value.
+fn value(
+    words: &mut impl Iterator<Item = OsString>,
+    name: &str,
+    inline: Option<&str>,
+) -> Result<OsString, Error> {
     match inline {
-        None => Ok(true),
-        Some(_) => Err(format!("`{name}` takes no value")),
-    }
-}
-
-fn once<T>(slot: &mut Option<T>, name: &str, value: T) -> Result<(), String> {
-    match slot.replace(value) {
-        None => Ok(()),
-        Some(_) => Err(format!("`{name}` is given twice")),
-    }
-}
-
-struct Words<I> {
-    rest: I,
-}
-
-impl<I: Iterator<Item = OsString>> Words<I> {
-    /// The value of an option: what followed its `=`, or the next word. A path need not be
-    /// Unicode, so this is what `--config` takes.
-    fn value(&mut self, name: &str, inline: Option<&str>) -> Result<OsString, String> {
-        match inline {
-            Some(value) => Ok(value.into()),
-            None => self.rest.next().ok_or_else(|| format!("`{name}` needs a value")),
+        Some(value) => Ok(value.into()),
+        None => {
+            words.next().filter(|value| !is_option(value)).ok_or_else(|| Error::MissingValue(name.into()))
         }
     }
+}
 
-    fn text(&mut self, name: &str, inline: Option<&str>) -> Result<String, String> {
-        let value = self.value(name, inline)?;
-        value.into_string().map_err(|value| format!("`{}` is not a value for `{name}`", value.display()))
-    }
+/// A value that is not a path, and so has to be Unicode.
+fn text(
+    words: &mut impl Iterator<Item = OsString>,
+    name: &str,
+    inline: Option<&str>,
+) -> Result<String, Error> {
+    let value = value(words, name, inline)?;
+    value.into_string().map_err(|value| unknown(&value))
+}
 
-    fn parsed<T: FromStr>(&mut self, name: &str, inline: Option<&str>, takes: &str) -> Result<T, String> {
-        let text = self.text(name, inline)?;
-        text.parse().map_err(|_| format!("`{text}` is not a value for `{name}`: it takes {takes}"))
-    }
+fn parsed<T: FromStr>(
+    words: &mut impl Iterator<Item = OsString>,
+    option: &'static str,
+    inline: Option<&str>,
+    takes: &str,
+) -> Result<T, Error> {
+    let value = text(words, option, inline)?;
+    value.parse().map_err(|_| Error::BadValue { option, value, takes: takes.into() })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn parse(words: &[&str]) -> Result<Command, String> {
+    fn parse(words: &[&str]) -> Result<Command, Error> {
         super::parse(words.iter().map(OsString::from))
     }
 
-    fn run(words: &[&str]) -> Result<RunArgs, String> {
+    fn run(words: &[&str]) -> Result<RunArgs, Error> {
         match parse(words)? {
             Command::Run(args) => Ok(*args),
             other => panic!("not a run: {other:?}"),
@@ -240,18 +301,20 @@ mod tests {
     #[test]
     fn commands() {
         assert_eq!(parse(&["presets"]), Ok(Command::Presets));
-        assert_eq!(parse(&["presets", "--log-level", "debug"]), Ok(Command::Presets));
         assert_eq!(run(&["run"]), Ok(RunArgs::default()));
         assert_eq!(parse(&["--version"]), Ok(Command::Version));
-        for help in [&["--help"][..], &["-h"], &["help"], &["help", "nonsense"]] {
+        for help in [&["--help"][..], &["-h"], &["help"]] {
             assert_eq!(parse(help), Ok(Command::Help(USAGE)));
         }
         for help in [&["run", "--help"][..], &["run", "--truth", "-h"], &["help", "run"]] {
             assert_eq!(parse(help), Ok(Command::Help(RUN_USAGE)));
         }
-        assert_eq!(parse(&["presets", "-h"]), Ok(Command::Help(PRESETS_USAGE)));
-        assert!(parse(&[]).unwrap_err().contains("no command"));
-        assert!(parse(&["walk"]).unwrap_err().contains("`walk`"));
+        for help in [&["presets", "-h"][..], &["help", "presets"]] {
+            assert_eq!(parse(help), Ok(Command::Help(PRESETS_USAGE)));
+        }
+        assert_eq!(parse(&[]), Err(Error::NoCommand));
+        assert_eq!(parse(&["walk"]), Err(Error::UnknownCommand("walk".into())));
+        assert_eq!(parse(&["help", "walk"]), Err(Error::UnknownCommand("walk".into())));
     }
 
     #[test]
@@ -302,43 +365,54 @@ mod tests {
             cameras: Some(4),
             seed: text("random"),
             vision_addr: text("127.0.0.1:10020"),
-            localhost: true,
-            truth: true,
-            no_legacy_grsim: true,
+            localhost: Some(()),
+            truth: Some(()),
+            no_legacy_grsim: Some(()),
             duration: Some(30.0),
             log_level: Some(Level::Debug),
         };
         assert_eq!(run(&words), Ok(expected));
-        for option in
-            words.iter().filter_map(|word| word.split('=').next().filter(|name| name.starts_with("--")))
-        {
+        let options =
+            words.iter().filter_map(|word| word.split('=').next().filter(|name| name.starts_with("--")));
+        assert_eq!(options.clone().count(), 17);
+        for option in options {
             assert!(RUN_USAGE.contains(&format!("  {option} ")), "{option} is not in the usage text");
         }
     }
 
     #[test]
     fn mistakes() {
+        let bad = |option, value: &str, takes: &str| Error::BadValue {
+            option,
+            value: value.into(),
+            takes: takes.into(),
+        };
         let cases = [
-            (&["run", "--bogus"][..], "unknown option `--bogus`"),
-            (&["run", "extra"], "unknown option `extra`"),
-            (&["run", "--robots"], "`--robots` needs a value"),
-            (&["run", "--robots", "x"], "`x` is not a value for `--robots`: it takes a whole number"),
-            (&["run", "--robots", "300"], "`300` is not a value for `--robots`"),
+            (&["run", "--bogus"][..], Error::UnknownOption("--bogus".into())),
+            (&["run", "--bogus=1"], Error::UnknownOption("--bogus=1".into())),
+            (&["run", "extra"], Error::ExtraArgument("extra".into())),
+            (&["run", "--robots"], Error::MissingValue("--robots".into())),
+            // A value that looks like an option is a forgotten value.
+            (&["run", "--config", "--truth"], Error::MissingValue("--config".into())),
+            (&["run", "--robots", "x"], bad("--robots", "x", "a whole number from 0 to 16")),
+            (&["run", "--robots", "300"], bad("--robots", "300", "a whole number from 0 to 16")),
+            (&["run", "--mode", "slow"], bad("--mode", "slow", "realtime, fast or sync")),
+            (&["run", "--cameras=two"], bad("--cameras", "two", "1, 2 or 4")),
+            (&["run", "--truth=yes"], Error::ExtraValue("--truth".into())),
+            (&["run", "--truth", "--truth"], Error::Twice("--truth".into())),
+            (&["run", "--seed", "1", "--seed=2"], Error::Twice("--seed".into())),
             (
-                &["run", "--mode", "slow"],
-                "`slow` is not a value for `--mode`: it takes realtime, fast or sync",
+                &["run", "--log-level", "sim_net=debug"],
+                bad("--log-level", "sim_net=debug", "error, warn, info or debug"),
             ),
-            (&["run", "--cameras=two"], "`two` is not a value for `--cameras`"),
-            (&["run", "--truth=yes"], "`--truth` takes no value"),
-            (&["run", "--seed", "1", "--seed", "2"], "`--seed` is given twice"),
-            (&["run", "--log-level", "sim_net=debug"], "`sim_net=debug` is not a value for `--log-level`"),
-            (&["presets", "--log-level", "loud"], "`loud` is not a value"),
-            (&["presets", "--truth"], "unknown option `--truth`"),
+            (&["presets", "--truth"], Error::UnknownOption("--truth".into())),
+            (&["presets", "more"], Error::ExtraArgument("more".into())),
         ];
         for (words, expected) in cases {
-            let error = parse(words).expect_err(expected);
-            assert!(error.contains(expected), "{words:?}: {error}");
+            assert_eq!(parse(words), Err(expected), "{words:?}");
         }
+        let error = bad("--mode", "slow", "realtime, fast or sync").to_string();
+        assert_eq!(error, "`slow` is not a value for `--mode`: it takes realtime, fast or sync");
     }
 
     #[cfg(unix)]

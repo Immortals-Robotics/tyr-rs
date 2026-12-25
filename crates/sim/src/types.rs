@@ -351,3 +351,20 @@ pub fn rotate(v: Vec2, angle: f64) -> Vec2 {
     let (s, c) = angle.sin_cos();
     Vec2::new(c * v.x - s * v.y, s * v.x + c * v.y)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The text goes to clients as the message of a `SimulatorError`.
+    #[test]
+    fn an_error_reads_code_then_detail() {
+        let error = SimError::PartialCoord("x without y".into());
+        assert_eq!(
+            (error.code(), error.to_string().as_str()),
+            ("PARTIAL_COORD", "PARTIAL_COORD: x without y")
+        );
+        let error = SimError::UnknownRobot(RobotId::new(Team::Yellow, 7));
+        assert_eq!(error.to_string(), "UNKNOWN_ROBOT: Y7");
+    }
+}

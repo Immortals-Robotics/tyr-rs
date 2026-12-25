@@ -67,8 +67,8 @@ ssl-sim-cli     `ssl-sim` binary: config file + flags, run loop, logging
 ```
 
 Dependency direction: `cli → net → {core, proto}`. `core` depends only on
-`glam` (or nalgebra) for vectors, `rand_xoshiro`/`rand` for RNG, `thiserror`.
-No physics engine crate. Rapier is removed.
+`base` (the generator), `config` (the settings derive) and `glam` for vectors.
+No physics engine crate.
 
 ## 4. Units and conventions
 
@@ -429,7 +429,8 @@ RNG stream.
 ### 5.7 Randomness and determinism
 
 `Rngs { vision_noise, vision_dropout, packet_loss, shuffle, physics,
-calibration }`, each a `Xoshiro256++` seeded from `seed` + stream id.
+calibration }`, each a `base::rng::Rng` (xoshiro256++) from `Rng::stream` of the seed and a
+stream id.
 `calibration` is drawn from exactly once per camera rig (phases, offset
 directions, warp coefficients), so per-frame randomness never shifts the static
 calibration and vice versa. `seed` comes from config/CLI

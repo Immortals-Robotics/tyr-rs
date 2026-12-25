@@ -73,7 +73,7 @@ That starts Division A with 11 robots per team, 1 ms physics substeps, the
 vision on the multicast group and the legacy grSim listener enabled.
 
 ```sh
-# Everything on loopback, no noise, as fast as the machine allows.
+# Vision to loopback, no noise, as fast as the machine allows.
 cargo run -p sim-cli --release -- run --localhost --realism none --mode fast
 
 # Lock-step: the world only advances on SimulationSyncRequest.
@@ -429,11 +429,11 @@ handling: on the same inputs the `sim` binary sends the same replies and the sam
 packets, byte for byte, as the old `ssl-sim` did. The geometry packet is the one exception.
 It now carries five fields the old bindings did not have (centre circle radius, line
 thickness, goal height, ball radius, boundary width at the goal line), so it is 17 bytes
-longer. Since then the simulator's code has moved off the third-party crates it came with
-(`serde`, `toml`, `rand`, `thiserror`, `anyhow`, `tracing`, `clap`, `crossbeam-channel`,
-`serde_json`) onto what the stack has: `#[derive(Config)]`, `base::rng`, plain error enums,
-`std::sync::mpsc`, a log function handed to the runner, and command lines parsed by hand.
-What is left:
+longer.
+
+The simulator uses what the stack has for settings (`#[derive(Config)]`), random numbers
+(`base::rng`) and errors (plain enums); the runner logs through a function it is handed, and
+the two binaries parse their own command lines. Not yet as the rest of the workspace:
 
 - **Its own ids and field.** `sim::Team`, `sim::RobotId` and `sim::FieldGeometry` exist beside
   those of `base`; the adapter converts.
