@@ -1,4 +1,5 @@
-//! The SSL simulation protocol: robot control, simulator control and their replies.
+//! The SSL simulation protocol: robot control, simulator control and their replies, with
+//! ER-Force's own settings, which travel in the `custom` fields.
 
 pub use crate::generated::sim::*;
 use crate::{Error, check};
