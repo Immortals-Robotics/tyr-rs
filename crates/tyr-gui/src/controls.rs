@@ -353,9 +353,8 @@ fn held_part(ui: &mut Ui, stack: &mut Stack<'_>) -> (egui::Rect, egui::Rect, boo
     if give_back.clicked() {
         stack.held.orders.clear();
         if unknown || !elsewhere.is_empty() {
-            // Robots this window does not hold are not let go by its silence. With nobody
-            // in them, the orders take every robot of either team back.
-            stack.send(Request::Manual { manual: Manual::default() });
+            // Robots this window does not hold are not let go by its silence.
+            stack.send(Request::Release);
         }
     }
     let why_not = match (stack.connected, unknown) {
@@ -535,6 +534,63 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Prevents: the button sends orders without robots, which the stack refuses from a window that is
+    /// not the holder.
+    #[test]
+    fn giving_all_back_releases_robots_that_are_held_elsewhere() {
+        const LONG: Duration = Duration::from_secs(5);
+        let mut server = io::control::Server::bind(0).unwrap();
+        let link = crate::link::Link::start(server.local_port(), || {}).unwrap();
+        let mut asked = Vec::new();
+        let mut serve = |done: &mut dyn FnMut(&[Request]) -> bool| {
+            let until = Instant::now() + LONG;
+            while !done(&asked) && Instant::now() < until {
+                server.poll(Timestamp::from_nanos(0), |_, request| {
+                    asked.push(*request);
+                    base::msg::control::Reply::Done
+                });
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            done(&asked)
+        };
+        assert!(serve(&mut |_| link.view().connected));
+
+        // Robots that the screen shows, and a screen that cannot say whether there are any.
+        for (n, (live, elsewhere)) in
+            [(true, &[(TeamColor::Blue, RobotId::from_index(2))][..]), (false, &[])].into_iter().enumerate()
+        {
+            let (ctx, mut state, mut held) = (egui::Context::default(), Row::default(), Manual::default());
+            let mut frame = |events| {
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 200.0));
+                let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                let mut placed = None;
+                let mut output = ctx.run_ui(input, |ui| {
+                    let link = Some(&link);
+                    let mut stack =
+                        Stack { link, connected: true, live, elsewhere, ..Stack::none(&mut held) };
+                    let told =
+                        Told { problem: None, esc: Esc::Stops, ignores_halt: false, stop_unanswered: false };
+                    placed = Some(state_row(ui, &mut state, &mut stack, &told).0);
+                });
+                output.textures_delta.clear();
+                placed.unwrap().give_back.center()
+            };
+            frame(vec![]);
+            let pos = frame(vec![]);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            frame(vec![button(true)]);
+            frame(vec![button(false)]);
+            let released = |asked: &[Request]| asked.iter().filter(|r| **r == Request::Release).count();
+            assert!(serve(&mut |asked| released(asked) == n + 1), "live {live}");
         }
     }
 

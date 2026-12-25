@@ -5,6 +5,7 @@
 //! match and a simulated one, and a recording of either replays the same way.
 
 use base::Timestamp;
+use io::convert::LinkCfg;
 use prost::Message as _;
 use sim::adapter::{self, Input, Link, Output, Sim};
 
@@ -41,6 +42,19 @@ impl Datagrams {
     pub fn iter(&self) -> impl Iterator<Item = (Timestamp, &[u8])> {
         let starts = core::iter::once(0).chain(self.ends.iter().map(|&(_, end)| end));
         self.ends.iter().zip(starts).map(|(&(arrival, end), start)| (arrival, &self.bytes[start..end]))
+    }
+}
+
+/// The part of the link's configuration that a simulated robot goes by.
+pub fn link(cfg: &LinkCfg) -> Link {
+    Link {
+        max_speed: cfg.max_speed,
+        max_angular_speed: cfg.max_angular_speed,
+        max_dribbler_speed: cfg.max_dribbler_speed,
+        max_kick_speed: cfg.max_kick_speed,
+        chip_angle: cfg.chip_angle,
+        turn_gain: cfg.sim.turn_gain,
+        dribbler_radius: cfg.sim.dribbler_radius,
     }
 }
 

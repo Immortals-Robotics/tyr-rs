@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 
+use crate::modules::Modules;
 use crate::shell_cfg::Teams;
 
 pub const USAGE: &str = "\
@@ -48,6 +49,8 @@ pub struct Args {
     pub record: Record,
     /// `None` leaves it to the configuration.
     pub control_port: Option<u16>,
+    /// There is no option for it: only tests play with stand-ins.
+    pub modules: Modules,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -129,6 +132,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
         teams,
         record: record.unwrap_or(Record::AsConfigured),
         control_port: control,
+        modules: Modules::Real,
     }))
 }
 
@@ -210,6 +214,7 @@ mod tests {
             teams: None,
             record: Record::AsConfigured,
             control_port: None,
+            modules: Modules::Real,
         };
         assert_eq!(args(""), expected);
     }
@@ -223,6 +228,7 @@ mod tests {
             teams: Some(Teams::Blue),
             record: Record::To("/tmp/rec".into()),
             control_port: Some(5700),
+            modules: Modules::Real,
         };
         assert_eq!(all, expected);
         assert_eq!(args("--team yellow").teams, Some(Teams::Yellow));

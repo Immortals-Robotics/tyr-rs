@@ -2755,7 +2755,6 @@ name = "tyr"
 version = "0.1.0"
 dependencies = [
  "base",
- "bumpalo",
  "config",
  "flate2",
  "io",
@@ -2764,7 +2763,12 @@ dependencies = [
  "libloading 0.9.1",
  "proto",
  "record",
+ "referee",
+ "sim",
+ "sim-net",
+ "soccer",
  "testkit",
+ "vision",
  "windows-sys 0.61.2",
 ]
 

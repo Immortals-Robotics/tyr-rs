@@ -15,7 +15,9 @@ use base::msg::shell::{Arbitrated, HaltCause, Operator};
 use base::msg::{Commands, Facing, Feedback, GameState, ManualOrder, WorldFrame};
 use base::rng::Rng;
 use base::time::{Duration, Timestamp};
-use common::{Dir, SIZE, START, STEPS, TICKS, YELLOW, at, detections, record_scenario};
+use common::{
+    Dir, SIZE, START, STEPS, TICKS, YELLOW, at, detections, record_scenario, record_scenario_of, recording,
+};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use jobs::Jobs;
@@ -26,6 +28,7 @@ use record::reader::{Body, Entry, Reader, State, StreamId};
 use record::recorder::Producer;
 use record::store::{ConfigPart, TickRecord, Writer};
 use tyr::headless::{referee_packet, vision_packet};
+use tyr::modules::{Modules, Roles};
 use tyr::pipeline::{
     Perception, Team, TeamInput, TeamOutput, World, perception_packet, perception_record, perception_step,
     team_record, team_step,
@@ -35,7 +38,8 @@ use tyr::shell_cfg::{Cfg, Teams};
 use tyr::streams::{HEADLESS_ROOM, Source};
 use tyr::{guard, session};
 
-const OPTIONS: Options = Options { cfg: None, teams: None, record: None, created: START };
+const OPTIONS: Options =
+    Options { cfg: None, teams: None, record: None, created: START, modules: Modules::StandIn };
 
 fn replay(path: &Path, options: &Options) -> Report {
     run(path, options, Jobs::inline()).unwrap()
@@ -217,6 +221,8 @@ fn copy_edited(from: &Path, to: &Path, keep: impl Fn(&Entry<'_>) -> bool, edit: 
                 if let Ok(value) = message.read::<WorldFrame>() {
                     writer.message(source, team, key, time, &value).unwrap();
                 } else if let Ok(value) = message.read::<Commands>() {
+                    writer.message(source, team, key, time, &value).unwrap();
+                } else if let Ok(value) = message.read::<Roles>() {
                     writer.message(source, team, key, time, &value).unwrap();
                 } else if let Ok(value) = message.read::<Arbitrated>() {
                     writer.message(source, team, key, time, &value).unwrap();
@@ -405,6 +411,60 @@ fn a_session_with_gaps_replays_the_rest() {
     assert!(report.to_string().ends_with("nothing to compare with"), "{report}");
 }
 
+/// Prevents: the AI sees another age of its world in replay than it did live. The arrival differs from
+/// that of the newest packet and from the time of the step here, so that no other time will do.
+#[test]
+fn the_ai_is_told_when_its_world_arrived() {
+    const TICKS: i64 = 30;
+    /// A step that had no frame.
+    const LOST: u64 = 20;
+    let root = Dir::new("replay-arrival");
+    let (mut h, recorder, dir) = recording(&root.0, Jobs::inline(), Modules::StandIn);
+    for i in 0..TICKS {
+        let now = at(10 * i);
+        if i % 3 == 0 {
+            let packet = vision_packet(0, i as u32, now - Duration::from_millis(4), &[], &detections(0));
+            h.feed(Source::Vision, now - Duration::from_millis(4), &packet.encode_to_vec());
+        }
+        let packet = referee_packet(Command::ForceStart, Stage::NormalFirstHalf, 1, START, now);
+        h.feed(Source::Referee, now - Duration::from_millis(1), &packet.encode_to_vec());
+        let arrival = at(30 * (i / 3) - 4);
+        assert_eq!(h.perceive(now).unwrap().frame_arrival, Some(arrival));
+        for team in TeamColor::BOTH {
+            let feedback = Feedback { team, ..Feedback::default() };
+            let out = h.tick_team(team, now, &Operator::playing(team), &feedback);
+            let force = out.commands.unwrap().robots.get(common::id(0)).unwrap().dribbler.unwrap().force;
+            let expected = 0.1 * (now - arrival).as_secs_f32() + 0.5 * (i % 2) as f32;
+            assert!((force - expected).abs() < 1e-6, "{force} {expected}");
+        }
+    }
+    recorder.stop().1.unwrap();
+    let report = replay(&dir, &OPTIONS);
+    assert!(report.passed(), "{report}");
+    assert_eq!(report.hash, h.hash());
+
+    // Without the step that made it, the teams get the recorded world.
+    let copy = root.0.join("copy");
+    copy_some(&dir, &copy, |entry| {
+        !(matches!(entry.body, Body::Tick(_)) && entry.source == Module::Vision as u8 && entry.key == LOST)
+    });
+    let report = replay(&copy, &OPTIONS);
+    assert_eq!((report.missing, report.mismatches), (3, 0), "the tick and a world for each team: {report}");
+    assert_eq!(report.team_ticks, [TICKS as u64; 2]);
+
+    // Without the packet, the step makes another world, which came 30 ms earlier in the replay. The
+    // teams know when the recorded one came.
+    let copy = root.0.join("no-packet");
+    copy_some(&dir, &copy, |entry| {
+        !(matches!(entry.body, Body::Input(_))
+            && entry.source == Source::Vision as u8
+            && entry.time == at(176))
+    });
+    let report = replay(&copy, &OPTIONS);
+    assert_eq!((report.missing, report.mismatches), (1, 3), "the worlds up to the next packet: {report}");
+    assert_eq!(report.first_mismatch.unwrap().what, "WorldFrame");
+}
+
 /// In the live stack perception and the teams run at the same time. A team can start before
 /// perception does and still get its world, use one that is no longer the newest, and be a
 /// version of the configuration behind.
@@ -417,9 +477,9 @@ fn ticks_that_overlapped_come_out_the_same() {
     let rooms = [HEADLESS_ROOM; 3];
     let started = session::begin(&root.0, &old, 1, START, START, rooms, SIZE).unwrap();
     let [mut for_perception, mut for_yellow, mut for_blue] = started.producers;
-    let mut perception = Perception::new(Some(&for_perception));
-    let mut yellow = Team::new(YELLOW, Some(&for_yellow));
-    let mut blue = Team::new(TeamColor::Blue, Some(&for_blue));
+    let mut perception = Perception::new(Some(&for_perception), Modules::StandIn);
+    let mut yellow = Team::new(YELLOW, Some(&for_yellow), Modules::StandIn);
+    let mut blue = Team::new(TeamColor::Blue, Some(&for_blue), Modules::StandIn);
     let mut jobs = Jobs::inline();
     let mut out = TeamOutput::default();
     let mut world = World::default();
@@ -431,8 +491,7 @@ fn ticks_that_overlapped_come_out_the_same() {
         let packet = vision_packet(0, i as u32, at(start), &[Vec2::splat(i as f32)], &detections(start));
         let bytes = packet.encode_to_vec();
         perception_packet(&mut perception, Source::Vision, at(start), &bytes, Some(&mut for_perception));
-        let result =
-            perception_step(&mut perception, at(start + 3), at(start + 3), &old, 1, &mut jobs, &mut world);
+        let result = perception_step(&mut perception, at(start + 3), at(start + 3), &old, 1, &mut world);
         assert!(result.is_ok());
         world.published = Some(at(start + 4));
         perception_record(&mut perception, at(start + 5), Some(&mut for_perception));
@@ -501,10 +560,9 @@ fn a_team_that_stalled_does_not_hold_up_the_other() {
         let cfg = Cfg::default();
         let started = session::begin(&root.0, &cfg, 1, START, START, [HEADLESS_ROOM; 3], SIZE).unwrap();
         let [mut for_perception, mut for_yellow, mut for_blue] = started.producers;
-        let mut perception = Perception::new(Some(&for_perception));
-        let mut yellow = Team::new(YELLOW, Some(&for_yellow));
-        let mut blue = Team::new(TeamColor::Blue, Some(&for_blue));
-        let mut jobs = Jobs::inline();
+        let mut perception = Perception::new(Some(&for_perception), Modules::StandIn);
+        let mut yellow = Team::new(YELLOW, Some(&for_yellow), Modules::StandIn);
+        let mut blue = Team::new(TeamColor::Blue, Some(&for_blue), Modules::StandIn);
         let mut world = World::default();
         let time = |step: i64| START + Duration::from_micros(1400 * step);
         let tick = |team: &mut Team, rec: &mut Producer, start, now, world: &World| {
@@ -532,7 +590,7 @@ fn a_team_that_stalled_does_not_hold_up_the_other() {
             let packet = vision_packet(0, step as u32, now, &ball, &detections(step)).encode_to_vec();
             for_perception.wait_for_room();
             perception_packet(&mut perception, Source::Vision, now, &packet, Some(&mut for_perception));
-            perception_step(&mut perception, now, now, &cfg, 1, &mut jobs, &mut world).unwrap();
+            perception_step(&mut perception, now, now, &cfg, 1, &mut world).unwrap();
             perception_record(&mut perception, now, Some(&mut for_perception));
             // Yellow began right after step 20 and got no further until now.
             if step == 20 + stall {
@@ -557,8 +615,8 @@ fn a_team_that_stalled_does_not_hold_up_the_other() {
 fn a_new_recording_has_everything_again() {
     let root = Dir::new("replay-second");
     let cfg = Cfg::default();
-    let mut perception = Perception::new(None);
-    let mut team = Team::new(YELLOW, None);
+    let mut perception = Perception::new(None, Modules::StandIn);
+    let mut team = Team::new(YELLOW, None, Modules::StandIn);
     let mut world = World::default();
     let mut out = TeamOutput::default();
     let mut jobs = Jobs::inline();
@@ -573,7 +631,7 @@ fn a_new_recording_has_everything_again() {
             let packet = vision_packet(0, 1, now, &[Vec2::ONE], &detections(0)).encode_to_vec();
             let rec = recording.then_some(&mut for_perception);
             perception_packet(&mut perception, Source::Vision, now, &packet, rec);
-            perception_step(&mut perception, now, now, &cfg, 1, &mut jobs, &mut world).unwrap();
+            perception_step(&mut perception, now, now, &cfg, 1, &mut world).unwrap();
             perception_record(&mut perception, now, recording.then_some(&mut for_perception));
             let input = TeamInput {
                 start: now,
@@ -759,7 +817,8 @@ fn a_cut_league_log_replays_up_to_the_cut() {
 #[test]
 fn the_command_reports_and_checks() {
     let root = Dir::new("replay-command");
-    let (dir, hash, _) = record_scenario(&root.0);
+    // The command runs the real modules, so it gets a recording of theirs.
+    let (dir, hash, _) = record_scenario_of(&root.0, Modules::Real);
     let config = root.0.join("my.toml");
     fs::write(&config, "shell.safety.manual_timeout = '70ms'").unwrap();
     let tyr = |recording: &Path, options: &[&str]| {
@@ -769,12 +828,23 @@ fn the_command_reports_and_checks() {
     };
     let (code, text) = tyr(&dir, &["--check"]);
     assert_eq!(code, Some(0), "{text}");
-    assert!(text.contains(&format!("all {OUTPUTS} outputs are the same")), "{text}");
+    // The three that a panic cost the stand-ins are there, and roles with every set of commands.
+    let outputs = OUTPUTS + 3 + 2 * TICKS - 30;
+    assert!(text.contains(&format!("all {outputs} outputs are the same")), "{text}");
     assert!(text.contains(&format!("{hash:016x}")), "{text}");
 
     let (code, text) = tyr(&dir, &["--config", config.to_str().unwrap()]);
     assert_eq!(code, Some(0), "differences are expected with another configuration: {text}");
     assert!(text.contains("outputs differ, the first is the Arbitrated of soccer yellow tick 1"), "{text}");
+
+    // Roles that are not there are missed, and in ticks that are not there nobody misses them.
+    let options = Options { modules: Modules::Real, ..OPTIONS };
+    let copy = root.0.join("roles");
+    copy_some(&dir, &copy, |entry| !(is_message(entry, "Roles") && entry.key == 130));
+    let report = replay(&copy, &options);
+    let first = report.first_missing.unwrap();
+    assert_eq!((report.missing, first.what, first.tick), (2, "Roles", 130));
+    assert_eq!((report.compared, report.mismatches), (outputs - 2, 0));
 
     let gaps = root.0.join("gaps");
     copy_some(&dir, &gaps, |entry| !matches!(entry.body, Body::Input(_)));

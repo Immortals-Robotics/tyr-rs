@@ -15,7 +15,7 @@ use proto::robot::udp;
 
 use crate::safety::MAX_PANIC_LIMIT;
 
-/// The whole configuration: the shell and, in time, every module.
+/// The whole configuration: the shell and every module.
 ///
 /// It is plain data without heap memory, so a real-time thread can copy it.
 #[derive(Config, Clone, Copy, Debug, PartialEq)]
@@ -23,6 +23,12 @@ pub struct Cfg {
     pub shell: ShellCfg,
     /// How commands are turned into what each kind of robot and simulator is sent
     pub link: LinkCfg,
+    /// How the filtered world is made of what the cameras see
+    pub vision: vision::Config,
+    /// How the game state is made of what the game controller says
+    pub referee: referee::RefereeCfg,
+    /// The AI, and navigation in it
+    pub soccer: soccer::Config,
 }
 
 #[derive(Config, Clone, Copy, Debug, PartialEq)]
@@ -37,6 +43,11 @@ pub struct ShellCfg {
     /// Threads that help each AI thread with planning. 0 plans on the AI thread alone
     #[config(default = 2, range = 0..=32, user, restart = "process")]
     pub workers: u32,
+    /// Where the random numbers of the AI start. Runs with the same seed and the same inputs
+    /// play the same. A change counts from the next time an AI starts afresh
+    // Not a `u64`: TOML has no integer for the upper half of those, so a recording could not hold it.
+    #[config(default = 1)]
+    pub seed: u32,
     pub safety: SafetyCfg,
     pub recording: RecordingCfg,
     pub network: NetworkCfg,
@@ -72,7 +83,12 @@ impl Teams {
 pub struct SafetyCfg {
     /// A robot under manual or bench control halts when nothing was heard from the person for
     /// this long
-    #[config(default = Duration::from_millis(200), range = Duration::from_millis(50)..=Duration::from_secs(2))]
+    // A longer one would make a robot drive again on the last orders of a person who is gone.
+    #[config(
+        default = Duration::from_millis(200),
+        range = Duration::from_millis(50)..=Duration::from_secs(2),
+        restart = "process"
+    )]
     pub manual_timeout: Duration,
     /// Robots driven by the AI halt when vision has shown nothing new for this long
     #[config(default = Duration::from_millis(150), range = Duration::from_millis(50)..=Duration::from_secs(2))]
@@ -260,6 +276,15 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// The GUI's field pane finds the two by these names, and switches its button off without them.
+    #[test]
+    fn the_region_of_interest_is_where_the_gui_looks_for_it() {
+        let schema = config::schema::<Cfg>();
+        for path in ["vision.roi.enabled", "vision.roi.area"] {
+            assert!(schema.iter().any(|entry| entry.path == path), "{path}");
+        }
+    }
+
     #[test]
     fn defaults_are_valid_and_survive_a_file() {
         let (cfg, problems) = config::from_text::<Cfg>(&config::to_text(&Cfg::default()));
@@ -306,17 +331,17 @@ mod tests {
         assert_eq!(live.version(), snapshot.version);
         assert_eq!(live.poll(), None);
 
-        fs::write(&project, "shell.safety.manual_timeout = '150ms'").unwrap();
+        fs::write(&project, "shell.safety.world_timeout = '120ms'").unwrap();
         assert_eq!(live.poll(), None, "not settled yet");
         let update = live.poll().unwrap();
         let paths: Vec<_> = update.changes.iter().map(|change| change.path.as_str()).collect();
-        assert_eq!(paths, ["shell.workers", "shell.safety.manual_timeout"]);
+        assert_eq!(paths, ["shell.workers", "shell.safety.world_timeout"]);
         assert!(shared.refresh(&mut snapshot));
         assert_eq!(snapshot.version, update.version);
-        assert_eq!(snapshot.value.shell.safety.manual_timeout, Duration::from_millis(150));
+        assert_eq!(snapshot.value.shell.safety.world_timeout, Duration::from_millis(120));
 
         // A broken file changes nothing, and is reported.
-        fs::write(&project, "shell.safety.manual_timeout = ").unwrap();
+        fs::write(&project, "shell.safety.world_timeout = ").unwrap();
         live.poll();
         let version = update.version;
         assert_eq!(live.poll(), Some(Update { version, changes: vec![] }));

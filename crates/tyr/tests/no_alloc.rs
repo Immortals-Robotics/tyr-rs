@@ -11,6 +11,7 @@ use record::buffer::Buffer;
 use record::item::Sites;
 use record::log::Level;
 use record::sink::Context;
+use tyr::modules::Modules;
 use tyr::pipeline::{
     Perception, Team, TeamInput, TeamOutput, World, perception_packet, perception_record, perception_step,
     team_record, team_step,
@@ -96,8 +97,8 @@ fn tick_without_allocating(color: TeamColor, positive: TeamColor, workers: usize
     )
     .expect("a recording in the temporary directory");
     let [mut for_perception, mut for_team] = started.producers;
-    let mut perception = Perception::new(Some(&for_perception));
-    let mut team = Team::new(color, Some(&for_team));
+    let mut perception = Perception::new(Some(&for_perception), Modules::StandIn);
+    let mut team = Team::new(color, Some(&for_team), Modules::StandIn);
     let (mut world, mut out) = (World::default(), TeamOutput::default());
     let mut jobs = jobs::Jobs::new(workers, "worker", None);
     let robots: Vec<_> = (0..11)
@@ -125,7 +126,7 @@ fn tick_without_allocating(color: TeamColor, positive: TeamColor, workers: usize
         let order = ManualOrder::GoTo { target: base::Vec2::splat(tick as f32), facing };
         operator.manual.orders.insert(RobotId::from_index(3), order);
         let mut step = || {
-            let step = perception_step(&mut perception, now, now, &cfg, 1, &mut jobs, &mut world);
+            let step = perception_step(&mut perception, now, now, &cfg, 1, &mut world);
             assert!(step.is_ok());
             perception_record(&mut perception, now, recording.then_some(&mut for_perception));
             let input = TeamInput {

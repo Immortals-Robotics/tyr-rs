@@ -1,11 +1,10 @@
 //! For the tests that start a simulator on real sockets.
 
-use std::net::UdpSocket;
+#[path = "../../../tyr/tests/common/ports.rs"]
+mod ports;
 
-/// Asks the OS for free UDP ports on loopback and releases them. All are held until the last
-/// is chosen, so they differ. Another process can still take one before the simulator binds
-/// it; the simulator then fails to start, and the test says so.
+/// Free ports that no other test gets, and that the OS does not hand to a socket which asks for
+/// any port, as the clients of the tests that run at the same time do.
 pub(crate) fn free_ports<const N: usize>() -> [u16; N] {
-    let sockets: [UdpSocket; N] = core::array::from_fn(|_| UdpSocket::bind("127.0.0.1:0").expect("bind"));
-    sockets.map(|socket| socket.local_addr().expect("local_addr").port())
+    core::array::from_fn(|_| ports::free_port())
 }

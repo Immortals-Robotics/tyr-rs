@@ -17,7 +17,8 @@ use proto::referee::{Command, Stage};
 use record::recorder::{Recorder, Stats};
 use record::store::SegmentSize;
 use tyr::headless::{Headless, referee_packet, vision_packet};
-use tyr::modules::{PANIC_CAMERA, PANIC_COUNTER};
+use tyr::modules::Modules;
+use tyr::modules::standin::{PANIC_CAMERA, PANIC_COUNTER};
 use tyr::shell_cfg::Cfg;
 use tyr::streams::{HEADLESS_ROOM, Source};
 use tyr::{guard, session};
@@ -56,17 +57,21 @@ pub fn id(index: usize) -> RobotId {
 }
 
 /// A driver that records to a new session in `root`.
-pub fn recording(root: &Path, jobs: Jobs) -> (Headless, Recorder, PathBuf) {
+pub fn recording(root: &Path, jobs: Jobs, modules: Modules) -> (Headless, Recorder, PathBuf) {
     let cfg = Cfg::default();
     let started = session::begin(root, &cfg, 1, START, START, [HEADLESS_ROOM], SIZE).unwrap();
     let [rec] = started.producers;
-    (Headless::new(&cfg, 1, jobs, Some(rec)), started.recorder, started.dir)
+    (Headless::new(&cfg, 1, jobs, Some(rec), modules), started.recorder, started.dir)
 }
 
 /// Records the whole scenario and returns where it is, the hash of its outputs and the counters.
 pub fn record_scenario(root: &Path) -> (PathBuf, u64, Stats) {
-    let (mut headless, recorder, dir) = recording(root, Jobs::inline());
-    play(&mut headless);
+    record_scenario_of(root, Modules::StandIn)
+}
+
+pub fn record_scenario_of(root: &Path, modules: Modules) -> (PathBuf, u64, Stats) {
+    let (mut headless, recorder, dir) = recording(root, Jobs::inline(), modules);
+    play(&mut headless, modules);
     let (stats, result) = recorder.stop();
     result.unwrap();
     assert_eq!((stats.records_dropped, stats.records_too_large, stats.debug_dropped), (0, 0, 0));
@@ -91,8 +96,9 @@ pub fn detections(ms: i64) -> Vec<(TeamColor, RobotId, Vec2, Angle)> {
 
 /// Two cameras, a referee with a script, two teams that are each switched off for a while, a person who
 /// takes a robot, presses the stop and arms it again, two changes of the configuration, packets that make no sense, and one
-/// panic each in vision, in the referee and in an AI.
-pub fn play(h: &mut Headless) {
+/// panic each in vision, in the referee and in an AI if they are stand-ins.
+pub fn play(h: &mut Headless, modules: Modules) {
+    let panics = modules == Modules::StandIn;
     guard::install_hook();
     let mut feedback = TeamColor::BOTH.map(|team| Feedback { team, ..Feedback::default() });
     for ms in (0..LENGTH).step_by(5) {
@@ -121,7 +127,7 @@ pub fn play(h: &mut Headless) {
             h.feed(Source::Referee, now, b"");
         }
         let panicked = h.perceive(now).is_err();
-        assert_eq!(panicked, ms == 5600 || ms == 5700);
+        assert_eq!(panicked, panics && (ms == 5600 || ms == 5700));
 
         if ms % 10 == 0 {
             for team in TeamColor::BOTH {
@@ -132,7 +138,7 @@ pub fn play(h: &mut Headless) {
                 }
                 let operator = operator_at(team, ms);
                 let out = h.tick_team(team, now, &operator, &feedback[team.index()]);
-                assert_eq!(out.panic.is_some(), team == YELLOW && ms == 6100);
+                assert_eq!(out.panic.is_some(), panics && team == YELLOW && ms == 6100);
             }
         }
     }

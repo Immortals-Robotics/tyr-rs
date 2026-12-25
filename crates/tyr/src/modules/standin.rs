@@ -1,0 +1,197 @@
+//! Tiny modules for the tests of the shell.
+//!
+//! They filter nothing and play nothing. Like the real ones they are pure: the same calls give
+//! the same results, on any number of workers. And what a driver hands them shows in what they
+//! make, the step, the index, the arrival of the world and the feedback too, so that a replay that gets one of them wrong
+//! gives other outputs. A few inputs make them panic, which nothing does to the real ones on
+//! purpose.
+
+use base::containers::FixedVec;
+use base::ids::{MAX_ROBOTS, RobotId};
+use base::msg::raw::Command;
+use base::msg::{
+    BallState, Commands, Dribbler, Facing, GameState, ManualOrder, RefereeState, RobotCommand, RobotState,
+    WorldFrame,
+};
+use base::time::{Duration, Timestamp};
+use base::{Angle, RobotArray, Vec2};
+use jobs::Jobs;
+use record::{Color, draw, log, plot};
+
+use super::VisionInput;
+use crate::shell_cfg::Cfg;
+
+/// The stand-in for vision panics when this camera sends a frame, so that tests can see what a
+/// panic does. The real modules have nothing like it.
+pub const PANIC_CAMERA: u32 = u32::MAX;
+/// The same for the referee, on a packet with this `command_counter`.
+pub const PANIC_COUNTER: u32 = u32::MAX;
+
+#[derive(Default)]
+pub struct Vision {
+    world: WorldFrame,
+}
+
+/// Every robot and the ball are where they were last detected, and a robot moves as fast as that
+/// changed over the step. Everything in `out` is overwritten but the `id`, which the pipeline
+/// counts, and the referee's state, which [`obey`] makes.
+pub fn see(state: &mut Vision, input: &VisionInput<'_>, _cfg: &Cfg, out: &mut WorldFrame) {
+    let world = &mut state.world;
+    let before = world.robots;
+    // Half of it on odd ticks, for the index to show.
+    let quality = if input.tick.index.is_multiple_of(2) { 1.0 } else { 0.5 };
+    if let Some(geometry) = input.geometry {
+        world.field = geometry.field;
+    }
+    for frame in input.frames {
+        assert!(frame.camera != PANIC_CAMERA, "a test asked vision to panic");
+        // As if the packet took no time to get here.
+        let age = frame.sent - frame.captured;
+        let captured = (frame.arrival - age).min(frame.arrival);
+        world.time = world.time.max(captured);
+        if let Some(ball) = frame.balls.first() {
+            world.ball = Some(BallState {
+                position: ball.position.extend(0.0),
+                last_seen: captured,
+                ..BallState::default()
+            });
+        }
+        for (robots, detections) in world.robots.iter_mut().zip(&frame.robots) {
+            for seen in detections {
+                let angle = seen.angle.or(robots.get(seen.id).map(|robot| robot.angle));
+                let robot = RobotState {
+                    position: seen.position,
+                    angle: angle.unwrap_or_default(),
+                    last_seen: captured,
+                    quality,
+                    ..RobotState::default()
+                };
+                robots.insert(seen.id, robot);
+            }
+        }
+    }
+    let dt = input.tick.dt.as_secs_f32();
+    for (robots, before) in world.robots.iter_mut().zip(&before) {
+        for (id, robot) in robots.iter_mut() {
+            if let Some(before) = before.get(id)
+                && dt > 0.0
+            {
+                robot.velocity = (robot.position - before.position) / dt;
+            }
+        }
+    }
+    log::info!("{} frames", input.frames.len());
+    let ball = world.ball.map_or(Vec2::ZERO, |ball| ball.position.truncate());
+    draw::circle(ball, world.ball_model.radius, Color::ORANGE);
+    *out = WorldFrame { id: out.id, referee: out.referee, ..*world };
+}
+
+#[derive(Default)]
+pub struct Referee {
+    state: RefereeState,
+    /// Arrival of the newest packet.
+    heard: Option<Timestamp>,
+}
+
+/// The newest command is the state of the game.
+pub fn obey(referee: &mut Referee, input: &referee::Input<'_>, _cfg: &Cfg, out: &mut RefereeState) {
+    const SILENCE: Duration = Duration::from_secs(1);
+    let Referee { state, heard } = referee;
+    let now = input.tick.time;
+    if let Some(packet) = input.packets.last() {
+        assert!(packet.command_counter != PANIC_COUNTER, "a test asked the referee to panic");
+        let game = match packet.command {
+            Command::Halt => GameState::Halt,
+            Command::NormalStart | Command::ForceStart => GameState::Running,
+            _ => GameState::Stop,
+        };
+        state.set_game(game, now);
+        state.positive_half = packet.positive_half.unwrap_or(state.positive_half);
+        state.action_time_left = packet.action_time_left;
+        state.goalkeepers = packet.goalkeepers;
+        state.max_robots = packet.max_robots;
+        *heard = Some(packet.arrival);
+    }
+    if heard.is_some_and(|heard| now - heard > SILENCE) {
+        state.set_game(GameState::Lost, now);
+    }
+    log::info!("{} packets, {:?}, ball {}", input.packets.len(), state.game, input.ball.is_some());
+    *out = *state;
+}
+
+/// The state of soccer and nav for one team.
+#[derive(Default)]
+pub struct Ai {
+    ticks: u64,
+}
+
+/// One tick. `commands` comes in empty.
+///
+/// Robots with a `GoTo` drive straight there and all others halt. Without `play` the robots that
+/// nobody holds get no command. The dribbler, also that of a robot that halts, tells what the tick
+/// was given; it is far too slow and weak to move anything.
+///
+/// # Panics
+/// On a `GoTo` to a place that is not finite, so that tests can see what a panic does. The real
+/// AI must ignore such an order. (The arbiter halts that robot either way.)
+pub fn think(
+    state: &mut Ai,
+    input: &soccer::Input<'_>,
+    _cfg: &Cfg,
+    jobs: &mut Jobs,
+    commands: &mut Commands,
+) {
+    #[derive(Clone, Copy, Default)]
+    struct Plan {
+        id: RobotId,
+        robot: RobotState,
+        command: RobotCommand,
+    }
+    state.ticks += 1;
+    let robots: &RobotArray<RobotState> = input.world.team(input.team);
+    let ours = robots.iter().filter(|(id, _)| input.play || input.manual.orders.get(*id).is_some());
+    let mut plans: FixedVec<Plan, MAX_ROBOTS> =
+        ours.map(|(id, &robot)| Plan { id, robot, command: RobotCommand::HALT }).collect();
+    // In 10 s, far from the numbers it is added to. No arrival is one that no test comes near.
+    let age = input.world_arrival.map_or(0.25, |arrival| 0.1 * (input.tick.time - arrival).as_secs_f32());
+    jobs.for_each(&mut plans, |_, plan| {
+        if let Some(ManualOrder::GoTo { target, facing }) = input.manual.orders.get(plan.id) {
+            assert!(target.is_finite(), "robot {} was sent to {target}", plan.id);
+            plan.command = go_to(&plan.robot, *target, *facing);
+        }
+        let contact = input.feedback.robots.get(plan.id).is_some_and(|robot| robot.ball_contact);
+        let odd = !input.tick.index.is_multiple_of(2);
+        plan.command.dribbler = Some(Dribbler {
+            speed: input.tick.dt.as_millis_f32(),
+            force: f32::from(u8::from(contact)) + 0.5 * f32::from(u8::from(odd)) + age,
+        });
+    });
+    for plan in &plans {
+        commands.robots.insert(plan.id, plan.command);
+        if let Some(ManualOrder::GoTo { target, .. }) = input.manual.orders.get(plan.id) {
+            draw::arrow(plan.robot.position, *target, Color::GREEN);
+        }
+    }
+    plot!("commanded robots", commands.robots.len() as f32);
+    log::info!("tick {} with {} robots", state.ticks, plans.len());
+}
+
+fn go_to(robot: &RobotState, target: Vec2, facing: Facing) -> RobotCommand {
+    /// mm/s.
+    const MAX_SPEED: f32 = 1000.0;
+    /// 1/s.
+    const GAIN: f32 = 2.0;
+    let way = target - robot.position;
+    let target_angle = match facing {
+        Facing::Angle { angle } => angle,
+        Facing::Point { point } if point == robot.position => robot.angle,
+        Facing::Point { point } => Angle::from_vec(point - robot.position),
+    };
+    RobotCommand {
+        halt: false,
+        velocity: (way * GAIN).clamp_length_max(MAX_SPEED),
+        angle: robot.angle,
+        target_angle,
+        ..RobotCommand::HALT
+    }
+}

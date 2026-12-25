@@ -52,7 +52,7 @@
 //! 9 sites          tick index               descriptions of call sites, see `item`
 //! ```
 //!
-//! The `TickRecord` of a tick, 116 bytes. An option is a byte, 0 or 1, and then the value,
+//! The `TickRecord` of a tick, 125 bytes. An option is a byte, 0 or 1, and then the value,
 //! which is zero when there is none. A range is its start and its end, which is not in it.
 //!
 //! ```text
@@ -60,13 +60,14 @@
 //!    8  i64          time the module was given, ns
 //!   16  i64          step the module was given, ns
 //!   24  option i64   arrival of the newest packet in its world, ns
-//!   33  option i64   when that world was published, ns
-//!   42  option i64   when its commands were sent, ns
-//!   51  option u64   sequence number of its world
-//!   60  range of u64 sequence numbers of the inputs, over all sockets
-//!   76  range of u64 sequence numbers of the feedback
-//!   92  range of u64 sequence numbers of the manual input
-//!  108  u64          config version
+//!   33  option i64   arrival of the newest camera frame in its world, ns
+//!   42  option i64   when that world was published, ns
+//!   51  option i64   when its commands were sent, ns
+//!   60  option u64   sequence number of its world
+//!   69  range of u64 sequence numbers of the inputs, over all sockets
+//!   85  range of u64 sequence numbers of the feedback
+//!  101  range of u64 sequence numbers of the manual input
+//!  117  u64          config version
 //! ```
 //!
 //! The rows are the record headers. Keeping them together instead of in front of each
@@ -110,7 +111,7 @@ use crate::segment::{self, Header, Row, SegmentWriter};
 /// It goes up when a build that knows only the old number would misread a session: the layout of
 /// segments, rows or records changes, or what a field means. A message type that changes needs
 /// none, because a session describes its types. Compare it with [`crate::sessions::Session::version`].
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 #[derive(Debug)]
 pub enum Error {
@@ -215,6 +216,9 @@ pub struct TickRecord {
     pub dt: Duration,
     /// Arrival of the newest packet in the world this tick used.
     pub packet_arrival: Option<Timestamp>,
+    /// The same of the newest camera frame: a packet can also be the game controller's, or have
+    /// no detections.
+    pub frame_arrival: Option<Timestamp>,
     pub world_published: Option<Timestamp>,
     pub commands_sent: Option<Timestamp>,
     /// Sequence number of the world frame, `None` when the tick ran without one.
@@ -230,7 +234,7 @@ pub struct TickRecord {
 
 /// Bytes of a [`TickRecord`] in a payload. Module, team, index, start and `panicked` are in the
 /// row.
-pub(crate) const TICK_BYTES: usize = 3 * 8 + 4 * 9 + 7 * 8;
+pub(crate) const TICK_BYTES: usize = 3 * 8 + 5 * 9 + 7 * 8;
 
 impl TickRecord {
     pub(crate) fn encode(&self) -> [u8; TICK_BYTES] {
@@ -245,6 +249,7 @@ impl TickRecord {
         put(rest, self.time);
         put(rest, self.dt);
         put(rest, self.packet_arrival);
+        put(rest, self.frame_arrival);
         put(rest, self.world_published);
         put(rest, self.commands_sent);
         put(rest, self.world);
@@ -276,6 +281,7 @@ impl TickRecord {
             time: take(rest)?,
             dt: take(rest)?,
             packet_arrival: take(rest)?,
+            frame_arrival: take(rest)?,
             world_published: take(rest)?,
             commands_sent: take(rest)?,
             world: take(rest)?,
@@ -545,8 +551,8 @@ mod tests {
     fn a_tick_has_the_documented_layout() {
         let tick = TickRecord { inputs: 17..20, feedback: 5..9, config_version: 6, ..TickRecord::default() };
         let bytes = tick.encode();
-        assert_eq!(bytes.len(), 116);
-        assert_eq!((bytes[60], bytes[68], bytes[76], bytes[84], bytes[108]), (17, 20, 5, 9, 6));
+        assert_eq!(bytes.len(), 125);
+        assert_eq!((bytes[69], bytes[77], bytes[85], bytes[93], bytes[117]), (17, 20, 5, 9, 6));
     }
 
     #[test]
@@ -560,6 +566,7 @@ mod tests {
             time: Timestamp::from_nanos(900),
             dt: Duration::from_millis(10),
             packet_arrival: Some(Timestamp::from_nanos(500)),
+            frame_arrival: Some(Timestamp::from_nanos(400)),
             world_published: None,
             commands_sent: Some(Timestamp::from_nanos(1_900)),
             world: Some(41),
