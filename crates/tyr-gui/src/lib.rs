@@ -7,6 +7,7 @@
 //!
 //! - [`source`] opens a session and indexes it on a worker thread ([`index`]).
 //! - [`transport`] is the one time cursor; every pane shows the session at that moment.
+//! - [`ops`] is what the shell recorded about people and robots: owners, halts, reports.
 //! - [`panes`] are the docked views; [`widgets`] is what they share.
 //! - [`demo`] writes a made-up session, for trying the viewer without a stack.
 //!
@@ -21,6 +22,7 @@ pub mod index;
 pub mod layout;
 pub mod link;
 pub mod numfmt;
+pub mod ops;
 pub mod panes;
 pub mod settings;
 pub mod sites;

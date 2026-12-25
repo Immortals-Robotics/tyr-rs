@@ -706,6 +706,26 @@ pub fn write(dir: &Path, start: Timestamp, seconds: f64) -> Result<(), Error> {
     Ok(())
 }
 
+/// Writes a finished session as [`write`] does, and lets `step` give the made-up stack orders
+/// ten times a second. It is told the seconds since the start and the time.
+#[cfg(test)]
+pub(crate) fn write_with(
+    dir: &Path,
+    start: Timestamp,
+    seconds: f64,
+    mut step: impl FnMut(&mut Stack, f64, Timestamp),
+) -> Result<(), Error> {
+    let mut demo = Demo::create(dir, start, false)?;
+    for tenth in 0..(seconds * 10.0) as i64 {
+        let now = start + Duration::from_millis(tenth * 100);
+        demo.run(now)?;
+        step(&mut demo.stack, tenth as f64 / 10.0, now);
+    }
+    demo.run(start + Duration::from_secs_f64(seconds))?;
+    demo.writer.close();
+    Ok(())
+}
+
 /// The time of the system clock.
 pub fn now() -> Timestamp {
     let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos() as i64);
