@@ -183,5 +183,11 @@ are in [io.md](io.md): a missing placement position and an unknown side.
 - The module trusts two things of vision: that the first place it gives for a ball it has found
   again is a good one, and that `last_seen` is on our clock. A bad first place makes a kick out of
   nothing; a clock that runs behind keeps a penalty at `Ready`.
-- The module has run on game logs built in its own tests only. `referee` test
-  `gamelog::a_published_log` replays any league log named by `TYR_GAMELOG`.
+- Replayed on three league logs with `TYR_GAMELOG=<file> cargo test -p referee a_published_log`,
+  which checks the rules of `invariants.rs` on every tick: RoboCup 2026 Division A RobôCin
+  against TIGERs Mannheim (2026-07-05), Division B Warthog Robotics against TRAPS (2026-07-05),
+  and RoboCup 2023 Division A TIGERs Mannheim against ZJUNlict (2023-07-09), which ends in a
+  shootout. No check failed. Of 160 kicks, 153 ended by the ball, 3 by the countdown and 4 by
+  the next command; the six penalties of the shootout went to `InPlay` 0.5 to 1 s after the
+  normal start. Not in these logs: a penalty during normal play, a penalty whose ball never
+  moves, and a game controller that goes silent while vision goes on.
