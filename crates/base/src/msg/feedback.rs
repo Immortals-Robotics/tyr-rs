@@ -1,5 +1,6 @@
 //! What the robots report about themselves.
 
+use crate::Record;
 use glam::Vec3;
 
 use crate::containers::{FixedVec, RobotArray};
@@ -11,8 +12,7 @@ pub const MOTORS: usize = 5;
 
 /// The newest report of every robot of one team. The link removes a robot that has stopped
 /// reporting, simulated or real, so an old ball contact cannot linger.
-// + Record
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct Feedback {
     pub team: TeamColor,
@@ -21,8 +21,7 @@ pub struct Feedback {
 
 /// Readings arrive in separate packets; each is `None` until the first one. The simulator
 /// reports `ball_contact` only.
-// + Record
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct RobotFeedback {
     /// When the newest packet of any kind arrived.
@@ -42,8 +41,7 @@ pub struct RobotFeedback {
 }
 
 /// In the robot's own frame.
-// + Record
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct Imu {
     /// mm/s².
@@ -54,8 +52,7 @@ pub struct Imu {
 
 /// In the motor controller's own unit, which the robot protocol does not state. For plotting
 /// one against the other only.
-// + Record
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct Motor {
     pub target: f32,
@@ -63,8 +60,7 @@ pub struct Motor {
 }
 
 /// The kicker's capacitor board.
-// + Record
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct Kicker {
     pub state: KickerState,
@@ -75,8 +71,7 @@ pub struct Kicker {
     pub faults: KickerFaults,
 }
 
-// + Record
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum KickerState {
     #[default]
@@ -86,8 +81,7 @@ pub enum KickerState {
     Discharging,
 }
 
-// + Record
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct KickerFaults {
     pub invalid_command: bool,

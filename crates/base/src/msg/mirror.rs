@@ -9,19 +9,7 @@
 use glam::{Vec2, Vec3};
 
 use super::{Aim, BallState, Commands, Facing, GameState, Manual, ManualOrder, RefereeState, WorldFrame};
-use crate::angle::Angle;
 use crate::ids::TeamColor;
-use crate::math::PI;
-
-/// Exact for angles that are a multiple of 2⁻²² rad, which is the spacing of `f32` near π.
-/// A finer angle is rounded to that once (at most 2⁻²³ rad, 0.000007°) and is exact from then
-/// on. No `f32` half turn can do better: there are more floats near 0 than near π.
-///
-/// `Angle::opposite` goes through ±2π, where floats are coarser, and so is not exact.
-fn half_turn(angle: Angle) -> Angle {
-    let rad = angle.rad();
-    Angle::from_rad(if rad >= 0.0 { rad - PI } else { rad + PI })
-}
 
 fn half_turn_xy(v: Vec3) -> Vec3 {
     Vec3::new(-v.x, -v.y, v.z)
@@ -52,9 +40,16 @@ impl WorldFrame {
         for (_, robot) in robots.iter_mut().flat_map(|team| team.iter_mut()) {
             half_turn_point(&mut robot.position);
             half_turn_point(&mut robot.velocity);
-            robot.angle = half_turn(robot.angle);
+            robot.angle = robot.angle.opposite();
         }
-        let RefereeState { game, since: _, action_time_left: _, positive_half, goalkeepers: _ } = referee;
+        let RefereeState {
+            game,
+            since: _,
+            action_time_left: _,
+            positive_half,
+            goalkeepers: _,
+            max_robots: _,
+        } = referee;
         if let GameState::BallPlacement { target, .. } = game {
             half_turn_point(target);
         }
@@ -67,8 +62,8 @@ impl Commands {
     pub fn mirror(&mut self) {
         for (_, command) in self.robots.iter_mut() {
             half_turn_point(&mut command.velocity);
-            command.angle = half_turn(command.angle);
-            command.target_angle = half_turn(command.target_angle);
+            command.angle = command.angle.opposite();
+            command.target_angle = command.target_angle.opposite();
         }
     }
 }
@@ -82,7 +77,7 @@ impl Manual {
                 ManualOrder::GoTo { target, facing } => {
                     half_turn_point(target);
                     match facing {
-                        Facing::Angle { angle } => *angle = half_turn(*angle),
+                        Facing::Angle { angle } => *angle = angle.opposite(),
                         Facing::Point { point } => half_turn_point(point),
                     }
                 }
@@ -108,7 +103,9 @@ impl Manual {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::angle::Angle;
     use crate::ids::RobotId;
+    use crate::math::PI;
     use crate::msg::{Dribbler, Kick, RobotCommand, RobotState};
     use crate::time::Timestamp;
 
@@ -239,17 +236,17 @@ mod tests {
     #[test]
     fn angles_off_the_grid_round_once() {
         assert_eq!(PI / GRID, (PI / GRID).round(), "π itself is on the grid");
-        assert_eq!(half_turn(Angle::ZERO), Angle::HALF_TURN);
-        assert_eq!(half_turn(Angle::HALF_TURN), Angle::ZERO);
+        assert_eq!(Angle::ZERO.opposite(), Angle::HALF_TURN);
+        assert_eq!(Angle::HALF_TURN.opposite(), Angle::ZERO);
         let mut rng = Rng::new(42);
-        assert!((0..1000).map(|_| rng.grid_angle()).any(|a| a.opposite().opposite() != a));
+        assert!((0..1000).map(|_| rng.grid_angle()).all(|a| a.opposite().opposite() == a));
         let tiny = [1e-7, -1e-7, 1e-20, -1e-20].map(Angle::from_rad);
         for angle in (0..100_000).map(|_| Angle::from_rad(rng.unit() * 3.1)).chain(tiny) {
-            let turned = half_turn(angle);
-            let back = half_turn(turned);
+            let turned = angle.opposite();
+            let back = turned.opposite();
             assert!((turned.sin() + angle.sin()).abs() < 1e-6 && (turned.cos() + angle.cos()).abs() < 1e-6);
             assert!(angle.distance(back) <= GRID / 2.0, "{:e}", angle.rad());
-            assert_eq!(half_turn(back), turned, "{:e}", angle.rad());
+            assert_eq!(back.opposite(), turned, "{:e}", angle.rad());
         }
     }
 
@@ -305,7 +302,7 @@ mod tests {
         let to = |target, facing| ManualOrder::GoTo { target, facing };
         assert_eq!(
             mirrored(to(point, Facing::Angle { angle })),
-            to(-point, Facing::Angle { angle: half_turn(angle) })
+            to(-point, Facing::Angle { angle: angle.opposite() })
         );
         assert_eq!(mirrored(to(point, Facing::Point { point })), to(-point, Facing::Point { point: -point }));
         let aim = |point| ManualOrder::OneTouch { aim: Aim::Point { point }, kick };

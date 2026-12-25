@@ -129,10 +129,12 @@ impl Angle {
         self.distance(a) + self.distance(b) <= a.distance(b) + tolerance
     }
 
-    /// The opposite direction.
+    /// The opposite direction. Exact for every angle that is a multiple of 2⁻²² rad, and
+    /// within one rounding step otherwise: it adds or subtracts π towards zero, where
+    /// floats are finer, instead of going through ±2π.
     #[inline]
     pub fn opposite(self) -> Self {
-        self + Self::HALF_TURN
+        Self::from_rad(if self.0 >= 0.0 { self.0 - PI } else { self.0 + PI })
     }
 }
 

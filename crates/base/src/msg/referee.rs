@@ -1,12 +1,12 @@
 //! The state of the game as the referee module understands it.
 
+use crate::Record;
 use glam::Vec2;
 
 use crate::ids::{RobotId, TeamColor};
 use crate::time::{Duration, Timestamp};
 
-// + Record
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct RefereeState {
     pub game: GameState,
@@ -19,11 +19,13 @@ pub struct RefereeState {
     pub positive_half: TeamColor,
     /// Indexed by [`TeamColor::index`]. `None` until the game controller names a valid id.
     pub goalkeepers: [Option<RobotId>; 2],
+    /// How many robots each team may have on the field right now (cards lower it). Indexed
+    /// by [`TeamColor::index`]. `None` when the game controller does not say.
+    pub max_robots: [Option<u8>; 2],
 }
 
 /// The game states of the SSL rules, each with what it needs to be acted on.
-// + Record
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(u8)]
 pub enum GameState {
     /// No referee heard yet, or none for too long. Robots stay still, except under manual

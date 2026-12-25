@@ -140,3 +140,14 @@ their test comes with it.
 - What Rust does: turns by 180° about the centre, so left stays left. Anything that prefers
   one y side picks the other one, in world coordinates, when we defend +x.
 - Parity: soccer is compared at scenario level only.
+
+### The robot limit after cards is carried
+- Kind: bug
+- TyrSharp: `Common/Data/Ssl/Gc/TeamInfo.cs:56` at 568d84c
+- What C# does: decodes `max_allowed_bots` and never reads it, so the AI keeps every robot
+  on the field after a yellow or red card and collects a "too many robots" foul.
+- What Rust does: `RefereeState::max_robots` carries the limit for both teams. Acting on it
+  is the soccer port's job.
+- Test: `base` test `messages_record::a_full_world_frame_round_trips` covers the field; the
+  behaviour needs a soccer scenario test.
+- Parity: none in `base`.

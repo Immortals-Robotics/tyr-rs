@@ -21,11 +21,11 @@ pub use manual::{Aim, CommandOwner, Facing, Manual, ManualOrder};
 pub use referee::{GameState, RefereeState};
 pub use world::{BallModel, BallState, RobotState, WorldFrame};
 
+use crate::Record;
 use crate::time::{Duration, Timestamp};
 
 /// What a module knows about time in one tick.
-// + Record
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct TickInfo {
     /// Counts up by one per tick of this module.

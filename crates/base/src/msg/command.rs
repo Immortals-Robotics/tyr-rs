@@ -1,6 +1,7 @@
 //! What a robot is told to do, in physical units. The robot link turns these into device
 //! units with the calibration of each robot.
 
+use crate::Record;
 use glam::Vec2;
 
 use crate::angle::Angle;
@@ -9,8 +10,7 @@ use crate::ids::TeamColor;
 use crate::time::Timestamp;
 
 /// One tick's commands for one team. A robot that is not present gets no command.
-// + Record
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct Commands {
     pub team: TeamColor,
@@ -19,8 +19,7 @@ pub struct Commands {
     pub robots: RobotArray<RobotCommand>,
 }
 
-// + Record
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct RobotCommand {
     /// Stop, and discharge the kicker. The other fields are then ignored.
@@ -38,8 +37,7 @@ pub struct RobotCommand {
     pub dribbler: Option<Dribbler>,
 }
 
-// + Record
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(u8)]
 pub enum Kick {
     #[default]
@@ -50,8 +48,7 @@ pub enum Kick {
     Chip { distance: f32 },
 }
 
-// + Record
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct Dribbler {
     /// Speed of the bar's surface, mm/s. Positive pulls the ball in.

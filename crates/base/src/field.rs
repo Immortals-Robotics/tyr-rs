@@ -3,7 +3,10 @@
 //! "Own" shapes are at -x and "opponent" shapes at +x, which is what the soccer AI sees after
 //! side normalisation. In world coordinates they are simply the goals at -x and +x.
 
+use crate::Record;
 use glam::Vec2;
+
+use crate::geom::Rect;
 
 /// Which size of field, for the dimensions that vision may leave out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -15,8 +18,7 @@ pub enum Division {
 }
 
 /// Everything in mm. Lengths between lines are measured between line centres.
-// + Record
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct FieldGeometry {
     /// Between the goal lines, along x.
@@ -39,14 +41,6 @@ pub struct FieldGeometry {
     pub line_thickness: f32,
     /// The largest robot the rules allow. Used as the radius of every robot.
     pub robot_radius: f32,
-}
-
-/// An axis-aligned rectangle with `min <= max` on both axes.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
-pub struct Rect {
-    pub min: Vec2,
-    pub max: Vec2,
 }
 
 impl FieldGeometry {

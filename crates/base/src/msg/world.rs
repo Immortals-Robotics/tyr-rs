@@ -1,5 +1,6 @@
 //! What perception publishes: one consistent snapshot of the field.
 
+use crate::Record;
 use glam::{Vec2, Vec3};
 
 use super::referee::RefereeState;
@@ -10,8 +11,7 @@ use crate::ids::TeamColor;
 use crate::time::Timestamp;
 
 /// The filtered world at one moment, with the rules and the geometry in force at that moment.
-// + Record
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct WorldFrame {
     /// Counts up by one per published frame. The tick table refers to frames by it.
@@ -35,8 +35,7 @@ impl WorldFrame {
     }
 }
 
-// + Record
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct RobotState {
     /// Centre of the robot, mm.
@@ -55,8 +54,7 @@ pub struct RobotState {
 }
 
 /// The ball, with everything the trajectory model needs to predict it.
-// + Record
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct BallState {
     /// Mm. `z` is the height above the rolling position, so a ball on the ground has 0.
@@ -82,8 +80,7 @@ impl BallState {
 ///
 /// They come from config or, when enabled, from the vision geometry packet, so they are data
 /// in the frame. The default is TyrSharp's tuning.
-// + Record
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct BallModel {
     /// Mm.

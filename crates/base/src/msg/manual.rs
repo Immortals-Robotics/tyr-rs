@@ -1,5 +1,6 @@
 //! Control by hand, as data.
 
+use crate::Record;
 use glam::Vec2;
 
 use super::command::{Kick, RobotCommand};
@@ -13,8 +14,7 @@ use crate::time::Timestamp;
 /// The GUI sends this repeatedly while it holds any robot. When `time` gets too old the
 /// robots in `orders` halt; they do not go back to the AI, because a person was near them.
 /// Leaving a robot out of `orders` is what gives it back.
-// + Record
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct Manual {
     pub team: TeamColor,
@@ -24,8 +24,7 @@ pub struct Manual {
 }
 
 /// Points are mm.
-// + Record
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(u8)]
 pub enum ManualOrder {
     /// Stay still.
@@ -68,16 +67,14 @@ pub enum ManualOrder {
     },
 }
 
-// + Record
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, PartialEq)]
 #[repr(u8)]
 pub enum Facing {
     Angle { angle: Angle },
     Point { point: Vec2 },
 }
 
-// + Record
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Record, Clone, Copy, Debug, PartialEq)]
 #[repr(u8)]
 pub enum Aim {
     Point {
@@ -88,8 +85,7 @@ pub enum Aim {
 }
 
 /// The one source that commands a robot.
-// + Record
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CommandOwner {
     #[default]
