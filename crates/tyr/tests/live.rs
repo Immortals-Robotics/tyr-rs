@@ -338,10 +338,11 @@ impl Rig {
     fn wait_cause(&self, i: usize, cause: HaltCause) -> RobotCommand {
         let mut sessions = fs::read_dir(self.dir.0.join("sessions")).unwrap();
         let mut reader = Reader::open(&sessions.next().unwrap().unwrap().path()).unwrap();
-        let ty = reader.type_of::<Arbitrated>().unwrap().number;
-        let stream = StreamId::message(Module::Shell as u8, Some(YELLOW), ty);
         wait_for(&format!("robot {i} halts for {cause:?}"), || {
             reader.poll().unwrap();
+            // Not there before the first tick.
+            let ty = reader.type_of::<Arbitrated>()?.number;
+            let stream = StreamId::message(Module::Shell as u8, Some(YELLOW), ty);
             let Body::Message(message) = reader.get(*reader.stream(stream).last()?).unwrap().body else {
                 panic!()
             };
