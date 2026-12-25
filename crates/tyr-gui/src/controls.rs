@@ -1,0 +1,637 @@
+//! What the window always shows of the running stack: whether there is one, the emergency
+//! stop, the switch of each team's AI, the robots held by hand, and what the stack refused.
+//!
+//! These are in the top bar and not in a pane because they must be in reach whatever the
+//! dock shows. The stop in particular acts on the stack that is running now, also while the
+//! screen shows an old recording. Nothing here appears or goes in a way that moves another
+//! control: a click that was aimed at one thing must not land on another. The button that
+//! lifts the stop has a place where nothing else ever is, and does nothing for the first
+//! moment after a stop came up.
+//!
+//! The stop is taken whenever there is a link, connected or not: a stack that does not
+//! answer may only hang, and the link still gets a stop to it.
+
+use std::time::{Duration, Instant};
+
+use base::msg::Manual;
+use base::msg::control::Request;
+use base::{TeamColor, Timestamp};
+use egui::{Button, Color32, Key, Modifiers, RichText, Ui};
+
+use crate::link::{Refusal, STOP_KEPT};
+use crate::panes::{Robot, Stack};
+use crate::widgets::{icons, team_color};
+
+const STOP: Color32 = Color32::from_rgb(0xdc, 0x26, 0x26);
+const CONNECTED: Color32 = Color32::from_rgb(0x4a, 0xde, 0x80);
+const HELD: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);
+
+/// How long a notice stays on the screen unless it is closed before.
+const NOTICE_TIME: Duration = Duration::from_secs(12);
+/// More than this many at once are of no use; the oldest go.
+const MOST_NOTICES: usize = 4;
+/// For this long after a stop came on the screen it cannot be lifted. A click that was on
+/// its way when the stop was set, by another key or another window, lifts nothing.
+const REARM_AFTER: Duration = Duration::from_secs(1);
+/// The part of the row that is the stop's alone, and the place of Re-arm at its end.
+const STOP_WIDTH: f32 = 520.0;
+const REARM_WIDTH: f32 = 64.0;
+
+/// What a person has to be told once: what the stack refused, and what the window did
+/// without being asked. Each for as long as it is shown.
+#[derive(Default)]
+pub struct Notices {
+    /// Each with the time it came on the screen, which is not when it came up in a window
+    /// that is not drawn.
+    shown: Vec<(String, Option<Instant>)>,
+    /// The pointer is over them, so none goes: a click that is aimed at one must not land
+    /// on what lies beneath it.
+    pointed_at: bool,
+}
+
+impl Notices {
+    /// Shows `text`. One that is on the screen already is not shown twice; it stays longer.
+    pub fn say(&mut self, text: String) {
+        self.shown.retain(|(shown, _)| *shown != text);
+        self.shown.push((text, None));
+        let extra = self.shown.len().saturating_sub(MOST_NOTICES);
+        self.shown.drain(..extra);
+    }
+
+    pub fn add(&mut self, refusals: Vec<Refusal>) {
+        for Refusal { what, why } in refusals {
+            self.say(format!("Failed: {what} ({why})"));
+        }
+    }
+
+    /// Drops the ones that were shown for long enough. Returns when the next one is due to
+    /// go, so that the window can ask to be drawn then.
+    pub fn expire(&mut self) -> Option<Duration> {
+        if self.pointed_at {
+            // The pointer leaving is a reason to draw by itself.
+            return None;
+        }
+        self.shown.retain(|(_, since)| since.is_none_or(|since| since.elapsed() < NOTICE_TIME));
+        self.shown
+            .first()
+            .map(|(_, since)| since.map_or(NOTICE_TIME, |since| NOTICE_TIME.saturating_sub(since.elapsed())))
+    }
+}
+
+/// Whether a text is being typed or a menu is open, where Esc means "leave this".
+pub fn busy(ctx: &egui::Context) -> bool {
+    ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx)
+}
+
+/// Whether Esc asks for the emergency stop in this frame. Not while the window is [`busy`]:
+/// there the key leaves the text or the menu, and pressed again it stops. `linked` is
+/// whether the window looks for a stack at all.
+///
+/// `busy_before` is [`busy`] at the end of the frame before. egui lets go of a text field
+/// before the frame in which its Esc arrives, so by now nothing looks busy any more.
+pub fn stop_key(ctx: &egui::Context, linked: bool, busy_before: bool) -> bool {
+    linked
+        && !busy_before
+        && !busy(ctx)
+        && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+}
+
+/// What Esc does in this frame, for the line that says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Esc {
+    Stops,
+    /// It ends this first, and stops when pressed again.
+    First(&'static str),
+}
+
+/// What [`stop_key`] and the field's pick make of Esc right now.
+pub fn esc_now(ctx: &egui::Context, busy_before: bool, picking: bool) -> Esc {
+    if egui::Popup::is_any_open(ctx) {
+        Esc::First("closes the menu")
+    } else if busy_before || ctx.egui_wants_keyboard_input() {
+        Esc::First("leaves the text")
+    } else if picking {
+        Esc::First("takes back the pick")
+    } else {
+        Esc::Stops
+    }
+}
+
+/// The right end of the menu row, laid out from right to left. Nothing in it comes and goes
+/// or changes its size, so that a button is where it was a moment ago.
+pub fn bar(ui: &mut Ui, stack: &Stack<'_>, port: Option<u16>, problem: &str) {
+    let (name, hint) = if stack.demo {
+        ("STOP DEMO", "Stops the demo inside this window until it is re-armed (Esc). No robot hears it.")
+    } else {
+        ("STOP", "Halts every robot of both teams until it is re-armed (Esc)")
+    };
+    let stop = Button::new(RichText::new(name).strong().color(Color32::WHITE)).fill(STOP);
+    // As wide as the longer of its two names.
+    let stop = ui.add_enabled(stack.link.is_some(), stop.min_size(egui::vec2(96.0, 0.0)));
+    if stop.on_hover_text(hint).on_disabled_hover_text("This window looks for no stack").clicked() {
+        stack.send(Request::Stop);
+    }
+    ui.separator();
+
+    let Some(status) = stack.status.filter(|_| stack.connected) else {
+        let where_ = port.map_or_else(|| "nowhere".to_string(), |port| format!("port {port}"));
+        ui.weak("no stack").on_hover_text(format!("Looking for a running stack on {where_}.\n{problem}"));
+        return;
+    };
+    for team in [TeamColor::Blue, TeamColor::Yellow] {
+        let runs = status.teams[team.index()];
+        let text = format!("{team} AI {}", if runs { "on" } else { "off" });
+        let text = if runs {
+            RichText::new(text).color(team_color(team)).strong()
+        } else {
+            RichText::new(text).weak()
+        };
+        let hint = if runs {
+            "Click to switch this team's AI off: its robots halt, except those held by hand"
+        } else {
+            "Click to let this team's AI play"
+        };
+        // As wide as the longer of its two texts.
+        let button = Button::selectable(false, text).min_size(egui::vec2(96.0, 0.0));
+        if ui.add(button).on_hover_text(hint).clicked() {
+            stack.send(Request::Team { team, run: !runs });
+        }
+    }
+    ui.separator();
+    let (dot, _) =
+        ui.allocate_exact_size(egui::vec2(10.0, ui.spacing().interact_size.y), egui::Sense::hover());
+    icons::dot(ui.painter(), dot.center(), if stack.demo { HELD } else { CONNECTED });
+    let recorded = if status.session.is_empty() { "It is not recording." } else { status.session.as_str() };
+    let pending = format!("{} config edits are not saved.", status.config_pending);
+    if stack.demo {
+        ui.label(RichText::new("DEMO STACK").color(HELD).strong()).on_hover_text(format!(
+            "Connected to the stack that the demo plays inside this window. No robot hears it: STOP \
+             and Esc stop the demo only.\nFile > Close the demo goes back to a real stack.\n{pending}"
+        ));
+    } else {
+        let port = port.unwrap_or_default();
+        ui.label("stack")
+            .on_hover_text(format!("Connected to the stack on port {port}.\n{recorded}\n{pending}"));
+    }
+}
+
+/// What the row below the menu remembers from one frame to the next.
+#[derive(Default, Debug, PartialEq)]
+pub struct Row {
+    /// The stop on the screen, and since when.
+    stop_seen: Option<(Timestamp, Instant)>,
+}
+
+impl Row {
+    /// Takes in the stop that the stack reports, and says whether it has been on the screen
+    /// for long enough to be lifted.
+    fn liftable(&mut self, stop: Option<Timestamp>) -> bool {
+        match (stop, self.stop_seen) {
+            (None, _) => self.stop_seen = None,
+            (Some(stop), Some((seen, _))) if seen == stop => {}
+            (Some(stop), _) => self.stop_seen = Some((stop, Instant::now())),
+        }
+        self.stop_seen.is_some_and(|(_, seen)| seen.elapsed() >= REARM_AFTER)
+    }
+}
+
+/// What the row says besides the stack's own state.
+pub struct Told<'a> {
+    pub problem: Option<&'a str>,
+    pub esc: Esc,
+    /// Robots held by hand move while the referee says halt.
+    pub ignores_halt: bool,
+    /// A stop was asked for and no stack has answered it yet.
+    pub stop_unanswered: bool,
+}
+
+/// Where the buttons of the row are that change who commands a robot. They must never
+/// trade places.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placed {
+    pub rearm: egui::Rect,
+    pub give_back: egui::Rect,
+    pub take_over: egui::Rect,
+}
+
+/// The row below the menu: the emergency stop and the robots held by hand.
+///
+/// Every part of it has its place whatever there is to say. So what it says does not push
+/// the panes down, and no button comes up under a pointer that was aimed at another: the
+/// stop's part has a fixed width with Re-arm at its end, where nothing else ever is.
+///
+/// Returns where its buttons are, and whether the robots held elsewhere are to be taken
+/// over, which is for the Robots pane to do.
+pub fn state_row(ui: &mut Ui, row: &mut Row, stack: &mut Stack<'_>, told: &Told<'_>) -> (Placed, bool) {
+    let height = ui.spacing().interact_size.y + 6.0;
+    let nowhere = egui::Rect::NOTHING;
+    let mut placed = Placed { rearm: nowhere, give_back: nowhere, take_over: nowhere };
+    let mut take_over = false;
+    let size = egui::vec2(ui.available_width(), height);
+    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.set_min_height(height);
+        placed.rearm = stop_part(ui, row, stack, told, height);
+        ui.separator();
+        (placed.give_back, placed.take_over, take_over) = held_part(ui, stack);
+        if told.ignores_halt {
+            ui.label(RichText::new("HALT OVERRIDE ON").strong().color(ui.visuals().error_fg_color))
+                .on_hover_text("Robots held by hand move also while the referee says halt (Robots pane)");
+        }
+        if let Some(problem) = told.problem {
+            ui.add(egui::Label::new(RichText::new(problem).color(ui.visuals().error_fg_color)).truncate());
+        }
+    });
+    (placed, take_over)
+}
+
+/// The stop's part of the row. Returns the place of Re-arm, which is kept free while there
+/// is nothing to lift.
+fn stop_part(ui: &mut Ui, row: &mut Row, stack: &Stack<'_>, told: &Told<'_>, height: f32) -> egui::Rect {
+    let stop = stack.status.filter(|_| stack.connected).and_then(|status| status.stop);
+    let liftable = row.liftable(stop);
+    let (part, _) = ui.allocate_exact_size(egui::vec2(STOP_WIDTH, height), egui::Sense::hover());
+    let rearm = egui::Rect::from_min_max(egui::pos2(part.right() - REARM_WIDTH, part.top()), part.max);
+    let text = egui::Rect::from_min_max(part.min, egui::pos2(rearm.left() - 4.0, part.bottom()));
+    let band = stop.is_some() || told.stop_unanswered;
+    if band {
+        ui.painter().rect_filled(part, 3.0, STOP);
+    }
+    let mut says = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(text.shrink2(egui::vec2(8.0, 0.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let white = |text: &str| RichText::new(text).color(Color32::WHITE);
+    let kept = STOP_KEPT.as_secs();
+    match (stop, stack.connected) {
+        (Some(_), _) if stack.demo => {
+            says.label(white("DEMO STOPPED").strong());
+            says.add(egui::Label::new(white("No robot hears this.")).truncate());
+        }
+        (Some(_), _) => {
+            says.label(white("EMERGENCY STOP").strong());
+            says.add(egui::Label::new(white("Every robot is halted.")).truncate());
+        }
+        (None, _) if told.stop_unanswered => {
+            says.label(white("STOP NOT CONFIRMED").strong());
+            let why = if stack.connected {
+                "The stack has not answered it yet.".to_string()
+            } else {
+                format!("No stack answers. It is tried for {kept} s.")
+            };
+            says.add(egui::Label::new(white(&why)).truncate());
+        }
+        (None, false) if stack.link.is_none() => _ = says.weak("This window looks for no stack."),
+        (None, false) => {
+            let text = format!("No stack answers. STOP and Esc are still tried, for {kept} s.");
+            says.add(egui::Label::new(RichText::new(text).weak()).truncate());
+        }
+        (None, true) => {
+            let stops = if stack.demo { "Esc stops the demo only." } else { "Esc stops every robot." };
+            let text = match told.esc {
+                Esc::Stops => format!("No stop is set. {stops}"),
+                Esc::First(what) => {
+                    format!("No stop is set. Esc {what} first. The STOP button always stops.")
+                }
+            };
+            says.add(egui::Label::new(RichText::new(text).weak()).truncate());
+        }
+    }
+    if let Some((stop, seen)) = row.stop_seen {
+        if !liftable {
+            ui.ctx().request_repaint_after(REARM_AFTER.saturating_sub(seen.elapsed()));
+        }
+        let mut at = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rearm.shrink2(egui::vec2(4.0, 2.0)))
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        let button = at.add_enabled(liftable, Button::new("Re-arm"));
+        // It names the stop that is on the screen. One that was set since stays.
+        if button.on_hover_text("Lifts the emergency stop").clicked() {
+            stack.send(Request::Rearm { stop });
+        }
+    }
+    rearm
+}
+
+/// `blue 2, blue 5`.
+pub fn names(robots: impl Iterator<Item = Robot>) -> String {
+    robots.map(|(team, id)| format!("{team} {id}")).collect::<Vec<_>>().join(", ")
+}
+
+/// Why the robots held elsewhere cannot be taken over, if they cannot.
+pub fn why_not_taken(held: &Manual, elsewhere: &[Robot]) -> Option<&'static str> {
+    let Some((team, _)) = elsewhere.first() else { return Some("No robot is held outside this window") };
+    if elsewhere.iter().any(|(other, _)| other != team) {
+        Some("Robots of both teams are shown as held, and only one team can be: give all back")
+    } else if !held.orders.is_empty() && held.team != *team {
+        Some("This window holds robots of the other team: give all back")
+    } else {
+        None
+    }
+}
+
+const NOT_LIVE: &str = "The recording says which robots are held elsewhere, and the screen does not show \
+                        what the stack records now. Open its session and press L to follow it. A stack that \
+                        does not record cannot be followed.";
+
+/// The part for the robots held by hand. Returns the places of the button that gives them
+/// back and of the one that takes over, which are there, and first, whoever is held, and
+/// whether the second was clicked.
+fn held_part(ui: &mut Ui, stack: &mut Stack<'_>) -> (egui::Rect, egui::Rect, bool) {
+    let mine = !stack.held.orders.is_empty();
+    let elsewhere = stack.elsewhere;
+    // Who is held elsewhere is read from the recording. Giving all back works without it.
+    let unknown = stack.connected && !stack.live;
+    let any = mine || !elsewhere.is_empty() || unknown;
+    let nobody = if stack.connected { "No robot is held by hand" } else { "No stack is connected" };
+    let give_back = ui.add_enabled(any, Button::new("Give all back to the AI"));
+    let give_back = give_back
+        .on_hover_text("The AI commands every robot again that is held by hand, in this window or elsewhere")
+        .on_disabled_hover_text(nobody);
+    if give_back.clicked() {
+        stack.held.orders.clear();
+        if unknown || !elsewhere.is_empty() {
+            // Robots this window does not hold are not let go by its silence. With nobody
+            // in them, the orders take every robot of either team back.
+            stack.send(Request::Manual { manual: Manual::default() });
+        }
+    }
+    let why_not = match (stack.connected, unknown) {
+        (false, _) => Some(nobody),
+        (true, true) => Some(NOT_LIVE),
+        (true, false) => why_not_taken(stack.held, elsewhere),
+    };
+    let take_over = ui.add_enabled(why_not.is_none(), Button::new("Take over"));
+    let take_over = take_over
+        .on_hover_text(
+            "Hold the robots that are held elsewhere from this window. Each stands still, and one \
+             that is on the bench stays there, halted.",
+        )
+        .on_disabled_hover_text(why_not.unwrap_or_default());
+    if mine {
+        let team = stack.held.team;
+        let text = format!("HELD BY HAND  {}", names(stack.held.orders.ids().map(|id| (team, id))));
+        ui.label(RichText::new(text).strong().color(HELD)).on_hover_text(
+            "These robots do what they were told by hand and not what the AI says. They halt when \
+             this window is closed, hidden or stops answering, until they are taken over or given back.",
+        );
+    }
+    if !elsewhere.is_empty() {
+        let text = format!("HELD ELSEWHERE  {}", names(elsewhere.iter().copied()));
+        ui.label(RichText::new(text).strong().color(HELD)).on_hover_text(
+            "The stack has these robots as held by hand, and not by this window. Another window \
+             holds them, or one that is gone left them, and then they halt.\nTake them over to \
+             command them from here, or give all back to the AI. Until then no other robot can \
+             be taken by hand: the stack would give these back to the AI for it.",
+        );
+    }
+    if !mine && unknown {
+        ui.weak("Who is held by hand is not known: the view is not live.").on_hover_text(NOT_LIVE);
+    } else if !mine && elsewhere.is_empty() && stack.connected {
+        ui.weak("No robot is held by hand.");
+    }
+    (give_back.rect, take_over.rect, take_over.clicked())
+}
+
+/// What the window has to say once, over the top right corner of the panes. It lies on top
+/// of them and moves nothing.
+pub fn notices(ctx: &egui::Context, top: f32, notices: &mut Notices) {
+    if notices.shown.is_empty() {
+        notices.pointed_at = false;
+        return;
+    }
+    for (_, since) in &mut notices.shown {
+        since.get_or_insert_with(Instant::now);
+    }
+    let mut closed = None;
+    let area = egui::Area::new(egui::Id::unique("notices"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, top + 4.0))
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_max_width(520.0);
+                for (index, (text, _)) in notices.shown.iter().enumerate() {
+                    ui.horizontal_wrapped(|ui| {
+                        if icons::cross_button(ui, "Close").clicked() {
+                            closed = Some(index);
+                        }
+                        ui.colored_label(ui.visuals().error_fg_color, text);
+                    });
+                }
+            });
+        });
+    notices.pointed_at = area.response.contains_pointer();
+    if let Some(index) = closed {
+        notices.shown.remove(index);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use base::RobotId;
+    use base::msg::ManualOrder;
+    use base::msg::control::Status;
+
+    fn refusal(what: &str) -> Refusal {
+        Refusal { what: what.into(), why: "no".into() }
+    }
+
+    fn shown(notices: &Notices) -> Vec<&str> {
+        notices.shown.iter().map(|(text, _)| text.as_str()).collect()
+    }
+
+    #[test]
+    fn only_the_newest_notices_are_kept() {
+        let mut notices = Notices::default();
+        notices.add((0..6).map(|n| refusal(&n.to_string())).collect());
+        assert_eq!(shown(&notices), ["Failed: 2 (no)", "Failed: 3 (no)", "Failed: 4 (no)", "Failed: 5 (no)"]);
+        assert!(notices.expire().is_some_and(|left| left <= NOTICE_TIME));
+    }
+
+    #[test]
+    fn a_notice_that_comes_again_is_shown_once() {
+        let mut notices = Notices::default();
+        notices.add(vec![refusal("orders by hand"), refusal("re-arm")]);
+        // As a stack does that refuses the same orders thirty times a second.
+        notices.add((0..40).map(|_| refusal("orders by hand")).collect());
+        assert_eq!(shown(&notices), ["Failed: re-arm (no)", "Failed: orders by hand (no)"]);
+    }
+
+    /// What the row is shown: a stop, robots held by this window, robots held elsewhere.
+    #[derive(Clone, Copy, Default)]
+    struct Case {
+        connected: bool,
+        stop: bool,
+        held: usize,
+        elsewhere: usize,
+        unanswered: bool,
+        demo: bool,
+        /// The screen does not show what happens now.
+        behind: bool,
+    }
+
+    /// Draws the row once and returns where its buttons are.
+    fn row(ctx: &egui::Context, row: &mut Row, case: Case, held: &mut Manual) -> Placed {
+        held.orders.clear();
+        for id in 0..case.held {
+            held.orders.insert(RobotId::from_index(id), ManualOrder::Hold);
+        }
+        let elsewhere: Vec<Robot> =
+            (0..case.elsewhere).map(|id| (TeamColor::Yellow, RobotId::from_index(id))).collect();
+        let status = Status { stop: case.stop.then_some(Timestamp::from_nanos(7)), ..Status::default() };
+        let mut placed = None;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 200.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let mut stack = Stack {
+                connected: case.connected,
+                live: case.connected && !case.behind,
+                status: case.connected.then_some(status),
+                demo: case.demo,
+                elsewhere: &elsewhere,
+                ..Stack::none(held)
+            };
+            let told = Told {
+                problem: None,
+                esc: Esc::Stops,
+                ignores_halt: false,
+                stop_unanswered: case.unanswered,
+            };
+            placed = Some(state_row(ui, row, &mut stack, &told).0);
+        });
+        output.textures_delta.clear();
+        placed.unwrap()
+    }
+
+    #[test]
+    fn the_buttons_of_the_row_are_where_they_were_whatever_it_says() {
+        let ctx = egui::Context::default();
+        let (mut state, mut held) = (Row::default(), Manual::default());
+        let calm = Case { connected: true, ..Case::default() };
+        let first = row(&ctx, &mut state, calm, &mut held);
+        assert!(first.rearm.is_positive() && first.give_back.is_positive() && first.take_over.is_positive());
+        assert!(!first.rearm.intersects(first.give_back), "{first:?}");
+        assert!(!first.give_back.intersects(first.take_over), "{first:?}");
+        for (stop, demo) in [(false, false), (true, false), (true, true)] {
+            for held_robots in [0, 1, 16] {
+                for (elsewhere, behind) in [(0, false), (3, false), (0, true)] {
+                    for (connected, unanswered) in
+                        [(true, false), (true, true), (false, true), (false, false)]
+                    {
+                        let case =
+                            Case { connected, stop, held: held_robots, elsewhere, unanswered, demo, behind };
+                        // Twice: a text that came new may move what follows it one frame later.
+                        row(&ctx, &mut state, case, &mut held);
+                        let placed = row(&ctx, &mut state, case, &mut held);
+                        let what =
+                            format!("stop {stop}, {held_robots} held, {elsewhere} elsewhere, {connected}");
+                        assert_eq!(placed, first, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn robots_held_elsewhere_are_taken_over_only_as_one_team() {
+        let robot = |team, id| (team, RobotId::from_index(id));
+        let (blue, yellow) = (TeamColor::Blue, TeamColor::Yellow);
+        let mut held = Manual { team: blue, ..Manual::default() };
+        assert!(why_not_taken(&held, &[]).is_some(), "nobody to take");
+        assert_eq!(why_not_taken(&held, &[robot(yellow, 1), robot(yellow, 4)]), None);
+        assert!(why_not_taken(&held, &[robot(yellow, 1), robot(blue, 4)]).is_some(), "two teams");
+        held.orders.insert(RobotId::from_index(0), ManualOrder::Hold);
+        assert_eq!(why_not_taken(&held, &[robot(blue, 4)]), None);
+        assert!(why_not_taken(&held, &[robot(yellow, 4)]).is_some(), "this window holds the other team");
+    }
+
+    #[test]
+    fn a_stop_that_just_came_up_cannot_be_lifted_yet() {
+        let mut row = Row::default();
+        let stop = Timestamp::from_nanos(7);
+        assert!(!row.liftable(Some(stop)), "it came up in this very frame");
+        row.stop_seen = Some((stop, Instant::now() - REARM_AFTER));
+        assert!(row.liftable(Some(stop)));
+        // A stop that was set again is another one, and new on the screen.
+        assert!(!row.liftable(Some(Timestamp::from_nanos(8))));
+        assert!(!row.liftable(None));
+        assert_eq!(row.stop_seen, None);
+    }
+
+    #[test]
+    fn the_line_says_what_esc_does_now() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert_eq!(esc_now(ui.ctx(), false, false), Esc::Stops);
+            assert_eq!(esc_now(ui.ctx(), false, true), Esc::First("takes back the pick"));
+            assert_eq!(esc_now(ui.ctx(), true, true), Esc::First("leaves the text"));
+        });
+        output.textures_delta.clear();
+    }
+
+    /// One frame with a text field in it. `focus` gives it the focus; `esc` presses the key.
+    fn frame(
+        ctx: &egui::Context,
+        text: &mut String,
+        focus: bool,
+        esc: bool,
+        busy_before: bool,
+    ) -> (bool, bool) {
+        let key = egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let input = egui::RawInput { events: if esc { vec![key] } else { vec![] }, ..Default::default() };
+        let mut stop = false;
+        let mut output = ctx.run_ui(input, |ui| {
+            stop = stop_key(ui.ctx(), true, busy_before);
+            let field = ui.text_edit_singleline(text);
+            if focus {
+                field.request_focus();
+            }
+        });
+        // Nothing is on a screen here that would need the font texture.
+        output.textures_delta.clear();
+        (stop, busy(ctx))
+    }
+
+    #[test]
+    fn esc_stops_unless_it_left_a_text_field() {
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        let (stop, is_busy) = frame(&ctx, &mut text, false, true, false);
+        assert!(stop && !is_busy, "nothing is being typed: the key is the stop");
+
+        let (_, is_busy) = frame(&ctx, &mut text, true, false, false);
+        let (stop, is_busy) = frame(&ctx, &mut text, false, false, is_busy);
+        assert!(!stop && is_busy, "the field has the focus");
+        // The key that leaves the field.
+        let (stop, is_busy) = frame(&ctx, &mut text, false, true, is_busy);
+        assert!(!stop, "leaving a text field set the emergency stop");
+        // And once more, with nothing to leave.
+        let (stop, _) = frame(&ctx, &mut text, false, true, is_busy);
+        assert!(stop);
+    }
+
+    #[test]
+    fn esc_does_nothing_in_a_window_that_looks_for_no_stack() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput::default();
+        let mut output = ctx.run_ui(input, |ui| assert!(!stop_key(ui.ctx(), false, false)));
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn without_refusals_nothing_is_due() {
+        assert_eq!(Notices::default().expire(), None);
+    }
+}

@@ -2778,11 +2778,11 @@ dependencies = [
  "egui",
  "egui_plot",
  "egui_tiles",
+ "io",
  "log",
  "record",
  "rfd",
  "toml_edit",
- "tyr",
 ]
 
 [[package]]

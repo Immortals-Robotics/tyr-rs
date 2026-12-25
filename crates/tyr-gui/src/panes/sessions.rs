@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Button, RichText, TextStyle, Ui};
 use record::sessions::Session;
+use record::store::FORMAT_VERSION;
 use toml_edit::Table;
 
 use super::{Action, Cx};
@@ -22,12 +23,8 @@ use crate::{settings, timefmt};
 
 const REFRESH: Duration = Duration::from_secs(2);
 
-/// The session format this build reads. The recorder keeps its own number private, so the
-/// test `a_directory_is_listed_with_its_sessions_only` fails when the two drift apart.
-const FORMAT: u32 = 1;
-
 fn is_readable(session: &Session) -> bool {
-    session.version == Some(FORMAT)
+    session.version == Some(FORMAT_VERSION)
 }
 
 const COLUMNS: [Column; 4] = [
@@ -249,7 +246,7 @@ fn state_text(session: &Session) -> String {
     match (is_readable(session), session.live) {
         (false, _) => match session.version {
             Some(version) => format!("format {version}, not readable"),
-            None => "not readable".to_string(),
+            None => "damaged header, not readable".to_string(),
         },
         (true, true) => "live".to_string(),
         (true, false) => "closed".to_string(),
@@ -298,9 +295,8 @@ mod tests {
     use crate::testing::TempDir;
 
     /// Newest first, as they are listed.
-    fn sessions(test: &str) -> Vec<Session> {
-        // The version this build reads is only known from a session it wrote.
-        let readable = two_demos(test).1[0].version;
+    fn sessions() -> Vec<Session> {
+        let readable = Some(FORMAT_VERSION);
         let session = |name: &str, hour: i64, bytes, version, live| Session {
             path: Path::new("/sessions").join(name),
             created: Timestamp::from_nanos(hour * 3_600_000_000_000),
@@ -311,7 +307,7 @@ mod tests {
         vec![
             session("final", 4, 100, readable, true),
             session("half", 3, 300, readable, false),
-            session("Old", 2, 100, readable.map(|version| version + 1), false),
+            session("Old", 2, 100, Some(FORMAT_VERSION + 1), false),
             session("friendly", 1, 200, readable, false),
         ]
     }
@@ -330,7 +326,7 @@ mod tests {
 
     #[test]
     fn rows_sort_by_each_column_and_ties_stay_newest_first() {
-        let sessions = sessions("sort");
+        let sessions = sessions();
         let sorted = |sort| rows(&sessions, &Query::default(), sort);
         assert_eq!(sorted(None), [0, 1, 2, 3]);
         assert_eq!(sorted(load(&Table::new()).table.sort), [0, 1, 2, 3], "newest first by default");
@@ -344,7 +340,7 @@ mod tests {
 
     #[test]
     fn the_search_looks_at_name_and_state() {
-        let sessions = sessions("search");
+        let sessions = sessions();
         let found = |text| rows(&sessions, &Query::parse(text), None);
         assert_eq!(found("FINAL"), [0]);
         assert_eq!(found("closed"), [1, 3]);
@@ -355,10 +351,13 @@ mod tests {
 
     #[test]
     fn the_state_says_what_can_be_done_with_a_session() {
-        let sessions = sessions("state");
+        let sessions = sessions();
         let texts: Vec<_> = sessions.iter().map(state_text).collect();
-        let unreadable = format!("format {}, not readable", sessions[2].version.unwrap());
+        let unreadable = format!("format {}, not readable", FORMAT_VERSION + 1);
         assert_eq!(texts, ["live", "closed", unreadable.as_str(), "closed"]);
+        let mut sessions = sessions;
+        sessions[1].version = None;
+        assert_eq!(state_text(&sessions[1]), "damaged header, not readable");
     }
 
     #[test]

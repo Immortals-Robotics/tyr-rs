@@ -14,7 +14,6 @@ The agreed design documents:
 - Architecture: https://claude.ai/artifact/DXoLoDWiRe4sWWwDqQ3fPP
 - Dependencies: https://claude.ai/artifact/6NaBHAREMWq5xmiyhhfNgS
 - TyrSharp GUI audit (what the stack must offer the GUI): https://claude.ai/artifact/PLyxpxcpgGpWdf7Z5XxWSK
-- The robot link, as the firmware has to implement it: `docs/robot-link.md`
 
 ## Commands
 
@@ -24,7 +23,7 @@ cargo test                                # all tests
 cargo test -p base angle                  # one crate, tests matching "angle"
 cargo clippy --workspace --all-targets    # CI fails on any warning
 cargo fmt --all
-cargo run -p tyr-gui -- --demo            # the viewer on a made-up live session
+cargo run -p tyr-gui -- --demo            # the GUI on a made-up live session and stack
 BLESS=1 cargo test -p proto --test drift  # regenerate the committed protobuf code
 ```
 
@@ -68,13 +67,15 @@ recording, recorded time) and the in-process simulator (virtual time).
 | module crates | `vision`, `referee`, `nav`, `soccer` | base, config, record, jobs (soccer also nav) |
 | `sim` | the simulator: robots, ball and cameras in SI units and `f64`, and `sim::adapter`, its face in the stack's units | base, config |
 | `sim-net`, `sim-cli`, `sim-logtool` | the simulator's league protocols over UDP, its binary, and the tool that fits it to recorded games | sim, proto, io, base, config |
-| `tyr-gui` | the viewer: panes, timeline, field renderer | base, config, record, the egui crates; proto and io once it talks to a running stack |
+| `tyr-gui` | the viewer and the controls of a running stack | base, config, record, io, the egui crates |
 
-`tyr-gui` never links a module crate or `tyr`. It is not part of the deterministic stack, so
-it uses std maths, threads and clocks freely, and the no-allocation rule does not apply to
-it. Shared widgets are plain functions in `tyr_gui::widgets`; a pane is a `State` struct and
-`ui`, `save` and `load` functions. `docs/divergences/gui.md` lists how it differs from the
-TyrSharp GUI.
+`tyr-gui` never links a module crate or `tyr`; `io` is for `io::control`, its socket to the
+stack. It is not part of the deterministic stack, so it uses std maths, threads and clocks
+freely, and the no-allocation rule does not apply to it. Shared widgets are plain functions
+in `tyr_gui::widgets`; a pane is a `State` struct and `ui`, `save` and `load` functions.
+Only `tyr_gui::link` touches the control socket: a pane sends through `Cx::stack`, and a
+control that acts on what the screen shows is enabled only while `Cx::stack.live`.
+`docs/divergences/gui.md` lists how it differs from the TyrSharp GUI.
 
 No module crate depends on a simulator crate; the in-process driver in `tyr` does. The
 simulator came from its own repository and is not yet written to all the rules below: it has

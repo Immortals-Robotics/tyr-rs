@@ -2,18 +2,24 @@
 //!
 //! A pane is a module with a `State` of plain data and a function
 //! `ui(ui, cx, state)`. It reads the session through [`Cx`], moves through time only
-//! through [`Cx::transport`], and asks for anything outside itself with an [`Action`].
+//! through [`Cx::transport`], tells the running stack what to do only through [`Cx::stack`],
+//! and asks for anything else outside itself with an [`Action`].
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use base::{TeamColor, Timestamp};
+use base::msg::Manual;
+use base::msg::control::{Request, Status};
+use base::{RobotId, TeamColor, Timestamp, Vec2};
 use eframe::glow;
 use record::reader::{Reader, State as SessionState, StreamId};
 
+use crate::cfg::Recorded;
 use crate::index::Index;
-use crate::sites::SiteFilter;
-use crate::transport::Transport;
+use crate::link::Link;
+use crate::ops::TeamOps;
+use crate::sites::{SiteFilter, Switched};
+use crate::transport::{Mode, Transport};
 use crate::widgets::centred_note;
 
 pub mod config;
@@ -22,6 +28,7 @@ pub mod filter;
 pub mod inspector;
 pub mod logs;
 pub mod plots;
+pub mod robots;
 pub mod sessions;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,11 +40,20 @@ pub enum Pane {
     Config,
     Inspector,
     Sessions,
+    Robots,
 }
 
 impl Pane {
-    pub const ALL: [Self; 7] =
-        [Self::Field, Self::Plots, Self::Logs, Self::Filter, Self::Config, Self::Inspector, Self::Sessions];
+    pub const ALL: [Self; 8] = [
+        Self::Field,
+        Self::Plots,
+        Self::Logs,
+        Self::Filter,
+        Self::Config,
+        Self::Inspector,
+        Self::Sessions,
+        Self::Robots,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -48,6 +64,7 @@ impl Pane {
             Self::Config => "Config",
             Self::Inspector => "Inspector",
             Self::Sessions => "Sessions",
+            Self::Robots => "Robots",
         }
     }
 
@@ -61,6 +78,7 @@ impl Pane {
             Self::Config => "config",
             Self::Inspector => "inspector",
             Self::Sessions => "sessions",
+            Self::Robots => "robots",
         }
     }
 
@@ -80,6 +98,7 @@ pub struct Panes {
     pub config: config::State,
     pub inspector: inspector::State,
     pub sessions: sessions::State,
+    pub robots: robots::State,
 }
 
 /// The open session, as a pane sees it for one frame.
@@ -135,18 +154,126 @@ pub enum Action {
     RevealSite(u32),
 }
 
+/// The running stack, as a pane sees it for one frame.
+pub struct Stack<'a> {
+    pub link: Option<&'a Link>,
+    pub connected: bool,
+    /// The newest status. `None` without a stack, and for a moment after it was found.
+    pub status: Option<Status>,
+    /// The session on the screen is the one the stack is recording and the cursor follows
+    /// it, so what is shown is what is happening. A control that acts on what is shown, such
+    /// as sending a robot to a point of the field, is offered only then.
+    pub live: bool,
+    /// The stack is the one a demo plays inside this window: no robot hears it.
+    pub demo: bool,
+    /// The robots held by hand and their orders. A pane changes it; the window repeats it to
+    /// the stack for as long as it is drawn, and shows it whichever pane is in front.
+    pub held: &'a mut Manual,
+    /// Robots that the stack has as held by hand and this window does not hold: a window
+    /// that is gone left them, or another one has them. While there are any, the first
+    /// robot taken here would give them back to the AI, because the stack takes the orders
+    /// of a new holder as the whole set. So they are taken over or given back first.
+    pub elsewhere: &'a [Robot],
+}
+
+impl<'a> Stack<'a> {
+    /// No stack: what a pane sees of a recording that nobody is writing.
+    pub fn none(held: &'a mut Manual) -> Self {
+        Self { link: None, connected: false, status: None, live: false, demo: false, held, elsewhere: &[] }
+    }
+
+    /// Sends `request` at once. A refusal is shown by the window.
+    pub fn send(&self, request: Request) {
+        if let Some(link) = self.link {
+            link.send(request);
+        }
+    }
+}
+
+/// One robot of either team.
+pub type Robot = (TeamColor, RobotId);
+
+/// Which point of an order by hand a click on the field gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointOf {
+    Target,
+    Facing,
+    Aim,
+}
+
+/// A point that is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Want {
+    pub robot: Robot,
+    pub what: PointOf,
+}
+
+impl Want {
+    /// `target of blue 3`.
+    pub fn label(&self) -> String {
+        let (team, id) = self.robot;
+        let what = match self.what {
+            PointOf::Target => "target of",
+            PointOf::Facing => "point to face for",
+            PointOf::Aim => "point to aim at for",
+        };
+        format!("{what} {team} {id}")
+    }
+}
+
+/// How a pane gets a point from the field: it says what it wants, and the next click on the
+/// field answers. Esc or a click with the right button takes the question back.
+#[derive(Default, Debug)]
+pub struct Pick {
+    pub want: Option<Want>,
+    /// The answer, in mm in the world frame, until the pane that asked takes it.
+    pub got: Option<(Want, Vec2)>,
+}
+
 pub struct Cx<'a> {
     /// `None` while no session is open.
     pub session: Option<Session<'a>>,
+    pub stack: Stack<'a>,
     pub transport: &'a mut Transport,
+    /// What the shell recorded about people and robots at the cursor, by [`TeamColor::index`].
+    pub ops: &'a [TeamOps; 2],
+    /// The configuration the session recorded, as it was at the cursor.
+    pub config: &'a Recorded,
+    /// The one robot that is chosen in the whole window.
+    pub selected: &'a mut Option<Robot>,
+    pub pick: &'a mut Pick,
     /// The stream whose ticks the step keys go by. `None` steps by the first stream.
     pub step_by: &'a mut Option<(u8, Option<TeamColor>)>,
     pub sites: &'a mut SiteFilter,
+    /// Which debug sites the stack records against what their code declares, at the cursor.
+    pub switched: &'a Switched,
     pub actions: &'a mut Vec<Action>,
     /// For the field renderer.
     pub gl: Option<&'a Arc<glow::Context>>,
     /// The directory whose sessions the sessions pane lists.
     pub root: &'a Path,
+}
+
+impl Cx<'_> {
+    /// Why nothing that acts on what is shown can be used at the moment, for a person to
+    /// read. `None` when it can: [`Stack::live`].
+    pub fn why_not_live(&self) -> Option<&'static str> {
+        if self.stack.live {
+            return None;
+        }
+        let live = self.session.is_some_and(|session| session.is_live());
+        Some(match self.stack.status {
+            _ if !self.stack.connected => "No stack is connected.",
+            None => "The stack has not said yet what it does.",
+            Some(status) if status.session.is_empty() => {
+                "The stack is not recording, so the screen cannot show what it does."
+            }
+            Some(_) if live && self.transport.mode != Mode::Follow => {
+                "The view is behind live. Press L to follow."
+            }
+            Some(_) => "The screen shows a recording and not the running stack.",
+        })
+    }
 }
 
 /// A stream that has not ticked for this long before the cursor is shown as stale: its

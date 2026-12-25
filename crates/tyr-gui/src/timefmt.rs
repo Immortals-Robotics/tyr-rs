@@ -32,19 +32,21 @@ pub fn clock(time: Timestamp) -> String {
 /// `2026-12-25 08:24`: date and time in UTC, to the minute.
 pub fn date(time: Timestamp) -> String {
     let seconds = time.as_nanos().div_euclid(1_000_000_000);
-    let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
+    // A day count beyond `i32` is beyond what a timestamp can hold.
+    let days = i32::try_from(seconds.div_euclid(86_400)).unwrap_or(i32::MAX);
+    let (year, month, day) = base::time::civil_from_days(days);
     let second = seconds.rem_euclid(86_400);
     format!("{year:04}-{month:02}-{day:02} {:02}:{:02}", second / 3600, second / 60 % 60)
 }
 
-/// A length of time with a unit that fits it: `850 us`, `16.7 ms`, `120 ms`, `3.4 s`,
+/// A length of time with a unit that fits it: `850 µs`, `16.7 ms`, `120 ms`, `3.4 s`,
 /// `2 min 05 s`.
 pub fn span(duration: Duration) -> String {
     let ns = duration.as_nanos();
     let abs = ns.unsigned_abs();
     let sign = if ns < 0 { "-" } else { "" };
     match abs {
-        0..1_000_000 => format!("{sign}{} us", abs / 1000),
+        0..1_000_000 => format!("{sign}{} µs", abs / 1000),
         // Tick periods and durations live here, and 16.7 ms is not 16 ms.
         1_000_000..100_000_000 => format!("{sign}{:.1} ms", abs as f64 / 1e6),
         100_000_000..1_000_000_000 => format!("{sign}{} ms", abs / 1_000_000),
@@ -61,25 +63,6 @@ pub fn bytes(bytes: u64) -> String {
         1_000_000..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1e6),
         _ => format!("{:.1} GB", bytes as f64 / 1e9),
     }
-}
-
-/// Year, month and day of a number of days since 1970-01-01, in the Gregorian calendar.
-///
-/// Counts years from March, so that the leap day is the last of its year, and in cycles of
-/// 400 years, which all have the same length.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    const CYCLE: i64 = 400 * 365 + 97;
-    /// From 0000-03-01 to 1970-01-01.
-    const TO_1970: i64 = 719_468;
-    let days = days + TO_1970;
-    let day_of_cycle = days.rem_euclid(CYCLE);
-    let year_of_cycle =
-        (day_of_cycle - day_of_cycle / 1460 + day_of_cycle / 36_524 - day_of_cycle / (CYCLE - 1)) / 365;
-    let day_of_year = day_of_cycle - (365 * year_of_cycle + year_of_cycle / 4 - year_of_cycle / 100);
-    let month = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month + 2) / 5 + 1;
-    let (month, next_year) = if month < 10 { (month + 3, 0) } else { (month - 9, 1) };
-    (days.div_euclid(CYCLE) * 400 + year_of_cycle + next_year, month, day)
 }
 
 #[cfg(test)]
@@ -108,7 +91,7 @@ mod tests {
 
     #[test]
     fn a_span_has_the_unit_that_fits_it() {
-        assert_eq!(span(Duration::from_micros(850)), "850 us");
+        assert_eq!(span(Duration::from_micros(850)), "850 µs");
         assert_eq!(span(Duration::from_micros(16_667)), "16.7 ms");
         assert_eq!(span(Duration::from_millis(120)), "120 ms");
         assert_eq!(span(Duration::from_millis(3400)), "3.4 s");

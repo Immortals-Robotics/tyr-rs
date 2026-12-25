@@ -1,10 +1,12 @@
 use std::collections::HashSet;
 
 use base::Timestamp;
+use base::msg::Manual;
 
 use super::browser::{Row, rows};
 use super::*;
 use crate::index::TickStream;
+use crate::panes::Stack;
 use crate::sites::SiteFilter;
 use crate::testing::Recording;
 use crate::transport::Transport;
@@ -16,11 +18,18 @@ fn show(state: &mut State, sites: &mut SiteFilter, session: Session<'_>) {
     let mut transport = Transport { cursor: session.range.1, ..Default::default() };
     for _ in 0..3 {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut held = Manual::default();
             let mut cx = Cx {
                 session: Some(session),
+                stack: Stack::none(&mut held),
                 transport: &mut transport,
+                ops: &Default::default(),
+                config: &Default::default(),
+                selected: &mut None,
+                pick: &mut Default::default(),
                 step_by: &mut None,
                 sites,
+                switched: &Default::default(),
                 actions: &mut Vec::new(),
                 gl: None,
                 root: session.dir,
@@ -55,7 +64,7 @@ fn the_browser_lists_streams_plots_and_families() {
     assert_eq!(blue, [("ball velocity", 1), ("distance to target", 6), ("robot speed", 6)]);
     let speed = &model.groups[1].plots[2];
     assert!(speed.family && speed.members[3].label == "robot speed[3]");
-    assert!(speed.source.starts_with("tyr-gui/demo.rs:"), "{}", speed.source);
+    assert!(speed.source.starts_with("tyr-gui/demo/mod.rs:"), "{}", speed.source);
 
     // Families are folded, and unfold to their members.
     let (mut closed, mut open) = (HashSet::new(), HashSet::new());
@@ -72,7 +81,7 @@ fn the_browser_lists_streams_plots_and_families() {
     open.clear();
     let (found, passing) = rows(&model, &Query::parse("speed[3] blue"), &closed, &open);
     assert_eq!((found, passing), (vec![Row::Group(1), Row::Plot(1, 2), Row::Member(1, 2, 3)], 1));
-    assert_eq!(rows(&model, &Query::parse("demo.rs"), &closed, &open).1, model.total);
+    assert_eq!(rows(&model, &Query::parse("demo/mod.rs"), &closed, &open).1, model.total);
     assert_eq!(rows(&model, &Query::parse("nothing"), &closed, &open), (vec![], 0));
 
     // A call site hidden in the filter is not offered.

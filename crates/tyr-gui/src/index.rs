@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use base::{Duration, TeamColor, Timestamp};
-use record::item::{Body as ItemBody, Item, Level, PlotValue, decode};
+use record::item::{Body as ItemBody, Level, PlotValue, decode_at, decode_with_offsets};
 use record::reader::{Body, Reader};
 use record::schema::{Schema, SchemaKind, Value};
 use record::store::ConfigPart;
@@ -419,7 +419,8 @@ impl Ingest {
         debug: &[u8],
         batch: &mut Batch,
     ) {
-        for (offset, item) in items(debug) {
+        for (offset, item) in decode_with_offsets(debug) {
+            let offset = offset as u32;
             match item.body {
                 ItemBody::Site(_) => continue,
                 ItemBody::Log { level, .. } => {
@@ -458,32 +459,11 @@ impl Ingest {
     }
 }
 
-/// The debug items of a tick with the offset of each. Site descriptions, unknown kinds and
-/// malformed items are left out, and a truncated tail ends it.
-///
-/// The offsets come from the item header documented in [`record::item`]: the payload length
-/// is the `u16` at byte 2 of the 8 header bytes.
-pub fn items(debug: &[u8]) -> impl Iterator<Item = (u32, Item<'_>)> {
-    let mut at = 0;
-    std::iter::from_fn(move || {
-        loop {
-            let rest = debug.get(at..)?;
-            let &[_, _, len_0, len_1, ..] = rest.first_chunk::<8>()?;
-            let item = rest.get(..8 + usize::from(u16::from_le_bytes([len_0, len_1])))?;
-            let offset = at as u32;
-            at += item.len();
-            if let Some(item) = decode(item).next() {
-                return Some((offset, item));
-            }
-        }
-    })
-}
-
 /// The level and text of a log line, read from the recording. `None` when the reader has not
 /// taken in its record yet, which can happen for a frame or two while a session is live.
 pub fn log_text<'a>(reader: &'a Reader, log: &LogRef) -> Option<&'a str> {
     let Body::Tick(tick) = reader.get(log.record).ok()?.body else { return None };
-    match decode(tick.debug.get(log.offset as usize..)?).next()?.body {
+    match decode_at(tick.debug, log.offset as usize)?.body {
         ItemBody::Log { text, .. } => Some(text),
         _ => None,
     }
@@ -622,17 +602,5 @@ mod tests {
         let times: Vec<_> = index.logs.iter().map(|log| log.time.as_nanos() / 1_000_000).collect();
         assert_eq!(times, [10, 20, 30, 40]);
         assert_eq!((index.alerts.as_slice(), index.logs_epoch), (&[1, 2][..], 1));
-    }
-
-    #[test]
-    fn broken_debug_bytes_end_the_walk() {
-        assert_eq!(items(&[]).count(), 0);
-        assert_eq!(items(&[3, 2, 0xff, 0xff, 0, 0, 0, 0, b'x']).count(), 0, "a length beyond the end");
-        // A log of two bytes, an item of an unknown kind, and a log again.
-        let mut bytes = vec![3, 2, 2, 0, 9, 0, 0, 0, b'h', b'i'];
-        bytes.extend([200, 0, 1, 0, 0, 0, 0, 0, 0]);
-        bytes.extend([3, 0, 1, 0, 9, 0, 0, 0, b'!']);
-        let found: Vec<_> = items(&bytes).map(|(offset, item)| (offset, item.site)).collect();
-        assert_eq!(found, [(0, 9), (19, 9)]);
     }
 }
