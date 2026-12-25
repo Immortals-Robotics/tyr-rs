@@ -486,6 +486,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "referee"
+version = "0.1.0"
+dependencies = [
+ "base",
+ "config",
+ "io",
+ "proto",
+ "record",
+ "testkit",
+]
+
+[[package]]
 name = "regex"
 version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
