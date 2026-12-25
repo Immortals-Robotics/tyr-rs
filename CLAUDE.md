@@ -65,6 +65,8 @@ recording, recorded time) and the in-process simulator (virtual time).
 | `io` | sockets, wire-to-internal conversion, robot link, log reader | base, proto, config, record |
 | `tyr` | drivers, thread wiring, CLI | all of the above |
 | module crates | `vision`, `referee`, `nav`, `soccer` | base, config, record, jobs (soccer also nav) |
+| `sim` | the simulator: robots, ball and cameras in SI units and `f64`, and `sim::adapter`, its face in the stack's units | base, config |
+| `sim-net`, `sim-cli`, `sim-logtool` | the simulator's league protocols over UDP, its binary, and the tool that fits it to recorded games | sim, proto, io, base, config |
 | `tyr-gui` | the viewer: panes, timeline, field renderer | base, config, record, the egui crates; proto and io once it talks to a running stack |
 
 `tyr-gui` never links a module crate or `tyr`. It is not part of the deterministic stack, so
@@ -72,6 +74,11 @@ it uses std maths, threads and clocks freely, and the no-allocation rule does no
 it. Shared widgets are plain functions in `tyr_gui::widgets`; a pane is a `State` struct and
 `ui`, `save` and `load` functions. `docs/divergences/gui.md` lists how it differs from the
 TyrSharp GUI.
+
+No module crate depends on a simulator crate; the in-process driver in `tyr` does. The
+simulator came from its own repository and is not yet written to all the rules below: it has
+its own units (converted in `sim::adapter` and `sim-net` and nowhere else), its own ids and
+field, and a step that allocates. `docs/sim/README.md` lists what is left to change.
 
 ## Conventions
 
@@ -117,6 +124,7 @@ Every third-party crate is listed once in `[workspace.dependencies]`. Adding one
 in its tree, no process-global state if a module crate links it, and `cargo deny check`
 passing. Not used by our code, by decision: serde, async runtimes, tracing, anyhow,
 thiserror, clap, rand, rayon, nalgebra, crossbeam, notify, criterion, proptest.
+`deny.toml` bans those that have ever been in the tree.
 
 ## Module crates
 
