@@ -15,6 +15,10 @@ const FREE_CLOSING_SPEED: f32 = 300.0;
 /// How much faster than [`FREE_CLOSING_SPEED`] gives the whole growth, mm/s.
 const CLOSING_SPEED_RANGE: f32 = 1500.0;
 
+/// How much room a robot leaves to the ball on the way out of the keep-out around it, mm. With
+/// none it would graze the ball, and robots are not that exact.
+const BALL_CLEARANCE: f32 = 60.0;
+
 /// How thick the walls of a goal are, mm.
 const GOAL_WALL: f32 = 20.0;
 
@@ -74,7 +78,11 @@ pub fn build(world: &WorldFrame, team: TeamColor, id: RobotId, order: &Move, cfg
         let keep_out = ball_keep_out(order.ball, near_ball_allowed(game, team), cfg.obstacles.ball_keep_out);
         // Without a keep-out the ball is no obstacle at all: the robot has to touch it.
         if keep_out > 0.0 {
-            map.add(Shape::Circle(Circle::new(position, world.ball_model.radius)), Kind::Physical);
+            // Only this one counts for a robot that starts inside the keep-out. An order for less
+            // room is one to get that close.
+            let ball = world.ball_model.radius;
+            let radius = (ball + BALL_CLEARANCE).min(keep_out).max(ball);
+            map.add(Shape::Circle(Circle::new(position, radius)), Kind::Physical);
             map.add(Shape::Circle(Circle::new(position, keep_out)), Kind::Virtual);
         }
         if let GameState::BallPlacement { team: placing, target } = *game
@@ -433,11 +441,14 @@ mod tests {
                     (BallKeepOut::AtLeast { radius: 230.0 }, by_rule(230.0)),
                     (BallKeepOut::AtLeast { radius: 700.0 }, 700.0),
                     (BallKeepOut::Exactly { radius: 60.0 }, 60.0),
+                    (BallKeepOut::Exactly { radius: 21.0 }, 21.0),
                     (BallKeepOut::Exactly { radius: -70.0 }, 0.0),
                 ] {
                     let map = map(&world(team, game), team, &Move { ball, ..order() });
+                    // The ball itself with some room, which is no more than what was asked for.
+                    let ball = f32::min(radius, 21.0 + BALL_CLEARANCE);
                     let (thing, rule) =
-                        if radius > 0.0 { (vec![21.0], vec![radius]) } else { (vec![], vec![]) };
+                        if radius > 0.0 { (vec![ball], vec![radius]) } else { (vec![], vec![]) };
                     assert_eq!(radii(&map, BALL, Kind::Physical), thing, "{team} {game:?} {ball:?}");
                     assert_eq!(radii(&map, BALL, Kind::Virtual), rule, "{team} {game:?} {ball:?}");
                 }

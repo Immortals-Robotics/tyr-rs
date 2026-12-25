@@ -257,26 +257,18 @@ fn towards_a_robot(speed: f32, change: impl FnOnce(&mut Config, &mut Move)) -> M
 #[test]
 fn a_robot_about_to_hit_another_brakes_hard() {
     // At 3 m/s nothing gets it round a robot 450 mm ahead.
-    let on = |cfg: &mut Config| cfg.brake.enabled = true;
-    let motion = towards_a_robot(3000.0, |cfg, _| on(cfg));
+    let motion = towards_a_robot(3000.0, |_, _| {});
     assert!(motion.braking);
     // 8 m/s² for 10 ms, straight.
     testkit::assert_close!(motion.velocity.x, 2920.0, 0.01);
     assert_eq!(motion.velocity.y, 0.0);
 
-    // Not unless it is switched on.
-    assert!(!towards_a_robot(3000.0, |_, _| {}).braking);
-    let unless = |change: fn(&mut Move)| {
-        let motion = towards_a_robot(3000.0, |cfg, order| {
-            on(cfg);
-            change(order);
-        });
-        !motion.braking
-    };
+    assert!(!towards_a_robot(3000.0, |cfg, _| cfg.brake.enabled = false).braking);
+    let unless = |change: fn(&mut Move)| !towards_a_robot(3000.0, |_, order| change(order)).braking;
     assert!(unless(|order| order.no_brake = true));
     assert!(unless(|order| order.no_obstacles = true));
     // Slow enough to bump into it.
-    assert!(!towards_a_robot(450.0, |cfg, _| on(cfg)).braking);
+    assert!(!towards_a_robot(450.0, |_, _| {}).braking);
 }
 
 /// How fast a robot at full speed still is when it touches another one that turns up 900 mm

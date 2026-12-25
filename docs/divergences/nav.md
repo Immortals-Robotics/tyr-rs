@@ -98,6 +98,19 @@ written down in the test, so a change to them is noticed.
   `nav::obstacles::tests::goal_walls_are_mirror_images`
 - Parity: the walls at +y and the back walls are 20 mm further out.
 
+### Robots touched the ball on their way out of its keep-out
+- Kind: bug
+- TyrSharp: `Soccer/Robot/Robot.Obstacles.cs:85-93`, `Soccer/Navigation/Planner/Planner.cs` at 568d84c
+- What C# does: a robot that starts inside a keep-out plans its way out by the physical
+  obstacles alone, and the ball is one at its true size. The way may graze it, and a robot is
+  not that exact. When the teams change ends before a kickoff, robots that crossed the middle
+  touched the ball in 17 of 200 simulated kickoffs.
+- What Rust does: the physical obstacle is 60 mm larger than the ball, or as large as the
+  keep-out the robot asked for if that is less. The same 200 kickoffs have one touch.
+- Test: `nav::obstacles::tests::the_ball_is_kept_as_far_as_the_rules_and_the_order_say`,
+  `tyr/tests/rules.rs::nobody_touches_the_ball_before_the_kickoff`
+- Parity: only for a robot within the keep-out of a ball it may not touch.
+
 ### Slow game states speed slow robots up
 - Kind: bug
 - TyrSharp: `Soccer/Robot/Robot.Navigation.cs:93-98` at 568d84c
@@ -125,25 +138,29 @@ written down in the test, so a change to them is noticed.
 - Parity: none for a single plan. The random numbers are another sequence, so a game is
   compared in its statistics.
 
-### Braking before a collision is there, and off
+### Braking before a collision is on
 - Kind: design
 - TyrSharp: `Soccer/Robot/Robot.Navigation.cs:119-136` at 568d84c (audit U2)
 - What C# does: works out whether the trajectory hits a physical obstacle within three
   times the braking time, and does nothing with the answer. The full stop was commented
   out on purpose in commit 2d78c4e, "Remove collisionImminent (Should be changed)". C++
   Tyr brakes.
-- What Rust does: has the brake, behind `brake.enabled`, which is off by default as in the
-  last matches. When on, a robot faster than `brake.above_speed` whose trajectory hits a
+- What Rust does: has the brake, behind `brake.enabled`, which is on by default. A robot faster than `brake.above_speed` whose trajectory hits a
   robot, the ball or a goal wall within the lookahead brakes at `brake.accel` (8000 mm/s²,
   twice the normal profile, as the C# intends). `no_brake` on a request switches it off for
   that robot. At or below the threshold nothing is checked; C# would check a lookahead of
   zero there, which is hit only by a robot already inside an obstacle.
 - Test: `nav::tick::a_robot_about_to_hit_another_brakes_hard`,
   `nav::tick::the_brake_takes_the_speed_out_of_a_crash` (`tests/tick.rs`)
-- Parity: none while it is off.
-- Open question for Ali: whether it goes on. In the second test a robot at full speed
-  meets another that turns up 900 mm ahead: without the brake it hits at 3.2 m/s, with it
-  at 0.3 m/s. What made the team switch it off is not written down anywhere.
+- Parity: robots brake where they crashed.
+- Why it is on: in the simulator, over 100 games of 30 s of open play with six against six,
+  the robots of both teams ran into each other above 1.5 m/s (the speed the rules call a
+  crash, along the line between the two) 166 times without the brake and 28 times with it,
+  and above 2.5 m/s 33 times and 3 times. The play did not suffer: 835 kicks and 15 goals
+  without, 864 and 23 with. In the second test a robot at full speed meets another that
+  turns up 900 mm ahead: without the brake it hits at 3.2 m/s, with it at 0.3 m/s.
+- Not proven: that a real robot brakes at `brake.accel` without slipping. What made the team
+  switch it off is not written down anywhere.
 
 ### The commanded velocity is one real tick ahead
 - Kind: design

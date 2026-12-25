@@ -617,7 +617,7 @@ closing_growth = 150.0
 [soccer.nav.brake]
 
 # Brake when the planned trajectory hits a robot, the ball or a goal wall
-enabled = false
+enabled = true
 
 # A collision below this speed is accepted: the robot brakes only above it and only down to it. In
 # mm/s. From 0.0 to 4000.0
@@ -970,7 +970,8 @@ circle_hold = "50ms"
 # Distance from the ball to the robot's centre while going round it. In mm. From 115.0 to 1000.0
 radius = 140.0
 
-# The robot kicks once it is this well behind the ball. In degrees. From 0.5 to 30.0
+# The robot kicks once it is this well behind the ball, and faces the kick's direction this well.
+# In degrees. From 0.5 to 30.0
 kick_angle = 4.0
 
 # For how long the robot has to be that well behind it. From "0s" to "1s"
