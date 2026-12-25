@@ -18,9 +18,11 @@ deny = [
   # compiles one small C file for its log callback. The Wayland and X11 bindings have
   # pkg-config as a build dependency but link nothing: both load their libraries at run
   # time, if they are there.
+  # `libudev-sys` is what gilrs uses on Linux, where we do not use gilrs. It is never built, but
+  # this check looks at all targets at once.
   { crate = "cc", reason = "no vendored C", wrappers = ["wayland-backend"] },
   { crate = "cmake", reason = "needs CMake" },
-  { crate = "pkg-config", reason = "needs system libraries", wrappers = ["wayland-sys", "x11-dl"] },
+  { crate = "pkg-config", reason = "needs system libraries", wrappers = ["wayland-sys", "x11-dl", "libudev-sys"] },
   { crate = "bindgen", reason = "needs libclang" },
   { crate = "openssl-sys", reason = "needs OpenSSL" },
   { crate = "tokio", reason = "no async runtime" },

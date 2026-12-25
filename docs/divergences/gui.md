@@ -192,6 +192,32 @@ tool, config edits and call-site switches.
   and its release are two buttons at two places. Command state is per robot, and robots of
   one team are held at a time.
 
+### The gamepad works a robot on the bench, and can only stop the rest
+- Kind: design, and a bug
+- TyrSharp: `Gui/Views/RobotDebugView.cs:374-425`, `Gui/Views/GameControllerView.cs:698-718`
+- What C# does: any stick, trigger or button lifts the halt that Start or the window set. The
+  first command after switching it on, or after choosing another robot, is whatever the sticks
+  say. When the gamepad is unplugged nothing more is sent, not even a halt. One button kicks
+  in one window and is the referee's FORCE_START in another, depending on which has the focus.
+  The right stick turns the robot to the left when it is pushed to the right: `targetAngle =
+  rightX * 90`, and angles count to the left. A diagonal is up to 1.4 times as fast as the set
+  speed.
+- What Rust does: the sticks, the triggers, A and B are one more input of the bench, under all
+  of its rules, and a person switches them on for one robot. Then nothing happens until the
+  gamepad was let go once. HALT, the emergency stop, a window without the focus, another robot
+  or a gamepad that is unplugged switch it off, and only clicks switch it on again. Pushed to
+  the right the robot turns to the right. The speed is that of the keys, 500 mm/s at first.
+- Start is the emergency stop and nothing else, whether or not the gamepad drives, also
+  while a text is typed or a menu is open. The thread that reads the gamepad hands it to the
+  connection itself, so it does not wait for a window that is hidden or hangs. Nothing on the
+  gamepad re-arms.
+- A gamepad whose radio is lost looks to the system like one that is held still, for as long as
+  it takes to notice. One that says nothing new for 5 s while it is not let go is switched off.
+- The referee's commands are not on the gamepad.
+- Test: `a_gamepad_drives_only_where_it_was_switched_on_and_lifts_no_halt_or_stop`,
+  `a_gamepad_does_nothing_until_it_was_let_go_once`,
+  `start_stops_without_a_frame_whenever_it_goes_down`
+
 ### Controls act on what is shown only when that is now
 - Kind: design
 - What C# does: config edits, manual control and the bench act on the live stack while the
@@ -225,7 +251,11 @@ tool, config edits and call-site switches.
 - In the dialog that lists what a save writes, the file column goes by where a value is
   declared to belong; the stack writes a value that the per-machine file overrides to that
   file.
-- No gamepad yet, and the game controller and the simulator are not started from the GUI.
+- One gamepad is used at a time, the first one found. Its buttons cannot be assigned.
+- On Windows a gamepad is heard only while a window of the GUI has the focus, Start included.
+  On Linux it has to be one that the kernel knows as a gamepad (`/dev/input/js*`).
+- The game controller and the simulator are not started from the GUI.
+- Not tried with a real gamepad: the tests and a look on screen used a made-up one, on Linux.
 - Not tried with real robots, a radio, real vision or a real referee, nor on Windows or
   macOS, nor with two windows on one stack (a second client was a test program).
 

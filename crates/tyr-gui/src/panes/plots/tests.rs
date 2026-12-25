@@ -26,6 +26,7 @@ fn show(state: &mut State, sites: &mut SiteFilter, session: Session<'_>) {
                 ops: &Default::default(),
                 config: &Default::default(),
                 selected: &mut None,
+                gamepad: &Default::default(),
                 pick: &mut Default::default(),
                 step_by: &mut None,
                 sites,
