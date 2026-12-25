@@ -2,6 +2,9 @@
 //!
 //! Shapes have no margin parameters. A test with a margin is a test against the grown shape:
 //! `area.expanded(110.0).contains(p)`.
+//!
+//! NaN is never turned into an answer: with NaN in a point or a shape there is no hit,
+//! `contains` and `hits_segment` say `false`, and distances and closest points are NaN.
 
 pub mod intersect;
 mod shapes;

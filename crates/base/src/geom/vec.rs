@@ -47,16 +47,19 @@ impl Vec2Ext for Vec2 {
     }
 }
 
-/// The point closest to `reference`, or `None` when there are no points.
+/// The point closest to `reference`. Points with NaN are passed over, and `None` is the answer
+/// when none are left.
 pub fn nearest_to(reference: Vec2, points: &[Vec2]) -> Option<Vec2> {
     let distance = |p: &Vec2| p.distance_squared(reference);
-    points.iter().copied().min_by(|a, b| distance(a).total_cmp(&distance(b)))
+    let real = points.iter().copied().filter(|p| !distance(p).is_nan());
+    real.min_by(|a, b| distance(a).total_cmp(&distance(b)))
 }
 
-/// The point farthest from `reference`, or `None` when there are no points.
+/// The point farthest from `reference`, otherwise like [`nearest_to`].
 pub fn farthest_from(reference: Vec2, points: &[Vec2]) -> Option<Vec2> {
     let distance = |p: &Vec2| p.distance_squared(reference);
-    points.iter().copied().max_by(|a, b| distance(a).total_cmp(&distance(b)))
+    let real = points.iter().copied().filter(|p| !distance(p).is_nan());
+    real.max_by(|a, b| distance(a).total_cmp(&distance(b)))
 }
 
 #[cfg(test)]
@@ -126,5 +129,11 @@ mod tests {
         assert_eq!(farthest_from(Vec2::ZERO, &points), Some(points[2]));
         assert_eq!(nearest_to(Vec2::ZERO, &[]), None);
         assert_eq!(farthest_from(Vec2::ZERO, &[]), None);
+        // A point with NaN is no point, and nothing is near or far from NaN.
+        let with_nan = [Vec2::NAN, points[0], -Vec2::NAN, points[2], Vec2::new(0.0, f32::NAN)];
+        assert_eq!(nearest_to(Vec2::ZERO, &with_nan), Some(points[0]));
+        assert_eq!(farthest_from(Vec2::ZERO, &with_nan), Some(points[2]));
+        assert_eq!(nearest_to(Vec2::NAN, &points), None);
+        assert_eq!(farthest_from(Vec2::NAN, &points), None);
     }
 }
