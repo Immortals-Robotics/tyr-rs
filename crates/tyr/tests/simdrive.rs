@@ -4,7 +4,7 @@
 mod common;
 
 use base::field::Division;
-use base::ids::{RobotId, TeamColor};
+use base::ids::{Module, RobotId, TeamColor};
 use base::msg::shell::StopReason;
 use base::msg::{Facing, GameState, ManualOrder, RefereeState};
 use base::rng::Rng;
@@ -12,7 +12,7 @@ use base::{Angle, Duration, RobotArray, Vec2};
 use common::{BLUE, Dir, SIZE, YELLOW, id};
 use jobs::Jobs;
 use record::reader::{Body, Reader, StreamId};
-use record::store::ConfigPart;
+use record::store::{ConfigPart, TickRecord};
 use sim::Realism;
 use sim::params::VisionOutage;
 use tyr::modules::Modules;
@@ -154,7 +154,29 @@ fn a_recorded_run_replays_without_a_mismatch() {
         let of_seed = changes.iter().find(|change| change.path == "sim.seed");
         assert_eq!(of_seed.map(|change| change.new.clone()), (seed != 0).then(|| seed.to_string()));
         assert_eq!(entry.key, CONFIG_VERSION);
+
+        // Nothing was newer than what a team played on.
+        let worlds: Vec<_> = ticks(&reader, Module::Vision, None)
+            .iter()
+            .map(|tick| (tick.time, tick.world.expect("perception did not panic")))
+            .collect();
+        for team in TeamColor::BOTH {
+            for tick in ticks(&reader, Module::Soccer, Some(team)) {
+                let made = worlds.partition_point(|&(time, _)| time <= tick.time);
+                let newest = made.checked_sub(1).map(|last| worlds[last].1);
+                assert_eq!(tick.world, newest, "{team} at {}", tick.time);
+            }
+        }
     });
+}
+
+fn ticks(reader: &Reader, module: Module, team: Option<TeamColor>) -> Vec<TickRecord> {
+    let rows = reader.stream(StreamId::tick(module as u8, team)).iter();
+    rows.map(|&row| match reader.get(row).unwrap().body {
+        Body::Tick(tick) => tick.record,
+        _ => panic!("no tick"),
+    })
+    .collect()
 }
 
 /// Prevents: commands reach the simulator in the frame of a team that sees the field turned, and its
@@ -532,18 +554,22 @@ fn silence_is_news_too() {
     assert!(moves(&run));
 }
 
-/// The stand-in for the AI panics on such an order.
+/// The stand-in for the AI panics on such an order. The stop counts at once: also for the commands of the
+/// very tick that set it, which the arbiter made before.
 #[test]
 fn ticks_that_panic_are_counted_and_set_the_stop() {
     guard::install_hook();
-    let mut run = begin(&Scenario { robots: line_up(Division::A, 1), ..Scenario::default() });
+    let mut run = begin(&Scenario { robots: line_up(Division::A, 2), ..Scenario::default() });
+    run.manual[1].orders.insert(id(1), go_to(Vec2::ZERO, Angle::ZERO));
     run_to(&mut run, ms(200));
+    let moves = |run: &Run| !run.commands[1].robots.get(id(1)).unwrap().halt;
     let limit = Cfg::default().shell.safety.panic_limit;
     run.manual[1].orders.insert(id(0), go_to(Vec2::INFINITY, Angle::ZERO));
     for panicked in 1..=limit {
-        assert!(!run.latch.get().is_set());
+        assert!(!run.latch.get().is_set() && moves(&run));
         assert!(step(&mut run));
         assert_eq!(panics(&run), panicked);
     }
     assert_eq!(run.latch.get().stop.map(|stop| stop.reason), Some(StopReason::Panics));
+    assert!(!moves(&run));
 }
