@@ -82,8 +82,9 @@ pub struct Buffer {
     /// Which call sites are switched on or off. Takes effect at the next install.
     pub filter: Filter,
     /// The number of the recording that the descriptions go to, the same for all buffers of a
-    /// thread. Change it when a new recording starts: the thread then describes its sites
-    /// again. Takes effect at the next install.
+    /// thread: [`crate::recorder::Producer::session`], or 0 without a recording. Change it when
+    /// a new recording starts: the thread then describes its sites again. Takes effect at the
+    /// next install.
     pub session: u32,
 }
 

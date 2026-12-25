@@ -1,0 +1,549 @@
+//! What happens between "these bytes arrived at this time" and "these commands go to the robots".
+//!
+//! All three drivers run this code: live, replay and the in-process simulator. They differ only
+//! in where packets and time come from and where commands go. So nothing in here reads a clock, a
+//! socket or shared state, and the same calls give the same results.
+//!
+//! **Perception**, on one thread: [`perception_packet`] for each packet, then
+//! [`perception_step`], which fills a [`World`]. The driver publishes that and then calls
+//! [`perception_record`].
+//!
+//! **A team**, on a thread each: [`team_step`] makes the commands, the driver sends
+//! `out.arbitrated.commands` (through [`check_at_link`](crate::safety::check_at_link)) and then
+//! calls [`team_record`].
+//!
+//! Recording comes last in both, so that it delays nobody. Call it for every step, also when
+//! there is no recording: it looks after the descriptions of debug call sites. [`crate::streams`]
+//! lists what it writes.
+//!
+//! A panic in a module comes back as a [`Panic`]. The module has fresh state by then, as
+//! [`crate::guard`] asks. What is left for the driver is to count it with
+//! [`SharedLatch::tick_panicked`](crate::safety::SharedLatch::tick_panicked). The debug buffer
+//! is kept: the sink hands it back whole, and what a tick logged before it panicked is what one
+//! wants to read.
+
+use base::Record;
+use base::field::Division;
+use base::ids::{Module, TeamColor};
+use base::msg::raw::{CameraFrame, Geometry, Referee};
+use base::msg::{Commands, Feedback, Manual, TickInfo, WorldFrame};
+use base::time::{Duration, Timestamp};
+use bumpalo::Bump;
+use jobs::Jobs;
+use record::buffer::Buffer;
+use record::log;
+use record::recorder::Producer;
+use record::sink::{Context, install};
+use record::store::TickRecord;
+
+use crate::guard::{self, Panic};
+use crate::modules::{self, AiInput, PerceptionDebug, PerceptionInput};
+use crate::safety::{AiTick, Arbitrated, Sources, arbitrate};
+use crate::shell_cfg::Cfg;
+use crate::streams::{Operator, PERCEPTION_DEBUG, Source, TEAM_DEBUG};
+
+/// The most camera frames one step takes. A step usually has one; this is 100 ms of eight cameras
+/// at 80 Hz, after which the oldest say nothing that matters.
+pub const MAX_FRAMES: usize = 64;
+/// The same for the game controller, which sends about 40 packets a second.
+pub const MAX_REFEREE: usize = 16;
+
+/// Scratch memory of one tick of a team, allocated once. The arena grows if a tick needs more.
+const ARENA_BYTES: usize = 1 << 20;
+
+/// Counts the ticks of one module.
+#[derive(Default)]
+struct Ticks {
+    next: u64,
+    last: Option<Timestamp>,
+}
+
+impl Ticks {
+    /// The step of the first tick is zero.
+    fn advance(&mut self, now: Timestamp) -> TickInfo {
+        let dt = self.last.map_or(Duration::ZERO, |last| now - last);
+        let tick = TickInfo { index: self.next, time: now, dt };
+        self.next = self.next.saturating_add(1);
+        self.last = Some(now);
+        tick
+    }
+
+    /// Makes the next tick the recorded one, also when the one before it was not recorded.
+    fn resume(&mut self, tick: &TickRecord) {
+        self.next = tick.index;
+        self.last = Some(tick.time - tick.dt);
+    }
+}
+
+/// A world frame with what the shell knows about it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct World {
+    /// Its `id` counts from 1, so 0 means that there was no frame yet.
+    pub frame: WorldFrame,
+    /// Arrival of the newest packet behind the frame.
+    pub packet_arrival: Option<Timestamp>,
+    /// For the driver to set when it publishes the frame.
+    pub published: Option<Timestamp>,
+}
+
+impl World {
+    /// `None` for one that no step has filled.
+    pub fn seen(&self) -> Option<&Self> {
+        (self.frame.id != 0).then_some(self)
+    }
+}
+
+/// Packets that did not make it to a module. Counted since the start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PacketCounts {
+    /// Packets with a part that does not decode or makes no sense, by [`Source`].
+    pub undecodable: [u64; 2],
+    /// The oldest of more than [`MAX_FRAMES`] or [`MAX_REFEREE`] in one step, by [`Source`].
+    pub overflow: [u64; 2],
+}
+
+pub struct Perception {
+    state: modules::Perception,
+    frames: Vec<CameraFrame>,
+    geometry: Option<Geometry>,
+    referee: Vec<Referee>,
+    /// The newest of each that a step got through without a panic.
+    good_geometry: Option<Geometry>,
+    good_referee: Option<Referee>,
+    /// Where the module writes, so that a panic cannot leave half a frame in the caller's world.
+    frame: WorldFrame,
+    /// Of the last step. The driver may set the filters and read the items before it records.
+    pub debug: PerceptionDebug,
+    pub counts: PacketCounts,
+    ticks: Ticks,
+    next_world: u64,
+    next_input: u64,
+    /// The number of the first input of the next step.
+    first_input: u64,
+    packet_arrival: Option<Timestamp>,
+    /// Of the last step.
+    record: TickRecord,
+}
+
+impl Perception {
+    /// `rec` is where the steps will be recorded, if there is a recording already.
+    pub fn new(rec: Option<&Producer>) -> Self {
+        let buffer = || debug_buffer(PERCEPTION_DEBUG, rec);
+        Self {
+            state: modules::Perception::default(),
+            frames: Vec::with_capacity(MAX_FRAMES),
+            geometry: None,
+            referee: Vec::with_capacity(MAX_REFEREE),
+            good_geometry: None,
+            good_referee: None,
+            frame: WorldFrame::default(),
+            debug: PerceptionDebug { vision: buffer(), referee: buffer() },
+            counts: PacketCounts::default(),
+            ticks: Ticks::default(),
+            next_world: 1,
+            next_input: 0,
+            first_input: 0,
+            packet_arrival: None,
+            record: TickRecord::default(),
+        }
+    }
+
+    /// Makes the next step the recorded one, which matters only after a gap.
+    pub(crate) fn resume(&mut self, tick: &TickRecord) {
+        self.ticks.resume(tick);
+        self.next_world = tick.world.unwrap_or(self.next_world);
+    }
+}
+
+fn debug_buffer(bytes: usize, rec: Option<&Producer>) -> Buffer {
+    let mut buffer = Buffer::new(bytes);
+    buffer.session = rec.map_or(0, Producer::session);
+    buffer
+}
+
+/// Takes in one packet for the next step.
+///
+/// One that does not decode is counted and goes no further. For the referee module that is the
+/// same as silence, which halts the robots after a while.
+pub fn perception_packet(
+    p: &mut Perception,
+    source: Source,
+    arrival: Timestamp,
+    bytes: &[u8],
+    rec: Option<&mut Producer>,
+) {
+    if let Some(rec) = rec {
+        rec.input(source as u8, p.next_input, arrival, bytes);
+    }
+    p.next_input += 1;
+    let decoded = match source {
+        Source::Vision => take_vision(p, arrival, bytes),
+        Source::Referee => take_referee(p, arrival, bytes),
+    };
+    match decoded {
+        Ok(()) => p.packet_arrival = p.packet_arrival.max(Some(arrival)),
+        Err(_) => p.counts.undecodable[source as usize] += 1,
+    }
+}
+
+/// Keeps the detections of a packet whose geometry is unusable, and the other way round.
+fn take_vision(p: &mut Perception, arrival: Timestamp, bytes: &[u8]) -> Result<(), proto::Error> {
+    let packet = proto::vision::decode(bytes)?;
+    let mut result = Ok(());
+    if let Some(geometry) = &packet.geometry {
+        // Halfway between the two. It matters only for what the packet leaves out.
+        let large = geometry.field.field_length > 10_500;
+        match io::convert::geometry(geometry, if large { Division::A } else { Division::B }) {
+            Ok(geometry) => p.geometry = Some(geometry),
+            Err(error) => result = Err(error),
+        }
+    }
+    if let Some(detection) = &packet.detection {
+        let frame = io::convert::camera_frame(detection, arrival)?;
+        p.counts.overflow[Source::Vision as usize] += u64::from(push_newest(&mut p.frames, frame));
+    }
+    result
+}
+
+fn take_referee(p: &mut Perception, arrival: Timestamp, bytes: &[u8]) -> Result<(), proto::Error> {
+    let packet = io::convert::referee(&proto::referee::decode(bytes)?, arrival)?;
+    p.counts.overflow[Source::Referee as usize] += u64::from(push_newest(&mut p.referee, packet));
+    Ok(())
+}
+
+/// Adds to a batch and never lets it grow. Returns whether the oldest had to go.
+fn push_newest<T>(batch: &mut Vec<T>, item: T) -> bool {
+    let full = batch.len() == batch.capacity();
+    if full {
+        batch.remove(0);
+    }
+    batch.push(item);
+    full
+}
+
+/// Runs vision and referee on the packets since the last step, of which there may be none.
+///
+/// `now` is the time the modules see, and `start` is when the step began on the stack's clock;
+/// they are the same without a real clock. After a panic `world` is what it was.
+pub fn perception_step(
+    p: &mut Perception,
+    start: Timestamp,
+    now: Timestamp,
+    cfg: &Cfg,
+    config_version: u64,
+    jobs: &mut Jobs,
+    world: &mut World,
+) -> Result<(), Panic> {
+    let tick = p.ticks.advance(now);
+    p.debug.vision.clear();
+    p.debug.referee.clear();
+    let input =
+        PerceptionInput { tick, frames: &p.frames, geometry: p.geometry.as_ref(), referee: &p.referee };
+    p.frame = WorldFrame::default();
+    let result =
+        guard::run(|| modules::perceive(&mut p.state, &input, cfg, jobs, &mut p.debug, &mut p.frame));
+    p.record = TickRecord {
+        index: tick.index,
+        start,
+        time: tick.time,
+        dt: tick.dt,
+        packet_arrival: p.packet_arrival,
+        inputs: p.first_input..p.next_input,
+        config_version,
+        ..TickRecord::default()
+    };
+    p.first_input = p.next_input;
+
+    let geometry = p.geometry.take();
+    let referee = p.referee.last().copied();
+    p.frames.clear();
+    p.referee.clear();
+    match &result {
+        Ok(()) => {
+            p.good_geometry = geometry.or(p.good_geometry);
+            p.good_referee = referee.or(p.good_referee);
+            p.frame.id = p.next_world;
+            p.next_world = p.next_world.saturating_add(1);
+            // Only a step with fresh state after a panic can be behind.
+            p.frame.time = p.frame.time.max(world.frame.time);
+            p.record.world = Some(p.frame.id);
+            *world = World { frame: p.frame, packet_arrival: p.packet_arrival, published: None };
+        }
+        Err(panic) => {
+            // The fresh state must not forget the field, the cameras or a halt. It gets them the
+            // way it always does, as input of the next step.
+            p.state = modules::Perception::default();
+            p.geometry = p.good_geometry;
+            p.referee.extend(p.good_referee);
+            log_panic(&mut p.debug.vision, &context(Module::Vision, None, &tick, false), panic);
+        }
+    }
+    result
+}
+
+/// Records the last step, which ended at `end`. The packets are recorded already.
+pub fn perception_record(p: &mut Perception, end: Timestamp, rec: Option<&mut Producer>) {
+    let session = rec.as_deref().map_or(0, Producer::session);
+    if let Some(rec) = rec {
+        p.record.end = end;
+        if p.record.world.is_some() {
+            rec.message(Module::Vision as u8, None, p.frame.id, p.record.time, &p.frame);
+        }
+        p.record.module = Module::Vision as u8;
+        rec.tick(&p.record, &mut p.debug.vision);
+        p.record.module = Module::Referee as u8;
+        rec.tick(&p.record, &mut p.debug.referee);
+    } else {
+        p.debug.vision.forget_sites();
+        p.debug.referee.forget_sites();
+    }
+    p.debug.vision.session = session;
+    p.debug.referee.session = session;
+}
+
+fn context(module: Module, team: Option<TeamColor>, tick: &TickInfo, mirror: bool) -> Context {
+    Context { module: module as u8, team, tick: tick.index, time: tick.time, mirror }
+}
+
+fn log_panic(debug: &mut Buffer, ctx: &Context, panic: &Panic) {
+    let _sink = install(debug, *ctx);
+    log::error!("the tick panicked: {panic}");
+}
+
+pub struct Team {
+    pub color: TeamColor,
+    ai: modules::Ai,
+    /// `ai` has not ticked yet.
+    fresh: bool,
+    arena: Bump,
+    /// Of the last tick. The driver may set the filter and read the items before it records.
+    pub debug: Buffer,
+    /// The inputs as the AI sees them.
+    view: WorldFrame,
+    manual: Manual,
+    /// The newest tick of the AI that did not panic: its commands and the manual input it had,
+    /// both in the world frame.
+    good: Option<(Commands, Manual)>,
+    /// Whether the AI sees the world turned.
+    mirror: bool,
+    ticks: Ticks,
+    operators: Latest,
+    feedbacks: Latest,
+    /// Of the last tick.
+    record: TickRecord,
+}
+
+impl Team {
+    /// `rec` is where the ticks will be recorded, if there is a recording already.
+    pub fn new(color: TeamColor, rec: Option<&Producer>) -> Self {
+        Self {
+            color,
+            ai: modules::Ai::default(),
+            fresh: true,
+            arena: Bump::with_capacity(ARENA_BYTES),
+            debug: debug_buffer(TEAM_DEBUG, rec),
+            view: WorldFrame::default(),
+            manual: Manual::default(),
+            good: None,
+            mirror: false,
+            ticks: Ticks::default(),
+            operators: Latest::new::<Operator>(),
+            feedbacks: Latest::new::<Feedback>(),
+            record: TickRecord::default(),
+        }
+    }
+
+    /// Makes the next tick the recorded one, which matters only after a gap.
+    pub(crate) fn resume(&mut self, tick: &TickRecord) {
+        self.ticks.resume(tick);
+    }
+
+    fn restart_ai(&mut self) {
+        if !self.fresh {
+            self.ai = modules::Ai::default();
+            self.fresh = true;
+        }
+    }
+}
+
+pub struct TeamInput<'a> {
+    /// When the tick began on the stack's clock.
+    pub start: Timestamp,
+    /// The time the AI sees; the same as `start` without a real clock.
+    pub now: Timestamp,
+    /// The newest one. `None` before the first.
+    pub world: Option<&'a World>,
+    pub operator: &'a Operator,
+    pub feedback: &'a Feedback,
+    pub cfg: &'a Cfg,
+    pub config_version: u64,
+}
+
+#[derive(Default)]
+pub struct TeamOutput {
+    /// What the AI said in this tick. `None` when it did not run or panicked.
+    pub commands: Option<Commands>,
+    /// What to send. It has a command for every robot, whatever happened to the AI.
+    pub arbitrated: Arbitrated,
+    pub panic: Option<Panic>,
+}
+
+/// One tick of one team, from the world to the commands for the link. Everything that goes in and
+/// comes out is in the world frame.
+///
+/// The AI runs when it is switched on and there is a world. It starts from fresh state when it is
+/// switched on, when the teams change sides and after a panic.
+pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &mut TeamOutput) {
+    let TeamInput { start, now, world, operator, feedback, cfg, config_version } = *input;
+    let color = team.color;
+    let tick = team.ticks.advance(now);
+    team.debug.clear();
+    team.record = TickRecord {
+        module: Module::Soccer as u8,
+        team: Some(color),
+        index: tick.index,
+        start,
+        time: tick.time,
+        dt: tick.dt,
+        packet_arrival: world.and_then(|world| world.packet_arrival),
+        world_published: world.and_then(|world| world.published),
+        world: world.map(|world| world.frame.id),
+        config_version,
+        ..TickRecord::default()
+    };
+    out.commands = None;
+    out.panic = None;
+
+    // Orders for the other team are none for this one, as in `arbitrate`.
+    let manual = if operator.manual.team == color {
+        operator.manual
+    } else {
+        Manual { team: color, ..Manual::default() }
+    };
+    if !operator.run {
+        // Halts now, and not when the last commands are too old.
+        team.good = None;
+        team.restart_ai();
+    } else if let Some(world) = world {
+        let mirror = world.frame.referee.defends_positive_x(color);
+        if mirror != team.mirror {
+            team.mirror = mirror;
+            team.restart_ai();
+        }
+        team.view = world.frame;
+        team.manual = manual;
+        if mirror {
+            team.view.mirror();
+            team.manual.mirror();
+        }
+        // Reset on this side and not by the AI: a reloaded library must not do it.
+        team.arena.reset();
+        let input = AiInput { tick, team: color, world: &team.view, manual: &team.manual, feedback };
+        let ctx = context(Module::Soccer, Some(color), &tick, mirror);
+        let mut commands = Commands { team: color, time: now, ..Commands::default() };
+        team.fresh = false;
+        let result = guard::run(|| {
+            let _sink = install(&mut team.debug, ctx);
+            modules::think(&mut team.ai, &input, cfg, jobs, &team.arena, &mut commands);
+        });
+        match result {
+            Ok(()) => {
+                // The arbiter goes by these two, so they are not left to the AI.
+                (commands.team, commands.time) = (color, now);
+                if mirror {
+                    commands.mirror();
+                }
+                team.good = Some((commands, manual));
+                out.commands = Some(commands);
+            }
+            Err(panic) => {
+                team.restart_ai();
+                team.arena = Bump::with_capacity(ARENA_BYTES);
+                log_panic(&mut team.debug, &ctx, &panic);
+                out.panic = Some(panic);
+            }
+        }
+    }
+
+    let sources = Sources {
+        team: color,
+        now,
+        latch: operator.latch,
+        ai: team.good.as_ref().map(|(commands, manual)| AiTick { commands, manual }),
+        manual: &operator.manual,
+        world: world.map(|world| &world.frame),
+    };
+    out.arbitrated = arbitrate(&sources, &cfg.shell.safety);
+}
+
+/// Records the last tick with the `input` and the `out` it had. `commands_sent` is when the link
+/// got the commands, `None` if it did not.
+pub fn team_record(
+    team: &mut Team,
+    input: &TeamInput<'_>,
+    out: &TeamOutput,
+    end: Timestamp,
+    commands_sent: Option<Timestamp>,
+    rec: Option<&mut Producer>,
+) {
+    let Some(rec) = rec else {
+        team.debug.forget_sites();
+        team.debug.session = 0;
+        return;
+    };
+    if team.debug.session != rec.session() {
+        // A new recording, which has neither the call sites nor the values of the old one. The
+        // sites that this tick used are described again at their next use.
+        team.debug.session = rec.session();
+        team.operators.recorded = false;
+        team.feedbacks.recorded = false;
+    }
+    let (shell, color, now) = (Module::Shell as u8, Some(team.color), input.now);
+    let tick = &mut team.record;
+    tick.end = end;
+    tick.commands_sent = commands_sent;
+    tick.manual = team.operators.record(rec, color, now, input.operator);
+    tick.feedback = team.feedbacks.record(rec, color, now, input.feedback);
+    if let Some(commands) = &out.commands {
+        rec.message(Module::Soccer as u8, color, tick.index, now, commands);
+    }
+    rec.message(shell, color, tick.index, now, &out.arbitrated);
+    rec.tick(tick, &mut team.debug);
+}
+
+/// A shell message that is recorded only when it changes.
+struct Latest {
+    /// Encoding of the last one. Values can be equal and still differ to a computation, as 0 and
+    /// -0 do, so the bytes are compared.
+    bytes: Vec<u8>,
+    scratch: Vec<u8>,
+    /// Whether the last one is in the recording.
+    recorded: bool,
+    next: u64,
+}
+
+impl Latest {
+    fn new<T: Record>() -> Self {
+        // Ones, so that the memory is there before a real-time thread writes to it.
+        Self { bytes: vec![1; T::SIZE], scratch: vec![1; T::SIZE], recorded: false, next: 0 }
+    }
+
+    /// Returns the range that names `value` in a tick record.
+    fn record<T: Record>(
+        &mut self,
+        rec: &mut Producer,
+        team: Option<TeamColor>,
+        time: Timestamp,
+        value: &T,
+    ) -> std::ops::Range<u64> {
+        value.write(&mut self.scratch);
+        if !self.recorded || self.scratch != self.bytes {
+            std::mem::swap(&mut self.scratch, &mut self.bytes);
+            // When there was no room this number stays unused, so that replay sees the gap, and
+            // the next tick tries again.
+            self.recorded = rec.message(Module::Shell as u8, team, self.next, time, value);
+            self.next += 1;
+        }
+        self.next - 1..self.next
+    }
+}
