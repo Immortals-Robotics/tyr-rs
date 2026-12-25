@@ -13,6 +13,9 @@ record.workspace = true
 
 [dev-dependencies]
 testkit.workspace = true
+# For the gamelog example only. The module itself never sees a file or a wire format.
+io.workspace = true
+proto.workspace = true
 
 [lints]
 workspace = true
