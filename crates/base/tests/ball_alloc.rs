@@ -1,6 +1,6 @@
 //! The ball model runs inside module ticks, which may not allocate.
 
-use base::ball::{closest_point_on_path, is_flying, next_touchdown, predict, rest_position};
+use base::ball::{closest_point_on_path, is_flying, next_touchdown, predict, rest_position, usable};
 use base::msg::{BallModel, BallState};
 use base::{Duration, Vec2, Vec3};
 
@@ -19,6 +19,7 @@ fn nothing_allocates() {
                 next_touchdown(&ball, &model),
                 closest_point_on_path(&ball, &model, Vec2::ZERO, 120.0),
                 is_flying(&ball, &model),
+                usable(&model),
             ))
         });
     }

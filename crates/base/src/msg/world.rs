@@ -73,6 +73,10 @@ pub struct BallState {
 ///
 /// They come from config or, when enabled, from the vision geometry packet, so they are data
 /// in the frame. The default is TyrSharp's tuning.
+///
+/// The functions of [`crate::ball`] rely on [`crate::ball::usable`]. Whoever builds a model from
+/// the wire or from config must check it: a radius of zero or a deceleration with the wrong
+/// sign gives a ball that looks plausible and is wrong.
 #[derive(Record, Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct BallModel {

@@ -49,6 +49,24 @@ pub struct PathPoint {
     pub after: Duration,
 }
 
+/// Whether the parameters describe a ball. The other functions here neither panic nor hang
+/// without it, but what they return is only right with it.
+pub fn usable(model: &BallModel) -> bool {
+    let positive = |x: f32| x > 0.0 && x.is_finite();
+    let fraction = |x: f32| (0.0..=1.0).contains(&x);
+    positive(model.radius)
+        && positive(model.slide_deceleration)
+        && positive(model.roll_deceleration)
+        // No round body has more than a hoop, 1.
+        && model.inertia_factor > 0.0
+        && model.inertia_factor <= 1.0
+        && fraction(model.chip_damping_xy_first_hop)
+        && fraction(model.chip_damping_xy_other_hops)
+        && fraction(model.chip_damping_z)
+        && model.min_hop_height >= 0.0
+        && model.min_hop_height.is_finite()
+}
+
 /// Whether the ball is in a hop, or about to start one, that `predict` lets it fly. This is
 /// the only test for "chipped" the stack uses: a height or an upward speed alone does not
 /// make a hop. True exactly when [`next_touchdown`] has one.
@@ -810,6 +828,31 @@ mod tests {
     }
 
     #[test]
+    fn a_model_that_is_not_a_ball_is_not_usable() {
+        let good = BallModel::default();
+        assert!(usable(&good));
+        for_seeds(100, |seed| assert!(usable(&random_model(&mut Rng::new(seed)))));
+        type Field = fn(&mut BallModel) -> &mut f32;
+        let fields: [(Field, &[f32]); 8] = [
+            (|m| &mut m.radius, &[0.0, -21.0]),
+            (|m| &mut m.slide_deceleration, &[0.0, -3000.0]),
+            (|m| &mut m.roll_deceleration, &[0.0, -260.0]),
+            (|m| &mut m.inertia_factor, &[0.0, -0.5, 1.5]),
+            (|m| &mut m.chip_damping_xy_first_hop, &[-0.1, 1.1]),
+            (|m| &mut m.chip_damping_xy_other_hops, &[-0.1, 1.1]),
+            (|m| &mut m.chip_damping_z, &[-0.1, 1.1]),
+            (|m| &mut m.min_hop_height, &[-1.0]),
+        ];
+        for (i, (field, bad)) in fields.into_iter().enumerate() {
+            for &value in bad.iter().chain(&[f32::NAN, f32::INFINITY]) {
+                let mut model = good;
+                *field(&mut model) = value;
+                assert!(!usable(&model), "field {i} at {value}");
+            }
+        }
+    }
+
+    #[test]
     fn bad_numbers_neither_hang_nor_panic() {
         // TyrSharp never returns from `RestTime` when a bounce keeps all of the height.
         let bouncy = BallModel { chip_damping_z: 1.0, ..Default::default() };
@@ -839,6 +882,7 @@ mod tests {
             rest_position(&ball, &model);
             next_touchdown(&ball, &model);
             closest_point_on_path(&ball, &model, Vec2::new(any(1.0), 0.0), any(150.0));
+            usable(&model);
             is_flying(&ball, &model);
         });
 
