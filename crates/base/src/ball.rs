@@ -161,50 +161,6 @@ pub fn closest_point_on_path(ball: &BallState, model: &BallModel, point: Vec2, m
     best
 }
 
-/// The speed of a flat kick, for a ball at rest, that arrives `distance` away still moving at
-/// `arrival_speed`. Zero for the latter gives the kick that stops there.
-pub fn kick_speed_for_arrival_speed(model: &BallModel, distance: f32, arrival_speed: f32) -> f32 {
-    let Surface { slide, roll, inertia, .. } = Surface::new(model);
-    let distance = f64::from(distance.max(0.0));
-    let arrival = f64::from(arrival_speed.max(0.0));
-    // The part of the kick speed that is left when the ball starts to roll.
-    let keep = 1.0 / (1.0 + inertia);
-    // distance = (1 - keep²) v² / 2 slide + ((keep v)² - arrival²) / 2 roll
-    let kick = ((2.0 * roll * distance + arrival * arrival)
-        / ((1.0 - keep * keep) * roll / slide + keep * keep))
-        .sqrt();
-    if arrival <= keep * kick {
-        return kick as f32;
-    }
-    // It arrives before it rolls.
-    (arrival * arrival + 2.0 * slide * distance).sqrt() as f32
-}
-
-/// The speed of a flat kick, for a ball at rest, that covers `distance` in exactly `time`.
-/// `None` when there is no such kick: a ball slow enough to need that long stops on the way.
-pub fn kick_speed_for_arrival_time(model: &BallModel, distance: f32, time: Duration) -> Option<f32> {
-    if time <= Duration::ZERO || distance.is_nan() || distance <= 0.0 {
-        return None;
-    }
-    let Surface { slide, roll, inertia, .. } = Surface::new(model);
-    let (distance, t) = (f64::from(distance), time.as_secs_f64());
-    let keep = 1.0 / (1.0 + inertia);
-    // The ball slides for `slide_per_speed * kick`.
-    let slide_per_speed = (1.0 - keep) / slide;
-
-    let kick = distance / t + 0.5 * slide * t;
-    if t <= slide_per_speed * kick {
-        return Some(kick as f32);
-    }
-    // The distance covered in the slide and the roll is `a v² + b v - roll t² / 2`.
-    let a = 0.5 * (1.0 - keep) * slide_per_speed * (1.0 - roll / slide);
-    let b = (keep + roll * slide_per_speed) * t;
-    let c = distance + 0.5 * roll * t * t;
-    let kick = 2.0 * c / (b + (b * b + 4.0 * a * c).sqrt());
-    let arrival = keep * kick - roll * (t - slide_per_speed * kick);
-    (arrival >= 0.0).then_some(kick as f32)
-}
-
 /// The parameters of motion on the ground, made safe to divide by.
 struct Surface {
     radius: f64,
@@ -812,44 +768,6 @@ mod tests {
     }
 
     #[test]
-    fn kick_speeds_invert_predict() {
-        for_seeds(5000, |seed| {
-            let mut rng = Rng::new(seed);
-            let model = random_model(&mut rng);
-            let distance = rng.range(10.0, 9000.0);
-
-            let arrival = rng.range(0.0, 6000.0);
-            let kick = kick_speed_for_arrival_speed(&model, distance, arrival);
-            let ball = kicked(kick, 0.0, 0.0);
-            // A hair less than the distance: at arrival speed zero the end itself is lost to rounding.
-            let time = time_to_travel(&ball, &model, distance * 0.99999).unwrap();
-            let speed = predict(&ball, &model, time).velocity.x;
-            let tolerance = 2.0 * model.slide_deceleration * distance * 1e-5 + 5.0;
-            assert_close!(speed * speed, arrival * arrival, tolerance + 0.01 * arrival, "{model:?}");
-            let stopping = kick_speed_for_arrival_speed(&model, distance, 0.0);
-            assert_close!(rest_position(&kicked(stopping, 0.0, 0.0), &model).x, distance, 0.01);
-
-            let time = secs(rng.range(0.05, 5.0).into());
-            match kick_speed_for_arrival_time(&model, distance, time) {
-                Some(kick) => {
-                    let there = predict(&kicked(kick, 0.0, 0.0), &model, time);
-                    assert_close!(there.position.x, distance, 0.02, "{kick} {time:?} {model:?}");
-                }
-                // Even the slowest kick that gets there is there sooner.
-                None => {
-                    let ball = kicked(stopping * 1.0001, 0.0, 0.0);
-                    assert!(time_to_travel(&ball, &model, distance).unwrap() < time);
-                }
-            }
-        });
-        let model = BallModel::default();
-        assert_eq!(kick_speed_for_arrival_time(&model, 1000.0, Duration::ZERO), None);
-        assert_eq!(kick_speed_for_arrival_time(&model, 1000.0, secs(60.0)), None);
-        assert_eq!(kick_speed_for_arrival_time(&model, f32::NAN, secs(1.0)), None);
-        assert_eq!(kick_speed_for_arrival_speed(&model, 0.0, 0.0), 0.0);
-    }
-
-    #[test]
     fn bad_numbers_neither_hang_nor_panic() {
         // TyrSharp never returns from `RestTime` when a bounce keeps all of the height.
         let bouncy = BallModel { chip_damping_z: 1.0, ..Default::default() };
@@ -881,14 +799,11 @@ mod tests {
             next_touchdown(&ball, &model);
             time_to_travel(&ball, &model, distance);
             closest_point_on_path(&ball, &model, Vec2::new(any(1.0), 0.0), any(150.0));
-            kick_speed_for_arrival_speed(&model, distance, any(1000.0));
-            kick_speed_for_arrival_time(&model, distance, secs(1.5));
         });
 
         // Without friction the ball keeps its speed, and without slide friction it rolls.
         let ice = BallModel { roll_deceleration: 0.0, slide_deceleration: 0.0, ..Default::default() };
         assert_eq!(predict(&kicked(1000.0, 0.0, 0.0), &ice, secs(2.0)).position.x, 2000.0);
         assert_eq!(time_to_travel(&kicked(1000.0, 0.0, 0.0), &ice, 500.0), Some(secs(0.5)));
-        assert_eq!(kick_speed_for_arrival_speed(&ice, 1000.0, 700.0), 700.0);
     }
 }
