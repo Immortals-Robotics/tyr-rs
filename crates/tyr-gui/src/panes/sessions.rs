@@ -21,6 +21,14 @@ use crate::{settings, timefmt};
 
 const REFRESH: Duration = Duration::from_secs(2);
 
+/// The session format this build reads. The recorder keeps its own number private, so the
+/// test `a_directory_is_listed_with_its_sessions_only` fails when the two drift apart.
+const FORMAT: u32 = 1;
+
+fn is_readable(session: &Session) -> bool {
+    session.version == FORMAT
+}
+
 const COLUMNS: [Column; 4] = [
     Column { title: "Name", width: 230.0 },
     Column { title: "Created (UTC)", width: 125.0 },
@@ -84,11 +92,11 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     let open = cx.session.map(|session| absolute(session.dir));
     let selected = state.selected.as_ref().and_then(|path| sessions.iter().find(|s| s.path == *path));
     ui.horizontal(|ui| {
-        let can_open = selected.is_some_and(|s| s.is_readable() && open.as_ref() != Some(&s.path));
+        let can_open = selected.is_some_and(|s| is_readable(s) && open.as_ref() != Some(&s.path));
         let button = ui.add_enabled(can_open, Button::new("Open"));
         let why_not = match selected {
             None => "Select a session first",
-            Some(session) if !session.is_readable() => "This build cannot read its format",
+            Some(session) if !is_readable(session) => "This build cannot read its format",
             Some(_) => "It is open already",
         };
         let button = button.on_hover_text("Open the selected session").on_disabled_hover_text(why_not);
@@ -123,7 +131,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
         if is_open {
             painter.rect_filled(response.rect.with_max_x(response.rect.left() + 3.0), 0.0, open_mark);
         }
-        let color = match (session.is_readable(), is_open || is_selected) {
+        let color = match (is_readable(session), is_open || is_selected) {
             (_, true) => strong,
             (true, false) => normal,
             (false, false) => weak,
@@ -135,7 +143,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
         if response.clicked() {
             select = Some(session.path.clone());
         }
-        if response.double_clicked() && session.is_readable() && !is_open {
+        if response.double_clicked() && is_readable(session) && !is_open {
             cx.actions.push(Action::Open(session.path.clone()));
         }
         response.on_hover_text(hint(session, is_open));
@@ -232,7 +240,7 @@ fn name(session: &Session) -> String {
 }
 
 fn state_text(session: &Session) -> String {
-    match (session.is_readable(), session.live) {
+    match (is_readable(session), session.live) {
         (false, _) => format!("format {}, not readable", session.version),
         (true, true) => "live".to_string(),
         (true, false) => "closed".to_string(),
@@ -240,7 +248,7 @@ fn state_text(session: &Session) -> String {
 }
 
 fn hint(session: &Session, is_open: bool) -> String {
-    let what = match (session.is_readable(), is_open, session.live) {
+    let what = match (is_readable(session), is_open, session.live) {
         (false, ..) => "Written in a format this build does not read.",
         (_, true, _) => "Open now.",
         (_, _, true) => "A stack is writing it. Double-click to follow it.",
@@ -348,7 +356,7 @@ mod tests {
     fn a_directory_is_listed_with_its_sessions_only() {
         let (dir, listed) = two_demos("list");
         assert_eq!(listed.iter().map(name).collect::<Vec<_>>(), ["second", "first"]);
-        assert!(listed.iter().all(|session| session.is_readable() && !session.live && session.bytes > 0));
+        assert!(listed.iter().all(|session| is_readable(session) && !session.live && session.bytes > 0));
         std::fs::remove_dir_all(&dir).unwrap();
         let gone = list(dir.clone()).sessions.err().unwrap();
         assert_eq!(gone, format!("The directory {} does not exist.", dir.display()));

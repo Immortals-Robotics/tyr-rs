@@ -3,13 +3,14 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use egui::{Align2, FontId, Rect, ScrollArea, Sense, Shape, TextStyle, Ui, pos2, vec2};
+use egui::{Align2, FontId, Rect, ScrollArea, Sense, TextStyle, Ui, pos2, vec2};
 use record::item::Sites;
 
 use super::{SeriesId, series_id};
 use crate::index::{Index, PlotKind};
 use crate::panes::{Action, Cx};
 use crate::sites::{self, SiteFilter};
+use crate::widgets::icons;
 use crate::widgets::search::{self, Query};
 
 /// The plots of one stream.
@@ -220,7 +221,12 @@ fn show_row(
         Row::Group(_) => {
             hover(ui, rect, &response, false);
             let closed = state.closed.contains(&group.stream);
-            triangle(ui, rect.left() + 7.0, rect.center().y, !closed);
+            icons::disclosure(
+                ui.painter(),
+                pos2(rect.left() + 7.0, rect.center().y),
+                !closed,
+                ui.visuals().text_color(),
+            );
             let at = rect.left_center() + vec2(INDENT + 2.0, 0.0);
             let color = ui.visuals().strong_text_color();
             ui.painter().with_clip_rect(rect).text(at, Align2::LEFT_CENTER, &group.stream, font, color);
@@ -241,7 +247,7 @@ fn show_row(
     let mut left = rect.left() + if matches!(row, Row::Member(..)) { 3.0 } else { 2.0 } * INDENT;
     if is_family {
         let open = state.open.contains(&plot.key);
-        triangle(ui, left - 7.0, rect.center().y, open);
+        icons::disclosure(ui.painter(), pos2(left - 7.0, rect.center().y), open, ui.visuals().text_color());
         let button = Rect::from_x_y_ranges(rect.left()..=left, rect.y_range());
         let id = response.id.with("fold");
         if ui.interact(button, id, Sense::click()).on_hover_text("Show the members").clicked() {
@@ -296,15 +302,4 @@ fn hover(ui: &Ui, rect: Rect, response: &egui::Response, selected: bool) {
     } else if response.hovered() {
         ui.painter().rect_filled(rect, 2.0, visuals.widgets.hovered.weak_bg_fill);
     }
-}
-
-/// A folding triangle around a point; the default font has none.
-fn triangle(ui: &Ui, x: f32, y: f32, open: bool) {
-    let corners = if open {
-        [pos2(x - 4.0, y - 2.0), pos2(x + 4.0, y - 2.0), pos2(x, y + 3.0)]
-    } else {
-        [pos2(x - 2.0, y - 4.0), pos2(x + 3.0, y), pos2(x - 2.0, y + 4.0)]
-    };
-    let color = ui.visuals().text_color();
-    ui.painter().add(Shape::convex_polygon(corners.to_vec(), color, egui::Stroke::NONE));
 }

@@ -2,9 +2,10 @@
 //! plain state.
 
 use base::TeamColor;
-use egui::Color32;
+use egui::{Align2, Color32, FontId, Ui, pos2, vec2};
 use record::item::Level;
 
+pub mod icons;
 pub mod search;
 pub mod table;
 
@@ -38,4 +39,16 @@ pub fn team_color(team: TeamColor) -> Color32 {
         TeamColor::Yellow => Color32::from_rgb(0xfd, 0xe0, 0x47),
         TeamColor::Blue => Color32::from_rgb(0x3b, 0x82, 0xf6),
     }
+}
+
+/// A name in a tree, painted into the cell `ui`: indented by `depth`, with a triangle for a
+/// branch that is open or closed. The row it is in handles the clicks.
+pub fn tree_cell(ui: &Ui, depth: usize, open: Option<bool>, name: &str, font: &FontId, color: Color32) {
+    const INDENT: f32 = 14.0;
+    let rect = ui.max_rect();
+    let at = pos2(rect.left() + INDENT * depth as f32, rect.center().y);
+    if let Some(open) = open {
+        icons::disclosure(ui.painter(), at + vec2(4.0, 0.0), open, color);
+    }
+    ui.painter().text(at + vec2(INDENT, 0.0), Align2::LEFT_CENTER, name, font.clone(), color);
 }

@@ -9,11 +9,11 @@ use config::{Entry, Kind, Restart};
 use egui::{Color32, FontId, TextStyle, Ui};
 use toml_edit::{Array, Item, Table, Value, value};
 
-use super::inspector::tree_cell;
 use super::{Cx, Session};
 use crate::cfg::{Change, Recorded, ValueChange};
 use crate::widgets::search::{self, Query};
 use crate::widgets::table::{self, Column, Row as TableRow, TableState};
+use crate::widgets::tree_cell;
 use crate::{settings, timefmt};
 
 #[derive(Default)]

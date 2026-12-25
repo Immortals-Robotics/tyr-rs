@@ -4,6 +4,7 @@
 use egui::{Align2, Color32, CursorIcon, FontId, Id, Rect, Response, ScrollArea, Sense, Ui, pos2, vec2};
 use toml_edit::{Array, Table, value};
 
+use super::icons;
 use crate::settings;
 
 pub struct Column {
@@ -163,27 +164,14 @@ fn header(ui: &mut Ui, id: Id, columns: &[Column], state: &mut TableState) -> bo
             };
             sort_changed = true;
         }
-        let arrow = match state.sort {
-            Some((sorted, descending)) if sorted == index => {
-                if descending {
-                    " ⏷"
-                } else {
-                    " ⏶"
-                }
-            }
-            _ => "",
-        };
         let color =
             if title.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
-        let text = format!("{}{arrow}", column.title);
         let clip = cell.shrink2(vec2(PADDING, 0.0));
-        ui.painter().with_clip_rect(clip).text(
-            clip.left_center(),
-            Align2::LEFT_CENTER,
-            text,
-            font.clone(),
-            color,
-        );
+        let painter = ui.painter().with_clip_rect(clip);
+        let text = painter.text(clip.left_center(), Align2::LEFT_CENTER, column.title, font.clone(), color);
+        if let Some((_, descending)) = state.sort.filter(|(sorted, _)| *sorted == index) {
+            icons::sort_arrow(&painter, pos2(text.right() + 9.0, clip.center().y), descending, color);
+        }
         if !last {
             let handle = Rect::from_center_size(pos2(right, rect.center().y), vec2(6.0, height));
             let drag = ui.interact(handle, id.with(("resize", index)), Sense::drag());

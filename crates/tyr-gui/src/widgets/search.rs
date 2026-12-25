@@ -2,6 +2,8 @@
 
 use egui::{Response, TextEdit, Ui};
 
+use super::icons;
+
 /// What a search text asks for: every word must occur, and no word written with a leading
 /// `-` may. Case is ignored for ASCII letters.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -48,7 +50,7 @@ pub fn bar(ui: &mut Ui, text: &mut String, hint: &str, shown: Option<(usize, usi
     ui.horizontal(|ui| {
         let width = (ui.available_width() - 110.0).clamp(80.0, 320.0);
         let mut response = ui.add(TextEdit::singleline(text).hint_text(hint).desired_width(width));
-        if !text.is_empty() && ui.small_button("✖").on_hover_text("Clear the search").clicked() {
+        if !text.is_empty() && icons::cross_button(ui, "Clear the search").clicked() {
             text.clear();
             response.mark_changed();
         }

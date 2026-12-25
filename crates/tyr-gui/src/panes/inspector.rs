@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use base::{Duration, TeamColor, Timestamp};
-use egui::{Align2, Color32, FontId, TextStyle, Ui, pos2, vec2};
+use egui::{TextStyle, Ui};
 use record::reader::{Body, Entry, Reader, StreamId, Tick};
 use record::schema::{Schema, SchemaKind, Value};
 use record::store::Kind;
@@ -16,7 +16,7 @@ use toml_edit::{Array, Item, Table, value};
 use super::{Cx, STALE};
 use crate::widgets::search::{self, Query};
 use crate::widgets::table::{self, Column, TableState};
-use crate::widgets::team_color;
+use crate::widgets::{team_color, tree_cell};
 use crate::{settings, sites, timefmt};
 
 #[derive(Default)]
@@ -599,32 +599,6 @@ fn copy_of(reader: &Reader, record: Option<u64>, field: &Field, start: Timestamp
     lines.collect()
 }
 
-/// A name in a tree, painted into the cell `ui`: indented by `depth`, with a triangle for a
-/// branch that is open or closed. The row it is in handles the clicks.
-pub(super) fn tree_cell(
-    ui: &Ui,
-    depth: usize,
-    open: Option<bool>,
-    name: &str,
-    font: &FontId,
-    color: Color32,
-) {
-    const INDENT: f32 = 14.0;
-    let rect = ui.max_rect();
-    let at = pos2(rect.left() + INDENT * depth as f32, rect.center().y);
-    if let Some(open) = open {
-        let center = at + vec2(4.0, 0.0);
-        let points = if open {
-            [(-4.0, -2.0), (4.0, -2.0), (0.0, 3.0)]
-        } else {
-            [(-2.0, -4.0), (3.0, 0.0), (-2.0, 4.0)]
-        };
-        let points = points.map(|(x, y)| center + vec2(x, y)).to_vec();
-        ui.painter().add(egui::Shape::convex_polygon(points, color, egui::Stroke::NONE));
-    }
-    ui.painter().text(at + vec2(INDENT, 0.0), Align2::LEFT_CENTER, name, font.clone(), color);
-}
-
 pub fn save(state: &State, out: &mut Table) {
     if let Some(selected) = &state.selected {
         out["selected"] = value(Array::from_iter(selected.iter().map(String::as_str)));
@@ -758,7 +732,7 @@ mod tests {
         };
         assert_eq!(
             (text("index"), text("start"), text("dt")),
-            ("50".into(), "0:00.500".into(), "10 ms".into())
+            ("50".into(), "0:00.500".into(), "10.0 ms".into())
         );
         assert_eq!((text("config_version"), text("commands_sent")), ("1".into(), "none".into()));
         assert_eq!((text("debug lost"), text("feedback")), ("no".into(), "none".into()));

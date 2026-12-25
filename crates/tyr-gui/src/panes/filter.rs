@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use base::Timestamp;
-use egui::{Align2, Checkbox, Color32, FontId, RichText, Sense, Stroke, TextStyle, Ui, pos2, vec2};
+use egui::{Align2, Checkbox, Color32, FontId, RichText, Sense, TextStyle, Ui, vec2};
 use record::item::SiteKind;
 use record::reader::Reader;
 use toml_edit::{Array, Table, value};
@@ -21,7 +21,7 @@ use crate::sites::{SiteFilter, split_file};
 use crate::timefmt;
 use crate::widgets::search::{self, Query};
 use crate::widgets::table::{self, Column, Row, TableState};
-use crate::widgets::{level_color, level_name};
+use crate::widgets::{icons, level_color, level_name};
 
 /// The least time between two rebuilds of the tree, in seconds. A live session has new
 /// counts every frame, and nobody reads them that fast.
@@ -563,14 +563,7 @@ fn tree_row(row: &mut Row<'_>, line: &Line<'_>, filter: &SiteFilter, session: &S
 fn branch(ui: &mut Ui, line: &Line<'_>, indent: f32, name: RichText, filter: &SiteFilter) -> Option<Click> {
     ui.add_space(indent);
     let (rect, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover());
-    let at = |x: f32, y: f32| pos2(rect.left() + x * rect.width(), rect.top() + y * rect.height());
-    let corners = if line.open {
-        vec![at(0.0, 0.2), at(1.0, 0.2), at(0.5, 0.9)]
-    } else {
-        vec![at(0.2, 0.0), at(0.9, 0.5), at(0.2, 1.0)]
-    };
-    let color = ui.visuals().weak_text_color();
-    ui.painter().add(egui::Shape::convex_polygon(corners, color, Stroke::NONE));
+    icons::disclosure(ui.painter(), rect.center(), line.open, ui.visuals().weak_text_color());
     let tri = Tri::of(line.leaves.iter().copied(), filter);
     let hover = match tri {
         Tri::Empty => IN_THE_STACK,

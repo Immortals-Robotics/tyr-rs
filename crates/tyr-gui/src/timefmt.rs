@@ -37,14 +37,17 @@ pub fn date(time: Timestamp) -> String {
     format!("{year:04}-{month:02}-{day:02} {:02}:{:02}", second / 3600, second / 60 % 60)
 }
 
-/// A length of time with a unit that fits it: `850 us`, `12 ms`, `3.4 s`, `2 min 05 s`.
+/// A length of time with a unit that fits it: `850 us`, `16.7 ms`, `120 ms`, `3.4 s`,
+/// `2 min 05 s`.
 pub fn span(duration: Duration) -> String {
     let ns = duration.as_nanos();
     let abs = ns.unsigned_abs();
     let sign = if ns < 0 { "-" } else { "" };
     match abs {
         0..1_000_000 => format!("{sign}{} us", abs / 1000),
-        1_000_000..1_000_000_000 => format!("{sign}{} ms", abs / 1_000_000),
+        // Tick periods and durations live here, and 16.7 ms is not 16 ms.
+        1_000_000..100_000_000 => format!("{sign}{:.1} ms", abs as f64 / 1e6),
+        100_000_000..1_000_000_000 => format!("{sign}{} ms", abs / 1_000_000),
         1_000_000_000..60_000_000_000 => format!("{sign}{:.1} s", abs as f64 / 1e9),
         _ => format!("{sign}{} min {:02} s", abs / 60_000_000_000, abs / 1_000_000_000 % 60),
     }
@@ -106,10 +109,11 @@ mod tests {
     #[test]
     fn spans_and_sizes() {
         assert_eq!(span(Duration::from_micros(850)), "850 us");
-        assert_eq!(span(Duration::from_millis(12)), "12 ms");
+        assert_eq!(span(Duration::from_micros(16_667)), "16.7 ms");
+        assert_eq!(span(Duration::from_millis(120)), "120 ms");
         assert_eq!(span(Duration::from_millis(3400)), "3.4 s");
         assert_eq!(span(Duration::from_secs(125)), "2 min 05 s");
-        assert_eq!(span(-Duration::from_millis(12)), "-12 ms");
+        assert_eq!(span(-Duration::from_millis(12)), "-12.0 ms");
         assert_eq!(bytes(999), "999 B");
         assert_eq!(bytes(1_200_000_000), "1.2 GB");
     }

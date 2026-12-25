@@ -458,9 +458,7 @@ impl Row<'_> {
 fn cross(ui: &Ui, center: Pos2, hovered: bool) {
     let visuals = ui.visuals();
     let color = if hovered { visuals.strong_text_color() } else { visuals.weak_text_color() };
-    for corner in [vec2(3.0, 3.0), vec2(3.0, -3.0)] {
-        ui.painter().line_segment([center - corner, center + corner], Stroke::new(1.5, color));
-    }
+    widgets::icons::cross(ui.painter(), center, color);
 }
 
 /// A value in five or so digits: `1234.5`, `0.0312`, `3`, `1.20e7`.

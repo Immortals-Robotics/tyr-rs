@@ -17,6 +17,7 @@ use crate::panes::{self, Action, Cx, Pane, Panes, STALE, Session};
 use crate::sites::{self, SiteFilter};
 use crate::source::Source;
 use crate::transport::{Mode, Transport};
+use crate::widgets::icons;
 use crate::{layout, settings, timefmt, timeline};
 
 pub struct App {
@@ -216,7 +217,9 @@ impl eframe::App for App {
                     ui.colored_label(ui.visuals().error_fg_color, problem);
                 }
             });
-            egui::Panel::bottom("timeline").show(ui, |ui| timeline::ui(ui, &mut cx, &mut self.timeline));
+            egui::Panel::bottom("timeline")
+                .resizable(false)
+                .show(ui, |ui| timeline::ui(ui, &mut cx, &mut self.timeline));
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                 self.tree.ui(&mut Dock { cx: &mut cx, panes: &mut self.panes }, ui);
             });
@@ -376,14 +379,15 @@ fn status(ui: &mut Ui, cx: &Cx<'_>, problem: Option<&str>) {
     };
     let behind = session.range.1 - cx.transport.cursor;
     let (color, label) = match (session.state, cx.transport.mode) {
-        (SessionState::Live, Mode::Follow) => (LIVE, "● LIVE".to_string()),
-        (SessionState::Live, _) => {
-            (BEHIND, format!("⏸ {} BEHIND LIVE", timefmt::span(behind).to_uppercase()))
-        }
+        (SessionState::Live, Mode::Follow) => (LIVE, "LIVE".to_string()),
+        (SessionState::Live, _) => (BEHIND, format!("{} BEHIND LIVE", timefmt::span(behind).to_uppercase())),
         (SessionState::Closed, _) => (RECORDED, "RECORDING".to_string()),
         (SessionState::Crashed, _) => (RECORDED, "RECORDING (its writer crashed)".to_string()),
         (SessionState::Damaged, _) => (BEHIND, "RECORDING (damaged)".to_string()),
     };
+    let (dot, _) =
+        ui.allocate_exact_size(egui::vec2(10.0, ui.spacing().interact_size.y), egui::Sense::hover());
+    icons::dot(ui.painter(), dot.center(), color);
     ui.label(RichText::new(label).color(color).strong()).on_hover_text(match problem {
         Some(problem) => format!("{}\n{problem}", session.dir.display()),
         None => session.dir.display().to_string(),

@@ -105,13 +105,13 @@ struct Ticker {
     buffer: Buffer,
     index: u64,
     next: Timestamp,
-    /// The sites that are off by default were switched on, so that the demo shows them.
-    all_on: bool,
+    /// How many of the demo's known sites the buffer's filter was made from.
+    filtered: usize,
 }
 
 impl Ticker {
     fn new(module: Module, team: Option<TeamColor>, period: Duration, start: Timestamp) -> Self {
-        Self { module, team, period, buffer: Buffer::new(1 << 18), index: 0, next: start, all_on: false }
+        Self { module, team, period, buffer: Buffer::new(1 << 18), index: 0, next: start, filtered: 0 }
     }
 }
 
@@ -123,6 +123,9 @@ struct Demo {
     soccer: [Ticker; 2],
     frames: u64,
     config_version: u64,
+    /// Every call site that was described so far. A site describes itself once per thread,
+    /// to the module that reaches it first, so the modules share what they learn.
+    known: Sites,
     /// The cycle and entry of [`CHANGES`] that is due next.
     next_change: (u32, usize),
 }
@@ -140,6 +143,7 @@ impl Demo {
             soccer: TeamColor::BOTH.map(|team| Ticker::new(Module::Soccer, Some(team), AI_PERIOD, created)),
             frames: 0,
             config_version: 1,
+            known: Sites::default(),
             next_change: (0, 0),
         })
     }
@@ -161,18 +165,22 @@ impl Demo {
                 0 => {
                     self.frames += 1;
                     self.writer.message(Module::Vision as u8, None, world.id, time, &world)?;
-                    tick(&mut self.writer, &mut self.vision, time, &world, self.config_version, |_| {
+                    let (ticker, known) = (&mut self.vision, &mut self.known);
+                    tick(&mut self.writer, ticker, known, time, &world, self.config_version, |_| {
                         vision(seconds, &world);
                     })?;
                 }
                 // The referee module goes silent for a while in every cycle.
                 1 if (12.0..16.0).contains(&(seconds % CYCLE)) => self.referee.next += self.referee.period,
-                1 => tick(&mut self.writer, &mut self.referee, time, &world, self.config_version, |_| {
-                    referee(seconds, &world);
-                })?,
+                1 => {
+                    let (ticker, known) = (&mut self.referee, &mut self.known);
+                    tick(&mut self.writer, ticker, known, time, &world, self.config_version, |_| {
+                        referee(seconds, &world);
+                    })?;
+                }
                 _ => {
-                    let ticker = &mut self.soccer[which - 2];
-                    tick(&mut self.writer, ticker, time, &world, self.config_version, |team| {
+                    let (ticker, known) = (&mut self.soccer[which - 2], &mut self.known);
+                    tick(&mut self.writer, ticker, known, time, &world, self.config_version, |team| {
                         soccer(seconds, &world, team.unwrap_or(TeamColor::Yellow));
                     })?;
                 }
@@ -197,6 +205,7 @@ impl Demo {
 fn tick(
     writer: &mut Writer,
     ticker: &mut Ticker,
+    known: &mut Sites,
     time: Timestamp,
     world: &WorldFrame,
     config_version: u64,
@@ -204,6 +213,12 @@ fn tick(
 ) -> Result<(), Error> {
     // Blue defends +x here, so its AI sees the field turned, as the real one will.
     let mirror = ticker.team == Some(TeamColor::Blue);
+    // The sites that are off by default are switched on, so that the demo shows them.
+    let count = known.iter().count();
+    if ticker.filtered != count {
+        ticker.buffer.filter = everything_on(known);
+        ticker.filtered = count;
+    }
     let context =
         Context { module: ticker.module as u8, team: ticker.team, tick: ticker.index, time, mirror };
     {
@@ -227,10 +242,7 @@ fn tick(
     writer.tick(&record, ticker.buffer.as_bytes())?;
     if !ticker.buffer.sites().is_empty() {
         writer.sites(&record, ticker.buffer.sites())?;
-        if !ticker.all_on {
-            ticker.buffer.filter = everything_on(ticker.buffer.sites());
-            ticker.all_on = true;
-        }
+        known.add(ticker.buffer.sites());
         ticker.buffer.forget_sites();
     }
     ticker.buffer.clear();
@@ -240,9 +252,7 @@ fn tick(
 }
 
 /// A filter that switches on the layers and the debug logs among the described sites.
-fn everything_on(described: &[u8]) -> Filter {
-    let mut sites = Sites::default();
-    sites.add(described);
+fn everything_on(sites: &Sites) -> Filter {
     let off = sites
         .iter()
         .filter(|(_, site)| !site.kind.on_by_default() && site.kind != SiteKind::Log(log::Level::Trace));
