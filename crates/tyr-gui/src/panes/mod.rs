@@ -16,7 +16,7 @@ use record::reader::{Reader, State as SessionState, StreamId};
 
 use crate::index::Index;
 use crate::link::Link;
-use crate::sites::SiteFilter;
+use crate::sites::{SiteFilter, Switched};
 use crate::transport::Transport;
 use crate::widgets::centred_note;
 
@@ -176,6 +176,8 @@ pub struct Cx<'a> {
     /// The stream whose ticks the step keys go by. `None` steps by the first stream.
     pub step_by: &'a mut Option<(u8, Option<TeamColor>)>,
     pub sites: &'a mut SiteFilter,
+    /// What the stack was told to record.
+    pub switched: &'a mut Switched,
     pub actions: &'a mut Vec<Action>,
     /// For the field renderer.
     pub gl: Option<&'a Arc<glow::Context>>,

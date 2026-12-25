@@ -25,6 +25,7 @@ fn show(state: &mut State, sites: &mut SiteFilter, session: Session<'_>) {
                 transport: &mut transport,
                 step_by: &mut None,
                 sites,
+                switched: &mut Default::default(),
                 actions: &mut Vec::new(),
                 gl: None,
                 root: session.dir,

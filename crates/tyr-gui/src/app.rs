@@ -18,7 +18,7 @@ use crate::controls::{self, Notices};
 use crate::demo;
 use crate::link::{Link, View};
 use crate::panes::{self, Action, Cx, Pane, Panes, STALE, Session, Stack};
-use crate::sites::SiteFilter;
+use crate::sites::{SiteFilter, Switched};
 use crate::source::Source;
 use crate::transport::{Mode, Transport};
 use crate::widgets::icons;
@@ -31,6 +31,7 @@ pub struct App {
     transport: Transport,
     step_by: Option<(u8, Option<TeamColor>)>,
     sites: SiteFilter,
+    switched: Switched,
     tree: Tree<Pane>,
     panes: Panes,
     timeline: timeline::State,
@@ -79,6 +80,7 @@ impl App {
             transport: Transport::default(),
             step_by: None,
             sites: SiteFilter::load(&table("sites")),
+            switched: Switched::default(),
             tree: layout::load(&table("layout")),
             panes: Panes {
                 field: panes::field::load(&table(Pane::Field.key())),
@@ -298,6 +300,7 @@ impl eframe::App for App {
                 transport: &mut self.transport,
                 step_by: &mut self.step_by,
                 sites: &mut self.sites,
+                switched: &mut self.switched,
                 actions: &mut self.actions,
                 gl: self.gl.as_ref(),
                 root: &self.root,
