@@ -107,6 +107,26 @@ fn sessions_of_one_second_get_numbers_and_old_ones_go() {
 }
 
 #[test]
+fn a_second_can_have_a_hundred_sessions() {
+    let dir = Dir::new("crowded");
+    let live = live(&dir);
+    let cfg = &live.store().value().shell.recording;
+    let root = dir.0.join("sessions");
+    // Directories that are no sessions, so they are not pruned.
+    let name = "2025-01-01_00-00-00";
+    fs::create_dir_all(root.join(name)).unwrap();
+    for number in 2..100 {
+        fs::create_dir(root.join(format!("{name}-{number}"))).unwrap();
+    }
+    let start = || session::start(&root, cfg, &live, NOW, [ROOM], SIZE);
+    let last = start().unwrap();
+    assert_eq!(last.dir, root.join(format!("{name}-100")));
+    let error = start().err().unwrap().to_string();
+    assert!(error.contains("100 sessions named 2025-01-01_00-00-00 exist already in "), "{error}");
+    last.recorder.stop().1.unwrap();
+}
+
+#[test]
 fn a_directory_that_cannot_be_made_is_an_error() {
     let dir = Dir::new("blocked");
     let live = live(&dir);

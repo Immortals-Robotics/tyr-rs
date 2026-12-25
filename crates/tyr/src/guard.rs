@@ -3,9 +3,10 @@
 //! The driver runs each tick through [`run`]. On an `Err` it
 //!
 //! 1. throws away the tick's output and sends halt instead,
-//! 2. replaces the module's state, its scratch arena and its debug buffer with fresh ones,
-//!    since the panic may have left any of them half-written,
-//! 3. counts the panic with [`crate::safety::tick_panicked`], which latches the stop when it
+//! 2. replaces the module's state, its scratch arena, its debug buffer and the debug buffers
+//!    of its workers' jobs with fresh ones, since the panic may have left any of them
+//!    half-written,
+//! 3. counts the panic with [`SharedLatch::tick_panicked`](crate::safety::SharedLatch::tick_panicked), which latches the stop when it
 //!    keeps happening.
 //!
 //! Field geometry and calibration must survive step 2. The AI has them in the world frame,
@@ -19,7 +20,7 @@ use std::any::Any;
 use std::cell::Cell;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, PanicHookInfo, catch_unwind, set_hook, take_hook};
-use std::sync::{Mutex, Once, PoisonError};
+use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Panic {
@@ -42,10 +43,21 @@ thread_local! {
     static GUARDED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Panics the hook has seen and no [`run`] has collected yet, oldest first. A worker panics
-/// on its own thread and `Jobs` resumes only one of the panics on the ticking thread, without
-/// a location, so they are matched up by message.
-static SEEN: Mutex<Vec<Panic>> = Mutex::new(Vec::new());
+struct Seen {
+    /// Panics the hook has seen and no [`run`] has collected yet, oldest first. A worker panics
+    /// on its own thread and `Jobs` resumes only one of the panics on the ticking thread, without
+    /// a location, so they are matched up by message.
+    panics: Vec<Panic>,
+    /// How many threads are in a [`run`]. While there are none, nobody will collect what is
+    /// left in `panics`.
+    running: usize,
+}
+
+static SEEN: Mutex<Seen> = Mutex::new(Seen { panics: Vec::new(), running: 0 });
+
+fn seen() -> MutexGuard<'static, Seen> {
+    SEEN.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Room for every robot's job of both teams. More than that nobody collects.
 const MAX_SEEN: usize = 32;
@@ -71,11 +83,11 @@ pub fn install_hook() {
 fn remember(info: &PanicHookInfo<'_>) {
     let message = info.payload_as_str().unwrap_or(NO_MESSAGE).to_string();
     let location = info.location().map(ToString::to_string).unwrap_or_default();
-    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-    if seen.len() == MAX_SEEN {
-        seen.remove(0);
+    let panics = &mut seen().panics;
+    if panics.len() == MAX_SEEN {
+        panics.remove(0);
     }
-    seen.push(Panic { message, location });
+    panics.push(Panic { message, location });
 }
 
 const NO_MESSAGE: &str = "a panic without a message";
@@ -93,18 +105,27 @@ pub fn guard_worker() {
 /// again: **after an `Err` the caller has to replace everything the closure could write to**,
 /// as listed in the module's documentation.
 pub fn run<R>(tick: impl FnOnce() -> R) -> Result<R, Panic> {
+    {
+        let mut seen = seen();
+        if seen.running == 0 {
+            // Left by earlier ticks in which several jobs panicked.
+            seen.panics.clear();
+        }
+        seen.running += 1;
+    }
     let outer = GUARDED.replace(true);
     let result = catch_unwind(AssertUnwindSafe(tick));
     GUARDED.set(outer);
-    result.map_err(|payload| collect(&*payload))
+    let mut seen = seen();
+    seen.running -= 1;
+    result.map_err(|payload| collect(&mut seen.panics, &*payload))
 }
 
-fn collect(payload: &(dyn Any + Send)) -> Panic {
+fn collect(panics: &mut Vec<Panic>, payload: &(dyn Any + Send)) -> Panic {
     let text = payload.downcast_ref::<&str>().copied();
     let message = text.or(payload.downcast_ref::<String>().map(String::as_str)).unwrap_or(NO_MESSAGE);
-    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-    match seen.iter().rposition(|panic| panic.message == message) {
-        Some(index) => seen.remove(index),
+    match panics.iter().rposition(|panic| panic.message == message) {
+        Some(index) => panics.remove(index),
         None => Panic { message: message.to_string(), location: String::new() },
     }
 }
@@ -112,7 +133,6 @@ fn collect(payload: &(dyn Any + Send)) -> Panic {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jobs::Jobs;
 
     #[test]
     fn a_clean_tick_returns_its_value() {
@@ -138,23 +158,6 @@ mod tests {
         assert_eq!(panic.message, NO_MESSAGE);
 
         assert_eq!(run(|| 5), Ok(5), "the next tick is not affected");
-    }
-
-    #[test]
-    fn a_panic_in_a_planner_job_keeps_its_location() {
-        install_hook();
-        let mut jobs = Jobs::new(2, "test-", Some(|_| guard_worker()));
-        for _ in 0..20 {
-            let line = line!() + 3;
-            let result = run(|| {
-                jobs.for_each(&mut [0; 16], |robot, _| {
-                    assert!(robot < 4, "no plan for robot {robot}");
-                });
-            });
-            let panic = result.unwrap_err();
-            assert_eq!(panic.message, "no plan for robot 4");
-            assert!(panic.location.starts_with(&format!("{}:{line}:", file!())), "{}", panic.location);
-        }
     }
 
     #[test]

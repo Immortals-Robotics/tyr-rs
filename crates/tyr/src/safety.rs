@@ -3,28 +3,32 @@
 //! Pure functions over messages. The rule behind all of them: a robot moves only while
 //! everything that has to agree does agree, and in every other case it is told to halt. It
 //! is never told nothing, because a robot that hears nothing may go on with its last command.
-//! (Commands that are not finite numbers are turned into halts by the encoders in `proto`.)
+//! (The AI's commands are not checked for numbers that are not finite. The encoders in `proto`
+//! turn those into halts.)
 //!
 //! There are two places in the driver for this:
 //!
-//! 1. [`arbitrate`] picks one source for each robot. Call it with the same [`Manual`] that
-//!    the AI's tick used, right after the tick, or without commands when the tick panicked.
+//! 1. [`arbitrate`] picks one source for each robot. Call it right after the AI's tick, or
+//!    without an [`AiTick`] when the tick panicked.
 //! 2. [`check_at_link`] runs just before the commands leave, on the thread that sends them.
 //!    It repeats the two rules that must hold even when the AI's thread hangs.
 //!
-//! One [`StopLatch`] serves the whole process, both teams included. Several threads change
-//! it, so keep it in a `Mutex` and change it with the lock held: a copy that is written back
-//! later could undo a stop.
+//! One [`SharedLatch`] serves the whole process, both teams included.
 
-use base::Record;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use base::containers::FixedVec;
 use base::ids::{MAX_ROBOTS, RobotId, TeamColor};
-use base::msg::{CommandOwner, Commands, GameState, Manual, ManualOrder, RobotCommand, WorldFrame};
+use base::msg::{
+    Aim, CommandOwner, Commands, Facing, GameState, Kick, Manual, ManualOrder, RobotCommand, WorldFrame,
+};
 use base::time::{Duration, Timestamp};
+use base::{Record, Vec2};
 
 use crate::shell_cfg::SafetyCfg;
 
-/// The emergency stop. While it is set every robot halts, whoever commands it, and only
-/// [`rearm`](Self::rearm) clears it.
+/// What the emergency stop is at one moment, for a tick and for the recording. While it is set
+/// every robot halts, whoever commands it. Only [`SharedLatch`] can change it.
 #[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct StopLatch {
@@ -53,46 +57,68 @@ impl StopLatch {
         self.stop.is_some()
     }
 
+    fn trip(&mut self, reason: StopReason, now: Timestamp) {
+        self.stop.get_or_insert(Stop { reason, time: now });
+    }
+}
+
+/// The emergency stop of the process, which any thread can set.
+///
+/// Every change happens under the lock, so none can undo a stop that another thread sets at
+/// the same time. A thread that panics does not take the emergency stop with it.
+///
+/// It is only in memory: a process that is started again starts with the stop clear, also
+/// after a crash. The driver decides what to do about that, for example set it again when the
+/// previous recording ended with it set.
+#[derive(Debug, Default)]
+pub struct SharedLatch(Mutex<StopLatch>);
+
+impl SharedLatch {
+    fn lock(&self) -> MutexGuard<'_, StopLatch> {
+        // Every change is one assignment, so a poisoned lock still guards a whole value.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn get(&self) -> StopLatch {
+        *self.lock()
+    }
+
     /// Stops everything. When it is stopped already the first reason and time stay, since
     /// they say what went wrong.
-    #[must_use]
-    pub fn trip(self, reason: StopReason, now: Timestamp) -> Self {
-        Self { stop: self.stop.or(Some(Stop { reason, time: now })) }
+    pub fn trip(&self, reason: StopReason, now: Timestamp) {
+        self.lock().trip(reason, now);
     }
 
     /// Lets the robots move again. Only for a person's explicit request.
-    #[must_use]
-    pub fn rearm(self) -> Self {
-        Self { stop: None }
+    pub fn rearm(&self) {
+        *self.lock() = StopLatch::default();
+    }
+
+    /// Counts a tick that panicked, and stops everything when that makes `panic_limit` of them
+    /// within `panic_window`.
+    ///
+    /// Only counting ticks in a row would miss a module that fails on every second tick, once
+    /// its fresh state has filled up, and the robots would twitch for ever.
+    pub fn tick_panicked(&self, panics: &mut PanicCount, now: Timestamp, cfg: &SafetyCfg) {
+        panics.total = panics.total.saturating_add(1);
+        panics.recent.retain(|&time| !is_stale(time, now, cfg.panic_window));
+        // Without room for it there are too many already.
+        let _ = panics.recent.push(now);
+        if panics.recent.len() >= (cfg.panic_limit as usize).min(MAX_PANIC_LIMIT) {
+            self.trip(StopReason::Panics, now);
+        }
     }
 }
+
+/// The highest [`SafetyCfg::panic_limit`].
+pub const MAX_PANIC_LIMIT: usize = 16;
 
 /// How often the ticks of one module have panicked.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PanicCount {
     pub total: u32,
-    /// Panics that followed each other within `panic_window`.
-    streak: u32,
-    last: Timestamp,
-}
-
-/// Counts a tick that panicked, and trips the latch when there were `panic_limit` of them,
-/// each within `panic_window` of the one before.
-///
-/// Only counting ticks in a row would miss a module that fails on every second tick, once
-/// its fresh state has filled up, and the robots would twitch for ever.
-#[must_use]
-pub fn tick_panicked(
-    latch: StopLatch,
-    panics: &mut PanicCount,
-    now: Timestamp,
-    cfg: &SafetyCfg,
-) -> StopLatch {
-    let continues = panics.streak > 0 && !is_stale(panics.last, now, cfg.panic_window);
-    panics.streak = if continues { panics.streak.saturating_add(1) } else { 1 };
-    panics.total = panics.total.saturating_add(1);
-    panics.last = now;
-    if panics.streak >= cfg.panic_limit { latch.trip(StopReason::Panics, now) } else { latch }
+    /// The times of those within the last `panic_window`.
+    recent: FixedVec<Timestamp, MAX_PANIC_LIMIT>,
 }
 
 /// What [`arbitrate`] decides from, for one team.
@@ -101,19 +127,31 @@ pub struct Sources<'a> {
     pub team: TeamColor,
     pub now: Timestamp,
     pub latch: StopLatch,
-    /// The AI's newest commands, which also carry out the orders of manually controlled
-    /// robots. `None` when its tick panicked or has not run yet.
-    pub ai: Option<&'a Commands>,
+    /// The AI's newest tick. `None` when it panicked or has not run yet.
+    pub ai: Option<AiTick<'a>>,
+    /// The newest there is, not the one the AI's tick used.
     pub manual: &'a Manual,
     /// The newest world and the referee state in it. `None` before the first one.
     pub world: Option<&'a WorldFrame>,
+}
+
+/// A tick of the AI. Its commands were computed for the owners in `manual`, so the two go
+/// together.
+#[derive(Clone, Copy)]
+pub struct AiTick<'a> {
+    /// They also carry out the orders of manually controlled robots.
+    pub commands: &'a Commands,
+    /// What the tick had as its input.
+    pub manual: &'a Manual,
 }
 
 /// The commands for the link, and why they are what they are.
 #[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct Arbitrated {
-    /// Has every robot id, so that a robot nobody thought of is told to halt.
+    /// Has every robot id, so that a robot nobody thought of is told to halt. When a command
+    /// of the AI is among them, the time is that of the AI's tick, so that the link counts
+    /// their age from there.
     pub commands: Commands,
     /// By robot id.
     pub owners: [CommandOwner; MAX_ROBOTS],
@@ -129,7 +167,8 @@ pub enum HaltCause {
     Stopped,
     /// The person who holds the robot has not been heard from.
     ManualTimeout,
-    /// The referee says halt, or the AI has no referee.
+    /// The referee says halt or went silent, or the AI has no referee. A robot on the bench
+    /// also gets this when the world is stale, since the referee's state in it is too.
     Referee,
     /// Vision has nothing new.
     StaleWorld,
@@ -137,6 +176,10 @@ pub enum HaltCause {
     StaleCommands,
     /// The AI said nothing about this robot.
     NoCommand,
+    /// The robot changed hands since the AI's tick, whose command was for the other owner.
+    OwnerChanged,
+    /// The person's order has a number that is not finite or far beyond what a robot can do.
+    InvalidOrder,
 }
 
 /// Gives each robot the command of its one owner, or a halt.
@@ -145,50 +188,125 @@ pub enum HaltCause {
 pub fn arbitrate(from: &Sources<'_>, cfg: &SafetyCfg) -> Arbitrated {
     let mut out = Arbitrated { commands: halt_all(from.team, from.now), ..Default::default() };
     for id in RobotId::all() {
-        let order = from.manual.orders.get(id).filter(|_| from.manual.team == from.team);
         let i = id.index();
-        out.owners[i] = if order.is_some() { from.manual.owner(id) } else { CommandOwner::Ai };
-        match command_for(from, cfg, id, order) {
-            Ok(command) => _ = out.commands.robots.insert(id, command),
+        out.owners[i] = owner(from.manual, from.team, id);
+        match command_for(from, cfg, id, out.owners[i]) {
+            Ok(command) => {
+                out.commands.robots.insert(id, command);
+                if out.owners[i] != CommandOwner::Bench
+                    && let Some(ai) = from.ai
+                {
+                    // Never later than now, which would make them last longer.
+                    out.commands.time = ai.commands.time.min(from.now);
+                }
+            }
             Err(cause) => out.overruled[i] = Some(cause),
         }
     }
     out
 }
 
+fn owner(manual: &Manual, team: TeamColor, id: RobotId) -> CommandOwner {
+    if manual.team == team { manual.owner(id) } else { CommandOwner::Ai }
+}
+
 fn command_for(
     from: &Sources<'_>,
     cfg: &SafetyCfg,
     id: RobotId,
-    order: Option<&ManualOrder>,
+    owner: CommandOwner,
 ) -> Result<RobotCommand, HaltCause> {
     if from.latch.is_set() {
         return Err(HaltCause::Stopped);
     }
-    if order.is_some() && is_stale(from.manual.time, from.now, cfg.manual_timeout) {
+    let by_hand = owner != CommandOwner::Ai;
+    if by_hand && is_stale(from.manual.time, from.now, cfg.manual_timeout) {
         return Err(HaltCause::ManualTimeout);
     }
+    // All but the bench is driven by the AI's code, which needs to see the field.
+    let stale_world = from.world.is_none_or(|world| is_stale(world.time, from.now, cfg.world_timeout));
+    if stale_world && owner != CommandOwner::Bench {
+        return Err(HaltCause::StaleWorld);
+    }
     let may_move = match from.world.map(|world| world.referee.game).unwrap_or_default() {
+        // Nobody has refereed since the start: a lab, where a person may drive but the AI may
+        // not play.
+        GameState::Unknown => by_hand,
         // A referee that went silent counts as its halt: losing the cable must not lift one.
-        GameState::Halt | GameState::Lost => order.is_some() && cfg.manual_ignores_halt,
-        // Nobody referees: a lab, where a person may drive but the AI may not play.
-        GameState::Unknown => order.is_some(),
+        // Nor may the last state of a world that is no longer updated hide one.
+        GameState::Halt | GameState::Lost => by_hand && cfg.manual_ignores_halt,
+        _ if stale_world => by_hand && cfg.manual_ignores_halt,
         _ => true,
     };
     if !may_move {
         return Err(HaltCause::Referee);
     }
+    let order = from.manual.orders.get(id).filter(|_| by_hand);
+    if order.is_some_and(|order| !is_possible(order)) {
+        return Err(HaltCause::InvalidOrder);
+    }
+
+    let ai = from.ai.filter(|ai| {
+        ai.commands.team == from.team && !is_stale(ai.commands.time, from.now, cfg.commands_timeout)
+    });
+    if ai.is_some_and(|ai| self::owner(ai.manual, from.team, id) != owner) {
+        return Err(HaltCause::OwnerChanged);
+    }
     if let Some(ManualOrder::Bench { command }) = order {
         return Ok(*command);
     }
+    let commands = ai.ok_or(HaltCause::StaleCommands)?.commands;
+    commands.robots.get(id).copied().ok_or(HaltCause::NoCommand)
+}
 
-    // The AI's code drives from here on, for itself or to carry out an order, and it needs to
-    // see the field.
-    if from.world.is_none_or(|world| is_stale(world.time, from.now, cfg.world_timeout)) {
-        return Err(HaltCause::StaleWorld);
+/// Whether the numbers of an order are finite and in a range that is far wider than anything
+/// a person means. It finds broken input; it does not limit how a robot drives.
+fn is_possible(order: &ManualOrder) -> bool {
+    /// mm from the centre of the field.
+    const FAR: f32 = 50_000.0;
+    /// mm/s.
+    const DRIVE: f32 = 10_000.0;
+    /// mm/s. TyrSharp's gamepad goes to 12 000.
+    const DRIBBLE: f32 = 50_000.0;
+    /// mm/s for a flat kick, mm for a chip.
+    const KICK: f32 = 20_000.0;
+    /// Newtons.
+    const FORCE: f32 = 100.0;
+
+    // NaN is in no range.
+    let point = |p: Vec2| p.abs().cmple(Vec2::splat(FAR)).all();
+    let kick = |kick: Kick| match kick {
+        Kick::None => true,
+        Kick::Flat { speed: size } | Kick::Chip { distance: size } => (0.0..=KICK).contains(&size),
+    };
+    let aim = |aim: Aim| match aim {
+        Aim::Point { point: at } => point(at),
+        Aim::OpenGoal => true,
+    };
+    match *order {
+        ManualOrder::Hold | ManualOrder::Intercept | ManualOrder::Capture => true,
+        ManualOrder::GoTo { target, facing } => {
+            point(target)
+                && match facing {
+                    Facing::Angle { angle } => angle.rad().is_finite(),
+                    Facing::Point { point: at } => point(at),
+                }
+        }
+        ManualOrder::KickBall { aim: at, kick: how }
+        | ManualOrder::OneTouch { aim: at, kick: how }
+        | ManualOrder::TurnAndShoot { aim: at, kick: how } => aim(at) && kick(how),
+        ManualOrder::WaitForBall { position } => point(position),
+        ManualOrder::Dribble { target } => point(target),
+        ManualOrder::Bench { command } => {
+            command.velocity.length() <= DRIVE
+                && command.angle.rad().is_finite()
+                && command.target_angle.rad().is_finite()
+                && kick(command.kick)
+                && command.dribbler.is_none_or(|dribbler| {
+                    dribbler.speed.abs() <= DRIBBLE && (0.0..=FORCE).contains(&dribbler.force)
+                })
+        }
     }
-    let ai = from.ai.filter(|ai| ai.team == from.team && !is_stale(ai.time, from.now, cfg.commands_timeout));
-    ai.ok_or(HaltCause::StaleCommands)?.robots.get(id).copied().ok_or(HaltCause::NoCommand)
 }
 
 /// The last look at arbitrated commands before they are sent: they pass when the stop is not
@@ -220,8 +338,8 @@ fn is_stale(time: Timestamp, now: Timestamp, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base::Vec2;
-    use base::msg::{PenaltyPhase, RefereeState};
+    use base::Angle;
+    use base::msg::{Dribbler, PenaltyPhase, RefereeState};
     use base::rng::Rng;
 
     const TEAM: TeamColor = TeamColor::Blue;
@@ -239,6 +357,8 @@ mod tests {
     struct Scene {
         latch: StopLatch,
         ai: Commands,
+        /// What the AI's tick saw, if not `manual`.
+        tick_manual: Option<Manual>,
         manual: Manual,
         world: WorldFrame,
         cfg: SafetyCfg,
@@ -261,7 +381,7 @@ mod tests {
         manual.orders.insert(BENCH, ManualOrder::Bench { command: moving(BENCH_SPEED) });
         let referee = RefereeState { game, ..Default::default() };
         let world = WorldFrame { time: NOW, referee, ..Default::default() };
-        Scene { latch: StopLatch::default(), ai, manual, world, cfg: SafetyCfg::default() }
+        Scene { latch: StopLatch::default(), ai, tick_manual: None, manual, world, cfg: SafetyCfg::default() }
     }
 
     impl Scene {
@@ -270,7 +390,10 @@ mod tests {
                 team: TEAM,
                 now: NOW,
                 latch: self.latch,
-                ai: Some(&self.ai),
+                ai: Some(AiTick {
+                    commands: &self.ai,
+                    manual: self.tick_manual.as_ref().unwrap_or(&self.manual),
+                }),
                 manual: &self.manual,
                 world: Some(&self.world),
             }
@@ -289,7 +412,8 @@ mod tests {
     /// Arbitrates and checks what has to be true of every result.
     fn checked(from: &Sources<'_>, cfg: &SafetyCfg) -> Arbitrated {
         let out = arbitrate(from, cfg);
-        assert_eq!((out.commands.team, out.commands.time), (from.team, from.now));
+        assert_eq!(out.commands.team, from.team);
+        assert!(out.commands.time <= from.now);
         assert_eq!(out.commands.robots.len(), MAX_ROBOTS, "no robot is met with silence");
         for (id, command) in out.commands.robots.iter() {
             if out.overruled[id.index()].is_some() {
@@ -333,7 +457,7 @@ mod tests {
     fn a_stop_outlasts_every_input() {
         let mut scene = scene(GameState::Running);
         scene.cfg.manual_ignores_halt = true;
-        scene.latch = scene.latch.trip(StopReason::Operator, NOW);
+        scene.latch.trip(StopReason::Operator, NOW);
         for _ in 0..3 {
             assert_eq!(scene.causes(), [Some(HaltCause::Stopped); 3]);
             // Fresh input keeps coming, and says "move".
@@ -342,30 +466,98 @@ mod tests {
         }
         assert!(checked(&scene.sources(), &scene.cfg).commands.robots.iter().all(|(_, c)| c.halt));
 
-        scene.latch = scene.latch.rearm();
+        scene.latch = StopLatch::default();
         assert_eq!(scene.causes(), [None; 3]);
     }
 
     #[test]
     fn the_latch_keeps_its_first_reason() {
         let later = NOW + Duration::from_secs(1);
-        let latch = StopLatch::default().trip(StopReason::Panics, NOW).trip(StopReason::Operator, later);
-        assert_eq!(latch.stop, Some(Stop { reason: StopReason::Panics, time: NOW }));
-        assert!(!latch.rearm().is_set());
-        assert_eq!(
-            latch.rearm().trip(StopReason::Operator, later).stop,
-            Some(Stop { reason: StopReason::Operator, time: later })
-        );
+        let latch = SharedLatch::default();
+        assert!(!latch.get().is_set());
+        latch.trip(StopReason::Panics, NOW);
+        latch.trip(StopReason::Operator, later);
+        assert_eq!(latch.get().stop, Some(Stop { reason: StopReason::Panics, time: NOW }));
+        latch.rearm();
+        assert!(!latch.get().is_set());
+        latch.trip(StopReason::Operator, later);
+        assert_eq!(latch.get().stop, Some(Stop { reason: StopReason::Operator, time: later }));
+    }
+
+    /// Prevents: the operator presses stop while a tick panics, the panicking thread writes
+    /// back the latch as it was before, and the robots drive on.
+    #[test]
+    fn a_panic_at_the_same_time_does_not_undo_a_stop() {
+        let cfg = SafetyCfg::default();
+        let latch = SharedLatch::default();
+        let start = std::sync::Barrier::new(2);
+        for round in 0..2000 {
+            latch.rearm();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    latch.tick_panicked(&mut PanicCount::default(), NOW, &cfg);
+                });
+                start.wait();
+                latch.trip(StopReason::Operator, NOW);
+            });
+            assert!(latch.get().is_set(), "round {round}");
+        }
+    }
+
+    /// Prevents: after a panic under the lock, every thread that asks for the stop panics too,
+    /// the one that feeds the robots included.
+    #[test]
+    fn the_latch_works_after_a_panic_under_its_lock() {
+        let latch = SharedLatch::default();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = latch.0.lock();
+            panic!("expected by this test");
+        }));
+        assert!(panicked.is_err() && latch.0.is_poisoned());
+        latch.trip(StopReason::Operator, NOW);
+        assert!(latch.get().is_set());
+        latch.rearm();
+        assert!(!latch.get().is_set());
     }
 
     /// TyrSharp: manual mode returned before the plays ran, and the halt is a play. The bench
     /// window never looked at the referee either.
     #[test]
     fn manual_and_bench_obey_a_referee_halt() {
-        let mut scene = scene(GameState::Halt);
-        assert_eq!(scene.causes(), [Some(HaltCause::Referee); 3]);
-        scene.cfg.manual_ignores_halt = true;
-        assert_eq!(scene.causes(), [Some(HaltCause::Referee), None, None], "the override is not for the AI");
+        // Also when the referee's cable is pulled during the halt.
+        for game in [GameState::Halt, GameState::Lost] {
+            let mut scene = scene(game);
+            assert_eq!(scene.causes(), [Some(HaltCause::Referee); 3]);
+            scene.cfg.manual_ignores_halt = true;
+            let causes = [Some(HaltCause::Referee), None, None];
+            assert_eq!(scene.causes(), causes, "the override is not for the AI");
+        }
+    }
+
+    /// Prevents: perception hangs during play, the referee says halt, and a robot on the bench
+    /// drives on because the last world still says `Running`.
+    #[test]
+    fn the_referee_of_a_stale_world_moves_nothing() {
+        for game in [GameState::Running, GameState::Stop, GameState::Halt, GameState::Lost] {
+            let mut scene = scene(game);
+            scene.world.time = after(scene.cfg.world_timeout);
+            let stale = Some(HaltCause::StaleWorld);
+            assert_eq!(scene.causes(), [stale, stale, Some(HaltCause::Referee)], "{game:?}");
+            scene.cfg.manual_ignores_halt = true;
+            assert_eq!(scene.causes(), [stale, stale, None], "{game:?}");
+        }
+    }
+
+    /// A lab without cameras or a game controller.
+    #[test]
+    fn the_bench_works_without_vision_when_nobody_ever_refereed() {
+        let mut scene = scene(GameState::Unknown);
+        scene.world.time = after(scene.cfg.world_timeout);
+        let stale = Some(HaltCause::StaleWorld);
+        assert_eq!(scene.causes(), [stale, stale, None], "stale");
+        let out = checked(&Sources { world: None, ..scene.sources() }, &scene.cfg);
+        assert_eq!([0, 1, 2].map(|i| out.overruled[i]), [stale, stale, None], "none");
     }
 
     #[test]
@@ -416,14 +608,9 @@ mod tests {
         assert_eq!(scene.causes(), [None; 3], "at the limit");
         let stale = Some(HaltCause::StaleWorld);
         scene.world.time = after(scene.cfg.world_timeout);
-        assert_eq!(scene.causes(), [stale, stale, None], "the bench works blind");
+        assert_eq!(scene.causes()[..2], [stale, stale]);
         scene.world.time = NOW + scene.cfg.world_timeout * 2;
-        assert_eq!(scene.causes(), [stale, stale, None], "a time from another clock is not fresh");
-
-        let from = Sources { world: None, ..scene.sources() };
-        let out = checked(&from, &scene.cfg);
-        let referee = Some(HaltCause::Referee);
-        assert_eq!([0, 1, 2].map(|i| out.overruled[i]), [referee, stale, None]);
+        assert_eq!(scene.causes()[..2], [stale, stale], "a time from another clock is not fresh");
     }
 
     /// TyrSharp: the sender forwarded what it got, however old, and sent nothing when the AI
@@ -455,6 +642,110 @@ mod tests {
         assert_eq!(scene.run().overruled[8..], [none; 8]);
     }
 
+    /// Prevents: a person takes a robot with `Hold` while the AI computes its tick, and the
+    /// robot drives at the AI's speed under the person's name.
+    #[test]
+    fn a_robot_that_changes_hands_halts_for_that_tick() {
+        let changed = Some(HaltCause::OwnerChanged);
+        let mut scene = scene(GameState::Running);
+        let none = Manual { team: TEAM, time: NOW, ..Default::default() };
+
+        // Taken from the AI.
+        scene.manual.orders.insert(MANUAL, ManualOrder::Hold);
+        scene.tick_manual = Some(none);
+        assert_eq!(scene.causes(), [None, changed, changed]);
+        assert_eq!(scene.run().owners[MANUAL.index()], CommandOwner::Manual, "the new one");
+
+        // Given back to it: the command still carries out the order.
+        (scene.tick_manual, scene.manual) = (Some(scene.manual), none);
+        assert_eq!(scene.causes(), [None, changed, changed]);
+
+        // From one hand to the other.
+        let held = scene.tick_manual.as_mut().unwrap();
+        scene.manual.orders.insert(BENCH, ManualOrder::Hold);
+        held.orders.remove(MANUAL);
+        assert_eq!(scene.causes(), [None, None, changed]);
+
+        // Orders for the other team own nothing.
+        scene.manual = none;
+        scene.tick_manual.as_mut().unwrap().team = TEAM.opposite();
+        assert_eq!(scene.causes(), [None; 3]);
+    }
+
+    /// The comparison is with a tick, and there is none.
+    #[test]
+    fn the_bench_works_while_the_ai_hangs() {
+        let mut scene = scene(GameState::Running);
+        scene.tick_manual = Some(Manual { team: TEAM, time: NOW, ..Default::default() });
+        scene.ai.time = after(scene.cfg.commands_timeout);
+        let stale = Some(HaltCause::StaleCommands);
+        assert_eq!(scene.causes(), [stale, stale, None]);
+    }
+
+    /// Prevents: commands that were nearly too old at arbitration get the whole timeout again
+    /// at the link, so robots drive on for twice as long after the AI hangs.
+    #[test]
+    fn arbitration_does_not_make_commands_younger() {
+        let mut scene = scene(GameState::Running);
+        let limit = scene.cfg.commands_timeout;
+        scene.ai.time = NOW - limit;
+        let out = scene.run().commands;
+        assert_eq!(out.time, scene.ai.time);
+        let next = NOW + Duration::from_nanos(1);
+        assert_eq!(check_at_link(&out, StopLatch::default(), next, &scene.cfg), halt_all(TEAM, next));
+
+        scene.ai.time = NOW + limit;
+        assert_eq!(scene.run().commands.time, NOW, "nor keep them past their time");
+        // Nothing of the AI is in these.
+        scene.ai.time = after(limit);
+        assert_eq!(scene.run().commands.time, NOW);
+    }
+
+    /// Prevents: broken input is recorded as a moving robot, and only the encoders keep it from
+    /// being sent.
+    #[test]
+    fn an_impossible_order_is_a_halt() {
+        let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e9, -1e9];
+        let flat = |speed| Kick::Flat { speed };
+        let bench = |command| ManualOrder::Bench { command };
+        let mut scene = scene(GameState::Stop);
+        for x in bad {
+            let (point, still) = (Vec2::new(0.0, x), moving(0.0));
+            let dribbler =
+                |speed, force| bench(RobotCommand { dribbler: Some(Dribbler { speed, force }), ..still });
+            for order in [
+                bench(moving(x)),
+                bench(RobotCommand { velocity: point, ..still }),
+                bench(RobotCommand { kick: flat(x), ..still }),
+                bench(RobotCommand { kick: Kick::Chip { distance: x }, ..still }),
+                dribbler(x, 1.0),
+                dribbler(1.0, x),
+                ManualOrder::GoTo { target: point, facing: Facing::Angle { angle: Angle::ZERO } },
+                ManualOrder::GoTo { target: Vec2::ZERO, facing: Facing::Point { point } },
+                ManualOrder::KickBall { aim: Aim::Point { point }, kick: Kick::None },
+                ManualOrder::OneTouch { aim: Aim::OpenGoal, kick: flat(x) },
+                ManualOrder::TurnAndShoot { aim: Aim::OpenGoal, kick: flat(x) },
+                ManualOrder::WaitForBall { position: point },
+                ManualOrder::Dribble { target: point },
+            ] {
+                scene.manual.orders.insert(MANUAL, order);
+                let causes = [None, Some(HaltCause::InvalidOrder), None];
+                assert_eq!(scene.causes(), causes, "{order:?}");
+            }
+        }
+        // As fast as anything on a real field.
+        let fast = RobotCommand {
+            kick: flat(10_000.0),
+            dribbler: Some(Dribbler { speed: 12_000.0, force: 20.0 }),
+            ..moving(-5000.0)
+        };
+        let corner = Vec2::new(-7000.0, 5000.0);
+        for order in [bench(fast), ManualOrder::Dribble { target: corner }] {
+            scene.manual.orders.insert(MANUAL, order);
+            assert_eq!(scene.causes(), [None; 3], "{order:?}");
+        }
+    }
+
     #[test]
     fn input_for_the_other_team_is_not_ours() {
         let mut scene = scene(GameState::Running);
@@ -470,14 +761,15 @@ mod tests {
     fn a_robot_moves_only_when_every_rule_agrees() {
         testkit::for_seeds(3000, |seed| {
             let mut rng = Rng::new(seed);
-            let games = [GameState::Unknown, GameState::Halt, GameState::Stop, GameState::Running];
-            let mut scene = scene(games[rng.below(4) as usize]);
+            let games =
+                [GameState::Unknown, GameState::Lost, GameState::Halt, GameState::Stop, GameState::Running];
+            let mut scene = scene(games[rng.below(5) as usize]);
             let mut coin = || rng.below(3) == 0;
             let (stopped, override_halt) = (coin(), coin());
             let (old_manual, old_world, old_ai) = (coin(), coin(), coin());
             scene.cfg.manual_ignores_halt = override_halt;
             if stopped {
-                scene.latch = scene.latch.trip(StopReason::Operator, NOW);
+                scene.latch.trip(StopReason::Operator, NOW);
             }
             if old_manual {
                 scene.manual.time = after(scene.cfg.manual_timeout);
@@ -490,9 +782,10 @@ mod tests {
             }
             let game = scene.world.referee.game;
             let playing = matches!(game, GameState::Stop | GameState::Running);
-            let hand = !stopped && !old_manual && (game != GameState::Halt || override_halt);
-            let expected =
-                [!stopped && playing && !old_world && !old_ai, hand && !old_world && !old_ai, hand];
+            let allowed = game == GameState::Unknown || playing && !old_world || override_halt;
+            let hand = !stopped && !old_manual && allowed;
+            let sees = !old_world && !old_ai;
+            let expected = [!stopped && playing && sees, hand && sees, hand];
             let out = scene.run();
             assert_eq!(ALL_KINDS.map(|id| !out.commands.robots.get(id).unwrap().halt), expected);
         });
@@ -509,7 +802,8 @@ mod tests {
         assert_eq!(check_at_link(&commands, latch, limit, cfg), commands);
         let late = limit + Duration::from_nanos(1);
         assert_eq!(check_at_link(&commands, latch, late, cfg), halt_all(TEAM, late));
-        let stopped = latch.trip(StopReason::Operator, NOW);
+        let mut stopped = latch;
+        stopped.trip(StopReason::Operator, NOW);
         assert_eq!(check_at_link(&commands, stopped, NOW, cfg), halt_all(TEAM, NOW));
     }
 
@@ -526,25 +820,44 @@ mod tests {
     #[test]
     fn repeated_panics_trip_the_latch() {
         let cfg = SafetyCfg::default();
-        let latch = StopLatch::default();
+        let limit = cfg.panic_limit as i64;
         let tick = Duration::from_millis(10);
-        // Every tick, and every second tick with a good one in between.
-        for spacing in [tick, tick * 2] {
+        // Every tick, every second tick, and one now and then for as long as a match lasts, when
+        // each panic costs the module its state.
+        for spacing in [tick, tick * 2, Duration::from_millis(2010), Duration::from_secs(14)] {
+            let latch = SharedLatch::default();
             let mut panics = PanicCount::default();
-            for n in 1..cfg.panic_limit {
-                assert!(!tick_panicked(latch, &mut panics, NOW + spacing * n as i64, &cfg).is_set());
+            for n in 1..limit {
+                latch.tick_panicked(&mut panics, NOW + spacing * n, &cfg);
+                assert!(!latch.get().is_set(), "{n} at {spacing}");
             }
-            let last = NOW + spacing * cfg.panic_limit as i64;
-            let tripped = tick_panicked(latch, &mut panics, last, &cfg);
-            assert_eq!(tripped.stop, Some(Stop { reason: StopReason::Panics, time: last }));
-            assert!(tick_panicked(latch, &mut panics, last + tick, &cfg).is_set(), "re-armed, not repaired");
+            let last = NOW + spacing * limit;
+            latch.tick_panicked(&mut panics, last, &cfg);
+            assert_eq!(latch.get().stop, Some(Stop { reason: StopReason::Panics, time: last }), "{spacing}");
+            latch.rearm();
+            latch.tick_panicked(&mut panics, last + tick, &cfg);
+            assert!(latch.get().is_set(), "re-armed, not repaired");
         }
-        // One now and then only halts for that tick.
-        let mut panics = PanicCount::default();
+        // Fewer than that only halt for their tick.
+        let (latch, mut panics) = (SharedLatch::default(), PanicCount::default());
         for n in 1..100 {
-            let now = NOW + (cfg.panic_window + tick) * n;
-            assert!(!tick_panicked(latch, &mut panics, now, &cfg).is_set());
+            latch.tick_panicked(&mut panics, NOW + (cfg.panic_window + tick) * n, &cfg);
+            assert!(!latch.get().is_set());
         }
         assert_eq!(panics.total, 99);
+    }
+
+    /// Prevents: a limit larger than what can be counted never stops anything.
+    #[test]
+    fn every_panic_limit_can_be_reached() {
+        for limit in [0, 1, MAX_PANIC_LIMIT as u32, u32::MAX] {
+            let cfg = SafetyCfg { panic_limit: limit, ..SafetyCfg::default() };
+            let (latch, mut panics) = (SharedLatch::default(), PanicCount::default());
+            for n in 1..=MAX_PANIC_LIMIT {
+                assert_eq!(latch.get().is_set(), n > limit.max(1) as usize, "{limit} after {}", n - 1);
+                latch.tick_panicked(&mut panics, NOW, &cfg);
+            }
+            assert!(latch.get().is_set(), "{limit}");
+        }
     }
 }
