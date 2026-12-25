@@ -149,6 +149,17 @@
 - Test: `io::convert::referee::tests::what_is_not_sent_is_none`
 - Parity: none for packets that have it.
 
+### Absurd times are refused
+- Kind: design
+- TyrSharp: `Common/Data/Ssl/Gc/Referee.cs:29,58,106` at 568d84c
+- What C# does: takes any number as a time.
+- What Rust does: a vision or referee packet with a time before 1970 or after 2255 is an error, and an
+  action time of more than a day either way is `None`.
+- Test: `io::convert::referee::tests::{bad_required_values_are_errors,
+  an_action_time_beyond_a_day_is_none}`,
+  `io::convert::vision::tests::a_frame_without_a_usable_time_is_an_error`
+- Parity: none.
+
 ### Bad detections are left out
 - Kind: design
 - TyrSharp: `Vision/Camera.cs:152` at 568d84c
@@ -256,7 +267,7 @@ calibration (`LinkCfg`) whose defaults send what TyrSharp sent.
 - What C# does: tells the capacitors to discharge for as long as a robot is halted, and to charge
   otherwise. A robot that vision does not see is sent nothing and keeps its charge. A halt is the only
   time it discharges, apart from the checkbox of the bench tool (`Gui/Views/RobotDebugView.cs:368`).
-  C++ Tyr skips halted robots before it fills the message (`source/sender/zmq_robot_sender.cpp:149`),
+  C++ Tyr skips halted robots before it fills the message (`source/sender/zmq_robot_sender.cpp:150`),
   so it never discharges.
 - What Rust does: as C++ Tyr, `zmq_commands` has no message for the capacitors of a robot that halts
   or is absent, so the last one, to charge, stands. Nothing in the stack discharges them. In Rust an
@@ -279,7 +290,8 @@ to say which name is wrong.
 - What C# does: with a wrong header it reads the file as messages from the first byte, and it does not
   look at the version. A damaged or cut file ends early with a log line.
 - What Rust does: a wrong header or version is an error. A cut or damaged file gives the messages
-  before the damage and then an error.
+  before the damage and then an error. A message whose only fault is a receive time before 1970 or
+  after 2255 is skipped.
 - Test: `io::gamelog::tests::{bad_headers, a_cut_file_gives_what_came_before,
-  a_length_field_is_not_trusted}`
+  a_length_field_is_not_trusted, a_message_with_a_bad_time_is_skipped}`
 - Parity: none for good logs.

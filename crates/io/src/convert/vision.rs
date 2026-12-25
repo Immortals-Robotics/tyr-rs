@@ -9,7 +9,7 @@ use proto::vision::{
     DetectionBall, DetectionFrame, DetectionRobot, GeometryCameraCalibration, GeometryData, GeometryModels,
 };
 
-use super::{MAX_COORDINATE, position};
+use super::{MAX_COORDINATE, position, source_time};
 
 /// Converts the detections of one camera. `arrival` is when the packet was received.
 ///
@@ -45,11 +45,10 @@ pub fn camera_frame(packet: &DetectionFrame, arrival: Timestamp) -> Result<Camer
     Ok(frame)
 }
 
-/// Seconds since 1970, or since the start of a simulation. The upper limit is in the year 2255
-/// and keeps the nanoseconds within an `i64`.
+/// Seconds since 1970, or since the start of a simulation.
 fn seconds(s: f64) -> Option<SourceTime> {
-    let valid = (0.0..9e9).contains(&s);
-    valid.then(|| SourceTime::from_nanos(Timestamp::from_secs_f64(s).as_nanos()))
+    // The conversion saturates, but turns NaN into zero.
+    if s.is_nan() { None } else { source_time(Timestamp::from_secs_f64(s).as_nanos()) }
 }
 
 fn ball(packet: &DetectionBall) -> Option<BallDetection> {
@@ -261,7 +260,7 @@ mod tests {
 
     #[test]
     fn a_frame_without_a_usable_time_is_an_error() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 1e10, f64::MAX] {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 9e9, 1e10, f64::MAX] {
             assert!(camera_frame(&DetectionFrame { t_capture: bad, ..a_frame() }, ARRIVAL).is_err());
             assert!(camera_frame(&DetectionFrame { t_sent: bad, ..a_frame() }, ARRIVAL).is_err());
         }

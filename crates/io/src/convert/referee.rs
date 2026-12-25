@@ -2,7 +2,10 @@ use base::msg::raw::{Command, Referee, SourceTime, Stage};
 use base::{Duration, RobotId, TeamColor, Timestamp};
 use proto::{Error, referee as wire};
 
-use super::position;
+use super::{position, source_time};
+
+/// More than any action takes, in microseconds: a day.
+const MAX_ACTION_TIME: i64 = 86_400_000_000;
 
 /// Converts a packet of the game controller. `arrival` is when it was received.
 ///
@@ -25,8 +28,8 @@ pub fn referee(packet: &wire::Referee, arrival: Timestamp) -> Result<Referee, Er
             .map(|blue| if blue { TeamColor::Blue } else { TeamColor::Yellow }),
         action_time_left: packet
             .current_action_time_remaining
-            .and_then(|us| us.checked_mul(1000))
-            .map(Duration::from_nanos),
+            .filter(|us| (-MAX_ACTION_TIME..=MAX_ACTION_TIME).contains(us))
+            .map(Duration::from_micros),
         goalkeepers: teams.map(|team| RobotId::new(team.goalkeeper)),
         max_robots: teams.map(|team| team.max_allowed_bots.and_then(|n| u8::try_from(n).ok())),
     })
@@ -34,7 +37,7 @@ pub fn referee(packet: &wire::Referee, arrival: Timestamp) -> Result<Referee, Er
 
 /// Unix time in microseconds.
 fn micros(us: u64) -> Option<SourceTime> {
-    i64::try_from(us).ok()?.checked_mul(1000).map(SourceTime::from_nanos)
+    source_time(i64::try_from(us).ok()?.checked_mul(1000)?)
 }
 
 fn command(number: i32) -> Option<Command> {
@@ -163,15 +166,33 @@ mod tests {
     }
 
     #[test]
+    fn an_action_time_beyond_a_day_is_none() {
+        let left = |us| {
+            let packet = wire::Referee { current_action_time_remaining: Some(us), ..packet() };
+            referee(&packet, ARRIVAL).unwrap().action_time_left
+        };
+        let day = Duration::from_secs(86_400);
+        assert_eq!((left(86_400_000_000), left(-86_400_000_000)), (Some(day), Some(-day)));
+        for bad in [86_400_000_001, -86_400_000_001, i64::MAX / 1000, i64::MAX, i64::MIN] {
+            assert_eq!(left(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn bad_required_values_are_errors() {
         for bad in [
             wire::Referee { command: 18, ..packet() },
             wire::Referee { command: -1, ..packet() },
             wire::Referee { packet_timestamp: u64::MAX, ..packet() },
             wire::Referee { command_timestamp: i64::MAX as u64, ..packet() },
+            // These fit an `i64` of nanoseconds.
+            wire::Referee { packet_timestamp: 9_223_372_036_854_775, ..packet() },
+            wire::Referee { command_timestamp: 9_000_000_000_000_000, ..packet() },
         ] {
             assert!(matches!(referee(&bad, ARRIVAL), Err(Error::Value(_))));
         }
+        let latest = wire::Referee { packet_timestamp: 8_999_999_999_999_999, ..packet() };
+        assert!(referee(&latest, ARRIVAL).is_ok());
     }
 
     #[test]

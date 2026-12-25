@@ -41,6 +41,7 @@ pub use referee::referee;
 pub use vision::{camera_frame, geometry};
 
 use base::Vec2;
+use base::msg::raw::SourceTime;
 
 /// Far outside any field, and small enough that squares and sums stay exact enough.
 const MAX_COORDINATE: f32 = 50_000.0;
@@ -49,4 +50,13 @@ const MAX_COORDINATE: f32 = 50_000.0;
 fn position(x: f32, y: f32) -> Option<Vec2> {
     // NaN fails both comparisons.
     (x.abs() <= MAX_COORDINATE && y.abs() <= MAX_COORDINATE).then_some(Vec2::new(x, y))
+}
+
+/// The first time that is too late, in nanoseconds: the year 2255. It leaves 7 years to the end
+/// of an `i64`.
+pub(crate) const MAX_TIME: i64 = 9_000_000_000_000_000_000;
+
+/// A time from the wire, unless it is before 1970 or absurdly late.
+fn source_time(ns: i64) -> Option<SourceTime> {
+    (0..MAX_TIME).contains(&ns).then_some(SourceTime::from_nanos(ns))
 }
