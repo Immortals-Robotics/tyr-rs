@@ -121,7 +121,7 @@ pub struct Status {
     /// The team of the robots in `held`. Means nothing when there are none.
     pub held_team: TeamColor,
     /// The robots that the last accepted [`Request::Manual`] has orders for, one bit for each id. They
-    /// stay in it, halted, when their holder is gone.
+    /// stay in it, halted, when their holder is gone, until a [`Request::Release`].
     pub held: u16,
     pub holder: Holder,
     /// Counts up with every change of the config the modules see.

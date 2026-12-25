@@ -451,6 +451,18 @@ fn the_ai_is_told_when_its_world_arrived() {
     let report = replay(&copy, &OPTIONS);
     assert_eq!((report.missing, report.mismatches), (3, 0), "the tick and a world for each team: {report}");
     assert_eq!(report.team_ticks, [TICKS as u64; 2]);
+
+    // Without the packet, the step makes another world, which came 30 ms earlier in the replay. The
+    // teams know when the recorded one came.
+    let copy = root.0.join("no-packet");
+    copy_some(&dir, &copy, |entry| {
+        !(matches!(entry.body, Body::Input(_))
+            && entry.source == Source::Vision as u8
+            && entry.time == at(176))
+    });
+    let report = replay(&copy, &OPTIONS);
+    assert_eq!((report.missing, report.mismatches), (1, 3), "the worlds up to the next packet: {report}");
+    assert_eq!(report.first_mismatch.unwrap().what, "WorldFrame");
 }
 
 /// In the live stack perception and the teams run at the same time. A team can start before

@@ -245,7 +245,7 @@ const BY_HAND: &str = "orders by hand";
 enum Owed {
     /// What a pane asked for, as [`describe`] calls it.
     Asked(String),
-    /// Orders by hand with nobody in them, asked for to give every robot back.
+    /// [`Request::Release`], after which this window knows that nobody is held.
     GiveBack,
     Stop,
     Status,

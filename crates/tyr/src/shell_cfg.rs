@@ -276,6 +276,15 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// The GUI's field pane finds the two by these names, and switches its button off without them.
+    #[test]
+    fn the_region_of_interest_is_where_the_gui_looks_for_it() {
+        let schema = config::schema::<Cfg>();
+        for path in ["vision.roi.enabled", "vision.roi.area"] {
+            assert!(schema.iter().any(|entry| entry.path == path), "{path}");
+        }
+    }
+
     #[test]
     fn defaults_are_valid_and_survive_a_file() {
         let (cfg, problems) = config::from_text::<Cfg>(&config::to_text(&Cfg::default()));

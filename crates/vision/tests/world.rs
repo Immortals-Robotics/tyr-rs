@@ -9,7 +9,7 @@ use base::msg::{BallState, WorldFrame};
 use base::{Angle, Duration, TeamColor, Timestamp, Vec2, Vec3};
 use common::{START, Scene, Vision, ms};
 use testkit::{assert_close, for_seeds};
-use vision::{IgnoredHalf, Input};
+use vision::{Input, RoiCfg};
 
 const YELLOW: TeamColor = TeamColor::Yellow;
 const BLUE: TeamColor = TeamColor::Blue;
@@ -637,8 +637,8 @@ fn repeated_and_late_packets_change_nothing() {
 }
 
 #[test]
-fn an_ignored_half_is_empty() {
-    for (half, sign) in [(IgnoredHalf::Negative, 1.0), (IgnoredHalf::Positive, -1.0)] {
+fn a_shared_field_shows_only_the_half_in_the_region_of_interest() {
+    for sign in [1.0, -1.0] {
         let mut scene = Scene::new(6);
         for (id, x) in [-3000.0, -500.0, 500.0, 3000.0].into_iter().enumerate() {
             scene.add_robot(YELLOW, id, Vec2::new(x, 1000.0), Vec2::ZERO);
@@ -647,7 +647,8 @@ fn an_ignored_half_is_empty() {
         scene.set_ball(rolling(Vec2::new(-2000.0 * sign, 0.0), Vec2::ZERO));
         scene.false_balls.push(Vec2::new(2000.0 * sign, 0.0));
         let mut vision = Vision::new(&scene);
-        vision.cfg.ignored_half = half;
+        let area = [Vec2::new(0.0, -5200.0), Vec2::new(6700.0 * sign, 5200.0)];
+        vision.cfg.roi = RoiCfg { enabled: true, area };
         vision.watch(&mut scene, START + ms(500), |_, world| {
             assert!(world.team(YELLOW).iter().all(|(_, robot)| robot.position.x * sign > 0.0));
             assert!(world.ball.is_none_or(|ball| ball.position.x * sign > 0.0));
@@ -699,4 +700,15 @@ fn the_ball_model_comes_from_the_config_or_from_vision() {
     let model = vision.world.ball_model;
     assert!(base::ball::usable(&model));
     assert_eq!((model.radius, model.slide_deceleration, model.roll_deceleration), (21.0, 3000.0, 300.0));
+}
+
+/// The GUI does not link this crate: it finds the region of interest by these names and types,
+/// in `tyr_gui::panes::field::roi`.
+#[test]
+fn the_region_of_interest_is_where_the_gui_looks_for_it() {
+    let schema = config::schema::<vision::Config>();
+    let kind = |path: &str| schema.iter().find(|entry| entry.path == path).map(|entry| entry.kind.clone());
+    assert_eq!(kind("roi.enabled"), Some(config::Kind::Bool));
+    let corners = config::Kind::Array { len: 2, item: Box::new(config::Kind::Vec2) };
+    assert_eq!(kind("roi.area"), Some(corners));
 }

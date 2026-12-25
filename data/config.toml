@@ -203,13 +203,17 @@ offset = 0.0
 
 [vision]
 
-# Detections on this half of the field are dropped, for when two teams test on one field with a
-# half each
-ignored_half = "None"
-
 # A camera that has sent nothing for this long is forgotten with all it tracks. From "50ms" to
 # "60s"
 camera_timeout = "1s"
+
+[vision.roi]
+
+# Ignore every detection outside the region
+enabled = false
+
+# Two opposite corners of the region. In mm. From -20000.0 to 20000.0
+area = [[-20000.0, -20000.0], [20000.0, 20000.0]]
 
 [vision.clock]
 
