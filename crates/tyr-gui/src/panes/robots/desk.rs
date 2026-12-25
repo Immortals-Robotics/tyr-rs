@@ -1,8 +1,8 @@
 //! The pane worked by a pointer and keys, without a window.
 
 use base::Vec2;
-use base::msg::control::Status;
-use base::msg::{ManualOrder, RobotCommand};
+use base::msg::control::{Holder, Status};
+use base::msg::{Manual, ManualOrder, RobotCommand};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 
 use super::orders::{is_on_bench, order_of};
@@ -120,6 +120,7 @@ impl Desk {
                     demo: false,
                     held: &mut self.held,
                     elsewhere: &self.elsewhere,
+                    holder: Some(Holder::Gone),
                 },
                 transport: &mut self.transport,
                 ops: &ops,
@@ -222,8 +223,8 @@ fn note_texts(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
 #[test]
 fn no_robot_is_taken_while_others_are_held_elsewhere() {
     let mut desk = Desk::new("elsewhere");
-    // A window that is gone left blue 4. The stack takes the first orders of this window as
-    // the whole set, so taking blue 3 would hand blue 4 to the AI.
+    // A window that is gone left blue 4. The stack refuses orders for blue 3 alone, and must not
+    // be asked: blue 4 is taken over or given back because somebody means it.
     desk.elsewhere = vec![FOUR];
     desk.frame(&[]);
     for button in ["Hold", "Bench"] {

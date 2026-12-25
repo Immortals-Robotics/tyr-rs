@@ -172,17 +172,19 @@ tool, config edits and call-site switches.
   the halt it takes at most those 100 ms, then the stack's `shell.safety.manual_timeout`
   (200 ms by default, 2 s at most), then one tick: 310 ms by default.
 - Nothing comes back by itself. Robots that were let go stay with the hand and halted; they
-  do not return to the AI. When the window is drawn again it holds nobody and says so: it
-  does not know what became of its robots, nor whom another window has taken since. The same
-  holds for a machine that slept, which the clock on the wall shows.
+  do not return to the AI. When the window is drawn again it holds nobody and says so:
+  a person who did not see the robots for a while decides anew. The same holds for a machine
+  that slept, which the clock on the wall shows.
 - A window that was closed, was not drawn or lost its connection leaves its robots halted.
-  Any window whose view is live, itself included, shows them as held elsewhere, also while
-  their team's AI is off, and offers two things in the top row: Take over, which holds every
-  one of them from this window as it was (standing still, or on the bench and halted), and
-  Give all back to the AI. Until one of the two is done no robot can be taken by hand. The
-  stack takes the orders of a new holder as the whole set, so taking one robot would hand
-  the others to the AI without a word. While the view is not live the row says that it does
-  not know who is held, and offers only to give all back.
+  Any window, itself included, shows them as left by hand and offers two things in the top
+  row: Take over, which holds every one of them from this window as it was (standing still,
+  or on the bench and halted), and Give all back to the AI. Until one of the two is done no
+  robot can be taken by hand. The stack refuses the orders of a new holder that leave one of
+  them out, so none goes back to the AI without a word. Who is held is what the stack says in
+  its status and in its answers, so it does not depend on what the screen shows. Taking over
+  needs a live view all the same: where each robot stands is read from the recording. While
+  another window commands the robots both buttons are off, because the stack would refuse
+  them.
 - Orders belong to one connection: a stack that restarts is not handed what the one before
   held, and orders the stack refuses, because another window holds robots, are dropped and
   not tried again. The window says which robots it does not hold any more.
@@ -249,14 +251,7 @@ tool, config edits and call-site switches.
   the stack does, and only the stop and the AI switches are offered.
 - The stack does not record which config edits wait for a save. The config pane works it
   out from the recorded changes; a reset that waits for a save is not seen.
-- A robot counts as held elsewhere from what the recording shows, so only while the screen
-  follows the running stack, and as late as the screen is. The stack does not say who is
-  held, and it records nothing for a team that nobody plays. So robots that another window
-  gave back while their team's AI was off still show as held elsewhere here, until this
-  window gives all back too. And in the moment before the screen shows robots that another
-  window just left, taking a robot here still hands those to the AI. Both end when
-  the stack reports the held robots in its status and refuses a new holder that does not
-  take all of them; the core has been asked for that.
+
 - A machine that sleeps stops the stack with it. Robots that the AI plays go on when it
   wakes; only the ones held by hand are halted for it.
 - The directory a demo writes to stays behind when the viewer is ended by a signal.

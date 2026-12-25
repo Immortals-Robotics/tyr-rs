@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base::msg::Manual;
-use base::msg::control::{Request, Status};
+use base::msg::control::{Holder, Request, Status};
 use base::{RobotId, TeamColor, Timestamp, Vec2};
 use eframe::glow;
 use record::reader::{Reader, State as SessionState, StreamId};
@@ -171,16 +171,28 @@ pub struct Stack<'a> {
     /// the stack for as long as it is drawn, and shows it whichever pane is in front.
     pub held: &'a mut Manual,
     /// Robots that the stack has as held by hand and this window does not hold: a window
-    /// that is gone left them, or another one has them. While there are any, the first
-    /// robot taken here would give them back to the AI, because the stack takes the orders
-    /// of a new holder as the whole set. So they are taken over or given back first.
+    /// that is gone left them, or another one has them. All are of one team. While there are any,
+    /// no single robot can be taken here: they are taken over or given back first, so that none
+    /// of them drives off without somebody meaning it to.
     pub elsewhere: &'a [Robot],
+    /// Who commands the robots that are held by hand, as the stack sees it. `None` until the
+    /// stack has said it.
+    pub holder: Option<Holder>,
 }
 
 impl<'a> Stack<'a> {
     /// No stack: what a pane sees of a recording that nobody is writing.
     pub fn none(held: &'a mut Manual) -> Self {
-        Self { link: None, connected: false, status: None, live: false, demo: false, held, elsewhere: &[] }
+        Self {
+            link: None,
+            connected: false,
+            status: None,
+            live: false,
+            demo: false,
+            held,
+            elsewhere: &[],
+            holder: None,
+        }
     }
 
     /// Sends `request` at once. A refusal is shown by the window.
