@@ -12,6 +12,8 @@ config.workspace = true
 record.workspace = true
 
 [dev-dependencies]
+io.workspace = true
+proto.workspace = true
 testkit.workspace = true
 
 [lints]

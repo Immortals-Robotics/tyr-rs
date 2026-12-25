@@ -54,7 +54,7 @@ their test comes with it.
 - What C# does: the state is published only when the game state, readiness, team or countdown
   changed. A new goalkeeper id or a change of side reaches soccer at the next transition.
 - What Rust does: every `WorldFrame` carries the current `RefereeState`.
-- Test: with the port of `referee`
+- Test: `referee` test `rules::keepers_sides_and_limits_follow_every_packet`
 - Parity: goalkeeper and side can change earlier than in C#.
 
 ### No countdown reads as no time left
@@ -64,8 +64,8 @@ their test comes with it.
   takes 0 as "time is up" and starts normal play, and `Soccer/Plays/OurFreekick.cs:29` takes
   it as "chip now".
 - What Rust does: `action_time_left` is `None`.
-- Test: `base::msg::referee::tests::default_claims_nothing` for the type; the behaviour with
-  the port of `referee`
+- Test: `base::msg::referee::tests::default_claims_nothing` for the type, `referee` test
+  `rules::no_countdown_is_not_time_up` for the behaviour
 - Parity: restarts for which the game controller sends no countdown.
 
 ### Simulator feedback reaches both teams

@@ -5,7 +5,7 @@
 mod common;
 
 use base::msg::GameState;
-use base::msg::raw::Command;
+use base::msg::raw::{Command, Referee, SourceTime};
 use base::{RobotId, TeamColor, Vec2};
 use common::{BLUE, Match, PACKET_PERIOD, YELLOW, ms};
 
@@ -50,8 +50,7 @@ fn every_command_leads_to_its_state() {
     }
 }
 
-/// TyrSharp compares the counter with the 0 it starts from, so the HALT of a freshly started
-/// game controller is not a new command and the state stays `None`.
+/// A freshly started game controller counts from 0.
 #[test]
 fn the_first_command_counts_when_its_counter_is_zero() {
     let mut game = Match::new();
@@ -59,16 +58,16 @@ fn the_first_command_counts_when_its_counter_is_zero() {
     assert_eq!(game.packet.unwrap().command_counter, 0);
 }
 
-/// The counter of a restarted game controller can be the one we saw last.
+/// TyrSharp knows a command by its counter alone. A game controller that was started again
+/// can be at the counter we saw last, and then its command is not heard.
 #[test]
 fn a_restarted_game_controller_is_heard() {
     let mut game = Match::new();
     game.command(Command::Halt);
-    game.command(Command::Stop);
-    assert_eq!(game.command(Command::ForceStart), GameState::Running);
-    let counter = game.packet.unwrap().command_counter;
-    game.command(Command::Halt);
-    game.packet.as_mut().unwrap().command_counter = counter;
+    assert_eq!(game.command(Command::Stop), GameState::Stop);
+    let stop = game.packet.unwrap();
+    let given = SourceTime::from_nanos(stop.command_time.as_nanos() + 60_000_000_000);
+    game.packet = Some(Referee { command: Command::Halt, command_time: given, ..stop });
     game.run(ms(100));
     assert_eq!(game.game(), GameState::Halt);
 }
@@ -150,6 +149,17 @@ fn a_ball_first_seen_during_the_kick_is_the_reference() {
     assert!(game.run_until(GameState::Running, ms(200)).is_some());
 }
 
+/// TyrSharp keeps the place of the first of two kicks given without a stop between them, and
+/// takes (0, 0) for a ball it has not seen yet.
+#[test]
+fn every_kick_measures_from_where_the_ball_is_then() {
+    let mut game = free_kick();
+    game.move_ball(Vec2::new(1000.0, 0.0));
+    assert_eq!(game.command(Command::FreeKick { team: BLUE }), GameState::FreeKick { team: BLUE });
+    game.run(ms(1000));
+    assert_eq!(game.game(), GameState::FreeKick { team: BLUE });
+}
+
 /// Rules 5.4: 10 s after a kickoff, 5 or 10 s after a free kick. The game controller counts.
 #[test]
 fn a_kick_is_over_when_its_time_has_run_out() {
@@ -210,7 +220,7 @@ fn a_goal_changes_nothing() {
     let free_kick = game.packet.unwrap();
     assert_eq!(game.command(Command::Goal { team: YELLOW }), GameState::Running);
     let goal = game.packet.unwrap();
-    game.packet = Some(base::msg::raw::Referee { command: free_kick.command, ..goal });
+    game.packet = Some(Referee { command: free_kick.command, ..goal });
     game.run(ms(200));
     assert_eq!(game.game(), GameState::Running, "the free kick is not given again");
 }
