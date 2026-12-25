@@ -7,6 +7,7 @@
 //! come from it.
 
 pub mod chip;
+pub mod detect;
 pub mod flat;
 
 use base::field::FieldGeometry;
@@ -28,6 +29,7 @@ pub type Robots = [RobotArray<RobotState>; 2];
 
 #[derive(Config, Clone, Copy, Debug, PartialEq)]
 pub struct KickCfg {
+    pub detect: detect::DetectCfg,
     pub flat: flat::FlatCfg,
     pub chip: chip::ChipCfg,
 }
