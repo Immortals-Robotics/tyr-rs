@@ -98,6 +98,10 @@ impl Jobs {
             done: Condvar::new(),
             next: AtomicUsize::new(0),
         });
+        // On Apple platforms std allocates these at first use, which would be in a `for_each`.
+        drop(shared.lock());
+        shared.start.notify_all();
+        shared.done.notify_one();
         let mut jobs = Self { shared, threads: Vec::with_capacity(workers) };
         for index in 0..workers {
             let shared = Arc::clone(&jobs.shared);

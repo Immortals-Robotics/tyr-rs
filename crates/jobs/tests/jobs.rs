@@ -236,18 +236,32 @@ fn init_runs_on_each_named_worker_and_drop_joins_them() {
     assert_eq!(log, expected);
 }
 
-/// Counts the calling thread only: the counter cannot see the workers' side of a call.
+/// Covers the workers too: each records its heap calls in its first and in its last job.
 #[test]
-fn a_call_does_not_allocate() {
+fn a_call_does_not_allocate_on_any_thread() {
     for workers in 0..=4 {
         let mut jobs = pool(workers);
-        let mut items = [1_u64; 16];
-        // On some platforms std allocates a mutex or condition variable at first use.
-        jobs.for_each(&mut items, mix);
+        let mut first = [testkit::HeapCalls::default(); 5];
+        let mut last = first;
+        // As many jobs as threads, and each waits for the others: every thread gets one.
+        let record = |jobs: &mut Jobs, calls: &mut [testkit::HeapCalls]| {
+            let started = AtomicUsize::new(0);
+            jobs.for_each_with(calls, &mut [(); 5][..=workers], |calls, _, ()| {
+                *calls = testkit::heap_calls();
+                started.fetch_add(1, Ordering::Relaxed);
+                while started.load(Ordering::Relaxed) <= workers {
+                    std::thread::yield_now();
+                }
+            });
+        };
         testkit::assert_no_alloc(|| {
+            record(&mut jobs, &mut first);
+            let mut items = [1_u64; 16];
             for _ in 0..1_000 {
                 jobs.for_each(&mut items, mix);
             }
+            record(&mut jobs, &mut last);
         });
+        assert_eq!(first, last, "{workers} workers");
     }
 }
