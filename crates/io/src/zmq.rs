@@ -524,6 +524,26 @@ mod tests {
         (listener, addr)
     }
 
+    /// Accepts, or panics when nobody connects within a while: a test whose other side has
+    /// failed must end too. The listener stays non-blocking.
+    fn accept(listener: &TcpListener) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let until = Instant::now() + std::time::Duration::from_secs(20);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < until, "nobody connected");
+                    thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        };
+        // Some systems hand the listener's mode on to the connection.
+        stream.set_nonblocking(false).unwrap();
+        stream
+    }
+
     const PUSH_READY: &[u8] = b"\x04\x1a\x05READY\x0bSocket-Type\0\0\0\x04PUSH";
     const SUB_READY: &[u8] = b"\x04\x19\x05READY\x0bSocket-Type\0\0\0\x03SUB";
 
@@ -533,7 +553,7 @@ mod tests {
     impl Peer {
         /// Accepts and shakes hands as libzmq does: the greeting comes in two pieces and claims 3.1.
         fn accept(listener: &TcpListener, ready: &[u8], socket_type: &[u8]) -> Self {
-            let mut peer = Self(listener.accept().unwrap().0);
+            let mut peer = Self(accept(listener));
             peer.0.set_read_timeout(Some(wait(LONG))).unwrap();
             peer.0.set_nodelay(true).unwrap();
             peer.say(b"\xff\0\0\0\0\0\0\0\x01\x7f");
@@ -908,7 +928,7 @@ mod tests {
         let (push, sub, took) = thread::scope(|scope| {
             for _ in 0..2 {
                 scope.spawn(|| {
-                    let mut stream = listener.accept().unwrap().0;
+                    let mut stream = accept(&listener);
                     stream.set_nodelay(true).unwrap();
                     stream.write_all(&hello(b"PUB")[..GREETING_LEN]).unwrap();
                     stream.write_all(b"\x06\0\0\0\0\0\x0f\0\0").unwrap(); // A command of almost 1 MiB.
@@ -955,7 +975,7 @@ mod tests {
             let (listener, addr) = listen();
             thread::scope(|scope| {
                 scope.spawn(|| {
-                    let mut stream = listener.accept().unwrap().0;
+                    let mut stream = accept(&listener);
                     let _ = stream.write_all(&bytes);
                     let _ = stream.shutdown(std::net::Shutdown::Write);
                     let _ = stream.read_to_end(&mut Vec::new());
