@@ -203,3 +203,82 @@ impl Player {
         expire(&mut self.feedback, now, limit);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use base::msg::{Facing, ManualOrder, WorldFrame};
+    use base::{Angle, Vec2};
+    use proto::Message as _;
+    use proto::sim::{RobotControl, RobotControlResponse, RobotFeedback};
+    use record::store::SegmentSize;
+
+    use super::super::tests::{shared, simulator};
+    use super::*;
+    use crate::session;
+    use crate::streams::TEAM_ROOM;
+
+    #[global_allocator]
+    static ALLOC: testkit::CountingAlloc = testkit::CountingAlloc;
+
+    /// The whole tick of the team's thread, with a simulator that answers and with a recording.
+    #[test]
+    fn a_tick_does_not_allocate() {
+        let shared = shared();
+        let dir = std::env::temp_dir().join(format!("tyr-live-alloc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = shared.clock.now();
+        let size = SegmentSize { bytes: 32 << 20, rows: 4096 };
+        let session =
+            session::begin(&dir, &shared.cfg.snapshot().value, 1, now, now, [TEAM_ROOM], size).unwrap();
+        let [rec] = session.producers;
+        let (socket, wire) = simulator();
+        // With workers, as in a real run.
+        let jobs = Jobs::new(1, "test-", None);
+        let mut player = Player::new(&shared, TeamColor::Yellow, wire, None, jobs, Some(rec));
+        shared.teams[0].run.store(true, Ordering::Relaxed);
+
+        let mut moved = 0;
+        for tick in 0..100 {
+            let now = shared.clock.now();
+            let mut frame = WorldFrame { id: tick + 1, time: now, ..WorldFrame::default() };
+            frame.referee.game = base::msg::GameState::Running;
+            let mut manual = Manual { team: TeamColor::Yellow, time: now, ..Manual::default() };
+            for i in 0..11 {
+                frame.robots[0].insert(RobotId::from_index(i), Default::default());
+                let facing = Facing::Angle { angle: Angle::ZERO };
+                let order = ManualOrder::GoTo { target: Vec2::splat(tick as f32 + 100.0), facing };
+                manual.orders.insert(RobotId::from_index(i), order);
+            }
+            shared.world.publish(&World { frame, packet_arrival: Some(now), published: Some(now) });
+            shared.manual.publish(&manual);
+            if tick % 10 == 0 {
+                shared.filters.publish(Default::default());
+            }
+            player.rec.as_ref().unwrap().wait_for_room();
+            let mut step = || player.tick(&shared, now);
+            if tick < 5 {
+                step()
+            } else {
+                testkit::assert_no_alloc(step)
+            }
+
+            let mut buf = [0; 2048];
+            let (len, from) = socket.recv_from(&mut buf).unwrap();
+            let robots = RobotControl::decode(&buf[..len]).unwrap().robot_commands;
+            assert_eq!(robots.len(), 11);
+            moved +=
+                u32::from(player.out.arbitrated.commands.robots.iter().any(|(_, command)| !command.halt));
+            let feedback = robots.iter().map(|robot| RobotFeedback {
+                id: robot.id,
+                dribbler_ball_contact: Some(true),
+                custom: None,
+            });
+            let reply = RobotControlResponse { errors: vec![], feedback: feedback.collect() };
+            socket.send_to(&reply.encode_to_vec(), from).unwrap();
+        }
+        assert!(moved > 90, "{moved}");
+        assert_eq!(player.feedback.robots.len(), 11);
+        assert!(session.recorder.stop().1.is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

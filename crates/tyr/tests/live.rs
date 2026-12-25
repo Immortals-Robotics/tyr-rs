@@ -2,33 +2,31 @@
 //! robot and a GUI. Every port is free and every test has its own stop flag, so they run side by
 //! side.
 // clippy.toml allows it inside `#[test]` functions, but not in the helpers beside them.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::print_stderr)]
 
 mod common;
+#[path = "common/robot.rs"]
+mod robot;
 
 use std::collections::HashSet;
-use std::fmt::Write as _;
 use std::fs;
-use std::io::{Read as _, Write as _};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use base::containers::FixedStr;
-use base::ids::{Module, RobotId, TeamColor};
+use base::ids::{Module, TeamColor};
 use base::msg::control::{Reply, Request, Status};
 use base::msg::{Facing, Feedback, Manual, ManualOrder, RobotCommand};
 use base::time::{Duration, Timestamp};
 use base::{Angle, Vec2};
 use io::control::Client;
-use io::zmq::Push;
 use jobs::Jobs;
 use proto::Message as _;
 use proto::referee::{Command, Stage};
 use proto::robot::Beacon;
-use proto::robot::zmq::{MikonaCommand, RobotCommand as ZmqCommand};
 use proto::sim::{MoveCommand, MoveLocalVelocity, RobotControl, RobotControlResponse, RobotFeedback};
 use record::log::Level;
 use record::reader::{Body, Reader, State, StreamId};
@@ -37,10 +35,11 @@ use tyr::cli::{Args, Record};
 use tyr::clock::Clock;
 use tyr::headless::{referee_packet, vision_packet};
 use tyr::live::{self, Outcome};
-use tyr::shell_cfg::Teams;
+use tyr::shell_cfg::{Cfg, Teams};
 use tyr::{logging, replay};
 
 use common::{BLUE, Dir, YELLOW, id};
+use robot::{BATTERY, FakeRobot, Heard};
 
 /// Long enough that only a fault reaches it, on a machine that is busy with other things.
 const HANG: std::time::Duration = std::time::Duration::from_secs(30);
@@ -597,8 +596,10 @@ fn a_value_that_is_set_takes_effect_and_is_recorded() {
     wait_until("the file is read", || status(&mut client).config_version > last);
     // And one that they break. The values stay.
     let last = status(&mut client).config_version;
+    let warnings = || rig.log.text().matches(" WARN ").count();
+    let before = warnings();
     fs::write(&file, "[[[").unwrap();
-    wait_until("the mistake is reported", || rig.log.has("config.toml") || rig.log.text().contains("WARN"));
+    wait_until("the mistake is reported", || warnings() > before);
     assert_eq!(status(&mut client).config_version, last);
 
     let (dir, stats) = rig.finish().session.unwrap();
@@ -733,6 +734,85 @@ fn a_run_replays_without_a_difference() {
     assert!(had_ball);
 }
 
+/// A robot that announces itself, plays, falls silent, comes back, and hears the final halt.
+#[test]
+fn a_real_robot() {
+    let robot = FakeRobot::start();
+    let discovery = free_port();
+    let more = format!(
+        "shell.network.link = 'Robots'\n\
+         [shell.network.robots]\n\
+         team = 'Yellow'\n\
+         discovery_port = {discovery}\n\
+         command_port = {}\n\
+         status_port = {}\n",
+        robot.commands.port(),
+        robot.status.port()
+    );
+    let mut rig = Rig::start("live-robot", Setup { teams: Teams::Both, record: true, more, groups: None });
+    let beacon = || {
+        Peer::start(move |stop| {
+            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let mut datagram = [0; Beacon::MAX_LEN];
+            let len = Beacon { robot: 1 }.encode(&mut datagram);
+            while !stop.load(Ordering::Relaxed) {
+                let _ = socket.send_to(&datagram[..len], (Ipv4Addr::LOCALHOST, discovery));
+                sleep(100);
+            }
+        })
+    };
+    let moves = || robot.newest().is_some_and(|command| !command.halted && command.vx > 0.5);
+    let halts = |heard: &Heard| !matches!(heard, Heard::Robot(command) if !command.halted);
+    let mut client = rig.client();
+    // Blue plays too and halts its robot 1, since nobody holds that. Any of it at our robot would
+    // show below.
+    let hand = hold(&rig, holding(YELLOW, 1, go_ahead(YELLOW, 1)));
+    let announced = beacon();
+    wait_until("it moves", moves);
+    let from = robot.heard().len();
+    wait_until("it goes on", || robot.heard().len() > from + 80);
+    let commands: Vec<_> =
+        robot.heard()[from..].iter().filter(|heard| matches!(heard, Heard::Robot(_))).copied().collect();
+    let halted = commands.iter().filter(|heard| halts(heard)).count();
+    assert!(halted < commands.len() / 3, "{halted} halts of {}", commands.len());
+
+    order(&mut client, Request::Stop);
+    wait_until("it halts", || robot.newest().is_some_and(|command| command.halted));
+    order(&mut client, Request::Rearm);
+    wait_until("it moves again", moves);
+
+    drop(announced);
+    wait_until("it is gone", || robot.heard().last() == Some(&Heard::Closed));
+    assert!(rig.log.has("robot 1 is gone"));
+    let heard = robot.heard();
+    let last = heard.iter().rev().skip(1).take_while(|heard| halts(heard)).count();
+    assert!(last >= 10, "{last} messages of the halt before the connection closed");
+    let announced = beacon();
+    wait_until("it moves after it came back", moves);
+    assert_eq!(robot.heard().iter().filter(|heard| **heard == Heard::Connected).count(), 2);
+
+    let (dir, _) = rig.finish().session.unwrap();
+    drop((hand, announced));
+    wait_until("the connection is closed", || robot.heard().last() == Some(&Heard::Closed));
+    let heard = robot.heard();
+    let last: Vec<_> = heard.iter().rev().skip(1).take_while(|heard| halts(heard)).collect();
+    assert!(last.len() >= 10, "{last:?}");
+    assert!(last.iter().any(|heard| matches!(heard, Heard::Kicker(kicker) if kicker.discharge)), "{last:?}");
+    assert_eq!((rig.yellow.count(), rig.blue.count()), (0, 0), "nothing for a simulator");
+
+    // What it reports reaches the ticks of its team, and of no other.
+    let reader = Reader::open(&dir).unwrap();
+    let ty = reader.type_of::<Feedback>().unwrap().number;
+    let battery = |team| {
+        let feedbacks = reader.stream(StreamId::message(Module::Shell as u8, Some(team), ty));
+        feedbacks.iter().find_map(|&number| match reader.get(number).unwrap().body {
+            Body::Message(message) => message.read::<Feedback>().unwrap().robots.get(id(1))?.battery,
+            _ => None,
+        })
+    };
+    assert_eq!((battery(YELLOW), battery(BLUE)), (Some(BATTERY), None));
+}
+
 /// The same over multicast, as on a real field.
 #[test]
 fn vision_and_referee_over_multicast() {
@@ -746,8 +826,8 @@ fn vision_and_referee_over_multicast() {
         sender.send_to(b"probe", (group, probe.local_addr().unwrap().port())).is_ok()
             && probe.recv_from(&mut [0; 8]).is_ok()
     };
+    assert!(works || !cfg!(target_os = "linux"), "Linux lost a multicast datagram on loopback");
     if !works {
-        assert!(!cfg!(target_os = "linux"));
         eprintln!("skipped: this machine does not deliver multicast on loopback");
         return;
     }
@@ -783,4 +863,113 @@ fn what_cannot_start_says_so() {
     let outcome = live::run(&args, Clock::start(), stopped, &log).unwrap();
     assert_eq!(outcome.failure, None);
     printer.finish();
+}
+
+/// The configuration file the project is run with, in full and with what each value is for.
+///
+/// Its values are the defaults until the team tunes them: a value that is meant to differ is changed
+/// in both places. `BLESS=1 cargo test -p tyr --test live` writes it again.
+#[test]
+fn the_projects_configuration_is_the_default() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/config.toml");
+    if std::env::var_os("BLESS").is_some() {
+        fs::write(&path, documented()).unwrap();
+    }
+    let text = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+    let (cfg, problems) = config::from_text::<Cfg>(&text);
+    assert_eq!((cfg, problems), (Cfg::default(), vec![]));
+    assert!(text == documented(), "the values are right, but the text is old");
+}
+
+/// Every default with its description above it.
+fn documented() -> String {
+    let schema = config::schema::<Cfg>();
+    let mut text = "# The configuration of the project. A value that belongs to one machine goes into\n\
+                    # user.toml instead, which wins over this file.\n"
+        .to_string();
+    let mut table = String::new();
+    for line in config::to_text(&Cfg::default()).lines() {
+        if let Some(name) = line.strip_prefix('[').and_then(|line| line.strip_suffix(']')) {
+            table = format!("{name}.");
+        } else if let Some((key, _)) = line.split_once(" = ") {
+            let path = format!("{table}{key}");
+            let entry = schema.iter().find(|entry| entry.path == path).unwrap();
+            let mut about = entry.doc.replace('\n', " ");
+            if !entry.unit.is_empty() {
+                about.push_str(&format!(". In {}", entry.unit));
+            }
+            if entry.kind == config::Kind::Angle {
+                about.push_str(". In degrees");
+            }
+            if let Some((min, max)) = &entry.range {
+                about.push_str(&format!(". From {min} to {max}"));
+            }
+            text.push('\n');
+            let mut width = 0;
+            for word in about.split_whitespace() {
+                if width + 1 + word.len() > 98 {
+                    text.push('\n');
+                    width = 0;
+                }
+                if width == 0 {
+                    text.push('#');
+                    width = 1;
+                }
+                text.push(' ');
+                text.push_str(word);
+                width += 1 + word.len();
+            }
+            text.push('\n');
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    text
+}
+
+/// How punctual the driver is on this machine: both teams and a recording for some seconds.
+/// `cargo test --release -p tyr --test live timing -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement"]
+fn timing() {
+    let mut rig = Rig::start("live-timing", Setup { teams: Teams::Both, record: true, ..Setup::default() });
+    let _hand = hold(&rig, holding(YELLOW, 0, go_ahead(YELLOW, 0)));
+    wait_until("20 s of play", || rig.yellow.count() >= 2000);
+    let (dir, stats) = rig.finish().session.unwrap();
+    let reader = Reader::open(&dir).unwrap();
+    let print = |what: &str, mut times: Vec<Duration>| {
+        times.sort();
+        let at = |share: f64| times[((times.len() - 1) as f64 * share) as usize].as_nanos() as f64 / 1e3;
+        let [low, median, high, most] = [0.0, 0.5, 0.99, 1.0].map(at);
+        eprintln!("{what:34} min {low:8.1}  median {median:8.1}  99% {high:8.1}  max {most:8.1} us");
+    };
+    for (name, module, team) in [
+        ("perception", Module::Vision, None),
+        ("yellow", Module::Soccer, Some(YELLOW)),
+        ("blue", Module::Soccer, Some(BLUE)),
+    ] {
+        let ticks: Vec<_> = reader
+            .stream(StreamId::tick(module as u8, team))
+            .iter()
+            .map(|&number| match reader.get(number).unwrap().body {
+                Body::Tick(tick) => tick.record,
+                _ => panic!(),
+            })
+            .collect();
+        eprintln!("{name}: {} ticks", ticks.len());
+        print("  duration", ticks.iter().map(|tick| tick.end - tick.start).collect());
+        if team.is_some() {
+            let period = Duration::from_millis(10);
+            let late = ticks.windows(2).map(|pair| (pair[1].start - pair[0].start - period).abs());
+            print("  period, off by", late.collect());
+            let sent = |tick: &record::store::TickRecord| tick.commands_sent;
+            print(
+                "  start to commands sent",
+                ticks.iter().filter_map(|t| Some(sent(t)? - t.start)).collect(),
+            );
+            let from_packet = |tick: &record::store::TickRecord| Some(sent(tick)? - tick.packet_arrival?);
+            print("  newest packet to commands sent", ticks.iter().filter_map(from_packet).collect());
+        }
+    }
+    eprintln!("{stats:?}");
 }

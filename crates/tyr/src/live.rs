@@ -596,3 +596,87 @@ fn retire(old: &mut VecDeque<Filter>, filter: Filter) {
     }
     old.push_back(filter);
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::UdpSocket;
+    use std::time::Instant;
+
+    use proto::Message as _;
+    use proto::sim::RobotControl;
+    use record::log::Level;
+
+    use super::*;
+    use crate::logging;
+
+    pub(super) fn shared() -> Shared {
+        let clock = Clock::start();
+        // Nobody reads the log, and the thread that prints it lives as long as this.
+        let (log, _) = logging::start_to(clock, Level::Info, io::sink()).unwrap();
+        Shared::new(clock, log, Arc::default(), Arc::new(config::Shared::new(Cfg::default())))
+    }
+
+    pub(super) fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !check() {
+            assert!(start.elapsed().as_secs() < 30, "waited in vain: {what}");
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// A simulator that only listens, and a wire to it.
+    pub(super) fn simulator() -> (UdpSocket, Wire) {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let mut network = Cfg::default().shell.network;
+        network.simulator.yellow.set_port(socket.local_addr().unwrap().port());
+        (socket, Wire::open(&network, TeamColor::Yellow).unwrap())
+    }
+
+    /// A tick that never returns must not leave a simulated robot, or one on the radio, with the
+    /// last thing it was told.
+    #[test]
+    fn a_team_whose_thread_hangs_is_halted() {
+        let shared = shared();
+        let cfg = shared.cfg.snapshot();
+        let (socket, wire) = simulator();
+        let mut wires = [wire, Wire::None];
+        let state = &shared.teams[TeamColor::Yellow.index()];
+        state.addressed.store(0b101, Ordering::Relaxed);
+        let limit = cfg.value.shell.safety.commands_timeout;
+        let mut heard = |playing, silent_for: Duration| {
+            state.playing.store(playing, Ordering::Relaxed);
+            state.alive.store((shared.clock.now() - silent_for).as_nanos(), Ordering::Relaxed);
+            halt_the_hung(&shared, &mut wires, &cfg);
+            // Something that is always there, to see that nothing came before it.
+            let marker = UdpSocket::bind("127.0.0.1:0").unwrap();
+            marker.send_to(b"", socket.local_addr().unwrap()).unwrap();
+            let mut buf = [0; 2048];
+            let len = socket.recv(&mut buf).unwrap();
+            (len > 0).then(|| {
+                socket.recv(&mut [0; 1]).unwrap();
+                RobotControl::decode(&buf[..len]).unwrap()
+            })
+        };
+        assert_eq!(heard(true, limit * 0.0), None, "it has just ticked");
+        assert_eq!(heard(false, limit * 10.0), None, "nobody plays");
+        let packet = heard(true, limit * 2.0).unwrap();
+        let ids: Vec<_> = packet.robot_commands.iter().map(|command| command.id).collect();
+        assert_eq!(ids, [0, 2]);
+        for command in packet.robot_commands {
+            let Some(proto::sim::MoveCommand::LocalVelocity(velocity)) =
+                command.move_command.unwrap().command
+            else {
+                panic!()
+            };
+            assert_eq!(velocity, Default::default());
+        }
+    }
+
+    #[test]
+    fn every_count_has_its_text() {
+        for (index, (count, _)) in COUNTS.iter().enumerate() {
+            assert_eq!(*count as usize, index);
+        }
+    }
+}
