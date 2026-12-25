@@ -159,8 +159,9 @@ fn the_packets_decode_to_the_frames_of_the_adapter() {
     }
 }
 
-/// As [`commands`], with kicks, halted robots and robots left out, each in turn.
-fn busy_commands(team: TeamColor, tick: i64) -> Commands {
+/// As [`commands`], from a stack that knows where its robots face, and with kicks, halted
+/// robots and robots left out, each in turn.
+fn busy_commands(team: TeamColor, tick: i64, truth: &adapter::Truth) -> Commands {
     let mut commands = commands(team, tick);
     for id in RobotId::all().take(11) {
         let turn = tick + id.index() as i64;
@@ -169,6 +170,7 @@ fn busy_commands(team: TeamColor, tick: i64) -> Commands {
             continue;
         }
         let command = commands.robots.get_mut(id).expect("all eleven are in");
+        command.angle = truth.robots[team.index()].get(id).expect("on the field").angle;
         command.halt = turn % 13 == 0;
         command.kick = match tick % 5 {
             0 => Kick::Flat { speed: 3000.0 },
@@ -187,26 +189,42 @@ fn busy_commands(team: TeamColor, tick: i64) -> Commands {
 fn the_world_moves_as_it_does_behind_the_network() {
     let lossy = Realism { robot_command_loss: 0.3, robot_response_loss: 0.3, ..Realism::realistic() };
     for (seed, realism) in [(1, Realism::none()), (2, Realism::realistic()), (3, lossy)] {
-        let mut direct = a_match(seed, realism.clone());
-        let mut behind = a_match(seed, realism).world;
+        let (mut direct, mut behind) = (a_match(seed, realism.clone()), a_match(seed, realism));
         let mut out = Output::default();
         let cfg = LinkCfg::default();
         let mut feedback = TeamColor::BOTH.map(|team| Feedback { team, ..Feedback::default() });
         let (mut lost, mut frames_direct, mut frames_behind) = (0, 0, 0);
+        let (mut kicks, mut contacts) = (0, 0);
+        // Where a ball sits when a robot has it, in mm from the robot's centre.
+        let seat = (direct.world.config().blue_specs.shoot_radius * 1000.0) as f32;
         for tick in 1..=400 {
-            let commands = TeamColor::BOTH.map(|team| busy_commands(team, tick));
+            // Now and then the ball lands in front of a robot's dribbler, moving with it, so
+            // that dribblers and kickers have something to do.
+            if tick % 20 == 2 {
+                let robot = RobotId::from_index((tick / 20 % 11) as usize);
+                let robot = *direct.truth().robots[TeamColor::Blue.index()].get(robot).expect("on the field");
+                let position = robot.position + robot.angle.to_vec() * seat;
+                direct.place_ball(position, robot.velocity);
+                behind.place_ball(position, robot.velocity);
+            }
+            let truth = direct.truth();
+            let commands = TeamColor::BOTH.map(|team| busy_commands(team, tick, &truth));
             let input = Input { until: START + Duration::from_millis(10 * tick), commands: &commands };
             adapter::step(&mut direct, &input, &link(&cfg), &mut out);
             frames_direct += out.frames.len();
+            kicks += out.events.iter().filter(|event| matches!(event, adapter::Event::Kick { .. })).count();
+            contacts +=
+                out.feedback.iter().flat_map(|f| f.robots.iter()).filter(|(_, r)| r.ball_contact).count();
 
             for commands in &commands {
                 let team = adapter::team_to_sim(commands.team);
+                let behind = &mut behind.world;
                 let on_field = behind.robots().values().filter(|robot| robot.id.team == team);
                 let mask = on_field.fold(0u16, |mask, robot| mask | 1 << robot.id.number);
                 let mut packet = proto::sim::RobotControl::default();
                 io::convert::sim_control(commands, mask, &cfg, &mut packet);
                 let arrival = START + Duration::from_nanos(behind.time().as_nanos() as i64);
-                match sim_net::robot_control::apply_robot_control(&mut behind, team, &packet).response {
+                match sim_net::robot_control::apply_robot_control(behind, team, &packet).response {
                     Some(response) => {
                         assert!(response.errors.is_empty(), "{:?}", response.errors);
                         // A reply names every robot on the field, so it replaces the last one.
@@ -218,13 +236,14 @@ fn the_world_moves_as_it_does_behind_the_network() {
                 }
             }
             for _ in 0..10 {
-                behind.step();
-                frames_behind += behind.drain_vision().len();
+                behind.world.step();
+                frames_behind += behind.world.drain_vision().len();
             }
-            assert_eq!(direct.world.state_hash(), behind.state_hash(), "seed {seed}, tick {tick}");
+            assert_eq!(direct.world.state_hash(), behind.world.state_hash(), "seed {seed}, tick {tick}");
             assert_eq!(out.feedback, feedback, "seed {seed}, tick {tick}");
         }
         assert_eq!(frames_direct, frames_behind);
+        assert!(kicks >= 10 && contacts > 0, "seed {seed}: {kicks} kicks, {contacts} reports of the ball");
         // Of 800: none without realism, and with the heavy loss every second one or so
         // (a lost command has no reply either).
         match seed {

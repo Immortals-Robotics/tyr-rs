@@ -31,7 +31,7 @@ impl Datagrams {
         self.ends.len()
     }
 
-    /// Whether the step sent no packet, as most steps shorter than a camera frame do.
+    /// Whether the step sent no packet.
     pub fn is_empty(&self) -> bool {
         self.ends.is_empty()
     }

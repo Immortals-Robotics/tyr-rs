@@ -17,9 +17,7 @@ use sim_net::endpoints::EndpointPorts;
 use sim_net::sync::SyncSource;
 use sim_net::{Mode, RunOptions, Runner, sync};
 
-fn free_port() -> u16 {
-    UdpSocket::bind("127.0.0.1:0").expect("bind").local_addr().expect("local_addr").port()
-}
+mod common;
 
 fn config() -> SimConfig {
     SimConfig { realism: Realism::none(), initial_robots_per_team: 6, ..SimConfig::default() }
@@ -57,26 +55,22 @@ fn sync_step_returns_one_detection_frame_per_camera_capture() {
 
 #[test]
 fn realtime_run_publishes_vision_at_the_configured_rate() {
-    let vision_port = free_port();
-    let receiver = UdpSocket::bind(("127.0.0.1", vision_port)).expect("vision receiver");
+    let receiver = UdpSocket::bind("127.0.0.1:0").expect("vision receiver");
+    let vision_port = receiver.local_addr().expect("local_addr").port();
     receiver.set_read_timeout(Some(Duration::from_millis(500))).expect("timeout");
+    let [control, blue, yellow, legacy] = common::free_ports();
 
     let options = RunOptions {
         mode: Mode::Realtime,
         speed: 1.0,
         division: Division::A,
-        ports: EndpointPorts {
-            control: free_port(),
-            blue: free_port(),
-            yellow: free_port(),
-            legacy: Some(free_port()),
-            localhost: true,
-        },
+        ports: EndpointPorts { control, blue, yellow, legacy: Some(legacy), localhost: true },
         vision_addr: format!("127.0.0.1:{vision_port}").parse().unwrap(),
         truth: false,
         max_duration: Some(Duration::from_secs(3)),
     };
-    let handle = thread::spawn(move || Runner::run(config(), options));
+    // A panic here puts the runner's error into the output of the test.
+    let handle = thread::spawn(move || Runner::run(config(), options).expect("the runner failed"));
 
     // Discard the first 300 ms so the run is in steady state, then count the
     // camera-0 detection frames arriving over exactly 2 s.
@@ -101,15 +95,15 @@ fn realtime_run_publishes_vision_at_the_configured_rate() {
         }
     }
 
-    // Wall-clock time on a shared machine: the margin is wide enough for a
-    // stalled scheduler and still far from a wrong rate or camera count.
+    // Wall-clock time on a shared machine, so the margin is wide: a stall of
+    // 0.2 s passes, and a wrong rate or camera count is still far outside. The
+    // test above holds the rate to 5% in simulated time.
+    assert!(!handle.is_finished() || handle.join().is_ok(), "the runner failed");
     let expected = 2.0 * config().vision.frame_rate;
     assert!(
         (frames as f64 - expected).abs() <= expected * 0.1,
         "expected {expected} frames +-10%, got {frames}"
     );
-
-    let _ = handle.join();
 }
 
 #[test]

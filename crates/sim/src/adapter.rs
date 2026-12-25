@@ -99,7 +99,8 @@ impl Default for Link {
 pub struct Input<'a> {
     /// The stack time to advance to. The simulation moves in whole substeps and stops at the
     /// last one that does not pass this time, so it ends up to one substep short of it. A time
-    /// that is not ahead advances nothing, and neither does a world whose substep is zero.
+    /// that is not ahead advances nothing, and neither does a world whose substep is not a
+    /// length of time. The commands are sent either way.
     pub until: Timestamp,
     /// Commands that go on the radio at the start of the step, one per team. They replace
     /// what the robots of that team were doing; a robot that is on the field and has none in
@@ -159,7 +160,8 @@ pub enum Event {
     BallLeftField,
     /// A robot lost the ball from its dribbler because it moved too hard.
     DribblerSlip { team: TeamColor, robot: base::RobotId },
-    /// Two robots ran into each other. One event per contact, when it starts.
+    /// Two robots that touch moved towards each other. The simulation reports it in every
+    /// substep in which they do, so one collision can give several.
     Collision { a: (TeamColor, base::RobotId), b: (TeamColor, base::RobotId) },
 }
 
@@ -327,14 +329,14 @@ fn advance(sim: &mut Sim, input: &Input<'_>, link: &Link, mut vision: impl FnMut
         }
     };
     collect(sim);
+    // A world whose configured substep has no length (zero, negative, not a number) would
+    // never get there, and its physics is not defined.
+    if sim.world.config().substep_time().as_nanos() == 0 {
+        return;
+    }
     while sim.time() + substep <= input.until {
-        let before = sim.world.time();
         sim.world.step();
         collect(sim);
-        // A world whose configured substep has no length never gets there.
-        if sim.world.time() == before {
-            break;
-        }
     }
 }
 
@@ -502,6 +504,10 @@ pub fn camera_frame(frame: &DetectionFrame, arrival: Timestamp) -> CameraFrame {
 /// The geometry packet as the stack receives it.
 ///
 /// A ball model with numbers that `io` would not take from the wire is left out here too.
+/// The field and the cameras are not checked as `io` checks them: it refuses a field without
+/// a length, a width or a goal width, takes the division's size for a penalty area, a centre
+/// circle or a line under a millimetre, and leaves out a camera that is not above the
+/// ground. Here those come through as the simulator has them.
 pub fn geometry(data: &GeometryData) -> Geometry {
     let mut out = Geometry { field: field_to_stack(&data.field), ..Geometry::default() };
     for camera in &data.cameras {

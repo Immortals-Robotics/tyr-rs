@@ -16,11 +16,7 @@ use sim::params::{Realism, SimConfig};
 use sim_net::endpoints::EndpointPorts;
 use sim_net::{Mode, RunOptions, Runner};
 
-/// Ask the OS for a free UDP port, then release it.
-fn free_port() -> u16 {
-    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
-    socket.local_addr().expect("local_addr").port()
-}
+mod common;
 
 struct Harness {
     ports: EndpointPorts,
@@ -30,14 +26,8 @@ struct Harness {
 
 impl Harness {
     fn start() -> Self {
-        let ports = EndpointPorts {
-            control: free_port(),
-            blue: free_port(),
-            yellow: free_port(),
-            legacy: Some(free_port()),
-            localhost: true,
-        };
-        let vision_port = free_port();
+        let [control, blue, yellow, legacy, vision_port] = common::free_ports();
+        let ports = EndpointPorts { control, blue, yellow, legacy: Some(legacy), localhost: true };
         let options = RunOptions {
             mode: Mode::Sync,
             speed: 1.0,
@@ -200,9 +190,17 @@ fn legacy_grsim_packet_is_accepted_without_a_reply() {
     let ping = wire::SimulatorCommand { control: Some(wire::SimulatorControl::default()), config: None };
     let _: wire::SimulatorResponse = h.request(h.ports.control, &ping);
     h.client.send_to(&bytes, ("127.0.0.1", legacy_port)).expect("send to the legacy port");
-    let response: wire::SimulatorResponse = h.request(
-        h.ports.control,
-        &wire::SimulatorCommand { control: Some(wire::SimulatorControl::default()), config: None },
-    );
-    assert!(response.errors.is_empty(), "{:?}", response.errors);
+
+    // A request whose reply cannot be mistaken for a late one to a ping: half a position is
+    // an error.
+    let ball = wire::TeleportBall { x: Some(1.0), ..Default::default() };
+    let probe = wire::SimulatorCommand {
+        control: Some(wire::SimulatorControl { teleport_ball: Some(ball), ..Default::default() }),
+        config: None,
+    };
+    let answered = (0..50).any(|_| {
+        let response: wire::SimulatorResponse = h.request(h.ports.control, &probe);
+        response.errors.iter().any(|error| error.code.as_deref() == Some("PARTIAL_COORD"))
+    });
+    assert!(answered, "the control port stopped answering after the legacy packet");
 }

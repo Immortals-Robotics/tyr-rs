@@ -429,12 +429,14 @@ fn lost_packets_change_nothing() {
 }
 
 #[test]
-fn a_world_with_a_substep_of_no_length_does_not_hang() {
-    let config = SimConfig { substep: 0.0, ..config(11) };
-    let mut sim = Sim::new(World::new(config, Division::B), START);
-    let mut out = Output::default();
-    adapter::step(&mut sim, &Input { until: START + ms(10), commands: &[] }, &Link::default(), &mut out);
-    assert_eq!(out.time, START);
+fn a_world_with_a_substep_of_no_length_stands_still() {
+    for substep in [0.0, 1e-10, -0.001, f64::NAN] {
+        let config = SimConfig { substep, ..config(11) };
+        let mut sim = Sim::new(World::new(config, Division::B), START);
+        sim.place_robot(BLUE_3.0, BLUE_3.1, Vec2::new(-1000.0, 0.0), Angle::ZERO);
+        let out = run(&mut sim, 3, |_| drive(Vec2::new(1000.0, 0.0), Angle::ZERO));
+        assert_eq!((out.time, sim.world.frame()), (START, 0), "substep {substep}");
+    }
 }
 
 #[test]
@@ -568,4 +570,11 @@ fn a_ball_model_with_absurd_numbers_is_no_model() {
     let ball = sim.geometry().ball;
     assert_eq!((ball.straight, ball.chip), (None, None));
     assert!(ball.radius.is_some());
+
+    // A ball that rolls from the start has no slide to switch from.
+    let mut rolling = self::config(18);
+    rolling.ball.inertia_distribution = 0.0;
+    let sim = Sim::new(World::new(rolling, Division::B), START);
+    let ball = sim.geometry().ball;
+    assert!(ball.straight.is_none() && ball.chip.is_some());
 }

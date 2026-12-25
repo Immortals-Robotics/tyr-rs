@@ -56,8 +56,8 @@ Ten milliseconds of a match with 22 robots take about 0.3 ms.
 A robot gets the same numbers from `adapter::robot_command` as from `io::convert::sim_control`
 over the wire, the world then moves the same way with the same packets lost, and the packets
 decode to the adapter's frames: `crates/sim-net/tests/stack.rs` holds the two paths together.
-The adapter does not repeat the checks `io` runs on wire data; `adapter::camera_frame` says
-where that shows. The adapter is also where a model of our robots' own firmware belongs
+The adapter does not repeat the checks `io` runs on wire data; `adapter::camera_frame` and
+`adapter::geometry` say where that shows. The adapter is also where a model of our robots' own firmware belongs
 (they take a heading and turn by themselves; the league's protocol can only carry a turning
 rate), which is not done yet.
 
