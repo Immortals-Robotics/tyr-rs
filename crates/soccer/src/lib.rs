@@ -286,6 +286,8 @@ fn command(me: &Me, order: &Order, velocity: Vec2) -> RobotCommand {
     };
     RobotCommand {
         halt: false,
+        // Only the shell empties a kicker.
+        discharge: false,
         velocity,
         angle: me.angle,
         target_angle: order.face,
