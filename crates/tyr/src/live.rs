@@ -50,6 +50,7 @@ use std::thread::{self, JoinHandle};
 use ::io::netif::{self, Interface};
 use base::ids::TeamColor;
 use base::msg::Manual;
+use base::msg::shell::StopReason;
 use base::time::{Duration, Timestamp};
 use config::{ProblemKind, Snapshot, Source as Layer};
 use jobs::Jobs;
@@ -63,10 +64,10 @@ use crate::guard::{self, Panic};
 use crate::logging::Log;
 use crate::os::{self, Priority};
 use crate::pipeline::World;
-use crate::safety::{PanicCount, SharedLatch, StopReason, halt_all, is_stale};
+use crate::safety::{PanicCount, SharedLatch, halt_all, is_stale};
 use crate::session;
 use crate::shell_cfg::{Cfg, Link, Live, SafetyCfg};
-use crate::streams::{CONFIG_ROOM, PERCEPTION_ROOM, Source, TEAM_ROOM};
+use crate::streams::{CONFIG_ROOM, PERCEPTION_ROOM, SITES_ROOM, Source, TEAM_ROOM};
 use crate::sync::{Slot, queue};
 
 use control::Housekeeper;
@@ -379,9 +380,9 @@ fn run_with(
     at(Moment::Recording);
     let (session, recorder, producers) = match start_recording(args, &cfg, &live, clock, log) {
         Some((dir, recorder, producers)) => (Some(dir), Some(recorder), producers.map(Some)),
-        None => (None, None, [const { None }; 4]),
+        None => (None, None, [const { None }; 5]),
     };
-    let [for_perception, for_yellow, for_blue, for_config] = producers;
+    let [for_perception, for_yellow, for_blue, for_config, for_sites] = producers;
     let server = match bind() {
         Ok(server) => server,
         Err(error) => {
@@ -422,7 +423,7 @@ fn run_with(
             config_thread = Some(thread);
             Some(sender)
         });
-        let mut housekeeper = Housekeeper::new(shared.clone(), live, rec, session.as_deref());
+        let mut housekeeper = Housekeeper::new(shared.clone(), live, rec, for_sites, session.as_deref());
         // A panic in here must not cost the robots their final halt. The hook prints it.
         let end = catch_unwind(AssertUnwindSafe(|| {
             keep_house(&mut housekeeper, server, &mut threads, &mut last_wires, recorder.as_ref(), &mut at)
@@ -468,7 +469,7 @@ fn report_problems(live: &Live, log: &Log) -> bool {
     usable
 }
 
-type Recording = (PathBuf, Recorder, [Producer; 4]);
+type Recording = (PathBuf, Recorder, [Producer; 5]);
 
 /// A recording that cannot start is no reason not to play.
 fn start_recording(args: &Args, cfg: &Cfg, live: &Live, clock: Clock, log: &Log) -> Option<Recording> {
@@ -483,7 +484,7 @@ fn start_recording(args: &Args, cfg: &Cfg, live: &Live, clock: Clock, log: &Log)
     };
     // The GUI is told where it is, and may run in another directory.
     let root = path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
-    let rooms = [PERCEPTION_ROOM, TEAM_ROOM, TEAM_ROOM, CONFIG_ROOM];
+    let rooms = [PERCEPTION_ROOM, TEAM_ROOM, TEAM_ROOM, CONFIG_ROOM, SITES_ROOM];
     match session::start(&root, cfg, live, clock.now(), rooms, SegmentSize::default()) {
         Ok(session) => {
             log.info(format_args!("recording to {}", session.dir.display()));

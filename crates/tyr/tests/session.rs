@@ -7,12 +7,13 @@ use std::fs;
 use std::path::PathBuf;
 
 use base::ids::{Module, TeamColor};
+use base::msg::shell::Arbitrated;
 use base::time::Timestamp;
 use config::{Change, Restart, Source};
 use record::reader::{Body, Reader, State, StreamId};
 use record::recorder::Room;
 use record::store::{ConfigPart, SegmentSize};
-use tyr::safety::{Arbitrated, halt_all};
+use tyr::safety::halt_all;
 use tyr::session;
 use tyr::shell_cfg::{Cfg, Live};
 use tyr::streams::CONFIG_ROOM;

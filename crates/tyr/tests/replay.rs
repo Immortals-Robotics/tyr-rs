@@ -11,6 +11,7 @@ use std::process::Command as Process;
 
 use base::Vec2;
 use base::ids::{Module, TeamColor};
+use base::msg::shell::{Arbitrated, HaltCause, Operator};
 use base::msg::{Commands, Facing, Feedback, GameState, ManualOrder, WorldFrame};
 use base::rng::Rng;
 use base::time::{Duration, Timestamp};
@@ -30,9 +31,8 @@ use tyr::pipeline::{
     team_record, team_step,
 };
 use tyr::replay::{Error, Options, Place, Report, run};
-use tyr::safety::{Arbitrated, HaltCause};
 use tyr::shell_cfg::{Cfg, Teams};
-use tyr::streams::{HEADLESS_ROOM, Operator, Source};
+use tyr::streams::{HEADLESS_ROOM, Source};
 use tyr::{guard, session};
 
 const OPTIONS: Options = Options { cfg: None, teams: None, record: None, created: START };

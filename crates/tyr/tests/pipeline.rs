@@ -4,6 +4,7 @@
 mod common;
 
 use base::ids::{MAX_ROBOTS, TeamColor};
+use base::msg::shell::{HaltCause, Operator};
 use base::msg::{Facing, Feedback, GameState, Manual, ManualOrder, RobotCommand};
 use base::schema::to_bytes;
 use base::time::Duration;
@@ -21,9 +22,8 @@ use tyr::pipeline::{
     MAX_FRAMES, MAX_REFEREE, Perception, Team, TeamInput, TeamOutput, World, perception_packet,
     perception_step, team_step,
 };
-use tyr::safety::HaltCause;
 use tyr::shell_cfg::Cfg;
-use tyr::streams::{Operator, Source};
+use tyr::streams::Source;
 
 fn headless() -> Headless {
     Headless::new(&Cfg::default(), 1, Jobs::inline(), None)
