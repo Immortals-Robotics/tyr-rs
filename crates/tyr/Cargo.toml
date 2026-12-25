@@ -23,6 +23,9 @@ record.workspace = true
 proto.workspace = true
 io.workspace = true
 jobs.workspace = true
+vision = { path = "../vision" }
+referee = { path = "../referee" }
+soccer = { path = "../soccer" }
 bumpalo.workspace = true
 
 [target.'cfg(unix)'.dependencies]

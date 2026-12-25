@@ -11,6 +11,7 @@ use record::log::Level;
 use tyr::cli::{self, Args, Command, ReplayArgs};
 use tyr::clock::Clock;
 use tyr::logging::{self, Log};
+use tyr::modules::Modules;
 use tyr::shell_cfg::Cfg;
 use tyr::{guard, live, os, replay};
 
@@ -86,7 +87,13 @@ fn run_replay(args: &ReplayArgs, now: Timestamp, log: &Log) -> bool {
         }
         cfg = Some(value);
     }
-    let options = replay::Options { cfg, teams: args.teams, record: args.record.clone(), created: now };
+    let options = replay::Options {
+        cfg,
+        teams: args.teams,
+        record: args.record.clone(),
+        created: now,
+        modules: Modules::Real,
+    };
     // The replaying thread is one more.
     let workers = std::thread::available_parallelism().map_or(0, |cores| cores.get().min(8) - 1);
     let jobs = Jobs::new(workers, "worker", Some(|_| guard::guard_worker()));

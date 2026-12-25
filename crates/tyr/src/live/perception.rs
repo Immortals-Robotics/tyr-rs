@@ -179,7 +179,7 @@ pub(super) fn run(shared: &Shared, packets: Packets, mut rec: Option<Producer>) 
     let mut cfg = shared.cfg.snapshot();
     // One frame at a time has nothing to share out. The filter may want workers one day.
     let mut jobs = Jobs::inline();
-    let mut perception = Perception::new(rec.as_ref());
+    let mut perception = Perception::new(rec.as_ref(), shared.modules);
     let mut world = World::default();
     let mut panics = PanicCount::default();
     let mut counted = PacketCounts::default();

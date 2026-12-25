@@ -15,7 +15,7 @@ use base::msg::shell::{Arbitrated, HaltCause, Operator};
 use base::msg::{Commands, Facing, Feedback, GameState, ManualOrder, WorldFrame};
 use base::rng::Rng;
 use base::time::{Duration, Timestamp};
-use common::{Dir, SIZE, START, STEPS, TICKS, YELLOW, at, detections, record_scenario};
+use common::{Dir, SIZE, START, STEPS, TICKS, YELLOW, at, detections, record_scenario, record_scenario_of};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use jobs::Jobs;
@@ -26,6 +26,7 @@ use record::reader::{Body, Entry, Reader, State, StreamId};
 use record::recorder::Producer;
 use record::store::{ConfigPart, TickRecord, Writer};
 use tyr::headless::{referee_packet, vision_packet};
+use tyr::modules::Modules;
 use tyr::pipeline::{
     Perception, Team, TeamInput, TeamOutput, World, perception_packet, perception_record, perception_step,
     team_record, team_step,
@@ -35,7 +36,8 @@ use tyr::shell_cfg::{Cfg, Teams};
 use tyr::streams::{HEADLESS_ROOM, Source};
 use tyr::{guard, session};
 
-const OPTIONS: Options = Options { cfg: None, teams: None, record: None, created: START };
+const OPTIONS: Options =
+    Options { cfg: None, teams: None, record: None, created: START, modules: Modules::StandIn };
 
 fn replay(path: &Path, options: &Options) -> Report {
     run(path, options, Jobs::inline()).unwrap()
@@ -408,9 +410,9 @@ fn ticks_that_overlapped_come_out_the_same() {
     let rooms = [HEADLESS_ROOM; 3];
     let started = session::begin(&root.0, &old, 1, START, START, rooms, SIZE).unwrap();
     let [mut for_perception, mut for_yellow, mut for_blue] = started.producers;
-    let mut perception = Perception::new(Some(&for_perception));
-    let mut yellow = Team::new(YELLOW, Some(&for_yellow));
-    let mut blue = Team::new(TeamColor::Blue, Some(&for_blue));
+    let mut perception = Perception::new(Some(&for_perception), Modules::StandIn);
+    let mut yellow = Team::new(YELLOW, Some(&for_yellow), Modules::StandIn);
+    let mut blue = Team::new(TeamColor::Blue, Some(&for_blue), Modules::StandIn);
     let mut jobs = Jobs::inline();
     let mut out = TeamOutput::default();
     let mut world = World::default();
@@ -492,9 +494,9 @@ fn a_team_that_stalled_does_not_hold_up_the_other() {
         let cfg = Cfg::default();
         let started = session::begin(&root.0, &cfg, 1, START, START, [HEADLESS_ROOM; 3], SIZE).unwrap();
         let [mut for_perception, mut for_yellow, mut for_blue] = started.producers;
-        let mut perception = Perception::new(Some(&for_perception));
-        let mut yellow = Team::new(YELLOW, Some(&for_yellow));
-        let mut blue = Team::new(TeamColor::Blue, Some(&for_blue));
+        let mut perception = Perception::new(Some(&for_perception), Modules::StandIn);
+        let mut yellow = Team::new(YELLOW, Some(&for_yellow), Modules::StandIn);
+        let mut blue = Team::new(TeamColor::Blue, Some(&for_blue), Modules::StandIn);
         let mut jobs = Jobs::inline();
         let mut world = World::default();
         let time = |step: i64| START + Duration::from_micros(1400 * step);
@@ -548,8 +550,8 @@ fn a_team_that_stalled_does_not_hold_up_the_other() {
 fn a_new_recording_has_everything_again() {
     let root = Dir::new("replay-second");
     let cfg = Cfg::default();
-    let mut perception = Perception::new(None);
-    let mut team = Team::new(YELLOW, None);
+    let mut perception = Perception::new(None, Modules::StandIn);
+    let mut team = Team::new(YELLOW, None, Modules::StandIn);
     let mut world = World::default();
     let mut out = TeamOutput::default();
     let mut jobs = Jobs::inline();
@@ -750,7 +752,8 @@ fn a_cut_league_log_replays_up_to_the_cut() {
 #[test]
 fn the_command_reports_and_checks() {
     let root = Dir::new("replay-command");
-    let (dir, hash, _) = record_scenario(&root.0);
+    // The command runs the real modules, so it gets a recording of theirs.
+    let (dir, hash, _) = record_scenario_of(&root.0, Modules::Real);
     let config = root.0.join("my.toml");
     fs::write(&config, "shell.safety.manual_timeout = '70ms'").unwrap();
     let tyr = |recording: &Path, options: &[&str]| {
@@ -760,7 +763,9 @@ fn the_command_reports_and_checks() {
     };
     let (code, text) = tyr(&dir, &["--check"]);
     assert_eq!(code, Some(0), "{text}");
-    assert!(text.contains(&format!("all {OUTPUTS} outputs are the same")), "{text}");
+    // The three that a panic cost the stand-ins are there.
+    let outputs = OUTPUTS + 3;
+    assert!(text.contains(&format!("all {outputs} outputs are the same")), "{text}");
     assert!(text.contains(&format!("{hash:016x}")), "{text}");
 
     let (code, text) = tyr(&dir, &["--config", config.to_str().unwrap()]);

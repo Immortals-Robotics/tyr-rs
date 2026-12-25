@@ -28,6 +28,7 @@ use proto::{referee, vision};
 use record::recorder::Producer;
 
 use crate::guard::Panic;
+use crate::modules::Modules;
 use crate::pipeline::{
     Perception, Team, TeamInput, TeamOutput, World, perception_packet, perception_record, perception_step,
     team_record, team_step,
@@ -58,6 +59,7 @@ pub struct Headless {
     pub world: World,
     /// By [`TeamColor::index`]; made at the first tick of the team.
     teams: [Option<(Team, TeamOutput)>; 2],
+    modules: Modules,
     jobs: Jobs,
     cfg: Cfg,
     config_version: u64,
@@ -68,11 +70,12 @@ pub struct Headless {
 impl Headless {
     /// `rec` is a producer with [`HEADLESS_ROOM`](crate::streams::HEADLESS_ROOM) of a session that
     /// has `cfg` as `config_version`, as [`session::begin`] writes it.
-    pub fn new(cfg: &Cfg, config_version: u64, jobs: Jobs, rec: Option<Producer>) -> Self {
+    pub fn new(cfg: &Cfg, config_version: u64, jobs: Jobs, rec: Option<Producer>, modules: Modules) -> Self {
         Self {
-            perception: Perception::new(rec.as_ref()),
+            perception: Perception::new(rec.as_ref(), modules),
             world: World::default(),
             teams: [None, None],
+            modules,
             jobs,
             cfg: *cfg,
             config_version,
@@ -146,8 +149,9 @@ impl Headless {
             cfg: &self.cfg,
             config_version: self.config_version,
         };
-        let (team, out) = self.teams[color.index()]
-            .get_or_insert_with(|| (Team::new(color, self.rec.as_ref()), TeamOutput::default()));
+        let (team, out) = self.teams[color.index()].get_or_insert_with(|| {
+            (Team::new(color, self.rec.as_ref(), self.modules), TeamOutput::default())
+        });
         team_step(team, &input, &mut self.jobs, out);
         team_record(team, &input, out, moments.end, moments.commands_sent, self.rec.as_mut());
         let hash = &mut self.hash.teams[color.index()];
@@ -160,7 +164,7 @@ impl Headless {
 
     /// The team, to resume it at a recorded tick.
     pub(crate) fn team(&mut self, color: TeamColor) -> &mut Team {
-        let new = || (Team::new(color, self.rec.as_ref()), TeamOutput::default());
+        let new = || (Team::new(color, self.rec.as_ref(), self.modules), TeamOutput::default());
         &mut self.teams[color.index()].get_or_insert_with(new).0
     }
 

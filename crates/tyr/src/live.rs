@@ -62,6 +62,7 @@ use crate::cli::{Args, Record};
 use crate::clock::Clock;
 use crate::guard::{self, Panic};
 use crate::logging::Log;
+use crate::modules::Modules;
 use crate::os::{self, Priority};
 use crate::pipeline::World;
 use crate::safety::{PanicCount, SharedLatch, halt_all, is_stale};
@@ -117,6 +118,7 @@ struct Shared {
     /// When the housekeeping thread last began a turn, in nanoseconds.
     housekeeping: AtomicI64,
     cfg: Arc<config::Shared<Cfg>>,
+    modules: Modules,
     world: Slot<World>,
     /// The newest orders by hand, for whichever team they are.
     manual: Slot<Manual>,
@@ -130,7 +132,13 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(clock: Clock, log: Log, stop: Arc<AtomicBool>, cfg: Arc<config::Shared<Cfg>>) -> Self {
+    fn new(
+        clock: Clock,
+        log: Log,
+        stop: Arc<AtomicBool>,
+        cfg: Arc<config::Shared<Cfg>>,
+        modules: Modules,
+    ) -> Self {
         Self {
             clock,
             log,
@@ -139,6 +147,7 @@ impl Shared {
             latch: SharedLatch::default(),
             housekeeping: AtomicI64::new(0),
             cfg,
+            modules,
             world: Slot::new(World::default()),
             manual: Slot::new(Manual::default()),
             filters: Newest::default(),
@@ -393,7 +402,7 @@ fn run_with(
         }
     };
 
-    let shared = Arc::new(Shared::new(clock, log.clone(), stop, live.shared()));
+    let shared = Arc::new(Shared::new(clock, log.clone(), stop, live.shared(), args.modules));
     let teams = args.teams.unwrap_or(cfg.shell.teams);
     for team in TeamColor::BOTH {
         shared.teams[team.index()].run.store(teams.contains(team), Ordering::Relaxed);
@@ -770,7 +779,7 @@ mod tests {
         let clock = Clock::start();
         // The thread that prints it lives as long as this.
         let (log, _) = logging::start_to(clock, Level::Info, out).unwrap();
-        Shared::new(clock, log, Arc::default(), Arc::new(config::Shared::new(cfg)))
+        Shared::new(clock, log, Arc::default(), Arc::new(config::Shared::new(cfg)), Modules::StandIn)
     }
 
     /// The defaults, for a test in which nobody keeps house.
@@ -912,6 +921,7 @@ mod tests {
                 teams: None,
                 record: Record::To(dir.join("sessions")),
                 control_port: Some(port),
+                modules: Modules::StandIn,
             };
             let (page, stop) = (Page::default(), Arc::new(AtomicBool::new(false)));
             let run = thread::spawn({

@@ -17,7 +17,8 @@ use record::buffer::Buffer;
 use record::item::{Body, Shape, decode};
 use tyr::guard;
 use tyr::headless::{Headless, referee_packet, vision_packet};
-use tyr::modules::{PANIC_CAMERA, PANIC_COUNTER};
+use tyr::modules::Modules;
+use tyr::modules::standin::{PANIC_CAMERA, PANIC_COUNTER};
 use tyr::pipeline::{
     MAX_FRAMES, MAX_REFEREE, Perception, Team, TeamInput, TeamOutput, World, perception_packet,
     perception_step, team_step,
@@ -26,7 +27,7 @@ use tyr::shell_cfg::Cfg;
 use tyr::streams::Source;
 
 fn headless() -> Headless {
-    Headless::new(&Cfg::default(), 1, Jobs::inline(), None)
+    Headless::new(&Cfg::default(), 1, Jobs::inline(), None, Modules::StandIn)
 }
 
 /// Robots of both teams, a ball and a running game at `ms`, with `positive` defending +x.
@@ -49,8 +50,8 @@ fn go_to(team: TeamColor, ms: i64, robot: usize, target: Vec2) -> Operator {
 #[test]
 fn the_same_game_gives_the_same_outputs() {
     let run = |jobs| {
-        let mut h = Headless::new(&Cfg::default(), 1, jobs, None);
-        play(&mut h);
+        let mut h = Headless::new(&Cfg::default(), 1, jobs, None, Modules::StandIn);
+        play(&mut h, Modules::StandIn);
         h.hash()
     };
     let hash = run(Jobs::inline());
@@ -122,7 +123,7 @@ fn detections_survive_an_unusable_geometry() {
 
 #[test]
 fn a_batch_that_is_full_loses_its_oldest() {
-    let mut p = Perception::new(None);
+    let mut p = Perception::new(None, Modules::StandIn);
     let more = 3;
     for i in 0..MAX_FRAMES + more {
         let packet = vision_packet(0, i as u32, at(i as i64), &[Vec2::splat(i as f32)], &[]);
@@ -165,7 +166,7 @@ fn commands_and_draws_are_in_the_world_frame_for_either_side() {
         outputs.push(sent);
 
         // The same, looking at the draws.
-        let mut team = Team::new(YELLOW, None);
+        let mut team = Team::new(YELLOW, None, Modules::StandIn);
         let mut out = TeamOutput::default();
         let input = TeamInput {
             start: at(0),
@@ -293,7 +294,7 @@ fn a_panic_in_the_ai_halts_the_team_and_the_next_tick_works() {
         let out = h.tick_team(BLUE, at(ms), &bad, &feedback);
         let panic = out.panic.as_ref().unwrap();
         assert!(panic.message.contains("robot 1 was sent to"), "{panic}");
-        assert!(panic.location.contains("modules.rs"), "{panic}");
+        assert!(panic.location.contains("standin.rs"), "{panic}");
         assert!(out.commands.is_none());
         assert_eq!(out.arbitrated.overruled[1], Some(HaltCause::InvalidOrder));
         assert_eq!(out.arbitrated.overruled[0], cause, "{ms}");
@@ -315,7 +316,7 @@ fn the_ai_starts_afresh_after_a_panic_a_switch_and_a_change_of_sides() {
     let mut h = headless();
     show(&mut h, 0, YELLOW);
     h.perceive(at(0)).unwrap();
-    let mut team = Team::new(BLUE, None);
+    let mut team = Team::new(BLUE, None, Modules::StandIn);
     let mut world = h.world;
     let mut tick = |world: &World, operator: &Operator| {
         let input = TeamInput {

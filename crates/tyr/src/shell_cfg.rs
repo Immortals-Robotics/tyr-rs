@@ -14,7 +14,7 @@ use io::convert::LinkCfg;
 
 use crate::safety::MAX_PANIC_LIMIT;
 
-/// The whole configuration: the shell and, in time, every module.
+/// The whole configuration: the shell and every module.
 ///
 /// It is plain data without heap memory, so a real-time thread can copy it.
 #[derive(Config, Clone, Copy, Debug, PartialEq)]
@@ -22,6 +22,12 @@ pub struct Cfg {
     pub shell: ShellCfg,
     /// How commands are turned into what each kind of robot and simulator is sent
     pub link: LinkCfg,
+    /// How the filtered world is made of what the cameras see
+    pub vision: vision::Config,
+    /// How the game state is made of what the game controller says
+    pub referee: referee::RefereeCfg,
+    /// The AI, and navigation in it
+    pub soccer: soccer::Config,
 }
 
 #[derive(Config, Clone, Copy, Debug, PartialEq)]
@@ -36,6 +42,10 @@ pub struct ShellCfg {
     /// Threads that help each AI thread with planning. 0 plans on the AI thread alone
     #[config(default = 2, range = 0..=32, user, restart = "process")]
     pub workers: u32,
+    /// Where the random numbers of the AI start. Runs with the same seed and the same inputs
+    /// play the same. A change counts from the next time an AI starts afresh
+    #[config(default = 1)]
+    pub seed: u64,
     pub safety: SafetyCfg,
     pub recording: RecordingCfg,
     pub network: NetworkCfg,

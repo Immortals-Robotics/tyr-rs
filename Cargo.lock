@@ -737,7 +737,10 @@ dependencies = [
  "libloading",
  "proto",
  "record",
+ "referee",
+ "soccer",
  "testkit",
+ "vision",
  "windows-sys 0.61.2",
 ]
 
