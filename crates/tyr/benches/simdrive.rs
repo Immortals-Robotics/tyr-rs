@@ -27,7 +27,7 @@ fn main() {
         let mut steps = 0_u32;
         let mut turn = || {
             if steps.is_multiple_of(800) {
-                let side = if steps / 800 % 2 == 0 { -1.0 } else { 1.0 };
+                let side = if (steps / 800).is_multiple_of(2) { -1.0 } else { 1.0 };
                 for (manual, robots) in run.manual.iter_mut().zip(&scenario.robots) {
                     for (id, robot) in robots.iter() {
                         let target = robot.position * Vec2::new(side, 1.0);

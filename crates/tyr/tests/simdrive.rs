@@ -197,6 +197,11 @@ fn a_robot_that_is_sent_somewhere_gets_there() {
                 let way = *target - from[i];
                 let moved = robot(&run, i).position - from[i];
                 let along = moved.dot(way.normalize());
+                // A robot drives in its own frame, so it does the same for a command that is turned as a
+                // whole. That one has to be looked at itself.
+                let command = run.commands[i].robots.get(id(3)).unwrap();
+                assert!(command.velocity.dot(*target - robot(&run, i).position) > 0.0, "{command:?}");
+                assert!((command.angle - robot(&run, i).angle).rad().abs() < 0.5, "{command:?}");
                 assert!(
                     way.length() < 400.0 || along > 50.0 && along > 0.8 * moved.length(),
                     "{moved}, {way}"
