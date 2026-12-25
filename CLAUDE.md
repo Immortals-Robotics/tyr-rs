@@ -27,7 +27,9 @@ BLESS=1 cargo test -p proto --test drift  # regenerate the committed protobuf co
 ```
 
 CI runs fmt and `cargo deny check` on Linux, and clippy with `-D warnings` and the tests on
-Linux, Windows and macOS.
+Linux and Windows. macOS costs ten times as much, so it runs only when the workflow is started
+by hand (Actions, "Run workflow"); run the tests on a Mac before merging what touches `io`,
+`record` or `tyr`.
 
 ## The one rule
 
