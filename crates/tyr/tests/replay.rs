@@ -22,6 +22,7 @@ use proto::Message as _;
 use proto::referee::{Command, Stage};
 use record::item::decode;
 use record::reader::{Body, Entry, Reader, State, StreamId};
+use record::recorder::Producer;
 use record::store::{ConfigPart, Writer};
 use tyr::headless::{referee_packet, vision_packet};
 use tyr::pipeline::{
@@ -354,6 +355,65 @@ fn ticks_that_overlapped_come_out_the_same() {
     assert!(report.passed(), "{report}");
     // Blue had no world in its first tick, and so no commands.
     assert_eq!(report.compared, 5 * 100 - 1);
+}
+
+/// Prevents: replay blames the recorder for gaps, because a team's thread that stalled between the
+/// start of its tick and taking the world made perception run far ahead of the other team.
+#[test]
+fn a_team_that_stalled_does_not_hold_up_the_other() {
+    for stall in [60, 70, 100] {
+        let root = Dir::new(&format!("replay-stall-{stall}"));
+        let cfg = Cfg::default();
+        let started = session::begin(&root.0, &cfg, 1, START, START, [HEADLESS_ROOM; 3], SIZE).unwrap();
+        let [mut for_perception, mut for_yellow, mut for_blue] = started.producers;
+        let mut perception = Perception::new(Some(&for_perception));
+        let mut yellow = Team::new(YELLOW, Some(&for_yellow));
+        let mut blue = Team::new(TeamColor::Blue, Some(&for_blue));
+        let mut jobs = Jobs::inline();
+        let mut world = World::default();
+        let time = |step: i64| START + Duration::from_micros(1400 * step);
+        let tick = |team: &mut Team, rec: &mut Producer, start, now, world: &World| {
+            let mut operator = Operator::playing(team.color);
+            operator.manual.time = now;
+            let facing = Facing::Point { point: Vec2::ZERO };
+            operator.manual.orders.insert(common::id(1), ManualOrder::GoTo { target: Vec2::ZERO, facing });
+            let input = TeamInput {
+                start,
+                now,
+                world: world.seen(),
+                operator: &operator,
+                feedback: &Feedback::default(),
+                cfg: &cfg,
+                config_version: 1,
+            };
+            let mut out = TeamOutput::default();
+            rec.wait_for_room();
+            team_step(team, &input, &mut Jobs::inline(), &mut out);
+            team_record(team, &input, &out, now, None, Some(rec));
+        };
+        for step in 0..200 {
+            let now = time(step);
+            let ball = [Vec2::splat(step as f32)];
+            let packet = vision_packet(0, step as u32, now, &ball, &detections(step)).encode_to_vec();
+            for_perception.wait_for_room();
+            perception_packet(&mut perception, Source::Vision, now, &packet, Some(&mut for_perception));
+            perception_step(&mut perception, now, now, &cfg, 1, &mut jobs, &mut world).unwrap();
+            perception_record(&mut perception, now, Some(&mut for_perception));
+            // Yellow began right after step 20 and got no further until now.
+            if step == 20 + stall {
+                tick(&mut yellow, &mut for_yellow, time(20), now, &world);
+            }
+            if step % 7 == 0 {
+                tick(&mut blue, &mut for_blue, now, now, &world);
+            }
+        }
+        let (stats, result) = started.recorder.stop();
+        result.unwrap();
+        assert_eq!(stats.records_dropped, 0);
+        let report = replay(&started.dir, &OPTIONS);
+        assert!(report.passed(), "{stall} steps: {report}");
+        assert_eq!((report.perception_ticks, report.team_ticks), (200, [1, 29]));
+    }
 }
 
 fn copy_files(from: &Path, to: &Path) -> Vec<PathBuf> {

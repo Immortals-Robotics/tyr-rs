@@ -3,7 +3,9 @@
 //! **A session of ours** is repeated tick by tick, as its tick records say: the same packets in
 //! the same steps, the same times, the configuration of the same version, and for a team the
 //! same world, orders and feedback. The world is the one that replay itself made, so a fault in
-//! perception shows in everything after it. All outputs are compared with the recorded ones,
+//! perception shows in everything after it. The order of the ticks follows from the worlds that
+//! the teams used and not from the time: a thread can stall between the start of its tick and the
+//! moment it takes the newest world, for any number of steps of perception. All outputs are compared with the recorded ones,
 //! byte for byte, and any difference means that the code changed or is not deterministic.
 //!
 //! **A league log** has only packets. Perception steps once for each, and the teams tick at the
@@ -16,7 +18,6 @@
 //! damaged. Replay does what is left of it and reports what was missing. The ticks after a gap
 //! ran with state that replay cannot have, so expect them to differ.
 
-use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -418,7 +419,7 @@ impl<'r> Configs<'r> {
 
     /// Puts `version` in force, or the one before it if that is missing. Returns whether it is
     /// there.
-    fn select(&mut self, version: u64, now: Timestamp, headless: &mut Headless) -> bool {
+    fn select(&mut self, version: u64, headless: &mut Headless) -> bool {
         if self.fixed.is_some() || self.selected == Some(version) {
             return true;
         }
@@ -426,24 +427,24 @@ impl<'r> Configs<'r> {
         let end = self.all.partition_point(|(recorded, _)| *recorded <= version);
         let found = self.all[..end].last().copied();
         headless.use_config(&found.unwrap_or_else(|| self.first()).1, version);
-        self.copy(version, now, headless);
+        self.copy(version, headless);
         found.is_some_and(|(recorded, _)| recorded == version)
     }
 
     /// Copies what was recorded up to `version` to the new session, which began with the first.
-    fn copy(&mut self, version: u64, now: Timestamp, headless: &mut Headless) {
+    fn copy(&mut self, version: u64, headless: &mut Headless) {
         let (first, _) = self.first();
         for (part, records) in [ConfigPart::Values, ConfigPart::Change].into_iter().zip(&mut self.not_copied)
         {
             while let Some((&number, rest)) = records.split_first() {
-                if let Ok(Entry { key, body: Body::Config(_, bytes), .. }) = self.reader.get(number) {
+                if let Ok(Entry { key, time, body: Body::Config(_, bytes), .. }) = self.reader.get(number) {
                     if key > version {
                         break;
                     }
                     if key > first
                         && let Some(rec) = headless.rec()
                     {
-                        rec.config(part, key, now, bytes);
+                        rec.config(part, key, time, bytes);
                     }
                 }
                 *records = rest;
@@ -451,10 +452,6 @@ impl<'r> Configs<'r> {
         }
     }
 }
-
-/// Perception and a team run at the same time, so a team can still use a world for a while after
-/// newer ones were made. This is far more than it ever does.
-const WORLDS: usize = 64;
 
 /// What is recorded of one team.
 struct TeamReplay<'r> {
@@ -484,7 +481,9 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
     let mut perception = Ticks::new(reader, Module::Vision, None, &mut report);
     let mut inputs = Inputs::new(reader);
     let recorded_worlds = Messages::new::<WorldFrame>(reader, Module::Vision, None);
-    let mut worlds: VecDeque<World> = VecDeque::with_capacity(WORLDS);
+    // The number that the newest step of perception gave its world in the recording. Replay has
+    // that world too, unless its own step panicked.
+    let mut made = None;
     let wanted = |team: &TeamColor| options.teams.is_none_or(|teams| teams.contains(*team));
     let mut teams: Vec<TeamReplay<'_>> = TeamColor::BOTH
         .into_iter()
@@ -504,29 +503,27 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
         .collect();
 
     loop {
-        // In the order in which they started. But a team that started first may have waited for a
-        // world that perception was still making, and then perception goes first.
+        // The team that needs the oldest world goes next, and perception goes on only until it has
+        // made that one. The worlds of a team never go back, so nobody needs an older one again.
         let next_team = teams
             .iter_mut()
-            .filter_map(|team| Some((team.ticks.next.as_ref()?.start, team)))
-            .min_by_key(|(start, _)| *start)
-            .map(|(_, team)| team);
-        let perceives = match (&perception.next, next_team.as_ref().and_then(|team| team.ticks.next.as_ref()))
-        {
+            .filter_map(|team| {
+                let tick = team.ticks.next.as_ref()?;
+                Some(((tick.world.unwrap_or(0), tick.start), team))
+            })
+            .min_by_key(|(order, _)| *order);
+        let perceives = match (&perception.next, &next_team) {
             (None, _) => false,
             (Some(_), None) => true,
-            (Some(step), Some(tick)) => {
-                let newest = worlds.back().map_or(0, |world| world.frame.id);
-                let waits = tick
-                    .world
-                    .is_some_and(|needed| needed > newest && step.world.is_none_or(|made| made <= needed));
-                step.start <= tick.start || waits
+            // A step that goes beyond the world means that the one that made it is missing.
+            (Some(step), Some(((needed, _), _))) => {
+                made.unwrap_or(0) < *needed && step.world.is_none_or(|next| next <= *needed)
             }
         };
         if perceives {
             let Some(tick) = perception.take(&mut report) else { break };
             let place = |what| perception.place(what, &tick);
-            let found = configs.select(tick.config_version, tick.start, &mut headless);
+            let found = configs.select(tick.config_version, &mut headless);
             report.miss(u64::from(!found), place("config"));
             let mut packets = 0;
             while let Some((source, entry)) = inputs.next(&tick.inputs) {
@@ -551,18 +548,13 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
                 None if frame.is_some() => report.mismatch(place("WorldFrame")),
                 None => {}
             }
-            if let Some(world) = world {
-                if worlds.len() == WORLDS {
-                    worlds.pop_front();
-                }
-                worlds.push_back(world);
-            }
+            made = tick.world.or(made);
         } else {
-            let Some(team) = next_team else { break };
+            let Some((_, team)) = next_team else { break };
             let Some(tick) = team.ticks.take(&mut report) else { break };
             let Some(color) = team.ticks.team else { break };
             let place = |what| team.ticks.place(what, &tick);
-            let found = configs.select(tick.config_version, tick.start, &mut headless);
+            let found = configs.select(tick.config_version, &mut headless);
             report.miss(u64::from(!found), place("config"));
 
             // The tick used the last of each range. An empty one says that it had none.
@@ -581,10 +573,11 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
             }
             let mut world = None;
             if let Some(id) = tick.world {
-                world = worlds.iter().rev().find(|world| world.frame.id == id).copied();
+                world = Some(headless.world).filter(|world| made == Some(id) && world.frame.id == id);
                 if world.is_none() {
-                    // The tick that made it is missing. The recorded one is as good.
-                    report.miss(1, place("world"));
+                    // The step that made it is missing, or panicked in the replay, which is
+                    // reported there. The recorded one is as good.
+                    report.miss(u64::from(made != Some(id)), place("world"));
                     world = recorded_worlds.read(id).map(|frame| World {
                         frame,
                         packet_arrival: tick.packet_arrival,
