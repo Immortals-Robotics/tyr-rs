@@ -21,8 +21,9 @@ its own process and inside `cargo test`.
 | `sim-cli` | The `sim` binary: the simulator as a program on the network, a drop-in for grSim. |
 | `sim-logtool` | Reads recorded league game logs and fits the vision and dynamics models to them. |
 
-`sim` depends on `base` only. `sim-net` adds `proto`, and `sim-cli` is `sim-net` with a command
-line. None of the stack's modules depends on any of them: the driver in `tyr` does.
+`sim` depends on `base` and `config` only. `sim-net` adds `proto`, and `sim-cli` is `sim-net`
+with a command line. None of the stack's modules depends on any of them: the driver in `tyr`
+does.
 
 ## In the stack's process
 
@@ -100,7 +101,7 @@ sim presets
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--config` | — | TOML file deserialised into `SimConfig`; every key optional. |
+| `--config` | — | TOML file with the keys of `SimConfig`, all of them optional. |
 | `--division` | `a` | `a` = 12 × 9 m, `b` = 9 × 6 m. |
 | `--robots` | `11` | Robots per team at start, 0..=16. |
 | `--mode` | `realtime` | See [Modes](#modes). |
@@ -222,10 +223,15 @@ The config file is a `SimConfig`; see `crates/sim-cli/config/example.toml` for a
 commented copy of the defaults. Flags override the file
 (`--robots`, `--step-ms`, `--seed`, `--realism`).
 
+A mistake in the file stops the program with the file, the line and the key: a syntax error, a
+key that does not exist, a value of the wrong type, `nan` or `inf`, more than 16 robots per
+team, or a camera or an outage that lacks one of its keys. A file holds at most 16 cameras, 16
+`phase_offsets` and 64 outages. `inertia_z = "none"` is the same as leaving the key out.
+
 **Config files from before the 2026-12 physics rework:**
 
-* `velocity_gain`, `spin_retention` and `roller_radius` are gone; they are
-  ignored if present.
+* `velocity_gain`, `spin_retention` and `roller_radius` are gone; a file that
+  still has them is refused, so delete those lines.
 * The defaults of `mu_drive` and `max_wheel_force` changed to 1.2 and 8.0. A
   file copied from the old example still sets the old values and so keeps the
   old traction; delete those lines to get the new one.
@@ -424,7 +430,7 @@ It now carries five fields the old bindings did not have (centre circle radius, 
 thickness, goal height, ball radius, boundary width at the goal line), so it is 17 bytes
 longer. Left for the follow-up:
 
-- **Third-party crates the rest of the workspace does not use.** `serde`, `toml`, `rand`,
+- **Third-party crates the rest of the workspace does not use.** `serde`, `rand`,
   `rand_xoshiro`, `thiserror`, `anyhow`, `tracing`, `clap`, `crossbeam-channel` and
   `serde_json` are in `[workspace.dependencies]` for the simulator crates only. They go as the
   code moves to what the stack already has: `#[derive(Config)]`, `base::rng`, plain error

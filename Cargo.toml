@@ -43,7 +43,6 @@ proc-macro2 = "1.0.107"
 # may name them, and they go when the simulator moves to our own code: see docs/sim/README.md.
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-toml = "1.2.3"
 anyhow = "1.0.105"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }

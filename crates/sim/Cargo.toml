@@ -8,8 +8,8 @@ publish.workspace = true
 
 [dependencies]
 base.workspace = true
-glam = { workspace = true, features = ["serde"] }
-serde.workspace = true
+config.workspace = true
+glam.workspace = true
 
 [dev-dependencies]
 testkit.workspace = true

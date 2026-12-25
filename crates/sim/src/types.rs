@@ -5,15 +5,13 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
-
 /// 2D vector in metres (f64 for closed-form ball math precision).
 pub type Vec2 = glam::DVec2;
 /// 3D vector in metres, z up.
 pub type Vec3 = glam::DVec3;
 
 /// Team colour.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Team {
     /// Blue team (defends -x by default).
     Blue,
@@ -32,7 +30,7 @@ impl Team {
 }
 
 /// Identifies one robot. Ordered so `BTreeMap<RobotId, _>` iterates blue 0..15 then yellow 0..15.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RobotId {
     /// Team colour.
     pub team: Team,
@@ -58,7 +56,7 @@ impl fmt::Display for RobotId {
 }
 
 /// Simulation time in nanoseconds since the simulation started.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct SimTime(pub u64);
 
 impl SimTime {
@@ -97,7 +95,7 @@ impl SimTime {
 }
 
 /// Velocity command for one robot.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MoveCommand {
     /// Robot-frame velocity: forward (+x), left (+y), angular (CCW).
     LocalVelocity {
@@ -133,7 +131,7 @@ pub enum MoveCommand {
 /// One robot control message. Replacement semantics: every message fully
 /// replaces the previous command (kick and dribbler included), matching grSim
 /// and ER-Force behaviour.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RobotCommand {
     /// Desired motion. `None` = motors off (coast to stop).
     pub movement: Option<MoveCommand>,
@@ -164,7 +162,7 @@ impl RobotCommand {
 }
 
 /// Ball teleport request (protocol `TeleportBall`). All positions are metres.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TeleportBall {
     /// Target position; `z` defaults to the ball radius when only x/y are set.
     pub position: Option<Vec3>,
@@ -180,7 +178,7 @@ pub struct TeleportBall {
 }
 
 /// Robot teleport request (protocol `TeleportRobot`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TeleportRobot {
     /// Which robot.
     pub id: RobotId,
@@ -199,7 +197,7 @@ pub struct TeleportRobot {
 }
 
 /// Full kinematic state of the ball.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct BallState {
     /// Centre position [m]; `z` is the height of the centre above the floor.
     pub pos: Vec3,
@@ -223,7 +221,7 @@ impl BallState {
 }
 
 /// Ground-truth state of one robot.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RobotState {
     /// Robot id.
     pub id: RobotId,
@@ -245,7 +243,7 @@ pub struct RobotState {
 
 /// Something notable that happened during a substep. Consumed by the network
 /// layer (legacy `Robots_Status`) and by tools.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Event {
     /// A robot kicked the ball.
     Kick {

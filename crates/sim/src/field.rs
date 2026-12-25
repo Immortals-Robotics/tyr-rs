@@ -1,13 +1,10 @@
 //! Field geometry: dimensions, line/arc sets for the geometry packet, and the
 //! collision primitives (boundary boards, goal frames, room box).
 
-use serde::{Deserialize, Serialize};
-
 use crate::types::{Team, Vec2};
 
 /// SSL division.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Division {
     /// 12 x 9 m, 11 robots.
     A,
@@ -16,8 +13,7 @@ pub enum Division {
 }
 
 /// Field dimensions [m]. `length` is along x, `width` along y, centre at the origin.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FieldGeometry {
     /// Goal line to goal line.
     pub length: f64,
@@ -50,7 +46,7 @@ impl Default for FieldGeometry {
 }
 
 /// A painted line segment for the geometry packet.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FieldLine {
     /// SSL standard name, e.g. `TopTouchLine`.
     pub name: String,
@@ -63,7 +59,7 @@ pub struct FieldLine {
 }
 
 /// A painted arc for the geometry packet.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FieldArc {
     /// SSL standard name, e.g. `CenterCircle`.
     pub name: String,

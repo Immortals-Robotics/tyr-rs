@@ -3,11 +3,12 @@
 //! See `docs/sim/design.md` §7.
 
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
+use config::{Config, Problem};
 
 use sim::field::Division;
 use sim::params::{BallParams, Realism, RobotLimits, SimConfig};
@@ -140,8 +141,7 @@ fn run(args: RunArgs) -> Result<()> {
         Some(path) => {
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("reading config {}", path.display()))?;
-            toml::from_str::<SimConfig>(&text)
-                .with_context(|| format!("parsing config {}", path.display()))?
+            parse_toml::<SimConfig>(path, &text)?
         }
         None => SimConfig::default(),
     };
@@ -282,8 +282,7 @@ fn print_preset_table(title: &str, flag: &str, list: &[(&str, &str)]) {
 #[allow(clippy::print_stdout)] // the TOML on stdout is the result of the command
 fn presets(args: PresetArgs) -> Result<()> {
     init_logging(&args.log_level);
-    let config = SimConfig::default();
-    let text = toml::to_string_pretty(&config).context("serialising the default SimConfig")?;
+    let text = config::to_text(&SimConfig::default());
     println!("# sim default configuration (`sim presets`)");
     println!("# Save this to a file and pass it with `sim run --config <file>`.");
     println!("#");
@@ -338,7 +337,17 @@ fn load_realism(spec: &str) -> Result<Realism> {
     }
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("reading realism file {}", path.display()))?;
-    toml::from_str::<Realism>(&text).with_context(|| format!("parsing realism file {}", path.display()))
+    parse_toml::<Realism>(&path, &text)
+}
+
+/// The settings in `text`, or every problem in it. `path` is for the messages.
+fn parse_toml<T: Config + Default>(path: &Path, text: &str) -> Result<T> {
+    let (settings, problems) = config::from_text::<T>(text);
+    if problems.is_empty() {
+        return Ok(settings);
+    }
+    let problems: Vec<String> = problems.iter().map(Problem::to_string).collect();
+    bail!("parsing {}:\n  {}", path.display(), problems.join("\n  "))
 }
 
 fn parse_addr(s: &str) -> Result<SocketAddr> {
@@ -355,6 +364,7 @@ fn parse_addr(s: &str) -> Result<SocketAddr> {
 mod tests {
     use super::*;
     use clap::CommandFactory as _;
+    use sim::params::{CameraPhase, DriveModel};
 
     #[test]
     fn cli_definition_is_valid() {
@@ -424,10 +434,60 @@ mod tests {
     fn example_config_matches_the_defaults() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/example.toml");
         let text = std::fs::read_to_string(&path).expect("read config/example.toml");
-        let config: SimConfig = toml::from_str(&text).expect("parse config/example.toml");
-        let default = SimConfig::default();
-        assert_eq!(config.vision, default.vision, "[vision] drifted from the defaults");
-        assert_eq!(config.realism, default.realism, "[realism] drifted from the defaults");
-        assert_eq!(config.ball, default.ball, "[ball] drifted from the defaults");
+        let config: SimConfig = parse_toml(&path, &text).expect("parse config/example.toml");
+        assert_eq!(config, SimConfig::default(), "drifted from the defaults");
+    }
+
+    #[test]
+    fn printed_defaults_load_back() {
+        let text = config::to_text(&SimConfig::default());
+        let config: SimConfig =
+            parse_toml(Path::new("sim.toml"), &text).expect("parse what `presets` prints");
+        assert_eq!(config, SimConfig::default());
+    }
+
+    /// Every mistake is reported with the file, the line and the key.
+    #[test]
+    fn mistakes_in_a_config_file_are_reported() {
+        let cases = [
+            ("seed = 1\nwall_height = \"high\"", "line 2 column 15, `wall_height`: expected a finite number"),
+            ("[ball]\nvelocity_gain = 1.0", "line 2 column 1, `ball.velocity_gain`: there is no such"),
+            ("initial_robots_per_team = 17", "`initial_robots_per_team`: 17 is not within 0 to 16"),
+            (
+                "[blue_specs.drive]\nmodel = \"Wheels\"",
+                "`blue_specs.drive.model`: expected one of \"wheels\"",
+            ),
+            ("[[vision.cameras]]\nid = 1", "line 1 column 1, `vision.cameras[0]`: `position` is missing"),
+            ("vision.outages = [{ start = 1.0 }]", "`vision.outages[0]`: `duration` is missing"),
+            ("seed = = 1", "line 1 column 8"),
+        ];
+        for (text, expected) in cases {
+            let error = parse_toml::<SimConfig>(Path::new("my.toml"), text).expect_err(text).to_string();
+            assert!(error.contains("my.toml") && error.contains(expected), "{text}: {error}");
+        }
+        let error = parse_toml::<Realism>(Path::new("r.toml"), "seed = 1\nvision_delay = true")
+            .expect_err("two mistakes")
+            .to_string();
+        assert!(error.contains("`seed`") && error.contains("`vision_delay`"), "{error}");
+    }
+
+    /// The names and layouts in the file that the Rust types do not show.
+    #[test]
+    fn enums_cameras_and_outages_keep_their_toml_form() {
+        let text = "[yellow_specs]\ninertia_z = 0.01\n[yellow_specs.drive]\nmodel = \"ideal\"\n\
+            [vision]\ncamera_phase = \"free_running\"\nphase_offsets = [0, 0.001]\n\
+            [[vision.cameras]]\nid = 3\nposition = [2.4, 0, 6.4]\n\
+            [[vision.outages]]\nstart = 1.5\nduration = 3";
+        let config: SimConfig = parse_toml(Path::new("sim.toml"), text).expect("valid");
+        assert_eq!(config.yellow_specs.inertia_z, Some(0.01));
+        assert_eq!(config.yellow_specs.drive.model, DriveModel::Ideal);
+        assert_eq!(config.vision.camera_phase, CameraPhase::FreeRunning);
+        assert_eq!(config.vision.phase_offsets.as_slice(), [0.0, 0.001]);
+        let camera = config.vision.cameras[0];
+        assert_eq!((camera.id, camera.position.to_array()), (3, [2.4, 0.0, 6.4]));
+        assert_eq!((config.vision.outages[0].start, config.vision.outages[0].duration), (1.5, 3.0));
+
+        let printed = config::to_text(&config);
+        assert_eq!(parse_toml::<SimConfig>(Path::new("sim.toml"), &printed).expect("valid"), config);
     }
 }
