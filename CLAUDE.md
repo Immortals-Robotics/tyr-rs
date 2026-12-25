@@ -62,8 +62,15 @@ recording, recorded time) and the in-process simulator (virtual time).
 | `io` | sockets, wire-to-internal conversion, robot link, log reader | base, proto, config, record |
 | `tyr` | drivers, thread wiring, CLI | all of the above |
 | module crates | `vision`, `referee`, `nav`, `soccer` | base, config, record, jobs (soccer also nav) |
+| `sim` | the simulator: robots, ball and cameras in SI units and `f64`, and `sim::adapter`, its face in the stack's units | base |
+| `sim-net`, `sim-cli`, `sim-logtool` | the simulator's league protocols over UDP, its binary, and the tool that fits it to recorded games | sim, proto, io, base |
 
 `tyr-gui` will link `base`, `config`, `record` and `proto` only, never a module crate.
+
+No module crate depends on a simulator crate; the in-process driver in `tyr` does. The
+simulator came from its own repository and is not yet written to the rules below: it has its
+own units (converted in `sim::adapter` and `sim-net` and nowhere else) and third-party crates
+that nothing else may use. `docs/sim/README.md` lists what is left to change.
 
 ## Conventions
 
@@ -109,6 +116,8 @@ Every third-party crate is listed once in `[workspace.dependencies]`. Adding one
 in its tree, no process-global state if a module crate links it, and `cargo deny check`
 passing. Not used by our code, by decision: serde, async runtimes, tracing, anyhow,
 thiserror, clap, rand, rayon, nalgebra, crossbeam, notify, criterion, proptest.
+The simulator crates (`sim*`) still use some of these, as they came; only they may, and
+only until they are moved to our own code.
 
 ## Module crates
 

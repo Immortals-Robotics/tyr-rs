@@ -1,50 +1,88 @@
-# Immortals SSL Simulator
+# The simulator
 
-A small, fast, deterministic RoboCup Small Size League simulator written in
-Rust. It is a drop-in replacement for grSim for the Immortals software: the
-standard SSL simulation protocol on 10300/10301/10302, vision multicast on
-224.5.23.2:10020, and the legacy grSim packet protocol on 20011.
+A small, fast, deterministic simulator of a Small Size League match: omnidirectional robots,
+a golf ball on carpet, and the cameras above them. It came from
+[Immortals-Robotics/Simulator](https://github.com/Immortals-Robotics/Simulator) at commit
+`c70fd8d`, after its physics audit, and lives here so that the stack can run a match inside
+its own process and inside `cargo test`.
 
-The design document is [`docs/design.md`](docs/design.md); it is the
-specification this code is written against.
+- [`design.md`](design.md) is the specification the code is written against.
+- [`physics-audit.md`](physics-audit.md) says how close the physics is to real robots, what
+  was fixed and what is not modelled.
+- [`calibration/`](calibration) has the measurements behind the defaults, taken from recorded
+  games with `sim-logtool`.
 
 ## Crates
 
 | Crate | What it is |
 |---|---|
-| `ssl-sim-core` | The simulation library. SI units, no I/O, no threads, no protobuf. |
-| `ssl-sim-proto` | Generated protobuf bindings: `sim`, `grsim`, `tracked`. |
-| `ssl-sim-net` | Protocol adapters, UDP endpoints, vision publisher, sync mode, the run loop. |
-| `ssl-sim-cli` | The `ssl-sim` binary. |
-| `ssl-sim-viewer` | Optional 2D viewer; it only consumes the network output. |
+| `sim` | The simulation. SI units and `f64`, no I/O, no threads, no protobuf. `sim::adapter` is its face towards the stack. |
+| `sim-net` | The league's protocols: conversion to and from the wire, UDP endpoints, the run loop, and a step that gives vision packets as bytes without a socket. |
+| `sim-cli` | The `sim` binary: the simulator as a program on the network, a drop-in for grSim. |
+| `sim-logtool` | Reads recorded league game logs and fits the vision and dynamics models to them. |
 
-Dependency direction is `cli → net → {core, proto}`.
+`sim` depends on `base` only. `sim-net` adds `proto`, and `sim-cli` is `sim-net` with a command
+line. None of the stack's modules depends on any of them: the driver in `tyr` does.
+
+## In the stack's process
+
+The simulator is SI and `f64`; the stack is millimetres and `f32` (decision 4 of the
+architecture). `sim::adapter` is the one place where the two meet.
+
+```rust
+use sim::adapter::{self, Input, Link, Output, Sim};
+
+let world = sim::World::new(sim::SimConfig::default(), sim::field::Division::A);
+let mut sim = Sim::new(world, start);          // `start`: the stack time of simulation time 0
+let mut out = Output::default();               // reused: its buffers keep their memory
+adapter::step(&mut sim, &Input { until, commands: &commands }, &Link::default(), &mut out);
+```
+
+- **In:** the stack time to advance to, and at most one `base::msg::Commands` per team. A
+  robot on the field without a command is halted; a team that is left out carries on until
+  the simulator's command timeout.
+- **Out:** the camera frames that went out in the meantime, each with the time a receiver
+  would have had it, the geometry when it was sent, the robots' feedback, and events (kick,
+  goal, ball out, dribbler slip, collision).
+- **For scenarios and tests:** `place_ball`, `place_robot`, `remove_robot`, `truth()` and
+  `geometry()`, in the stack's units, and `sim.world` for everything else in SI.
+- `sim_net::datagrams::step` is the same step with the vision output as the bytes of league
+  packets, for a driver that reads simulated cameras through the code that reads real ones.
+
+A step is deterministic for a seed, and the size of the steps does not change the result.
+Ten milliseconds of a match with 22 robots take about 0.3 ms.
+
+A robot gets the same numbers from `adapter::robot_command` as from `io::convert::sim_control`
+over the wire, and the packets decode to the adapter's frames: `crates/sim-net/tests/stack.rs`
+holds the two together. The adapter is also where a model of our robots' own firmware belongs
+(they take a heading and turn by themselves; the league's protocol can only carry a turning
+rate), which is not done yet.
 
 ## Quick start
 
-```powershell
-cargo run -p ssl-sim-cli --release -- run
+```sh
+cargo run -p sim-cli --release -- run
 ```
 
 That starts Division A with 11 robots per team, 1 ms physics substeps, the
 `realistic` realism preset (the measured 2026 one), a two-camera 73.3 Hz rig,
 vision on the multicast group and the legacy grSim listener enabled.
 
-```powershell
+```sh
 # Everything on loopback, no noise, as fast as the machine allows.
-cargo run -p ssl-sim-cli --release -- run --localhost --realism none --mode fast
+cargo run -p sim-cli --release -- run --localhost --realism none --mode fast
 
 # Lock-step: the world only advances on SimulationSyncRequest.
-cargo run -p ssl-sim-cli --release -- run --mode sync
+cargo run -p sim-cli --release -- run --mode sync
 
 # Print the built-in defaults as a config file you can edit.
-cargo run -p ssl-sim-cli -- presets > sim.toml
+cargo run -p sim-cli -- presets > sim.toml
 ```
 
 ## CLI
 
 ```
-ssl-sim run [--config sim.toml] [--division a|b] [--robots N]
+sim run [--config sim.toml] [--division a|b] [--robots N]
             [--mode realtime|fast|sync] [--speed X] [--step-ms 1]
             [--realism none|realistic|go26|rc26|erforce_friendly|
                        erforce_realistic|erforce_rc2021|<file.toml>]
@@ -54,7 +92,7 @@ ssl-sim run [--config sim.toml] [--division a|b] [--robots N]
             [--seed N|random] [--vision-addr HOST:PORT] [--localhost]
             [--truth] [--no-legacy-grsim] [--duration SECS]
             [--log-level info]
-ssl-sim presets
+sim presets
 ```
 
 | Flag | Default | Meaning |
@@ -77,9 +115,9 @@ ssl-sim presets
 | `--duration` | — | Stop after N seconds (handy for benchmarks and CI). |
 | `--log-level` | `info` | `error`/`warn`/`info`/`debug`/`trace` or an `RUST_LOG`-style filter. `RUST_LOG` wins if set. |
 
-`ssl-sim presets` writes the full default `SimConfig` as TOML on stdout, with
+`sim presets` writes the full default `SimConfig` as TOML on stdout, with
 every preset name and a one-line description of it in the header comment.
-[`config/example.toml`](config/example.toml) is the same content, annotated
+[`crates/sim-cli/config/example.toml`](../../crates/sim-cli/config/example.toml) is the same content, annotated
 with where each measured value comes from.
 
 Once a second the runner logs a status line:
@@ -123,7 +161,7 @@ there is answered with `UNSUPPORTED`.
 | legacy `grSim_Packet` | metres, degrees for `dir`, **rad/s** for `wheel1..4` | metres, radians, m/s |
 
 `RobotWheelAngles` is documented **clockwise** by the protocol. The core stores
-CCW mounting angles, so `ssl-sim-net` negates every angle on the way in and out.
+CCW mounting angles, so `sim-net` negates every angle on the way in and out.
 
 ### Errors
 
@@ -177,7 +215,7 @@ running simulator without racing it.
 
 ## Configuration
 
-The config file is a `SimConfig`; see `config/example.toml` for a fully
+The config file is a `SimConfig`; see `crates/sim-cli/config/example.toml` for a fully
 commented copy of the defaults. Flags override the file
 (`--robots`, `--step-ms`, `--seed`, `--realism`).
 
@@ -217,7 +255,7 @@ keys at the top level.
 **`realistic` is now the measured 2026 preset, not ER-Force's numbers.** It is
 fitted to ten division-A/B game logs (German Open 2026 + RoboCup 2026, 6.6 h of
 play, 3.2 M detection frames, 31.4 M robot detections) — see
-[`docs/calibration/vision.md`](docs/calibration/vision.md) §8 for the table and
+[`calibration/vision.md`](calibration/vision.md) §8 for the table and
 §9 for the model changes the data forced. ER-Force's own presets are still
 here, prefixed `erforce_`, for clients that were tuned against their simulator.
 
@@ -277,7 +315,7 @@ calibration-warp and kick keys are config-file only.
 ### Vision model
 
 The camera rig and everything a camera reports live in `[vision]`; the defaults
-are measured (`docs/calibration/vision.md` §2, §8):
+are measured (`calibration/vision.md` §2, §8):
 
 | Knob | Default | Why |
 |---|---|---|
@@ -321,18 +359,20 @@ while the core rolls with a speed-dependent one, so the geometry packet carries
 `--seed N` (default `0`) seeds every random stream. Same seed plus same inputs
 produce identical output, including packet loss. `--seed random` opts out.
 
-## Pointing the Immortals software at it
+## Clients
 
-Both clients speak the protocols this simulator implements; the one thing to
-check is the dribbler unit.
+**The stack in this repository** reaches the simulator in two ways. Over UDP it is a simulator
+like any other: `io::convert::sim_control` sends `RobotControl` to 10301 and 10302 and the
+cameras' packets come from the vision address. In the same process there are no sockets: see
+[In the stack's process](#in-the-stacks-process).
 
-**Dribbler speed is in rpm.** The simulator reads `dribbler_speed` as rpm, as
-the protocol defines it, and does not convert other units. Holding strength
-grows linearly up to full at `dribbler.max_speed_rpm` (10 000), so a client that
-sends a small number such as a surface speed in m/s gets almost no dribbler. The
-client must send rpm. (The legacy grSim `spinner` is on/off and means full speed.)
+**Dribbler speed is in rpm.** The simulator reads `dribbler_speed` as rpm, as the protocol
+defines it, and does not convert other units. Holding strength grows linearly up to full at
+`dribbler.max_speed_rpm` (10 000), so a client that sends a small number such as a surface
+speed in m/s gets almost no dribbler. (The legacy grSim `spinner` is on/off and means full
+speed.) TyrSharp sends about 2 and C++ Tyr up to 16, so neither holds the ball.
 
-**Tyr** (`source/sender/simulator.cpp`, `grsim.cpp`) — set in Tyr's config:
+**TyrSharp and C++ Tyr** speak the same protocols. For C++ Tyr:
 
 ```
 network.blue_robot_simulation_address   = 127.0.0.1:10301
@@ -341,63 +381,71 @@ network.grsim_address                   = 127.0.0.1:20011
 network.vision_address                  = 224.5.23.2:10020
 ```
 
-Tyr's `simulator.cpp` sends `MoveLocalVelocity`, `kick_angle` 0 for straight
-kicks and 45 for chips, which are handled, and copies its own dribbler value
-into `dribbler_speed` unconverted, so that value has to be in rpm. Its
-`grsim.cpp` sends the legacy `grSim_Packet` to 20011; run without
-`--no-legacy-grsim` (the default) to keep that path working.
+Its `grsim.cpp` sends the legacy `grSim_Packet` to 20011; run without `--no-legacy-grsim` (the
+default) to keep that path working. It teleports robots with `x`/`y` and `by_force` but no
+orientation, which is accepted here.
 
-**Software** (`source/soccer/output/ssl_simulator/ssl_simulator.cpp`) — set:
-
-```
-control_simulation_address       = 127.0.0.1:10300
-blue_robot_simulation_address    = 127.0.0.1:10301
-yellow_robot_simulation_address  = 127.0.0.1:10302
-```
-
-It teleports robots with `x`/`y` and `by_force` but no orientation; that is
-accepted here.
-
-If the clients run on the same machine, start the simulator with `--localhost`
-so vision goes to `127.0.0.1:10020` instead of the multicast group, and point
-the clients' vision address at `127.0.0.1:10020` too. Otherwise leave the
-multicast default; TTL is 1, so traffic stays on the local link.
+If the clients run on the same machine, start the simulator with `--localhost` so vision goes
+to `127.0.0.1:10020` instead of the multicast group, and point the clients' vision address
+there too. Otherwise leave the multicast default; TTL is 1, so traffic stays on the local
+link.
 
 ## Building and testing
 
-The official SSL simulation protocol `.proto` files are vendored under
-`protocol/`. Generating the bindings needs the protobuf compiler: `protoc` on
-`PATH`, or its full path in the `PROTOC` environment variable. One way to get it
-is `pip install protoc-wheel-0`. Then:
+Nothing but the Rust toolchain: the protocol bindings are the committed code of the `proto`
+crate.
 
-```powershell
-cargo check
-cargo test
-cargo clippy --all-targets
+```sh
+cargo test -p sim -p sim-net -p sim-cli
+cargo bench -p sim                 # the cost of a step
 ```
 
-To build against another protocol checkout:
+- `crates/sim/tests/` and the unit tests in `crates/sim/src/` are the physics and the vision
+  model. `crates/sim/tests/adapter.rs` is the stack's side.
+- `crates/sim-net/tests/` covers protobuf round trips for every message, the conversions
+  (units, wheel-angle negation, spec merging, realism unpacking, the vision packet and the
+  advertised ball model), the legacy grSim mapping, end-to-end UDP against a running
+  simulator (`live.rs`), and the in-process step against the wire (`stack.rs`).
+- `sim-logtool` has no tests of its own. Its check is that it gives the same output as before
+  on the same log.
 
-```powershell
-$env:SSL_SIMULATION_PROTO_DIR = "D:\dev\Robotics\Others\SSL\simulation-protocol\proto"
-cargo check
-```
+## What is still as it came
 
-The network tests cover protobuf round trips for every message, the proto ↔
-core conversions (units, wheel-angle negation, spec merging, realism unpacking,
-the vision packet and the advertised ball model), the legacy grSim mapping, and
-end-to-end UDP request/response against a running simulator in sync mode. Tests
-that need a *stepping* world — the vision rate over real sockets, sync-mode
-frame counts, kick events — live in `crates/ssl-sim-net/tests/live.rs`:
+The move changed names, formatting and the protobuf types, not behaviour: on the same inputs
+the `sim` binary answers byte for byte as the old `ssl-sim` did. Left for the follow-up:
 
-```powershell
-cargo test -p ssl-sim-net --test live
-```
+- **Third-party crates the rest of the workspace does not use.** `serde`, `toml`, `rand`,
+  `rand_xoshiro`, `thiserror`, `anyhow`, `tracing`, `clap`, `crossbeam-channel` and
+  `serde_json` are in `[workspace.dependencies]` for the simulator crates only. They go as the
+  code moves to what the stack already has: `#[derive(Config)]`, `base::rng`, plain error
+  enums, `std::sync::mpsc`, the shell's logging and command line. `sim` links into `tyr`
+  through the in-process driver, so its four come first.
+- **Its own ids and field.** `sim::Team`, `sim::RobotId` and `sim::FieldGeometry` exist beside
+  those of `base`; the adapter converts.
+- **Allocation.** A step allocates: robots live in a map and camera frames in vectors.
+- **Maths functions.** The simulator calls `f64::sin` and friends directly, so its results
+  are the same on one platform and not bit for bit across platforms.
 
-The vision model's own tests (field-of-view clipping, camera phase, the static
-calibration warp, spurious balls, the area model, confidences, duplicate ids,
-outages) are in `ssl-sim-core`:
+Not moved: the viewer (`ssl-sim-viewer`), which `tyr-gui` replaces, and the two JSON files of
+raw calibration output (4.6 MB), which are still in the Simulator repository.
 
-```powershell
-cargo test -p ssl-sim-core --lib -- vision
-```
+## Known problems
+
+Found while moving, present before, not fixed here:
+
+1. `sim run --duration` with a negative number or NaN panics instead of reporting an error
+   (`crates/sim-cli/src/main.rs`).
+2. Requests are decoded with plain prost, so a `RobotCommand` without its required `id`
+   drives robot 0, and an empty packet is a valid request (`crates/sim-net/src/runner.rs`).
+   `proto` has checking decoders for what the stack receives, not yet for what the simulator
+   receives.
+3. Robot control inside a `SimulationSyncRequest` never has `robot_command_loss` or
+   `robot_response_loss` applied (`crates/sim-net/src/sync.rs`).
+4. `SimulatorConfig.geometry` ignores the newer optional fields (centre circle radius, line
+   thickness, goal height) unless lines and arcs are sent as well
+   (`crates/sim-net/src/convert.rs`, `field_from_geometry`).
+5. A legacy grSim robot id above 255 is clamped to 255 instead of refused.
+6. `sim-logtool` panics on a NaN in a log, and on a tracker `uuid` with a non-ASCII character
+   at byte 8.
+7. The vendored `ssl_simulation_custom_erforce_realism.proto` has two fields upstream lacks
+   (16 `object_position_offset`, 17 `missing_robot_detections`); see `crates/proto/proto/SOURCES.md`.

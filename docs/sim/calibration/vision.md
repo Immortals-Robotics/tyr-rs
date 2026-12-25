@@ -1,5 +1,10 @@
 # Vision calibration from recorded SSL game logs
 
+> Written in the Simulator repository, before the move into this workspace. The crates are now
+> `sim` (was `ssl-sim-core`), `sim-net`, `sim-cli` (binary `sim`, was `ssl-sim`) and
+> `sim-logtool` (was `ssl-logtool`); the protobuf code is in `proto`; `docs/` there is
+> `docs/sim/` here. The viewer and the calibration JSON files stayed behind.
+
 Measured with `ssl-logtool vision <logs...> --out docs/calibration/vision.json`
 (source: `crates/ssl-sim-logtool/src/vision/`). Every number below comes from
 that JSON; this file is the reading of it.

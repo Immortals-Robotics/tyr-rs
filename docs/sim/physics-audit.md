@@ -1,5 +1,10 @@
 # Physics audit (2026-12-25)
 
+> Written in the Simulator repository, before the move into this workspace. The crates are now
+> `sim` (was `ssl-sim-core`), `sim-net`, `sim-cli` (binary `sim`, was `ssl-sim`) and
+> `sim-logtool` (was `ssl-logtool`); the protobuf code is in `proto`; `docs/` there is
+> `docs/sim/` here. The viewer and the calibration JSON files stayed behind.
+
 Audit of `ssl-sim-core` at `587c7ab` against what four-wheel omnidirectional
 robots and a golf ball on carpet actually do. Method: read every model,
 derive what the equations imply, then run each claim as an experiment against

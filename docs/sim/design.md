@@ -1,5 +1,10 @@
 # Immortals SSL Simulator — Design
 
+> Written in the Simulator repository, before the move into this workspace. The crates are now
+> `sim` (was `ssl-sim-core`), `sim-net`, `sim-cli` (binary `sim`, was `ssl-sim`) and
+> `sim-logtool` (was `ssl-logtool`); the protobuf code is in `proto`; `docs/` there is
+> `docs/sim/` here. The viewer and the calibration JSON files stayed behind.
+
 Status: implemented (round 2, 2026-09-07). Supersedes `architecture.md`.
 See §10 for known gaps and deliberate deviations from this spec.
 
