@@ -41,7 +41,6 @@ pub struct Cfg {
     pub penalty_wait_spacing: f32,
     pub goalie: goalie::Cfg,
     pub defender: defender::Cfg,
-    pub attacker: attacker::Cfg,
     pub circle_ball: circle_ball::Cfg,
     pub placement: placement::Cfg,
     pub penalty_kick: penalty_kick::Cfg,
@@ -100,9 +99,7 @@ pub fn tick(ctx: &Ctx<'_>, know: &Know, me: &Me, role: &Role, tactic: &mut Tacti
             circle_ball::tick(ctx, me, away_from, kick, state, order);
         }
         (Role::BallPlacer { slot }, Tactic::Placer(state)) => placement::tick(ctx, me, slot, state, order),
-        (Role::PenaltyKicker, Tactic::PenaltyKicker(state)) => {
-            penalty_kick::tick(ctx, know, me, state, order)
-        }
+        (Role::PenaltyKicker, Tactic::PenaltyKicker(state)) => penalty_kick::tick(ctx, me, state, order),
         (Role::Supporter { zone, defensive }, _) => {
             // The zones of a tick that has none are gone: stay.
             let Some(zone) = know.zones.all.get(zone as usize) else { return };
@@ -124,7 +121,6 @@ pub fn tick(ctx: &Ctx<'_>, know: &Know, me: &Me, role: &Role, tactic: &mut Tacti
             order.look_at(me, ctx.field.opp_goal());
             let wait = skills::go_to_point(penalty_wait_position(ctx, index, count, ours), normal, order);
             wait.ball = BallKeepOut::Full;
-            wait.enter_own_penalty_area = true;
         }
         // The state belongs to another role: `Tactic::start` was not called for this one.
         // Standing still for a tick is the safe answer.
@@ -166,7 +162,7 @@ pub fn stop_wall_target(ctx: &Ctx<'_>) -> Vec2 {
 
 /// Roughly where the defence wall stands, for the cost of the role.
 pub fn defence_wall_start(ctx: &Ctx<'_>) -> Vec2 {
-    toward(ctx.ball_pos(), ctx.field.own_goal(), 700.0 + ctx.robot_radius())
+    toward(ctx.ball_pos(), ctx.field.own_goal(), ctx.cfg.skills.defend.wall_distance + ctx.robot_radius())
 }
 
 /// The point `distance` mm from `from` on the way to `to`. `from` itself when the two

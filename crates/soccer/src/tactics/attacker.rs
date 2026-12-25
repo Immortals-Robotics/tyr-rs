@@ -2,8 +2,8 @@
 //! attack decision says.
 
 use base::geom::Line;
+use base::math::PI;
 use base::{Angle, Record, Vec2};
-use config::Config as ConfigDerive;
 use record::item::Align;
 use record::{Color, draw};
 
@@ -14,9 +14,6 @@ use crate::know::open_angle::CenterFilter;
 use crate::order::Order;
 use crate::skills::kick::{kick_ball, one_touch, turn_and_shoot};
 use crate::skills::receive::{InterceptMem, has_imminent_impact, intercept, wait_for_ball};
-
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
-pub struct Cfg {}
 
 /// A ball faster than this is met on its way instead of being driven to, mm/s.
 const ROLLING_SPEED: f32 = 1000.0;
@@ -35,9 +32,9 @@ const LOST_WHILE_TURNING: f32 = 500.0;
 const MAX_WAIT_OFFSET: f32 = 1000.0;
 /// The largest angle at the robot between where the ball comes from and where it should go
 /// for a one-touch, rad. The front is flat: beyond this the ball slips off it.
-const MAX_ONE_TOUCH_ANGLE: f32 = core::f32::consts::FRAC_PI_3;
+const MAX_ONE_TOUCH_ANGLE: f32 = PI / 3.0;
 /// The ball rolls to its target by itself when its direction is off by less than this, rad.
-const ON_TARGET_ANGLE: f32 = core::f32::consts::PI / 12.0;
+const ON_TARGET_ANGLE: f32 = PI / 12.0;
 
 #[derive(Record, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(u8)]

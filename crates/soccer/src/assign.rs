@@ -22,8 +22,6 @@ pub struct Assignment {
     pub roles: [Option<Role>; MAX_ROBOTS],
     /// Required roles nobody could take.
     pub unfilled: FixedVec<Role, MAX_ROBOTS>,
-    /// Weighted seconds.
-    pub total_cost: f64,
 }
 
 /// Gives the roles of `formation` to the robots in `robots`, a mask by robot id. The roles a
@@ -42,7 +40,6 @@ pub fn solve(ctx: &Ctx<'_>, know: &Know, formation: &Formation, robots: u16) -> 
             Some(id) => out.roles[id.index()] = Some(Role::Goalie),
             None => {
                 let _ = out.unfilled.push(Role::Goalie);
-                out.total_cost += Role::Goalie.importance() as f64 * unfilled_penalty;
             }
         }
         debug_assert!(index < formation.required, "the goalkeeper is always required");
@@ -91,11 +88,9 @@ pub fn solve(ctx: &Ctx<'_>, know: &Know, formation: &Formation, robots: u16) -> 
         match robot {
             Some(id) => {
                 out.roles[id.index()] = Some(*role);
-                out.total_cost += costs[row][column];
             }
             None if row < required => {
                 let _ = out.unfilled.push(*role);
-                out.total_cost += role.importance() as f64 * unfilled_penalty;
             }
             None => {}
         }
@@ -268,5 +263,96 @@ mod tests {
                 assert!(now <= swapped + 1e-9, "rows {a} and {b}");
             }
         }
+    }
+
+    use base::Vec2;
+
+    use crate::know;
+    use crate::plays::Formation;
+    use crate::testing::{Scene, id};
+
+    fn solve_for(scene: &Scene, formation: &Formation, robots: u16) -> Assignment {
+        let ctx = scene.ctx();
+        let know = know::update(&mut know::Memory::default(), &ctx, robots.count_ones() as usize, true);
+        solve(&ctx, &know, formation, robots)
+    }
+
+    fn formation(required: &[Role], desired: &[Role]) -> Formation {
+        let mut formation = Formation::default();
+        assert!(formation.roles.extend_from_slice(required) == required.len());
+        assert!(formation.roles.extend_from_slice(desired) == desired.len());
+        formation.required = required.len();
+        formation
+    }
+
+    fn waiter(slot: u8, x: f32, y: f32) -> Role {
+        Role::Waiter { slot, target: Vec2::new(x, y), look_at: None }
+    }
+
+    #[test]
+    fn only_the_referees_keeper_keeps_the_goal() {
+        let mut scene = Scene::new();
+        scene.world.referee.goalkeepers[scene.ctx().team.index()] = Some(id(4));
+        // Robot 2 stands in the goal, the keeper far from it.
+        scene.us(2, -5900.0, 0.0);
+        scene.us(4, 3000.0, 2000.0);
+        let roles = formation(&[Role::Goalie, waiter(0, 3000.0, 2000.0)], &[]);
+        let out = solve_for(&scene, &roles, 0b1_0100);
+        assert_eq!(out.roles[4], Some(Role::Goalie));
+        assert_eq!(out.roles[2], Some(waiter(0, 3000.0, 2000.0)));
+        assert!(out.unfilled.is_empty());
+
+        // The keeper is not the AI's to command: the role stays empty, whoever stands near.
+        let out = solve_for(&scene, &roles, 0b0_0100);
+        assert_eq!(out.unfilled.as_slice(), [Role::Goalie]);
+        assert_eq!(out.roles[2], Some(waiter(0, 3000.0, 2000.0)));
+        assert_eq!(out.roles[4], None);
+    }
+
+    #[test]
+    fn required_roles_come_before_desired_ones_and_the_rest_is_reported() {
+        let required = [waiter(0, 0.0, 0.0), waiter(1, 1000.0, 0.0), waiter(2, 2000.0, 0.0)];
+        // Every robot stands on the desired role's place, which must not tempt the solver.
+        let desired = [waiter(3, -3000.0, 0.0)];
+        let roles = formation(&required, &desired);
+        for robots in 0..=5_usize {
+            let mut scene = Scene::new();
+            for robot in 0..robots {
+                scene.us(robot + 1, -3000.0, 200.0 * robot as f32);
+            }
+            let mask = ((1_u16 << robots) - 1) << 1;
+            let out = solve_for(&scene, &roles, mask);
+            let given = |role: &Role| out.roles.iter().flatten().filter(|other| *other == role).count();
+            let filled = required.iter().filter(|role| given(role) == 1).count();
+            assert_eq!(filled, robots.min(3), "{robots} robots");
+            assert_eq!(out.unfilled.len(), 3 - robots.min(3), "{robots} robots");
+            assert_eq!(given(&desired[0]), usize::from(robots > 3), "{robots} robots");
+            assert_eq!(out.roles.iter().flatten().count(), robots.min(4), "{robots} robots");
+        }
+    }
+
+    #[test]
+    fn a_robot_keeps_its_role_against_one_that_is_a_little_nearer() {
+        let role = waiter(0, 0.0, 0.0);
+        let roles = formation(&[], &[role]);
+        // Robot 1 has the role and is `behind` mm farther from its place than robot 2.
+        let holder = |behind: f32| {
+            let mut scene = Scene::new();
+            scene.us(1, -2000.0 - behind, 0.0);
+            scene.us(2, 2000.0, 0.0);
+            scene.roles[1] = Some(role);
+            let out = solve_for(&scene, &roles, 0b110);
+            out.roles.iter().position(|given| *given == Some(role)).expect("somebody waits")
+        };
+        // The bonus is 200 ms of driving.
+        assert_eq!(holder(50.0), 1);
+        assert_eq!(holder(300.0), 1);
+        assert_eq!(holder(1500.0), 2);
+        // The same with the roles' parameters changed in between, as they do every tick.
+        let mut scene = Scene::new();
+        scene.us(1, -2300.0, 0.0);
+        scene.us(2, 2000.0, 0.0);
+        scene.roles[1] = Some(waiter(0, 40.0, -30.0));
+        assert_eq!(solve_for(&scene, &roles, 0b110).roles[1], Some(role));
     }
 }

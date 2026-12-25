@@ -108,11 +108,12 @@ pub fn one_touch(
     // Where the ball's centre is when it touches the middle of the kicker.
     let reach = me.front + ctx.ball_radius();
 
-    // The robot moves the shortest way that puts its kicker into the ball's path.
     let aim = target.unwrap_or(ctx.field.opp_goal());
-    let kicker = me.position + (aim - me.position).normalize_or_zero() * reach;
-    let meet = Line::along(ball, ctx.ball_vel()).map_or(ball, |path| path.closest_point(kicker));
+    let path = Line::along(ball, ctx.ball_vel());
+    let on_path = |kicker: Vec2| path.map_or(ball, |path| path.closest_point(kicker));
 
+    // Roughly where the ball is met, to aim from.
+    let meet = on_path(me.position + (aim - me.position).normalize_or_zero() * reach);
     let to_target = match target {
         Some(target) => Angle::from_vec(target - meet),
         None => filter.add(open_angle::to_goal(ctx, meet, Some(me.id)).center),
@@ -122,6 +123,9 @@ pub fn one_touch(
         Kick::Chip { .. } | Kick::None => cfg.one_touch_kick_speed,
     };
     order.face = redirect_facing(cfg, ctx.ball_vel(), kick_speed, to_target);
+    // The robot moves the shortest way that puts its kicker, turned as it will be, into the
+    // ball's path. Once it is there this is where it stands, so it waits at rest.
+    let meet = on_path(me.position + order.face.to_vec() * reach);
     order.go(meet - order.face.to_vec() * reach, ctx.cfg.profiles.fast);
     // The ball stays at the kicker for an instant only: waiting for the angle would miss it.
     order.kick = kick;
@@ -189,7 +193,7 @@ pub fn dribble_to(ctx: &Ctx<'_>, me: &Me, direction: Angle, order: &mut Order) {
 
 /// The last step of circling the ball: drive into it and kick. `away_from` is the direction
 /// from the kick's target to the ball, so the robot faces the opposite way.
-pub fn circle_kick(ctx: &Ctx<'_>, _me: &Me, away_from: Angle, kick: Kick, order: &mut Order) {
+pub fn circle_kick(ctx: &Ctx<'_>, away_from: Angle, kick: Kick, order: &mut Order) {
     order.face = away_from.opposite();
     order.kick = kick;
     order.go(ctx.ball_pos(), ctx.cfg.profiles.calm);
@@ -344,6 +348,44 @@ mod tests {
         let naive = Angle::from_vec(redirected(&cfg, across, 6000.0, Angle::ZERO));
         assert!(naive.deg() > 10.0);
         assert_eq!(redirect_facing(&cfg, Vec2::ZERO, 6000.0, Angle::ZERO), Angle::ZERO);
+    }
+
+    #[test]
+    fn a_one_touch_at_a_target_sends_the_ball_there_and_waits_at_rest() {
+        let mut rng = Rng::new(5);
+        for case in 0..200 {
+            // A ball crossing in front of the robot, and a target well off its line.
+            let ball = Vec2::new(rng.range(2000.0, 5000.0), rng.range(-300.0, 300.0));
+            let velocity = Vec2::new(-rng.range(1500.0, 4000.0), 0.0);
+            let target = Vec2::new(rng.range(-1000.0, 3000.0), rng.range(2500.0, 4000.0));
+            let speed = 6000.0;
+            let mut position = Vec2::new(rng.range(-100.0, 100.0), rng.range(-100.0, 100.0));
+            let mut order = Order::new(&scene(position, Angle::ZERO, ball, velocity).me(1));
+            // The robot does as it is told, twice: the second order must be the first.
+            for step in 0..2 {
+                let scene = scene(position, Angle::ZERO, ball, velocity);
+                let me = scene.me(1);
+                order = Order::new(&me);
+                let kick = Kick::Flat { speed };
+                one_touch(&scene.ctx(), &me, &mut CenterFilter::default(), Some(target), kick, &mut order);
+                let stand = order.target().expect("a one-touch drives");
+                if step == 1 {
+                    assert!(stand.distance(position) < 1.0, "case {case}: the place moves on to {stand}");
+                }
+                position = stand;
+            }
+            let cfg = &crate::Config::default().skills.kick;
+            let scene = scene(position, Angle::ZERO, ball, velocity);
+            let meet = position + order.face.to_vec() * (scene.me(1).front + scene.ctx().ball_radius());
+            let leaves = Angle::from_vec(redirected(cfg, velocity, speed, order.face));
+            let wanted = Angle::from_vec(target - meet);
+            assert!(
+                leaves.distance(wanted) < Angle::from_deg(1.0).rad(),
+                "case {case}: {leaves}, not {wanted}"
+            );
+            // Facing the target would let the ball's own speed carry it wide.
+            assert!(order.face.distance(wanted) > Angle::from_deg(2.0).rad(), "case {case}");
+        }
     }
 
     #[test]

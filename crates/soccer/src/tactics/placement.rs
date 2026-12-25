@@ -62,8 +62,9 @@ const FORGOTTEN: Duration = Duration::from_secs(1);
 /// How exactly the robots take their places, mm.
 const ARRIVED: f32 = 20.0;
 /// How far from the ball slot 1 and slot 2 back off, to the robot's centre, mm. The rules ask
-/// for 500 mm to its edge. The two differ so that the robots never want the same place.
-const RETREAT: [f32; 2] = [600.0, 800.0];
+/// for 500 mm to its edge, which a robot that stops a little short must still keep. The two
+/// differ so that the robots never want the same place.
+const RETREAT: [f32; 2] = [700.0, 900.0];
 /// The least distance from a placed ball to a robot's edge, mm.
 const RULE_DISTANCE: f32 = 500.0;
 /// Radius around the ball for a robot that drives next to it without touching it, mm.

@@ -200,8 +200,13 @@ fn clear(ctx: &Ctx<'_>, know: &Know, me: &Me, order: &mut Order) {
     let angle = Angle::from_vec(ctx.field.opp_goal() - know.defense.ball_predicted);
     let kick = Kick::Chip { distance: ctx.cfg.tactics.goalie.clear_distance };
     skills::kick::kick_ball(ctx, me, angle, kick, true, order);
-    if let Request::Move(drive) = &mut order.drive {
-        drive.enter_own_penalty_area = true;
+    // The distance the game state asks of everyone is not for the keeper at a ball in its
+    // own area: at their penalty it would keep the keeper off a ball it has saved. The gap
+    // the kick itself wants on the way round the ball stays.
+    if let Request::Move(drive) = &mut order.drive
+        && let BallKeepOut::AtLeast { radius } = drive.ball
+    {
+        drive.ball = BallKeepOut::Exactly { radius };
     }
 }
 
@@ -348,6 +353,28 @@ mod tests {
         let target = run(&scene, &shot(&scene, hit), &mut state).target().unwrap();
         assert_eq!(state.phase, Phase::Dive);
         assert!((target.y - 700.0).abs() <= 90.0, "{target}");
+    }
+
+    #[test]
+    fn clears_a_saved_penalty_from_close_by() {
+        // TyrSharp's kick kept the distance of the game state (`Skills/KickBall.cs`, the
+        // dynamic ball obstacle), which at their penalty holds the keeper half a metre off.
+        let ball = Vec2::new(-5200.0, 300.0);
+        for game in [GameState::Running, GameState::Penalty { team: THEM, phase: PenaltyPhase::InPlay }] {
+            let mut scene = scene_with_ball(ball, Vec2::ZERO);
+            scene.game(game);
+            let mut lying = quiet(&scene, true);
+            lying.defense.keeper_should_clear = true;
+            let mut state = State::default();
+            let order = run(&scene, &lying, &mut state);
+            assert_eq!(state.phase, Phase::Clear);
+            let Request::Move(drive) = order.drive else { panic!("the keeper does not drive: {order:?}") };
+            assert!(drive.enter_own_penalty_area);
+            assert!(drive.target.distance(ball) < 200.0, "{game:?}: {}", drive.target);
+            // Nothing that navigation widens to the stop distance.
+            let own = matches!(drive.ball, BallKeepOut::Exactly { radius } if radius < 100.0);
+            assert!(own || drive.ball == BallKeepOut::Never, "{game:?}: {:?}", drive.ball);
+        }
     }
 
     #[test]

@@ -112,7 +112,7 @@ pub fn tick(ctx: &Ctx<'_>, me: &Me, away_from: Angle, kick: Kick, state: &mut St
             let target = ball + next_on_circle(cfg.radius, away_from, offset, &mut state.way);
             order.go(target, profiles.normal);
         }
-        Phase::Kick => skills::kick::circle_kick(ctx, me, away_from, kick, order),
+        Phase::Kick => skills::kick::circle_kick(ctx, away_from, kick, order),
     }
     draw::text(
         me.position + Vec2::new(0.0, 300.0),
@@ -122,6 +122,10 @@ pub fn tick(ctx: &Ctx<'_>, me: &Me, away_from: Angle, kick: Kick, state: &mut St
         format_args!("{:?}", state.phase),
     );
 }
+
+/// A robot that drives in to kick goes back to circling when it is this many times the kick
+/// angle off the line: more than it wobbles on the way in, less than a change of target.
+const KICK_OFF_LINE: f32 = 3.0;
 
 /// Goes to the next phase if it is time to. False when the phase stays.
 fn advance(cfg: &Cfg, now: Timestamp, distance: f32, offset: Angle, kick: Kick, state: &mut State) -> bool {
@@ -140,8 +144,12 @@ fn advance(cfg: &Cfg, now: Timestamp, distance: f32, offset: Angle, kick: Kick, 
             cfg.kick_hold,
         ),
         Phase::Kick if left(cfg.radius) => (Some(Phase::Close), false, Duration::ZERO),
-        // The kick was called off: driving on would push the ball away.
-        Phase::Kick => ((kick == Kick::None).then_some(Phase::Circle), false, Duration::ZERO),
+        // The kick was called off, or is wanted in another direction now: driving on would
+        // push the ball where nobody chose.
+        Phase::Kick => {
+            let off_line = offset.abs_rad() > KICK_OFF_LINE * cfg.kick_angle.abs_rad();
+            ((kick == Kick::None || off_line).then_some(Phase::Circle), false, Duration::ZERO)
+        }
     };
     let next = if back.is_some() {
         back
@@ -313,5 +321,30 @@ mod tests {
             assert_eq!(order.kick, Kick::None);
             assert!(run.position().length() > 112.0, "the robot pushes the ball");
         }
+    }
+
+    #[test]
+    fn a_kick_in_another_direction_starts_with_going_round_again() {
+        // The target of a free kick is a team mate or a zone, and can change in the last
+        // moment. The role stays the same, so nothing else restarts the circling.
+        let mut run = Run::new(Vec2::new(140.0, 0.0), Angle::ZERO, SHOT);
+        while run.state.phase != Phase::Kick {
+            run.step();
+        }
+        run.away_from = Angle::from_deg(60.0);
+        let mut kicked_from = None;
+        for _ in 0..300 {
+            let order = run.step();
+            let bearing = Angle::from_vec(run.position());
+            // Not through the ball on the way round.
+            assert!(run.position().length() > 112.0, "the robot pushes the ball at {bearing}");
+            if order.kick != Kick::None {
+                kicked_from = Some(bearing);
+                break;
+            }
+        }
+        let bearing = kicked_from.unwrap_or_default();
+        assert!(bearing.distance(run.away_from) < Angle::from_deg(15.0).rad(), "kicking from {bearing}");
+        assert!(kicked_from.is_some(), "the robot never got to kick: {:?}", run.state);
     }
 }

@@ -7,7 +7,6 @@ use config::Config as ConfigDerive;
 use nav::BallKeepOut;
 
 use crate::ctx::{Ctx, Game, Me};
-use crate::know::Know;
 use crate::know::open_angle::{self, CenterFilter};
 use crate::order::Order;
 use crate::skills;
@@ -45,7 +44,7 @@ pub struct State {
     aim: CenterFilter,
 }
 
-pub fn tick(ctx: &Ctx<'_>, _know: &Know, me: &Me, state: &mut State, order: &mut Order) {
+pub fn tick(ctx: &Ctx<'_>, me: &Me, state: &mut State, order: &mut Order) {
     match kick(ctx, me, state) {
         Some((angle, kick)) => skills::kick::kick_ball(ctx, me, angle, kick, false, order),
         None => wait_behind_ball(ctx, me, order),
@@ -91,7 +90,6 @@ mod tests {
     use nav::Request;
 
     use super::*;
-    use crate::know;
     use crate::testing::{Scene, US};
 
     fn scene(ball: Vec2, phase: PenaltyPhase) -> Scene {
@@ -110,9 +108,8 @@ mod tests {
             let ball = rng.in_rect(Vec2::new(-3000.0, -2000.0), Vec2::new(4000.0, 2000.0));
             let scene = scene(ball, PenaltyPhase::Prepare);
             let (ctx, me) = (scene.ctx(), scene.me(3));
-            let know = know::update(&mut know::Memory::default(), &ctx, 1, true);
             let mut order = Order::new(&me);
-            tick(&ctx, &know, &me, &mut State::default(), &mut order);
+            tick(&ctx, &me, &mut State::default(), &mut order);
             assert_eq!(order.kick, Kick::None);
             assert_eq!(order.dribbler, None);
             let Request::Move(drive) = order.drive else { panic!("told to drive") };
