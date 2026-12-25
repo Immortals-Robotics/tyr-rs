@@ -26,7 +26,7 @@ impl Default for Robot {
 pub enum Sighting {
     /// The robot is still where it was.
     Known,
-    /// Open a connection to this robot.
+    /// This robot can be commanded from now on.
     New(RobotId),
     /// The sender claims the id of a robot that is alive at another address. Nothing has changed.
     Conflict(RobotId),
@@ -35,7 +35,7 @@ pub enum Sighting {
 /// Takes in one datagram.
 ///
 /// An address keeps its id until [`expire`] removes the robot. So two robots set to one id do not take
-/// the connection from each other, and one that really has a new address waits for the old one to
+/// the commands from each other, and one that really has a new address waits for the old one to
 /// expire.
 pub fn on_datagram(
     robots: &mut RobotArray<Robot>,

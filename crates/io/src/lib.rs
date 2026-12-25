@@ -12,4 +12,3 @@ pub mod net;
 pub mod netif;
 pub mod robots;
 pub mod udp;
-pub mod zmq;

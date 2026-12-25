@@ -14,6 +14,7 @@ The agreed design documents:
 - Architecture: https://claude.ai/artifact/DXoLoDWiRe4sWWwDqQ3fPP
 - Dependencies: https://claude.ai/artifact/6NaBHAREMWq5xmiyhhfNgS
 - TyrSharp GUI audit (what the stack must offer the GUI): https://claude.ai/artifact/PLyxpxcpgGpWdf7Z5XxWSK
+- The robot link, as the firmware has to implement it: `docs/robot-link.md`
 
 ## Commands
 

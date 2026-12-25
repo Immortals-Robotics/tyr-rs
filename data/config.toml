@@ -87,11 +87,8 @@ team = "Yellow"
 # UDP port on which robots announce themselves. From 1 to 65535
 discovery_port = 5669
 
-# TCP port of a robot that takes its commands. From 1 to 65535
+# UDP port on which a robot takes its commands. From 1 to 65535
 command_port = 5671
-
-# TCP port of a robot that reports its status. From 1 to 65535
-status_port = 5670
 
 # Also send to the radio base station, for the older robots
 radio = false
@@ -121,8 +118,9 @@ max_dribbler_force = 20.0
 max_kick_speed = 6500.0
 
 # Elevation at which a chipped ball leaves the robot. In simulation we choose it, and 45° carries
-# furthest for its speed and is least sensitive to an error in the angle. For real robots it only
-# scales the chipper gain. In degrees. From 10.0 to 80.0
+# furthest for its speed and is least sensitive to an error in the angle. The newer robots are
+# asked for a launch speed, so for them it has to be the angle of their chipper. For the older
+# ones it only scales the chipper gain. In degrees. From 10.0 to 80.0
 chip_angle = 45.0
 
 [link.sim]
@@ -165,24 +163,13 @@ gain = 20.0
 # Power at no speed
 offset = 0.0
 
-[link.zmq]
-
-# Factor on the speed the robot is asked for. From TyrSharp, which does not say why. From 0.1 to
-# 3.0
-velocity_gain = 1.2
+[link.udp]
 
 # Force on the dribbler from which a ball at the light barrier counts as held. In N. From 0.0 to
 # 20.0
 contact_force = 1.0
 
-# What one unit of the robot's accelerometer stands for. Assumes that it reports m/s²: a robot at
-# rest then shows 9810 upwards. In mm/s²
-imu_acceleration_unit = 1000.0
-
-# What one unit of the robot's gyroscope stands for. Assumes that it reports rad/s. In rad/s
-imu_gyro_unit = 1.0
-
-[link.zmq.kickers]
+[link.udp.kickers]
 
 # The robots whose flat kicker has been measured. The others use `flat`
 flat_by_robot = {}
@@ -190,18 +177,18 @@ flat_by_robot = {}
 # The robots whose chipper has been measured. The others use `chip`
 chip_by_robot = {}
 
-[link.zmq.kickers.flat]
+[link.udp.kickers.flat]
 
 # Power per m/s
-gain = 0.7
+gain = 1.0
 
 # Power at no speed
 offset = 0.0
 
-[link.zmq.kickers.chip]
+[link.udp.kickers.chip]
 
 # Power per m/s
-gain = 0.0
+gain = 1.0
 
 # Power at no speed
-offset = 5.0
+offset = 0.0

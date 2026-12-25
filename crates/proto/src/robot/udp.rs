@@ -526,12 +526,24 @@ mod tests {
         out
     }
 
-    /// Bytes worked out by hand from the tables in `docs/robot-link.md`.
+    /// The bytes that `docs/robot-link.md` prints after `intro` in its examples, which the firmware
+    /// is tested with.
+    fn documented(intro: &str) -> Vec<u8> {
+        let doc = include_str!("../../../../docs/robot-link.md");
+        let (_, examples) = doc.split_once("## Examples").unwrap();
+        let (_, rest) = examples.split_once(intro).unwrap();
+        let bytes = rest.split('`').find(|text| text.trim_start().starts_with("49 4d")).unwrap();
+        bytes.split_whitespace().map(|byte| u8::from_str_radix(byte, 16).unwrap()).collect()
+    }
+
+    /// The bytes in this test and the next two are worked out by hand from the tables in
+    /// `docs/robot-link.md`.
     #[test]
     fn beacon_layout() {
         let mut out = [0xaa; Beacon::LEN];
         assert_eq!(Beacon { robot: 7 }.encode(&mut out), 5);
         assert_eq!(out, [b'I', b'M', 1, 1, 7]);
+        assert_eq!(out[..], documented("A beacon of robot"));
         assert_eq!(Beacon::decode(&out), Ok(Beacon { robot: 7 }));
         assert_eq!(Beacon::decode(b"IM\x01\x01\x0fmore"), Ok(Beacon { robot: 15 }));
     }
@@ -554,6 +566,7 @@ mod tests {
             0x00, 0x00, 0xa0, 0x40, // 5
         ];
         assert_eq!(bytes(&driving()), expected);
+        assert_eq!(expected[..], documented("A command to robot"));
         assert_eq!(Command::decode(&expected), Ok(driving()));
     }
 
@@ -580,6 +593,7 @@ mod tests {
         };
         let mut out = [0xaa; Status::LEN];
         assert_eq!(status.encode(&mut out), 104);
+        assert_eq!(out[..], documented("A status of robot"));
         #[rustfmt::skip]
         let head = [
             b'I', b'M', 1, 3, 3,

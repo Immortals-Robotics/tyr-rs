@@ -83,10 +83,8 @@ pub fn expire(feedback: &mut Feedback, now: Timestamp, max_age: Duration) {
 #[cfg(test)]
 mod tests {
     use base::TeamColor;
-    use proto::robot::zmq::{
-        DiagStatus, DribblerFeedbackStatus, ImuStatus, IrSensorStatus, MikonaStatus, PowerStatus, RobotInfo,
-    };
     use proto::sim;
+    use testkit::assert_close;
 
     use super::*;
 
@@ -134,79 +132,99 @@ mod tests {
         assert_eq!(feedback.robots.ids().collect::<Vec<_>>(), [id(1), id(2)]);
     }
 
+    fn convert(status: Status) -> RobotFeedback {
+        robot_status(&status, at(9), &UdpCfg::default()).unwrap()
+    }
+
     #[test]
-    fn status_messages_add_up() {
-        let cfg = ZmqCfg::default();
-        let mut robot = RobotFeedback::default();
-        let mut apply = |ms, status| {
-            robot_status(&status, at(ms), &cfg, &mut robot).unwrap();
-            robot
+    fn a_status_in_our_units() {
+        let robot = convert(Status {
+            ball: true,
+            battery: 25.2,
+            kicker_voltage: 180.0,
+            dribbler_force: 1.5,
+            temperature: 41.5,
+            acceleration: [1.0, -0.5, 9.81],
+            angular_velocity: [0.25, 0.5, -2.0],
+            motor_target: [1.0, 2.0, 3.0, 4.0, 5.0],
+            motor_actual: [-1.0, -2.0, -3.0, -4.0, -5.0],
+            ..Status::default()
+        });
+        assert_eq!((robot.time, robot.ir_blocked, robot.dribbler_force), (at(9), Some(true), Some(1.5)));
+        assert_eq!((robot.battery, robot.temperature), (Some(25.2), Some(41.5)));
+        let imu = robot.imu.unwrap();
+        assert_close!(imu.acceleration.x, 1000.0, 0.01);
+        assert_close!(imu.acceleration.y, -500.0, 0.01);
+        assert_close!(imu.acceleration.z, 9810.0, 0.01);
+        assert_eq!(imu.angular_velocity, Vec3::new(0.25, 0.5, -2.0));
+        assert_eq!(robot.kicker.unwrap().voltage, 180.0);
+        let motors = [1.0, 2.0, 3.0, 4.0, 5.0].map(|speed| Motor { target: speed, actual: -speed });
+        assert_eq!(robot.motors.as_slice(), motors);
+    }
+
+    #[test]
+    fn contact_takes_the_barrier_and_the_force() {
+        let contact = |ball, dribbler_force, contact_force| {
+            let cfg = UdpCfg { contact_force, ..UdpCfg::default() };
+            let status = Status { ball, dribbler_force, ..Status::default() };
+            let robot = robot_status(&status, at(1), &cfg).unwrap();
+            assert_eq!((robot.ir_blocked, robot.dribbler_force), (Some(ball), Some(dribbler_force)));
+            robot.ball_contact
         };
-        let ir = |blocked| Status::IrSensor(IrSensorStatus { blocked });
-        let force = |actual_force| Status::DribblerFeedback(DribblerFeedbackStatus { actual_force });
-        // Contact takes both sensors, in either order.
-        assert!(!apply(1, ir(true)).ball_contact);
-        assert!(apply(2, force(1.0)).ball_contact);
-        assert!(!apply(3, force(0.9)).ball_contact);
-        assert!(!apply(4, ir(false)).ball_contact);
-        assert!(!apply(5, force(3.0)).ball_contact);
-        let result = apply(6, ir(true));
-        assert!(result.ball_contact);
-        assert_eq!((result.ir_blocked, result.dribbler_force), (Some(true), Some(3.0)));
-        assert_eq!((result.battery, result.temperature), (None, None));
-
-        apply(7, Status::Power(PowerStatus { v24_voltage: 25.2, ..Default::default() }));
-        apply(8, Status::Diag(DiagStatus { imu_temp: 41.5, ..Default::default() }));
-        apply(9, Status::Imu(ImuStatus { accel_z: 9.81, gyro_z: -2.0, ..Default::default() }));
-        let done = MikonaStatus { done: true, voltage: 180.0, ..Default::default() };
-        apply(10, Status::Mikona(done));
-        let result = apply(11, Status::Info(RobotInfo::default()));
-        assert!(result.ball_contact, "the other readings stay");
-        assert_eq!((result.battery, result.temperature, result.time), (Some(25.2), Some(41.5), at(11)));
-        let imu = result.imu.unwrap();
-        testkit::assert_close!(imu.acceleration.z, 9810.0, 0.01);
-        assert_eq!(imu.angular_velocity, Vec3::new(0.0, 0.0, -2.0));
-        let kicker = result.kicker.unwrap();
-        assert_eq!((kicker.state, kicker.voltage, kicker.fault), (KickerState::Charged, 180.0, false));
-
-        let state = |status| apply(12, Status::Mikona(status)).kicker.unwrap();
-        let mut state = state;
-        assert_eq!(state(MikonaStatus { charging: true, ..done }).state, KickerState::Charging);
-        assert_eq!(state(MikonaStatus { discharging: true, ..done }).state, KickerState::Discharging);
-        let faulty = MikonaStatus { fault: true, fault_kick_b_no_drop: true, ..Default::default() };
-        let kicker = state(faulty);
-        assert_eq!((kicker.state, kicker.fault), (KickerState::Idle, true));
-        assert_eq!(kicker.faults, KickerFaults { kick_b_no_drop: true, ..Default::default() });
+        assert!(contact(true, 1.0, 1.0));
+        assert!(!contact(true, 0.9, 1.0));
+        assert!(!contact(false, 3.0, 1.0));
+        assert!(!contact(false, 0.0, 0.0));
+        assert!(!contact(true, 1.0, 1.1), "the force is a setting");
+        assert!(contact(true, 0.0, 0.0), "at 0 the barrier alone decides");
     }
 
     #[test]
-    fn motors_from_the_wire() {
-        // Field 2 twice: { target: 1, actual: 2 } and { target: -3 }.
-        let payload =
-            [0x12, 10, 0x0d, 0, 0, 0x80, 0x3f, 0x15, 0, 0, 0, 0x40, 0x12, 5, 0x0d, 0, 0, 0x40, 0xc0];
-        let status = Status::decode(&[1], &payload).unwrap();
-        let mut robot = RobotFeedback::default();
-        robot_status(&status, at(1), &ZmqCfg::default(), &mut robot).unwrap();
-        let expected = [Motor { target: 1.0, actual: 2.0 }, Motor { target: -3.0, actual: 0.0 }];
-        assert_eq!(robot.motors.as_slice(), expected);
+    fn the_kicker_state_and_each_fault() {
+        for (wire, ours) in [
+            (udp::KickerState::Idle, KickerState::Idle),
+            (udp::KickerState::Charging, KickerState::Charging),
+            (udp::KickerState::Charged, KickerState::Charged),
+            (udp::KickerState::Discharging, KickerState::Discharging),
+        ] {
+            let kicker = convert(Status { kicker: wire, ..Status::default() }).kicker.unwrap();
+            assert_eq!(kicker, Kicker { state: ours, ..Kicker::default() });
+        }
+        let none = KickerFaults::default();
+        for (bit, fault, faults) in [
+            (Status::FAULT, true, none),
+            (Status::FAULT_INVALID_COMMAND, false, KickerFaults { invalid_command: true, ..none }),
+            (Status::FAULT_CHARGE_TIMEOUT, false, KickerFaults { charge_timeout: true, ..none }),
+            (Status::FAULT_DISCHARGE_STUCK, false, KickerFaults { discharge_stuck: true, ..none }),
+            (Status::FAULT_FLAT_NO_DROP, false, KickerFaults { kick_a_no_drop: true, ..none }),
+            (Status::FAULT_CHIP_NO_DROP, false, KickerFaults { kick_b_no_drop: true, ..none }),
+            (0xc0, false, none),
+        ] {
+            let kicker = convert(Status { kicker_faults: bit, ..Status::default() }).kicker.unwrap();
+            assert_eq!((kicker.fault, kicker.faults), (fault, faults), "bit {bit}");
+        }
     }
 
     #[test]
-    fn a_status_that_is_not_finite_changes_nothing() {
-        let before = RobotFeedback { battery: Some(24.0), time: at(5), ..Default::default() };
-        for bad in [f32::NAN, f32::INFINITY] {
+    fn a_status_that_is_not_finite_is_an_error() {
+        let good = Status::default();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             for status in [
-                Status::Imu(ImuStatus { accel_x: bad, ..Default::default() }),
-                Status::Imu(ImuStatus { gyro_y: bad, ..Default::default() }),
-                Status::Power(PowerStatus { v24_voltage: bad, ..Default::default() }),
-                Status::Mikona(MikonaStatus { voltage: bad, ..Default::default() }),
-                Status::Diag(DiagStatus { imu_temp: bad, ..Default::default() }),
-                Status::DribblerFeedback(DribblerFeedbackStatus { actual_force: bad }),
+                Status { battery: bad, ..good },
+                Status { kicker_voltage: bad, ..good },
+                Status { dribbler_force: bad, ..good },
+                Status { temperature: bad, ..good },
+                Status { acceleration: [bad, 0.0, 0.0], ..good },
+                Status { angular_velocity: [0.0, bad, 0.0], ..good },
+                Status { motor_target: [0.0, 0.0, 0.0, 0.0, bad], ..good },
+                Status { motor_actual: [bad, 0.0, 0.0, 0.0, 0.0], ..good },
+                // Finite in m/s² and not in mm/s².
+                Status { acceleration: [0.0, 0.0, f32::MAX], ..good },
             ] {
-                let mut robot = before;
-                assert!(robot_status(&status, at(9), &ZmqCfg::default(), &mut robot).is_err());
-                assert_eq!(robot, before);
+                let result = robot_status(&status, at(9), &UdpCfg::default());
+                assert_eq!(result, Err(Error::Value("robot status")), "{status:?}");
             }
         }
+        assert!(robot_status(&good, at(9), &UdpCfg::default()).is_ok());
     }
 }

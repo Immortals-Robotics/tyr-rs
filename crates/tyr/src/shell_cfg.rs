@@ -11,6 +11,7 @@ use base::time::Duration;
 use config::{Change, Config, Problem, SaveTo, Shared, Source, Store};
 
 use io::convert::LinkCfg;
+use proto::robot::udp;
 
 use crate::safety::MAX_PANIC_LIMIT;
 
@@ -113,7 +114,7 @@ pub struct RecordingCfg {
     pub max_size: u32,
 }
 
-/// The league's groups and ports, and TyrSharp's for our own robots.
+/// The league's groups and ports, and those of our own robots, which `docs/robot-link.md` names.
 #[derive(Config, Clone, Copy, Debug, PartialEq)]
 pub struct NetworkCfg {
     /// Multicast group and port of SSL-Vision, or an address of this machine that it sends to
@@ -161,14 +162,11 @@ pub struct RobotsCfg {
     #[config(default = TeamColor::Yellow, user, restart = "process")]
     pub team: TeamColor,
     /// UDP port on which robots announce themselves
-    #[config(default = 5669, range = 1..=65535, restart = "process")]
+    #[config(default = udp::DISCOVERY_PORT, range = 1..=65535, restart = "process")]
     pub discovery_port: u16,
-    /// TCP port of a robot that takes its commands
-    #[config(default = 5671, range = 1..=65535, restart = "process")]
+    /// UDP port on which a robot takes its commands
+    #[config(default = udp::COMMAND_PORT, range = 1..=65535, restart = "process")]
     pub command_port: u16,
-    /// TCP port of a robot that reports its status
-    #[config(default = 5670, range = 1..=65535, restart = "process")]
-    pub status_port: u16,
     /// Also send to the radio base station, for the older robots
     #[config(default = false, user, restart = "process")]
     pub radio: bool,

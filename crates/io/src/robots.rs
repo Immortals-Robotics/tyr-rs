@@ -45,6 +45,9 @@ impl Peer {
             if now - since >= REARM {
                 self.arm(fired);
             }
+        } else {
+            // A robot that restarted has not fired it, and may fire it once more.
+            self.fired_at = None;
         }
         command.kick_id = self.kick_id;
     }
@@ -146,6 +149,22 @@ mod tests {
         assert_eq!(stamped(&mut peer, kicking(), 6, 500).kick_id, 2, "and that one has not been fired");
     }
 
+    /// Prevents: a robot reports a kick, restarts and fires the same id once more, and the next
+    /// kick is armed at once, into the ball that is just leaving.
+    #[test]
+    fn a_kick_that_a_restarted_robot_fires_again_counts_from_then() {
+        let mut peer = Peer::default();
+        assert_eq!(stamped(&mut peer, kicking(), 1, 0).kick_id, 1);
+        assert!(fired(&mut peer, 1, 1, 5));
+        assert_eq!(stamped(&mut peer, kicking(), 2, 10).kick_id, 1);
+        assert!(fired(&mut peer, 1, 0, 200), "it is back, and has fired nothing");
+        assert_eq!(stamped(&mut peer, kicking(), 3, 210).kick_id, 1);
+        assert!(fired(&mut peer, 2, 1, 215));
+        assert_eq!(stamped(&mut peer, kicking(), 4, 220).kick_id, 1);
+        assert_eq!(stamped(&mut peer, kicking(), 5, 319).kick_id, 1);
+        assert_eq!(stamped(&mut peer, kicking(), 6, 320).kick_id, 2);
+    }
+
     #[test]
     fn an_id_is_never_the_one_the_robot_has_done() {
         let mut peer = Peer::default();
@@ -213,7 +232,9 @@ mod tests {
             let (mut peer, mut robot) = (Peer::default(), Firmware::new(3));
             let (mut down, mut up) = (vec![], vec![]);
             let mut seq = 0;
-            let (mut armed, mut kicks) = (0u32, 0u32);
+            let mut armed = 0;
+            // By episode, with the pause after each, in which its last commands still arrive.
+            let mut kicks = [0; 5];
             let mut last_id = 0;
             // What the robot last accepted, and the newest halt that it must not go back behind.
             let (mut obeyed, mut halted_from) = (0, None);
@@ -250,8 +271,9 @@ mod tests {
                     assert!(robot.command(now as u64).is_none(), "seed {seed}: it moves after a halt");
                 }
                 // The ball is at the kicker all the time.
-                kicks += u32::from(robot.kick(now as u64).is_some());
-                assert!(kicks <= armed, "seed {seed}: {kicks} kicks for {armed} that were armed");
+                kicks[(now as usize + 400) / 800] += u32::from(robot.kick(now as u64).is_some());
+                let total: u32 = kicks.iter().sum();
+                assert!(total <= armed, "seed {seed}: {total} kicks for {armed} that were armed");
                 if now % 10 == 5
                     && let Some(status) = robot.status(now as u64, &Status::default())
                 {
@@ -263,9 +285,13 @@ mod tests {
                     peer.on_status(&Status::decode(&bytes).unwrap(), SESSION, at(now));
                 }
             }
-            // Three episodes of 400 ms. In each the first kick fires as soon as one command gets
-            // through, and more follow only after the robot's report came back.
-            assert!(kicks >= 3, "seed {seed}: {kicks} kicks");
+            // An episode is 40 commands, and the first one to get through fires. The next id is armed
+            // 100 ms after a tick that knew of the kick, so at least 110 ms after the one before:
+            // four fit in. Without losses it takes at most 170 ms (30 there, 10 to the next status,
+            // 30 back, the tick after that, and the 100), so at least three do.
+            let least = if loss == 0.0 { 3 } else { 1 };
+            assert!(kicks[1..4].iter().all(|n| (least..=4).contains(n)), "seed {seed}: {kicks:?}");
+            assert_eq!((kicks[0], kicks[4]), (0, 0), "seed {seed}: a kick that nobody asked for");
             assert!(robot.command(3000).is_none(), "seed {seed}");
         });
     }
