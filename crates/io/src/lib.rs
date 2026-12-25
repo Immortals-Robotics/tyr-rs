@@ -6,6 +6,7 @@ pub mod convert;
 pub mod gamelog;
 
 // Sockets.
+pub mod control;
 pub mod discovery;
 pub mod net;
 pub mod netif;
