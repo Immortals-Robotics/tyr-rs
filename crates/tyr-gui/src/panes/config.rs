@@ -10,7 +10,7 @@ use egui::{Color32, FontId, TextStyle, Ui};
 use toml_edit::{Array, Item, Table, Value, value};
 
 use super::{Cx, Session};
-use crate::cfg::{Change, Recorded, ValueChange};
+use crate::cfg::{Change, Recorded, Toml, ValueChange};
 use crate::widgets::search::{self, Query};
 use crate::widgets::table::{self, Column, Row as TableRow, Spec, TableState};
 use crate::widgets::{copy_item, tree_cell};
@@ -173,8 +173,9 @@ fn rebuild(state: &mut State) {
 
 fn entry_matches(recorded: &Recorded, index: usize, query: &Query) -> bool {
     let entry = &recorded.entries[index];
-    let raw = recorded.values[index].as_deref().unwrap_or("");
-    let shown = display(entry, raw);
+    let value = recorded.values[index].as_ref();
+    let raw = value.map_or("", |value| &value.text);
+    let shown = value.map_or(String::new(), |value| display(entry, value));
     let mut texts = vec![entry.path.as_str(), &entry.doc, raw, &shown];
     texts.extend(entry.groups.iter().map(String::as_str));
     query.matches(&texts)
@@ -268,7 +269,7 @@ fn change_rows(recorded: &Recorded, query: &Query, sort: Option<(usize, bool)>) 
     let passes = |change: &Change| {
         let ValueChange { path, old, new, source } = &change.value;
         let doc = recorded.find(path).map_or("", |entry| &entry.doc);
-        query.matches(&[path, old, new, source, doc])
+        query.matches(&[path, &old.text, &new.text, source, doc])
     };
     let mut rows: Vec<usize> = (0..changes.len()).filter(|index| passes(&changes[*index])).collect();
     if let Some((column, descending)) = sort {
@@ -276,8 +277,8 @@ fn change_rows(recorded: &Recorded, query: &Query, sort: Option<(usize, bool)>) 
             let change = &changes[index].value;
             match column {
                 1 => &change.path,
-                2 => &change.old,
-                3 => &change.new,
+                2 => &change.old.text,
+                3 => &change.new.text,
                 _ => &change.source,
             }
         };
@@ -342,7 +343,7 @@ fn values_table(ui: &mut Ui, session: &Session<'_>, state: &mut State) {
                     }
                     ui.weak(count(*values, "value"));
                 });
-                row.response.context_menu(|ui| copy_item(ui, "Copy path", || path.to_string()));
+                row.response.context_menu(|ui| copy_item(ui, "Copy path", || path.clone()));
             }
             Row::Entry { index, depth } => entry_row(row, session, recorded, *index, *depth, &font),
         }
@@ -365,13 +366,13 @@ fn entry_row(
     font: &FontId,
 ) {
     let entry = &recorded.entries[index];
-    let raw = recorded.values[index].as_deref();
+    let value = recorded.values[index].as_ref();
     let modified = recorded.is_modified(index);
     row.cell(|ui| {
         let color = ui.visuals().text_color();
         tree_cell(ui, depth, None, last_step(&entry.path), font, color);
     });
-    row.cell(|ui| value_cell(ui, entry, raw, modified, font));
+    row.cell(|ui| value_cell(ui, entry, value, modified, font));
     row.cell(|ui| {
         let weak = ui.visuals().weak_text_color();
         let mut notes = Notes::new(ui, font);
@@ -382,7 +383,7 @@ fn entry_row(
             notes.add(&text, CHANGED);
         }
         if modified {
-            notes.add(&format!("default {}", display(entry, &entry.default)), MODIFIED);
+            notes.add(&format!("default {}", display(entry, &recorded.defaults[index])), MODIFIED);
         }
         if entry.user {
             notes.add("per machine", weak);
@@ -393,37 +394,22 @@ fn entry_row(
     });
     row.response.clone().on_hover_ui_at_pointer(|ui| entry_tooltip(ui, session, recorded, index));
     row.response.context_menu(|ui| {
-        if let Some(raw) = raw {
-            copy_item(ui, "Copy value", || raw.to_string());
+        if let Some(value) = value {
+            copy_item(ui, "Copy value", || value.text.clone());
         }
-        copy_item(ui, "Copy path", || entry.path.to_string());
+        copy_item(ui, "Copy path", || entry.path.clone());
         copy_item(ui, "Copy as a line of a config file", || {
-            format!("{} = {}", entry.path, raw.unwrap_or(""))
+            format!("{} = {}", entry.path, value.map_or("", |value| &value.text))
         });
     });
 }
 
 /// The value of an entry. This is where an editor for a kind goes; for now every kind is text.
-fn value_cell(ui: &mut Ui, entry: &Entry, raw: Option<&str>, modified: bool, font: &FontId) {
+fn value_cell(ui: &mut Ui, entry: &Entry, value: Option<&Toml>, modified: bool, font: &FontId) {
     let color = if modified { MODIFIED } else { ui.visuals().text_color() };
-    let Some(raw) = raw else {
-        return paint(ui, "not recorded", font, ui.visuals().weak_text_color());
-    };
-    match &entry.kind {
-        Kind::Bool
-        | Kind::Int { .. }
-        | Kind::Float
-        | Kind::Duration
-        | Kind::Angle
-        | Kind::Vec2
-        | Kind::Address
-        | Kind::Text { .. }
-        | Kind::Enum(_)
-        | Kind::Array { .. }
-        | Kind::List { .. }
-        | Kind::PerRobot(_)
-        | Kind::Optional(_)
-        | Kind::Struct(_) => paint(ui, &display(entry, raw), font, color),
+    match value {
+        Some(value) => paint(ui, &display(entry, value), font, color),
+        None => paint(ui, "not recorded", font, ui.visuals().weak_text_color()),
     }
 }
 
@@ -474,13 +460,13 @@ fn entry_tooltip(ui: &mut Ui, session: &Session<'_>, recorded: &Recorded, index:
             ui.label(text);
             ui.end_row();
         };
-        if let Some(raw) = &recorded.values[index] {
-            line("Value", &display(entry, raw));
+        if let Some(value) = &recorded.values[index] {
+            line("Value", &display(entry, value));
         }
         if let Some(running) = recorded.initial[index].as_ref().filter(|_| recorded.is_pending(index)) {
             line("In effect", &format!("{}, until a restart", display(entry, running)));
         }
-        line("Default", &display(entry, &entry.default));
+        line("Default", &display(entry, &recorded.defaults[index]));
         line("Type", &kind_in_words(&entry.kind));
         if let Some((min, max)) = &entry.range {
             line("Range", &format!("{} to {}", scalar(entry, min), scalar(entry, max)));
@@ -543,7 +529,7 @@ fn changes_table(ui: &mut Ui, cx: &mut Cx<'_>, session: &Session<'_>, state: &mu
         } else {
             (style.visuals.weak_text_color(), style.visuals.weak_text_color())
         };
-        let show = |raw: &str| entry.map_or_else(|| raw.to_string(), |entry| display(entry, raw));
+        let show = |value: &Toml| entry.map_or_else(|| value.text.clone(), |entry| display(entry, value));
         row.text(&timefmt::session(*time, session.range.0), font.clone(), color);
         row.text(&value.path, font.clone(), color);
         row.text(&show(&value.old), font.clone(), color);
@@ -561,9 +547,9 @@ fn changes_table(ui: &mut Ui, cx: &mut Cx<'_>, session: &Session<'_>, state: &mu
             ui.weak(format!("Led to version {version}. Click to go there."));
         });
         row.response.context_menu(|ui| {
-            copy_item(ui, "Copy new value", || value.new.to_string());
-            copy_item(ui, "Copy old value", || value.old.to_string());
-            copy_item(ui, "Copy path", || value.path.to_string());
+            copy_item(ui, "Copy new value", || value.new.text.clone());
+            copy_item(ui, "Copy old value", || value.old.text.clone());
+            copy_item(ui, "Copy path", || value.path.clone());
         });
     });
     state.stale |= shown.sort_changed;
@@ -588,8 +574,8 @@ fn restart_name(restart: Restart) -> &'static str {
 
 /// A value of `entry` for a person: with its unit, and without the quotes and brackets that
 /// only TOML needs.
-fn display(entry: &Entry, raw: &str) -> String {
-    raw.parse::<Value>().map_or_else(|_| raw.to_string(), |value| format(&entry.kind, &entry.unit, &value))
+fn display(entry: &Entry, value: &Toml) -> String {
+    format(&entry.kind, &entry.unit, &value.value)
 }
 
 /// An end of the range or the step of an entry, which are single numbers also where the value

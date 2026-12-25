@@ -37,13 +37,39 @@ pub fn change_label(text: &str) -> Option<String> {
     Some(format!("{path} = {}{more}", new.trim()))
 }
 
+/// A recorded value: its TOML text, and what that says, so that a pane can show it in every
+/// frame without parsing it again.
+#[derive(Clone, Debug)]
+pub struct Toml {
+    pub text: String,
+    pub value: Value,
+}
+
+impl Toml {
+    /// A value without the spaces and comments around it.
+    fn new(value: &Value) -> Self {
+        let value = value.clone().decorated("", "");
+        Self { text: value.to_string(), value }
+    }
+
+    /// A text that is not TOML stands for itself.
+    fn parse(text: &str) -> Self {
+        Self { text: text.to_string(), value: text.parse().unwrap_or_else(|_| text.into()) }
+    }
+}
+
+impl PartialEq for Toml {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
 /// One changed value, as a change record lists it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ValueChange {
     pub path: String,
-    /// TOML text, as is `new`.
-    pub old: String,
-    pub new: String,
+    pub old: Toml,
+    pub new: Toml,
     /// The layer the new value comes from: `default`, `project`, `user` or `edit`.
     pub source: String,
 }
@@ -70,7 +96,7 @@ pub fn parse_schema(text: &str) -> (Vec<Entry>, Vec<String>) {
 /// The values of a change record and what in it could not be read.
 pub fn parse_changes(text: &str) -> (Vec<ValueChange>, Vec<String>) {
     parse_list(text, "changes", "change", |table| {
-        let toml = |key| table.get(key).map(value_text).ok_or(format!("no `{key}`"));
+        let toml = |key| table.get(key).map(Toml::new).ok_or(format!("no `{key}`"));
         Ok(ValueChange {
             path: text_of(table, "path")?,
             old: toml("old")?,
@@ -175,20 +201,19 @@ fn entries(list: &Array) -> Result<Vec<Entry>, String> {
     list.iter().map(|value| entry(value.as_inline_table().ok_or("not a table")?)).collect()
 }
 
-/// The value at a dotted path of a values document, as TOML text on one line.
-pub fn lookup(doc: &DocumentMut, path: &str) -> Option<String> {
+/// The value at a dotted path of a values document, with its text on one line.
+pub fn lookup(doc: &DocumentMut, path: &str) -> Option<Toml> {
     let item = path.split('.').try_fold(doc.as_item(), |item, key| item.get(key))?;
-    item.clone().into_value().ok().map(|value| value_text(&value))
+    item.clone().into_value().ok().map(|value| Toml::new(&value))
 }
 
-/// A value without the spaces and comments around it.
 fn value_text(value: &Value) -> String {
-    value.clone().decorated("", "").to_string()
+    Toml::new(value).text
 }
 
 /// Whether two TOML texts say the same value: `600` and `600.0` do, and so do `[1,2]` and
 /// `[1, 2]`.
-pub fn same_value(a: &str, b: &str) -> bool {
+fn same_value(a: &Toml, b: &Toml) -> bool {
     fn same(a: &Value, b: &Value) -> bool {
         match (a, b) {
             (Value::Integer(a), Value::Integer(b)) => a.value() == b.value(),
@@ -206,7 +231,7 @@ pub fn same_value(a: &str, b: &str) -> bool {
             },
         }
     }
-    a == b || matches!((a.parse(), b.parse()), (Ok(a), Ok(b)) if same(&a, &b))
+    a.text == b.text || same(&a.value, &b.value)
 }
 
 /// The configuration of the open session at the cursor. It reads the recording again only
@@ -217,10 +242,12 @@ pub struct Recorded {
     pub generation: u64,
     /// Every value of the stack, in declaration order.
     pub entries: Vec<Entry>,
-    /// The value of each entry at the cursor, as TOML text. `None` when it is not recorded.
-    pub values: Vec<Option<String>>,
+    /// The default of each entry.
+    pub defaults: Vec<Toml>,
+    /// The value of each entry at the cursor. `None` when it is not recorded.
+    pub values: Vec<Option<Toml>>,
     /// The values the recording started from, before any change.
-    pub initial: Vec<Option<String>>,
+    pub initial: Vec<Option<Toml>>,
     /// For each entry, its positions in [`Self::changes`].
     pub history: Vec<Vec<usize>>,
     /// Every change of the session, oldest first, also those after the cursor.
@@ -254,6 +281,7 @@ impl Recorded {
         let records = reader.stream(StreamId::config(ConfigPart::Change));
         let end = records.len().min(self.change_records + CHANGES_PER_UPDATE);
         let new = records.get(self.change_records..end).unwrap_or(&[]);
+        let known = self.changes.len();
         for &record in new {
             self.read_changes(reader, record);
         }
@@ -273,15 +301,18 @@ impl Recorded {
                 Some(Ok((_, text))) => parse_schema(text),
                 Some(Err(problem)) => (vec![], vec![format!("config schema: {problem}")]),
             };
+            self.defaults = self.entries.iter().map(|entry| Toml::parse(&entry.default)).collect();
             self.by_path =
                 self.entries.iter().enumerate().map(|(index, entry)| (entry.path.clone(), index)).collect();
         }
-        if new_schema || !new.is_empty() {
+        let mut listed = known;
+        if new_schema {
             self.history = vec![vec![]; self.entries.len()];
-            for (position, change) in self.changes.iter().enumerate() {
-                if let Some(index) = self.by_path.get(&change.value.path) {
-                    self.history[*index].push(position);
-                }
+            listed = 0;
+        }
+        for (position, change) in self.changes.iter().enumerate().skip(listed) {
+            if let Some(index) = self.by_path.get(&change.value.path) {
+                self.history[*index].push(position);
             }
         }
 
@@ -294,8 +325,12 @@ impl Recorded {
 
         let applied = self.changes.partition_point(|change| change.time <= cursor);
         if new_values || !new.is_empty() || applied != self.applied {
-            self.applied = applied;
-            self.apply_changes();
+            if new_values || applied < self.applied {
+                self.values.clone_from(&self.initial);
+                self.version = self.values_record.map(|_| self.values_version);
+                self.applied = 0;
+            }
+            self.apply_until(applied);
             self.generation += 1;
         }
         more
@@ -319,7 +354,7 @@ impl Recorded {
 
     /// Whether the entry differs at the cursor from its default. Not for one without a value.
     pub fn is_modified(&self, index: usize) -> bool {
-        self.values[index].as_ref().is_some_and(|value| !same_value(value, &self.entries[index].default))
+        self.values[index].as_ref().is_some_and(|value| !same_value(value, &self.defaults[index]))
     }
 
     /// Whether the entry was changed to a value that the stack does not use yet, because
@@ -358,10 +393,9 @@ impl Recorded {
         }
     }
 
-    fn apply_changes(&mut self) {
-        self.values.clone_from(&self.initial);
-        self.version = self.values_record.map(|_| self.values_version);
-        for change in &self.changes[..self.applied] {
+    /// Applies the changes that follow on those that are applied, up to position `end`.
+    fn apply_until(&mut self, end: usize) {
+        for change in &self.changes[self.applied..end] {
             // One written before the values is already in them.
             if self.values_record.is_none_or(|values| change.record < values) {
                 continue;
@@ -371,6 +405,7 @@ impl Recorded {
                 self.values[*index] = Some(change.value.new.clone());
             }
         }
+        self.applied = end;
     }
 }
 
@@ -393,7 +428,7 @@ mod tests {
 
     const SIZE: SegmentSize = SegmentSize { bytes: 1 << 20, rows: 1 << 10 };
     fn value<'a>(recorded: &'a Recorded, path: &str) -> &'a str {
-        recorded.values[recorded.by_path[path]].as_deref().unwrap()
+        &recorded.values[recorded.by_path[path]].as_ref().unwrap().text
     }
 
     #[test]
@@ -470,6 +505,67 @@ mod tests {
         assert_eq!(recorded.problems().count(), 1, "the broken change is reported");
     }
 
+    /// More changes than one update takes in, twice a second, to three entries of which the
+    /// schema has two.
+    fn many_changes(label: &str) -> Recording {
+        let dir = TempDir::new(label);
+        let mut writer = Writer::create(dir.path(), START, START, "test", SIZE).unwrap();
+        let mut put = |part, version, seconds, text: &str| {
+            writer.config(part, version, at(seconds), text.as_bytes()).unwrap();
+        };
+        let schema = r#"values = [{ path = "a", type = "int", default = 0 }, { path = "b", type = "int", default = 0 }]"#;
+        put(ConfigPart::Schema, 1, 0.0, schema);
+        put(ConfigPart::Values, 1, 0.0, "a = 0\nb = 0");
+        for n in 1..=600 {
+            let path = ["a", "b", "gone"][n % 3];
+            let text = format!("changes = [{{ path = '{path}', old = 0, new = {n}, source = 'edit' }}]");
+            put(ConfigPart::Change, n as u64 + 1, n as f64 / 2.0, &text);
+        }
+        writer.close();
+        Recording::open(dir)
+    }
+
+    #[test]
+    fn moving_the_cursor_back_over_a_change_undoes_it() {
+        let recording = many_changes("back");
+        let mut recorded = Recorded::default();
+        while recorded.update(&recording.reader, 1, at(0.0)) {}
+        // Change `n` is made at `n / 2` seconds, and every third is to `b`.
+        for (seconds, a, b, version) in [
+            (0.0, "0", "0", 1),
+            (0.5, "0", "1", 2),
+            (1.6, "3", "1", 4),
+            (1.4, "0", "1", 3),
+            (300.0, "600", "598", 601),
+            (299.6, "597", "598", 600),
+            (0.6, "0", "1", 2),
+            (0.0, "0", "0", 1),
+            (2.0, "3", "4", 5),
+        ] {
+            recorded.update(&recording.reader, 1, at(seconds));
+            let found = (value(&recorded, "a"), value(&recorded, "b"), recorded.version);
+            assert_eq!(found, (a, b, Some(version)), "at {seconds} s");
+            assert_eq!(recorded.is_modified(0), a != "0");
+        }
+    }
+
+    #[test]
+    fn the_history_grows_with_the_changes_that_come_in() {
+        let recording = many_changes("history");
+        let mut recorded = Recorded::default();
+        let mut updates = 1;
+        while recorded.update(&recording.reader, 1, at(300.0)) {
+            updates += 1;
+        }
+        assert_eq!((updates, recorded.changes.len()), (3, 600));
+        assert_eq!(value(&recorded, "b"), "598");
+        for (index, path) in ["a", "b"].into_iter().enumerate() {
+            let of_entry =
+                recorded.changes.iter().enumerate().filter(|(_, change)| change.value.path == path);
+            assert_eq!(recorded.history[index], of_entry.map(|(at, _)| at).collect::<Vec<_>>());
+        }
+    }
+
     #[test]
     fn a_session_without_config_has_no_entries() {
         let dir = TempDir::new("none");
@@ -508,6 +604,7 @@ mod tests {
 
     #[test]
     fn equal_values_may_be_written_differently() {
+        let same_value = |a, b| same_value(&Toml::parse(a), &Toml::parse(b));
         assert!(same_value("600", "600.0") && same_value("[1.0,2]", "[1, 2.0]"));
         assert!(same_value("{ a = 1, b = 2 }", "{b=2,a=1}") && same_value("\"x\"", "'x'"));
         assert!(!same_value("1", "true") && !same_value("[1]", "[1, 2]"));
@@ -581,7 +678,8 @@ mod tests {
         let text = config::to_text(&tyr::shell_cfg::Cfg::default());
         let doc: DocumentMut = text.parse().unwrap();
         for entry in config::schema::<tyr::shell_cfg::Cfg>() {
-            assert_eq!(lookup(&doc, &entry.path).as_ref(), Some(&entry.default), "{}", entry.path);
+            let value = lookup(&doc, &entry.path).map(|value| value.text);
+            assert_eq!(value.as_ref(), Some(&entry.default), "{}", entry.path);
         }
     }
 
@@ -608,8 +706,8 @@ mod tests {
         assert_eq!(problems, Vec::<String>::new());
         let expected = changes.into_iter().zip(sources).map(|(change, (_, source))| ValueChange {
             path: change.path,
-            old: change.old,
-            new: change.new,
+            old: Toml::parse(&change.old),
+            new: Toml::parse(&change.new),
             source: source.into(),
         });
         assert_eq!(parsed, expected.collect::<Vec<_>>());
