@@ -86,10 +86,10 @@ pub fn line_rect(line: Line, rect: Rect) -> FixedVec<Vec2, 2> {
     if first.is_nan() {
         return points; // The line has no direction.
     }
-    points.push(first);
+    let _ = points.push(first);
     // Not `exit - enter`, which the second try measures on the larger rectangle.
     if first.distance(last) > TOUCH_MM {
-        points.push(last);
+        let _ = points.push(last);
     }
     points
 }
@@ -105,10 +105,10 @@ fn crossings(line: Line, circle: Circle) -> FixedVec<f32, 2> {
     let middle = line.project(circle.center);
     let half_chord = ((circle.radius - offset) * (circle.radius + offset)).max(0.0).sqrt();
     if 2.0 * half_chord <= TOUCH_MM {
-        found.push(middle);
+        let _ = found.push(middle);
     } else {
-        found.push(middle - half_chord);
-        found.push(middle + half_chord);
+        let _ = found.push(middle - half_chord);
+        let _ = found.push(middle + half_chord);
     }
     found
 }
