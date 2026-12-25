@@ -10,5 +10,12 @@ publish.workspace = true
 glam.workspace = true
 macros.workspace = true
 
+[dev-dependencies]
+testkit.workspace = true
+
+[[bench]]
+name = "ball"
+harness = false
+
 [lints]
 workspace = true
