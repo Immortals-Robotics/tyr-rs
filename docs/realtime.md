@@ -19,7 +19,9 @@ tick itself. These are outside of it, or not worth fixing yet:
   joined in the log. It also opens its socket again after an error.
 - **The housekeeping thread** has the same priority, but it is not one that robots wait for tick by tick:
   it allocates, writes files and lists the network interfaces. It sleeps between its turns, and the others
-  halt the robots when a turn takes longer than `safety.housekeeping_timeout`.
+  halt the robots when a turn takes longer than `safety.housekeeping_timeout`. Recording the switched
+  debug sites is not among it: that copies 20 kB into a slot that is there already, and when none is free
+  the next turn tries again.
 
 ## The network
 

@@ -17,13 +17,14 @@ use ::io::udp;
 use ::io::zmq::{Push, Sub};
 use base::RobotArray;
 use base::ids::{MAX_ROBOTS, RobotId, TeamColor};
+use base::msg::shell::StopLatch;
 use base::msg::{Commands, RobotCommand, RobotFeedback};
 use base::time::{Duration, Timestamp};
 use proto::robot::zmq::{self, MikonaCommand, Status};
 
 use super::{Count, Shared};
 use crate::os::{self, Priority};
-use crate::safety::{StopLatch, check_at_link, halt_all, hold_still};
+use crate::safety::{check_at_link, halt_all, hold_still};
 use crate::shell_cfg::SafetyCfg;
 use crate::sync::Slot;
 
@@ -437,11 +438,12 @@ mod fake;
 #[cfg(test)]
 mod tests {
     use base::Vec2;
+    use base::msg::shell::StopReason;
 
     use super::super::tests::{shared, test_cfg, wait_until};
     use super::fake::{FakeRobot, Heard};
     use super::*;
-    use crate::safety::{SharedLatch, StopReason};
+    use crate::safety::SharedLatch;
 
     const ROBOT: RobotId = RobotId::from_index(4);
     const NOW: Timestamp = Timestamp::from_nanos(1_700_000_000_000_000_000);
