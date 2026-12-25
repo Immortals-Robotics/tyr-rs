@@ -46,6 +46,22 @@ pub struct Cfg {
     pub penalty_kick: penalty_kick::Cfg,
 }
 
+/// What the robots of a team remember together: the decisions that two of them have to agree
+/// on. [`update`] makes them once per tick, so no robot can act on another answer than its
+/// partner, whatever happened to either of them a moment ago.
+#[derive(Record, Clone, Copy, PartialEq, Debug, Default)]
+#[repr(C)]
+pub struct Team {
+    pub defenders: defender::State,
+    pub placement: placement::State,
+}
+
+/// Once per tick, before the robots' own ticks.
+pub fn update(ctx: &Ctx<'_>, know: &Know, team: &mut Team) {
+    defender::update(ctx, know, &mut team.defenders);
+    placement::update(ctx, &mut team.placement);
+}
+
 /// What a robot's tactic remembers. Reset whenever the robot gets another role.
 #[derive(Record, Clone, Copy, PartialEq, Debug, Default)]
 #[repr(u8)]
@@ -56,7 +72,6 @@ pub enum Tactic {
     Goalie(goalie::State),
     Attacker(attacker::State),
     CircleBall(circle_ball::State),
-    Placer(placement::State),
     PenaltyKicker(penalty_kick::State),
 }
 
@@ -67,9 +82,9 @@ impl Tactic {
             Role::Goalie => Self::Goalie(Default::default()),
             Role::Attacker { .. } => Self::Attacker(Default::default()),
             Role::CircleBall { .. } => Self::CircleBall(Default::default()),
-            Role::BallPlacer { .. } => Self::Placer(Default::default()),
             Role::PenaltyKicker => Self::PenaltyKicker(Default::default()),
             Role::Defender { .. }
+            | Role::BallPlacer { .. }
             | Role::Supporter { .. }
             | Role::Mark { .. }
             | Role::StopWall
@@ -81,11 +96,19 @@ impl Tactic {
 }
 
 /// One tick of `me` playing `role`.
-pub fn tick(ctx: &Ctx<'_>, know: &Know, me: &Me, role: &Role, tactic: &mut Tactic, order: &mut Order) {
+pub fn tick(
+    ctx: &Ctx<'_>,
+    know: &Know,
+    team: &mut Team,
+    me: &Me,
+    role: &Role,
+    tactic: &mut Tactic,
+    order: &mut Order,
+) {
     let normal = ctx.cfg.profiles.normal;
     match (*role, tactic) {
         (Role::Goalie, Tactic::Goalie(state)) => goalie::tick(ctx, know, me, state, order),
-        (Role::Defender { slot }, _) => defender::tick(ctx, know, me, slot, order),
+        (Role::Defender { slot }, _) => defender::tick(ctx, know, me, slot, &team.defenders, order),
         (Role::Attacker { defending, allow_passing }, Tactic::Attacker(state)) => {
             attacker::tick(ctx, know, me, defending, allow_passing, state, order)
         }
@@ -95,7 +118,7 @@ pub fn tick(ctx: &Ctx<'_>, know: &Know, me: &Me, role: &Role, tactic: &mut Tacti
             let kick = if ctx.game.can_kick_ball() { kick } else { base::msg::Kick::None };
             circle_ball::tick(ctx, me, away_from, kick, state, order);
         }
-        (Role::BallPlacer { slot }, Tactic::Placer(state)) => placement::tick(ctx, me, slot, state, order),
+        (Role::BallPlacer { slot }, _) => placement::tick(ctx, me, slot, &mut team.placement, order),
         (Role::PenaltyKicker, Tactic::PenaltyKicker(state)) => penalty_kick::tick(ctx, me, state, order),
         (Role::Supporter { zone, defensive }, _) => {
             // The zones of a tick that has none are gone: stay.
@@ -121,14 +144,9 @@ pub fn tick(ctx: &Ctx<'_>, know: &Know, me: &Me, role: &Role, tactic: &mut Tacti
         }
         // The state belongs to another role: `Tactic::start` was not called for this one.
         // Standing still for a tick is the safe answer.
-        (
-            Role::Goalie
-            | Role::Attacker { .. }
-            | Role::CircleBall { .. }
-            | Role::BallPlacer { .. }
-            | Role::PenaltyKicker,
-            _,
-        ) => record::log::error!("robot {}: its tactic state does not match its role", me.id),
+        (Role::Goalie | Role::Attacker { .. } | Role::CircleBall { .. } | Role::PenaltyKicker, _) => {
+            record::log::error!("robot {}: its tactic state does not match its role", me.id)
+        }
     }
 }
 
@@ -251,7 +269,7 @@ mod tests {
         for defensive in [true, false] {
             let role = Role::Supporter { zone: zone as u8, defensive };
             let mut order = Order::new(&me);
-            tick(&ctx, &know, &me, &role, &mut Tactic::start(&role), &mut order);
+            tick(&ctx, &know, &mut Team::default(), &me, &role, &mut Tactic::start(&role), &mut order);
             let wanted =
                 if defensive { know.zones.all[zone].best_defence } else { know.zones.all[zone].best_offence };
             assert_eq!(order.target(), Some(wanted));

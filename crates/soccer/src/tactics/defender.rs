@@ -42,11 +42,13 @@ pub struct Cfg {
 const PAIR_GAP: f32 = 20.0;
 
 /// What the two defenders remember together. They have to agree on who goes for a shot, so
-/// it is decided once per tick for both, in [`choose_diver`].
+/// it is decided once per tick for both, in [`update`].
 #[derive(Record, Clone, Copy, PartialEq, Debug, Default)]
 #[repr(C)]
 pub struct State {
     dive: Option<Dive>,
+    /// The slot that throws itself into a shot at our goal in this tick, while there is one.
+    diver: Option<u8>,
 }
 
 /// A shot being blocked.
@@ -68,9 +70,9 @@ pub fn static_position(ctx: &Ctx<'_>, know: &Know, slot: u8) -> Vec2 {
     if slot == 1 { first } else { second }
 }
 
-pub fn tick(ctx: &Ctx<'_>, know: &Know, me: &Me, slot: u8, order: &mut Order) {
+pub fn tick(ctx: &Ctx<'_>, know: &Know, me: &Me, slot: u8, state: &State, order: &mut Order) {
     let path = Line::along(ctx.ball_pos(), ctx.ball_vel());
-    if let (Some(diver), Some(path)) = (know.diver, path) {
+    if let (Some(diver), Some(path)) = (state.diver, path) {
         block_shot(ctx, know, me, slot, path, diver, order);
         return;
     }
@@ -88,10 +90,15 @@ fn position(ctx: &Ctx<'_>, know: &Know, slot: u8) -> Vec2 {
     robot.map_or_else(|| static_position(ctx, know, slot), |robot| robot.position)
 }
 
+/// Once per tick, before the defenders' own ticks.
+pub fn update(ctx: &Ctx<'_>, know: &Know, state: &mut State) {
+    state.diver = choose_diver(ctx, know, state);
+}
+
 /// The slot that throws itself into a shot at our goal this tick: the defender closer to the
 /// ball's path, held for a while so that the two do not swap in the middle of a shot. `None`
 /// while nothing is shot at the goal.
-pub fn choose_diver(ctx: &Ctx<'_>, know: &Know, state: &mut State) -> Option<u8> {
+fn choose_diver(ctx: &Ctx<'_>, know: &Know, state: &mut State) -> Option<u8> {
     let cfg = &ctx.cfg.tactics.defender;
     if ctx.game != Game::Running {
         // The ball is not ours to touch, or it rolls because we place it.
@@ -382,12 +389,13 @@ mod tests {
             scene.roles[robot + 1] = Some(Role::Defender { slot: robot as u8 + 1 });
         }
         scene.ball(from, (to - from).normalize() * 4000.0);
-        let mut know = know(&scene, true);
-        know.diver = choose_diver(&scene.ctx(), &know, &mut State::default());
+        let know = know(&scene, true);
+        let mut state = State::default();
+        update(&scene.ctx(), &know, &mut state);
         [1, 2].map(|slot| {
             let me = scene.me(slot);
             let mut order = Order::new(&me);
-            tick(&scene.ctx(), &know, &me, slot as u8, &mut order);
+            tick(&scene.ctx(), &know, &me, slot as u8, &state, &mut order);
             order
         })
     }

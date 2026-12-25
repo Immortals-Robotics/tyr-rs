@@ -5,9 +5,9 @@
 //! slot 1, and one that a robot cannot get behind is first kicked off the wall. Then both
 //! back away.
 //!
-//! Each robot runs its own copy of the phases. They stay in step because every transition
-//! follows from the world and the roles, which both see alike, and never from what one robot
-//! remembers about the other.
+//! The two robots share one copy of the phases, which [`update`] advances once per tick. A
+//! copy for each would fall out of step as soon as one of them were replaced or lost for a
+//! moment: one robot would line up again while the other still carried the ball.
 
 use base::geom::{Segment, intersect};
 use base::msg::Kick;
@@ -86,6 +86,7 @@ pub struct Cfg {
     pub wall_kick_speed: f32,
 }
 
+/// What the two placers remember together.
 #[derive(Record, Clone, Copy, PartialEq, Debug, Default)]
 #[repr(C)]
 pub struct State {
@@ -141,21 +142,32 @@ pub fn start_position(ctx: &Ctx<'_>, slot: u8) -> Vec2 {
     ball + to_target.normalize() * (side * 2.0 * ctx.robot_radius())
 }
 
-pub fn tick(ctx: &Ctx<'_>, me: &Me, slot: u8, state: &mut State, order: &mut Order) {
-    let normal = ctx.cfg.profiles.normal;
+/// Once per tick, before the placers' own ticks: moves on to the next phase when its time
+/// has come.
+pub fn update(ctx: &Ctx<'_>, state: &mut State) {
+    let placer =
+        |slot: u8| Some((slot, ctx.me(ctx.robot_with_role(|role| *role == Role::BallPlacer { slot })?)?));
     // The role exists only during a placement.
-    let Some(target) = ctx.game.placement() else {
+    let (Some(target), Some((slot, me))) = (ctx.game.placement(), placer(1).or_else(|| placer(2))) else {
         *state = State::default();
-        skills::halt(me, normal, order);
         return;
     };
-    let scene = Scene { ctx, me, slot, target, ball: ctx.ball_pos(), partner: partner(ctx, slot) };
-
+    let scene = Scene { ctx, me: &me, slot, target, ball: ctx.ball_pos(), partner: partner(ctx, slot) };
     // A phase may be over as soon as it is entered. No way through them is longer than this.
     for _ in 0..4 {
         let Some(next) = scene.next(state) else { break };
         *state = State { phase: next, held_since: None };
     }
+}
+
+pub fn tick(ctx: &Ctx<'_>, me: &Me, slot: u8, state: &mut State, order: &mut Order) {
+    let normal = ctx.cfg.profiles.normal;
+    let Some(target) = ctx.game.placement() else {
+        skills::halt(me, normal, order);
+        return;
+    };
+    let scene = Scene { ctx, me, slot, target, ball: ctx.ball_pos(), partner: partner(ctx, slot) };
+
     draw::text(
         me.position + Vec2::new(0.0, 300.0),
         100.0,
@@ -254,7 +266,8 @@ impl Scene<'_> {
         let (ready, delay, next) = match state.phase {
             Phase::Idle => (self.ball_at_rest(), Duration::ZERO, self.choose()),
             Phase::LineUp => {
-                if !self.ball_at_rest() || !self.can_carry() {
+                let placed = self.ball.distance(self.target) <= PLACED;
+                if !self.ball_at_rest() || !self.can_carry() || placed {
                     return Some(Phase::Idle);
                 }
                 let places = self.line_up();
@@ -317,10 +330,12 @@ impl Scene<'_> {
         if self.clear_of_ball() { Phase::Done } else { Phase::Release }
     }
 
-    /// This robot is as far from the placed ball as the rules ask.
+    /// Both robots are as far from the placed ball as the rules ask.
     fn clear_of_ball(&self) -> bool {
-        let distance = self.me.position.distance(self.placed_ball());
-        distance >= RULE_DISTANCE + self.ctx.robot_radius()
+        let clear = |robot: &Me| {
+            robot.position.distance(self.placed_ball()) >= RULE_DISTANCE + self.ctx.robot_radius()
+        };
+        clear(self.me) && self.partner.as_ref().is_none_or(clear)
     }
 
     /// Where the two robots line up, slot 1 first.
@@ -539,11 +554,12 @@ mod tests {
     }
 
     /// One tick of both placers.
-    fn step(scene: &testing::Scene, states: &mut [State; 2]) -> [Order; 2] {
+    fn step(scene: &testing::Scene, state: &mut State) -> [Order; 2] {
+        update(&scene.ctx(), state);
         core::array::from_fn(|index| {
             let me = scene.me(index + 1);
             let mut order = Order::new(&me);
-            tick(&scene.ctx(), &me, index as u8 + 1, &mut states[index], &mut order);
+            tick(&scene.ctx(), &me, index as u8 + 1, state, &mut order);
             order
         })
     }
@@ -564,19 +580,16 @@ mod tests {
         }
     }
 
-    fn in_phase(phase: Phase) -> [State; 2] {
-        [State { phase, held_since: None }; 2]
+    fn in_phase(phase: Phase) -> State {
+        State { phase, held_since: None }
     }
 
     fn wall_kick(target: Vec2, ball: Vec2) -> Option<Angle> {
         let scene = scene(target, ball, [Vec2::ZERO, Vec2::new(0.0, 1000.0)]);
-        let mut states = [State::default(); 2];
-        step(&scene, &mut states);
-        match (states[0].phase, states[1].phase) {
-            (Phase::Stuck { away_from: a, .. }, Phase::Stuck { away_from: b, .. }) => {
-                assert_eq!(a, b);
-                Some(a)
-            }
+        let mut state = State::default();
+        step(&scene, &mut state);
+        match state.phase {
+            Phase::Stuck { away_from, .. } => Some(away_from),
             _ => None,
         }
     }
@@ -588,16 +601,16 @@ mod tests {
             let ball = TARGET + offset;
             let places = [ball + Vec2::new(96.0, 0.0), ball - Vec2::new(96.0, 0.0)];
             let mut scene = scene(TARGET, ball, places);
-            let mut states = [State::default(); 2];
+            let mut state = State::default();
             for _ in 0..400 {
-                let orders = step(&scene, &mut states);
+                let orders = step(&scene, &mut state);
                 for order in orders {
                     assert_eq!((order.kick, order.dribbler), (Kick::None, None));
                 }
                 follow(&mut scene, &orders, Duration::from_millis(10));
             }
-            for (robot, state) in [1, 2].into_iter().zip(states) {
-                assert_eq!(state.phase, Phase::Done);
+            assert_eq!(state.phase, Phase::Done);
+            for robot in [1, 2] {
                 let distance = scene.me(robot).position.distance(ball);
                 assert!(
                     distance >= RULE_DISTANCE + 90.0,
@@ -617,7 +630,7 @@ mod tests {
             let from = Angle::from_deg(angle as f32 * 10.0).to_vec() * 100.0;
             let mut scene = scene(target, target, [target + from, target - from]);
             scene.world.field = field;
-            let orders = step(&scene, &mut [State::default(); 2]);
+            let orders = step(&scene, &mut State::default());
             let places = orders.map(|order| order.target().unwrap());
             for place in places {
                 assert!(field.walled_area(field.robot_radius).contains(place), "{place}");
@@ -650,18 +663,18 @@ mod tests {
         let axis = Vec2::new(150.0, 0.0);
         let mut scene = scene(TARGET, TARGET, [TARGET + axis, TARGET - axis]);
         scene.ball(TARGET, Vec2::new(300.0, 0.0));
-        let mut states = in_phase(Phase::Carry);
+        let mut state = in_phase(Phase::Carry);
         for _ in 0..100 {
-            step(&scene, &mut states);
+            step(&scene, &mut state);
             scene.world.time += Duration::from_millis(10);
         }
-        assert_eq!(states, in_phase(Phase::Carry));
+        assert_eq!(state, in_phase(Phase::Carry));
         scene.ball(TARGET, Vec2::ZERO);
         for _ in 0..50 {
-            step(&scene, &mut states);
+            step(&scene, &mut state);
             scene.world.time += Duration::from_millis(10);
         }
-        assert!(states.iter().all(|state| state.phase == Phase::Release));
+        assert_eq!(state.phase, Phase::Release);
     }
 
     #[test]
@@ -670,14 +683,48 @@ mod tests {
         let axis = Vec2::new(96.0, 0.0);
         let middle = ball + Vec2::new(400.0, 0.0);
         let mut scene = scene(TARGET, ball, [middle + axis, middle - axis]);
-        let mut states = in_phase(Phase::Carry);
+        let mut state = in_phase(Phase::Carry);
         scene.world.time += Duration::from_millis(800);
-        step(&scene, &mut states);
-        assert!(states.iter().all(|state| state.phase == Phase::Carry));
+        step(&scene, &mut state);
+        assert_eq!(state.phase, Phase::Carry);
         // Seen where the robots are not: they lost it.
         scene.ball(ball, Vec2::ZERO);
-        step(&scene, &mut states);
-        assert!(states.iter().all(|state| state.phase == Phase::LineUp));
+        step(&scene, &mut state);
+        assert_eq!(state.phase, Phase::LineUp);
+    }
+
+    #[test]
+    fn a_placer_that_takes_over_in_a_carry_carries_on() {
+        let middle = TARGET - Vec2::new(500.0, 0.0);
+        let axis = Vec2::new(96.0, 0.0);
+        let mut scene = scene(TARGET, middle, [middle + axis, middle - axis]);
+        let mut state = in_phase(Phase::Carry);
+        step(&scene, &mut state);
+        // Robot 1 is gone, and robot 3 beside it is slot 1 now.
+        scene.world.robots[US.index()].remove(id(1));
+        scene.roles[1] = None;
+        scene.us(3, middle.x + 96.0, middle.y + 10.0);
+        scene.roles[3] = Some(Role::BallPlacer { slot: 1 });
+        update(&scene.ctx(), &mut state);
+        assert_eq!(state.phase, Phase::Carry);
+        for (robot, slot) in [(3, 1), (2, 2)] {
+            let me = scene.me(robot);
+            let mut order = Order::new(&me);
+            tick(&scene.ctx(), &me, slot, &mut state, &mut order);
+            let nav::Request::Move(drive) = order.drive else { panic!("robot {robot} stands still") };
+            // Both press the ball towards the target.
+            assert_eq!(drive.ball, BallKeepOut::Never, "robot {robot}");
+            assert!(drive.target.distance(TARGET) < 100.0, "robot {robot}: {}", drive.target);
+        }
+    }
+
+    #[test]
+    fn a_ball_that_ends_up_on_the_target_is_not_lined_up_for() {
+        let places = [TARGET + Vec2::new(250.0, 0.0), TARGET - Vec2::new(250.0, 0.0)];
+        let scene = scene(TARGET, TARGET + Vec2::new(30.0, 0.0), places);
+        let mut state = in_phase(Phase::LineUp);
+        step(&scene, &mut state);
+        assert_eq!(state.phase, Phase::Release);
     }
 
     #[test]
@@ -722,14 +769,13 @@ mod tests {
         // second target is far enough for a pass.
         for (target, x) in [(Vec2::new(0.0, 4300.0), 0.0), (Vec2::new(0.0, 0.0), 0.0)] {
             let mut scene = scene(target, Vec2::new(x, 5000.0), [Vec2::ZERO, Vec2::new(500.0, 0.0)]);
-            let mut states = [State::default(); 2];
-            step(&scene, &mut states);
-            let first = states;
-            assert!(matches!(first[0].phase, Phase::Stuck { .. }), "{first:?}");
+            let mut state = State::default();
+            step(&scene, &mut state);
+            assert!(matches!(state.phase, Phase::Stuck { .. }), "{state:?}");
             for _ in 0..50 {
                 scene.world.time += Duration::from_millis(10);
-                step(&scene, &mut states);
-                assert!(matches!(states[0].phase, Phase::Stuck { .. }), "{states:?}");
+                step(&scene, &mut state);
+                assert!(matches!(state.phase, Phase::Stuck { .. }), "{state:?}");
             }
         }
     }
@@ -738,9 +784,9 @@ mod tests {
     fn a_pass_that_ends_at_a_wall_does_not_wait_forever() {
         let ball = Vec2::new(-3000.0, 5150.0);
         let scene = scene(Vec2::new(3000.0, 4300.0), ball, [Vec2::ZERO, Vec2::new(500.0, 0.0)]);
-        let mut states = in_phase(Phase::Pass { circle: Default::default() });
-        step(&scene, &mut states);
-        assert!(states.iter().all(|state| matches!(state.phase, Phase::Stuck { .. })), "{states:?}");
+        let mut state = in_phase(Phase::Pass { circle: Default::default() });
+        step(&scene, &mut state);
+        assert!(matches!(state.phase, Phase::Stuck { .. }), "{state:?}");
     }
 
     #[test]
@@ -748,9 +794,9 @@ mod tests {
         // Behind the goal line on one side of the goal, with the target on the other.
         let ball = Vec2::new(6250.0, 1300.0);
         let scene = scene(Vec2::new(5900.0, -1300.0), ball, [Vec2::ZERO, Vec2::new(500.0, 0.0)]);
-        let mut states = [State::default(); 2];
-        step(&scene, &mut states);
-        assert!(states.iter().all(|state| matches!(state.phase, Phase::Stuck { .. })), "{states:?}");
+        let mut state = State::default();
+        step(&scene, &mut state);
+        assert!(matches!(state.phase, Phase::Stuck { .. }), "{state:?}");
     }
 
     #[test]
@@ -779,17 +825,17 @@ mod tests {
                 Phase::Release,
                 Phase::Done,
             ] {
-                let mut states = in_phase(phase);
-                let orders = step(&scene, &mut states);
+                let mut state = in_phase(phase);
+                let orders = step(&scene, &mut state);
                 let targets = orders.map(|order| order.target());
                 assert!(targets.iter().flatten().all(|target| target.is_finite()), "case {case}, {phase:?}");
                 // On its way round the ball the wall kicker heads for a point that depends on
                 // where it is, which is a waypoint and no place to stand.
-                let circling = matches!(states[1].phase, Phase::Stuck { .. });
+                let circling = matches!(state.phase, Phase::Stuck { .. });
                 if let ([Some(a), Some(b)], false) = (targets, circling) {
                     assert!(a.distance(b) > 100.0, "case {case}, {phase:?}: {a} and {b}");
                 }
-                if states[0].phase == Phase::LineUp {
+                if state.phase == Phase::LineUp {
                     let area = field.walled_area(field.robot_radius);
                     assert!(targets.iter().flatten().all(|target| area.contains(*target)), "case {case}");
                 }
@@ -807,11 +853,10 @@ mod tests {
         for dt in [Duration::from_millis(4), Duration::from_millis(16)] {
             let mut scene = scene(TARGET, ball, places);
             let start = scene.world.time;
-            let mut states = [State::default(); 2];
-            while states[0].phase != Phase::Carry {
-                assert_eq!(states[0].phase, states[1].phase);
+            let mut state = State::default();
+            while state.phase != Phase::Carry {
                 scene.world.time += dt;
-                step(&scene, &mut states);
+                step(&scene, &mut state);
                 assert!(scene.world.time - start < Duration::from_secs(1));
             }
             let settle = scene.cfg.tactics.placement.settle;
@@ -837,16 +882,16 @@ mod tests {
                 _ => point(area),
             };
             let places = [ball + point(Vec2::splat(700.0)), ball + point(Vec2::splat(700.0))];
-            let mut states = [State::default(); 2];
-            let mut mirrored = states;
-            let orders = step(&scene(target, ball, places), &mut states);
+            let mut state = State::default();
+            let mut mirrored = state;
+            let orders = step(&scene(target, ball, places), &mut state);
             let other = step(&scene(mirror(target), mirror(ball), places.map(mirror)), &mut mirrored);
+            let (a, b) = (state.phase, mirrored.phase);
+            assert_eq!(a.name(), b.name(), "case {case}");
+            if let (Phase::Stuck { away_from: a, .. }, Phase::Stuck { away_from: b, .. }) = (a, b) {
+                assert_close!(a.distance(-b), 0.0, 1e-3, "case {case}");
+            }
             for index in 0..2 {
-                let (a, b) = (states[index].phase, mirrored[index].phase);
-                assert_eq!(a.name(), b.name(), "case {case}");
-                if let (Phase::Stuck { away_from: a, .. }, Phase::Stuck { away_from: b, .. }) = (a, b) {
-                    assert_close!(a.distance(-b), 0.0, 1e-3, "case {case}");
-                }
                 assert_close!(orders[index].face.distance(-other[index].face), 0.0, 1e-3, "case {case}");
                 match (orders[index].target(), other[index].target()) {
                     (Some(a), Some(b)) => assert!(a.distance(mirror(b)) < 1.0, "case {case}: {a}, {b}"),
