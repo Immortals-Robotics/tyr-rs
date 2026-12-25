@@ -209,8 +209,8 @@ impl Conn {
     }
 
     fn has_stop(&self) -> bool {
-        let mut frames = self.inbox.unread().chunks_exact(Request::SIZE);
-        self.greeted && frames.any(|frame| Request::read(frame) == Some(Request::Stop))
+        let (frames, _) = self.inbox.unread().as_chunks::<{ Request::SIZE }>();
+        self.greeted && frames.iter().any(|frame| Request::read(frame) == Some(Request::Stop))
     }
 
     fn serve(&mut self, handle: &mut impl FnMut(Arrived, &Request) -> Reply) -> Result<(), Error> {
@@ -477,16 +477,14 @@ mod tests {
 
     /// Prevents: a GUI that waits for a stack to start connects to itself and shows a stack that never
     /// answers. It also keeps the port from the stack.
+    // Whether a program can force it differs elsewhere.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_client_does_not_connect_to_itself() {
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
         socket.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into()).unwrap();
         // What the OS does by chance when it picks the port.
-        if let Err(error) = socket.connect(&socket.local_addr().unwrap()) {
-            // Windows does not allow it.
-            assert!(!cfg!(target_os = "linux"), "{error}");
-            return;
-        }
+        socket.connect(&socket.local_addr().unwrap()).unwrap();
         let until = Instant::now() + std::time::Duration::from_secs(10);
         let error = Client::greet(socket.into(), until).err().unwrap();
         assert!(matches!(&error, Error::Os("connect", os) if os.kind() == io::ErrorKind::ConnectionRefused));

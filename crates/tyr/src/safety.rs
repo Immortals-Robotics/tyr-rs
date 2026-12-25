@@ -8,8 +8,8 @@
 //!
 //! There are two places in the driver for this:
 //!
-//! 1. [`arbitrate`] picks one source for each robot. Call it right after the AI's tick, or
-//!    without an [`AiTick`] when the tick panicked.
+//! 1. [`arbitrate`] picks one source for each robot. Call it right after the AI's tick, with the last
+//!    good [`AiTick`] when that one panicked.
 //! 2. [`check_at_link`] runs just before the commands leave, on the thread that sends them.
 //!    It repeats the two rules that must hold even when the AI's thread hangs.
 //!
@@ -164,7 +164,9 @@ pub struct Sources<'a> {
     pub latch: StopLatch,
     /// The team's AI is switched on. When it is not, it still carries out manual orders.
     pub run: bool,
-    /// The AI's newest tick. `None` when it panicked or has not run yet.
+    /// The AI's newest tick that did not panic. It counts until it is older than `commands_timeout`, so
+    /// robots go on with it for that long when later ticks panic. `None` when there is none since the
+    /// AI was last switched on or off.
     pub ai: Option<AiTick<'a>>,
     /// The newest there is, not the one the AI's tick used.
     pub manual: &'a Manual,
@@ -183,6 +185,12 @@ pub struct AiTick<'a> {
 }
 
 /// The commands for the link, and why they are what they are.
+///
+/// This is what the arbiter decided and what is recorded. The check just before the commands are sent
+/// ([`check_at_link`] and [`hold_still`]) can still turn them into halts, and that is not in here:
+/// replay has to get the same result from the recorded inputs. The recording shows such a halt by its
+/// reason: a stop in the operator's input of the next tick, or a line in the debug log of the tick when
+/// the housekeeping thread hangs.
 #[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct Arbitrated {

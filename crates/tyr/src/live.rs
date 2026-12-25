@@ -414,12 +414,12 @@ fn run_with(
         let rec = for_config.and_then(|rec| {
             let (sender, versions) = queue(control::VERSIONS);
             let body = move || control::record_versions(&versions, rec);
-            match os::spawn("config", Priority::Normal, log.clone(), body) {
-                Ok(thread) => config_thread = Some(thread),
-                Err(error) => {
-                    log.error(format_args!("changes of the configuration are not recorded: {error}"))
-                }
-            }
+            let thread = os::spawn("config", Priority::Normal, log.clone(), body)
+                .inspect_err(|error| {
+                    log.error(format_args!("changes of the configuration are not recorded: {error}"));
+                })
+                .ok()?;
+            config_thread = Some(thread);
             Some(sender)
         });
         let mut housekeeper = Housekeeper::new(shared.clone(), live, rec, session.as_deref());

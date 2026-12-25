@@ -60,6 +60,9 @@ impl Push {
     /// under a shorter limit. macOS and Windows count in whole seconds, rounded up here. To stop
     /// sending and be sure that nothing arrives any more, drop the `Push`.
     ///
+    /// It is fixed for the life of the `Push`. The shell gives it `safety.commands_timeout` when a robot
+    /// is discovered, so a later change of that value holds for the robots found after it.
+    ///
     /// Dropping resets the connection, so a message sent just before may never arrive (a Windows
     /// peer even loses what it has received and not read). A last message that matters, such as
     /// the final halt, is sent several times over a while before the drop.
