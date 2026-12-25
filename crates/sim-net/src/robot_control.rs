@@ -36,7 +36,6 @@ pub fn apply_robot_control(
 ) -> RobotControlOutcome {
     let command_loss = world.config().realism.robot_command_loss;
     if chance(&mut world.rngs_mut().packet_loss, command_loss) {
-        tracing::debug!(team = ?team, "dropping robot control datagram (robot_command_loss)");
         return RobotControlOutcome { response: None, command_lost: true };
     }
 
@@ -44,7 +43,6 @@ pub fn apply_robot_control(
 
     let response_loss = world.config().realism.robot_response_loss;
     if chance(&mut world.rngs_mut().packet_loss, response_loss) {
-        tracing::debug!(team = ?team, "dropping robot control response (robot_response_loss)");
         return RobotControlOutcome { response: None, command_lost: false };
     }
 

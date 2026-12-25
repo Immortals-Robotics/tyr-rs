@@ -20,6 +20,9 @@ deny = [
   { crate = "tokio", reason = "no async runtime" },
   { crate = "rand", reason = "base::rng" },
   { crate = "rand_core", reason = "base::rng" },
+  { crate = "crossbeam-channel", reason = "std::sync::mpsc" },
+  { crate = "tracing", reason = "no global logger" },
+  { crate = "tracing-subscriber", reason = "no global logger" },
   # Not used by our code. The simulator crates came with them and are the only ones of ours
   # that may name them, until they are moved to our own code: docs/sim/README.md. The other
   # wrappers are third-party crates that depend on them.
@@ -27,11 +30,8 @@ deny = [
   { crate = "serde_json", wrappers = ["sim-logtool"] },
   { crate = "toml", wrappers = ["sim-cli"] },
   { crate = "thiserror", wrappers = ["protox", "protox-parse"] },
-  { crate = "anyhow", wrappers = ["sim-net", "sim-cli", "sim-logtool", "prost-derive"] },
-  { crate = "tracing", wrappers = ["sim-net", "sim-cli", "tracing-subscriber"] },
-  { crate = "tracing-subscriber", wrappers = ["sim-cli"] },
+  { crate = "anyhow", wrappers = ["sim-cli", "sim-logtool", "prost-derive"] },
   { crate = "clap", wrappers = ["sim-cli", "sim-logtool"] },
-  { crate = "crossbeam-channel", wrappers = ["sim-net"] },
 ]
 
 [advisories]

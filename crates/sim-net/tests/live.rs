@@ -15,7 +15,7 @@ use sim::params::{Realism, SimConfig};
 use sim::types::Team;
 use sim_net::endpoints::EndpointPorts;
 use sim_net::sync::SyncSource;
-use sim_net::{Mode, RunOptions, Runner, sync};
+use sim_net::{Log, Mode, RunOptions, Runner, sync};
 
 mod common;
 
@@ -68,6 +68,7 @@ fn realtime_run_publishes_vision_at_the_configured_rate() {
         vision_addr: format!("127.0.0.1:{vision_port}").parse().unwrap(),
         truth: false,
         max_duration: Some(Duration::from_secs(3)),
+        log: Log::none(),
     };
     // A panic here puts the runner's error into the output of the test.
     let handle = thread::spawn(move || Runner::run(config(), options).expect("the runner failed"));

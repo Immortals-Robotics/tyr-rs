@@ -22,6 +22,8 @@
 //! * [`sync`] — lock-step `SimulationSyncRequest` handling.
 //! * [`vision`] — multicast vision and ground-truth publisher.
 //! * [`runner`] — the sim thread that owns the [`sim::World`].
+//! * [`log`] — where log lines go: a function the caller hands in.
+//! * [`error`] — why the runner could not start.
 //! * [`datagrams`] — the simulator in the same process: a step that gives the vision packets
 //!   as bytes, with no socket.
 
@@ -31,12 +33,16 @@ pub mod control;
 pub mod convert;
 pub mod datagrams;
 pub mod endpoints;
+pub mod error;
 pub mod legacy;
+pub mod log;
 pub mod robot_control;
 pub mod runner;
 pub mod sync;
 pub mod vision;
 
 pub use endpoints::{Datagram, EndpointKind, EndpointPorts, Endpoints};
+pub use error::Error;
+pub use log::{Level, Log};
 pub use runner::{Mode, RunOptions, Runner};
 pub use vision::{VisionPublisher, default_truth_addr, default_vision_addr};
