@@ -82,8 +82,10 @@ are the same as in TyrSharp, and so is gravity (9810 mm/s²).
   568d84c
 - What C# does: divides the distance by the current speed. A 6 m/s kick is expected after 6 m
   in 1 s and takes 1.35 s. A ball that stops on the way is expected too.
-- What Rust does: `time_to_travel` follows the model. Its use comes with the port of `soccer`.
-- Test: `base::ball::tests::travel_time_counts_the_deceleration`
+- What Rust does: `closest_point_on_path` also returns when the ball is there, from the model.
+  A ball that stops on the way has its closest point where it stops. Its use comes with the
+  port of `soccer`.
+- Test: `base::ball::tests::time_to_a_point_counts_the_deceleration`
 - Parity: goalkeeper dive and imminent impact decisions.
 
 ## Design

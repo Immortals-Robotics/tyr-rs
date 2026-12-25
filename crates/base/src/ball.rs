@@ -18,7 +18,6 @@
 
 use glam::{DVec2, Vec2};
 
-use crate::geom::Segment;
 use crate::msg::{BallModel, BallState};
 use crate::time::Duration;
 
@@ -34,6 +33,13 @@ const MAX_HOPS: usize = 64;
 /// The next time a flying ball meets the ground.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Touchdown {
+    pub position: Vec2,
+    pub after: Duration,
+}
+
+/// Where the ball is `after` some time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PathPoint {
     pub position: Vec2,
     pub after: Duration,
 }
@@ -90,75 +96,85 @@ pub fn next_touchdown(ball: &BallState, model: &BallModel) -> Option<Touchdown> 
     })
 }
 
-/// When the ball is first `distance` away from where it is now, seen from above. `None` if it
-/// stops before that.
-pub fn time_to_travel(ball: &BallState, model: &BallModel, distance: f32) -> Option<Duration> {
-    if distance <= 0.0 {
-        return Some(Duration::ZERO);
-    }
-    let distance = f64::from(distance);
+/// The point closest to `point` on the path the ball takes from now until it stops, and when
+/// the ball is there. Leaves out everything before the last touchdown of a hop that goes above
+/// `max_height`: what remains is the part of the path where a robot can meet the ball.
+///
+/// The ball need not come near `point`, so check the distance before using the time as an
+/// arrival time. A ball that comes back under backspin can pass the same point twice. The
+/// first time counts.
+pub fn closest_point_on_path(ball: &BallState, model: &BallModel, point: Vec2, max_height: f32) -> PathPoint {
+    /// A slide can be curved, and is searched along this many chords. The point found is on
+    /// the path. With the default model and 5000 mm/s of sideways spin it is at most 2 mm
+    /// further from `point` than the closest one is; the worst found over random models and
+    /// spins is 7 mm.
+    const SLIDE_CHORDS: i32 = 8;
+
     let surface = Surface::new(model);
     let mut motion = Motion::new(ball, &surface);
-    let start = motion.position;
-    let mut elapsed = 0.0;
+    let mut walk = Walk { target: point.as_dvec2(), elapsed: 0.0, position: motion.position, after: 0.0 };
     for _ in 0..MAX_HOPS {
         if !motion.is_flying(model) {
             break;
         }
         let flight = motion.flight_time();
-        // Bounces do not turn the ball, so the hops lie on one line.
-        let covered = motion.position.distance(start);
-        let speed = motion.velocity.length();
-        if covered + speed * flight >= distance {
-            return duration(elapsed + (distance - covered) / speed);
-        }
+        let too_high = motion.peak() > f64::from(max_height);
+        walk.leg(motion.position, motion.velocity, DVec2::ZERO, flight);
         motion.bounce(flight, model);
-        elapsed += flight;
+        if too_high {
+            (walk.position, walk.after) = (motion.position, walk.elapsed);
+        }
     }
     let ground = Ground::new(&motion, &surface);
-    duration(elapsed + ground.time_to_distance(start, distance)?)
+    if ground.slide_time > 0.0 {
+        let step = ground.slide_time / f64::from(SLIDE_CHORDS);
+        for i in 0..SLIDE_CHORDS {
+            let (position, velocity, _) = ground.at(step * f64::from(i));
+            walk.leg(position, velocity, ground.slide_acceleration, step);
+        }
+    }
+    let speed = ground.roll_velocity.length();
+    if speed > 0.0 {
+        let deceleration = ground.roll_velocity * (ground.roll_deceleration / speed);
+        // Without rolling friction the ball never stops.
+        let time = (speed / ground.roll_deceleration).min(Duration::MAX.as_secs_f64());
+        walk.leg(ground.roll_start, ground.roll_velocity, -deceleration, time);
+    }
+    PathPoint { position: walk.position.as_vec2(), after: Duration::from_secs_f64(walk.after) }
 }
 
-/// The point closest to `point` on the path the ball takes from now until it stops, leaving
-/// out everything before the last touchdown of a hop that goes above `max_height`: the part
-/// of the path where a robot can meet the ball.
-pub fn closest_point_on_path(ball: &BallState, model: &BallModel, point: Vec2, max_height: f32) -> Vec2 {
-    /// A slide can be curved. This many chords stay within a few millimetres of it.
-    const SLIDE_CHORDS: i32 = 4;
+/// The search of [`closest_point_on_path`]: the closest point to `target` so far.
+struct Walk {
+    target: DVec2,
+    /// Duration of the legs so far.
+    elapsed: f64,
+    position: DVec2,
+    after: f64,
+}
 
-    let surface = Surface::new(model);
-    let mut motion = Motion::new(ball, &surface);
-    let mut start = motion.position;
-    for _ in 0..MAX_HOPS {
-        if !motion.is_flying(model) {
-            break;
+impl Walk {
+    /// Goes on for `duration` from `start`, with a constant acceleration.
+    fn leg(&mut self, start: DVec2, velocity: DVec2, acceleration: DVec2, duration: f64) {
+        let at = |t: f64| start + (velocity + acceleration * (0.5 * t)) * t;
+        // Where the target projects onto the chord, and when the ball gets that far along it.
+        // Everything here is scaled by the length of the chord.
+        let chord = at(duration) - start;
+        let along = (self.target - start).dot(chord).min(chord.length_squared());
+        let t = if along > 0.0 {
+            let speed = velocity.dot(chord);
+            let root = (speed * speed + 2.0 * acceleration.dot(chord) * along).max(0.0).sqrt();
+            (2.0 * along / (speed + root)).min(duration)
+        } else {
+            0.0
+        };
+        let position = at(t);
+        // Rounding must not prefer the second pass of a ball that comes back.
+        const CLOSER: f64 = 1e-3;
+        if position.distance(self.target) + CLOSER < self.position.distance(self.target) {
+            (self.position, self.after) = (position, self.elapsed + t);
         }
-        let too_high = motion.peak() > f64::from(max_height);
-        motion.bounce(motion.flight_time(), model);
-        if too_high {
-            start = motion.position;
-        }
+        self.elapsed += duration;
     }
-    let ground = Ground::new(&motion, &surface);
-
-    let mut from = start.as_vec2();
-    let mut best = from;
-    let mut visit = |to: DVec2| {
-        let to = to.as_vec2();
-        let candidate = Segment::new(from, to).closest_point(point);
-        if candidate.distance_squared(point) < best.distance_squared(point) {
-            best = candidate;
-        }
-        from = to;
-    };
-    visit(ground.position);
-    if ground.slide_time > 0.0 {
-        for i in 1..=SLIDE_CHORDS {
-            visit(ground.at(ground.slide_time * f64::from(i) / f64::from(SLIDE_CHORDS)).0);
-        }
-    }
-    visit(ground.at(Duration::MAX.as_secs_f64()).0);
-    best
 }
 
 /// The parameters of motion on the ground, made safe to divide by.
@@ -297,52 +313,6 @@ impl Ground {
         let left = if speed > 0.0 { 1.0 - lost / speed } else { 0.0 };
         let velocity = self.roll_velocity * left;
         (self.roll_start + (self.roll_velocity + velocity) * (0.5 * t), velocity, velocity)
-    }
-
-    /// When the ball is first `distance` from `start`. A ball that slides starts there.
-    fn time_to_distance(&self, start: DVec2, distance: f64) -> Option<f64> {
-        if self.slide_time > 0.0 {
-            // The distance can shrink again under backspin. It changes direction where
-            // d/dt |v t + a t² / 2|² = t (2 v² + 3 v·a t + a² t²) is zero.
-            let (v, a) = (self.velocity, self.slide_acceleration);
-            let half = 1.5 * v.dot(a);
-            let turn = (half * half - 2.0 * a.length_squared() * v.length_squared()).max(0.0).sqrt();
-            let mut from = 0.0;
-            for to in [(-half - turn), (-half + turn), f64::INFINITY] {
-                let to = (to / a.length_squared()).min(self.slide_time);
-                if to > from {
-                    if self.at(to).0.distance(start) >= distance {
-                        return Some(self.bisect(start, distance, from, to));
-                    }
-                    from = to;
-                }
-            }
-        }
-        let speed = self.roll_velocity.length();
-        if speed.is_nan() || speed <= 0.0 {
-            return None;
-        }
-        // The roll is a ray from inside the circle around `start`, which it leaves once.
-        let offset = self.roll_start - start;
-        let along = offset.dot(self.roll_velocity) / speed;
-        let inside = distance * distance - offset.length_squared();
-        let rolled = (along * along + inside).sqrt() - along;
-        let arrival_squared = speed * speed - 2.0 * self.roll_deceleration * rolled;
-        (arrival_squared >= 0.0).then(|| self.slide_time + 2.0 * rolled / (speed + arrival_squared.sqrt()))
-    }
-
-    /// The time in `[low, high]` at which a ball moving away from `start` is `distance` from it.
-    fn bisect(&self, start: DVec2, distance: f64, mut low: f64, mut high: f64) -> f64 {
-        // A slide takes about a second, so this ends below a nanosecond.
-        for _ in 0..32 {
-            let middle = 0.5 * (low + high);
-            if self.at(middle).0.distance(start) < distance {
-                low = middle;
-            } else {
-                high = middle;
-            }
-        }
-        high
     }
 }
 
@@ -628,10 +598,31 @@ mod tests {
         let after = predict(&ball, &model, secs(5.0 / 9.0));
         assert_close!(after.velocity.x, -666.667, 1e-2);
         assert_close!(after.spin.x * model.radius, -666.667, 1e-2);
-        // Out to 1000² / 6000 mm and back. 170 mm is reached only on the other side.
-        assert_close!(time_to_travel(&ball, &model, 166.0).unwrap().as_secs_f64(), 0.3123, 1e-3);
-        let behind = time_to_travel(&ball, &model, 170.0).unwrap();
-        assert_close!(predict(&ball, &model, behind).position.x, -170.0, 0.01);
+
+        // Out to 1000² / 6000 mm and back, past where it started.
+        let closest = |x: f32| closest_point_on_path(&ball, &model, Vec2::new(x, 50.0), 0.0);
+        let behind = closest(-100.0);
+        assert_close!(behind.position.x, -100.0, 1e-3);
+        assert_close!(predict(&ball, &model, behind.after).position.x, -100.0, 1e-3);
+        // Passed twice: 1000 t - 1500 t² = 100 at 0.1225 s and again at 0.5442 s.
+        let ahead = closest(100.0);
+        assert_close!(ahead.position.x, 100.0, 1e-3);
+        assert_close!(ahead.after.as_secs_f64(), 0.12251, 1e-4);
+        assert_close!(closest(300.0).position.x, 166.667, 0.5);
+        // The first pass counts, whatever the rounding.
+        for_seeds(1000, |seed| {
+            let mut rng = Rng::new(seed);
+            let (forward, start) =
+                (rng.in_circle(Vec2::ZERO, 1.0).normalize(), rng.in_circle(Vec2::ZERO, 5000.0));
+            let ball = BallState {
+                position: start.extend(0.0),
+                velocity: (forward * 1000.0).extend(0.0),
+                spin: forward * -4000.0 / model.radius,
+                ..Default::default()
+            };
+            let point = start + forward * rng.range(1.0, 160.0);
+            assert!(closest_point_on_path(&ball, &model, point, 0.0).after < secs(1.0 / 3.0), "{point}");
+        });
     }
 
     #[test]
@@ -693,45 +684,23 @@ mod tests {
         }
         let still = BallState::default();
         assert_eq!(predict(&still, &model, secs(1.0)), still);
-        assert_eq!(time_to_travel(&still, &model, 1.0), None);
-        assert_eq!(closest_point_on_path(&still, &model, Vec2::ONE, 0.0), Vec2::ZERO);
+        let here = PathPoint { position: Vec2::ZERO, after: Duration::ZERO };
+        assert_eq!(closest_point_on_path(&still, &model, Vec2::ONE, 0.0), here);
     }
 
     #[test]
-    fn travel_time_inverts_predict() {
-        for_seeds(5000, |seed| {
-            let mut rng = Rng::new(seed);
-            let model = random_model(&mut rng);
-            let ball = random_ball(&mut rng, &model);
-            let start = ball.position.truncate();
-            let away = |time| predict(&ball, &model, time).position.truncate().distance(start);
-            let distance = rng.range(1.0, 8000.0);
-            let Some(time) = time_to_travel(&ball, &model, distance) else {
-                for i in 0..100 {
-                    let d = away(Duration::from_millis(i * 200));
-                    assert!(d < distance + 0.01, "{d} of {distance}, {ball:?} {model:?}");
-                }
-                return;
-            };
-            assert_close!(away(time), distance, 0.01, "{ball:?} {model:?}");
-            // It was never that far before.
-            for i in 0..50 {
-                assert!(away(time * (f64::from(i) / 50.0)) <= distance + 0.01, "{ball:?} {model:?}");
-            }
-        });
-    }
-
-    #[test]
-    fn travel_time_counts_the_deceleration() {
+    fn time_to_a_point_counts_the_deceleration() {
         // At a constant 6 m/s, as TyrSharp assumes for the goalkeeper, 6 m take 1 s.
-        let (model, ball) = (BallModel::default(), kicked(6000.0, 0.0, 0.0));
-        let time = time_to_travel(&ball, &model, 6000.0).unwrap();
+        let model = BallModel::default();
+        let goal = Vec2::new(6000.0, 0.0);
+        let there = closest_point_on_path(&kicked(6000.0, 0.0, 0.0), &model, goal, 0.0);
+        assert_close!(there.position.x, 6000.0, 1e-2);
         // 2/3 s for 3333 mm, then 2667 mm from 4000 mm/s.
-        assert_close!(time.as_secs_f64(), 0.66667 + 0.68178, 1e-3);
-        assert_eq!(time_to_travel(&kicked(500.0, 0.0, 0.0), &model, 6000.0), None);
-        assert_eq!(time_to_travel(&ball, &model, 0.0), Some(Duration::ZERO));
-        assert_eq!(time_to_travel(&ball, &model, f32::NAN), None);
-        assert_eq!(time_to_travel(&ball, &model, f32::INFINITY), None);
+        assert_close!(there.after.as_secs_f64(), 0.66667 + 0.68178, 1e-3);
+        // A ball that stops on the way: 500 / 1.5 mm/s after 23 mm, then 214 mm.
+        let short = closest_point_on_path(&kicked(500.0, 0.0, 0.0), &model, goal, 0.0);
+        assert_close!(short.position.x, 236.823, 1e-2);
+        assert_close!(short.after.as_secs_f64(), 0.05556 + 1.28205, 1e-3);
     }
 
     #[test]
@@ -741,15 +710,33 @@ mod tests {
             let model = random_model(&mut rng);
             let ball = random_ball(&mut rng, &model);
             let point = rng.in_circle(Vec2::ZERO, 8000.0);
-            let found = closest_point_on_path(&ball, &model, point, f32::INFINITY).distance(point);
-            let mut sampled = f32::INFINITY;
-            for i in 0..4000 {
-                let state = predict(&ball, &model, Duration::from_millis(i * 5));
-                sampled = sampled.min(state.position.truncate().distance(point));
+            let found = closest_point_on_path(&ball, &model, point, f32::INFINITY);
+            let there = predict(&ball, &model, found.after).position.truncate();
+            assert!(there.distance(found.position) < 0.01, "{found:?} {there} {ball:?} {model:?}");
+            for i in 0..10_000 {
+                let sample = predict(&ball, &model, Duration::from_millis(i * 2)).position.truncate();
+                let closer = found.position.distance(point) - sample.distance(point);
+                assert!(closer < 8.0, "{closer} {sample} {found:?} {ball:?} {model:?}");
             }
-            // Samples are up to 35 mm apart, and chords up to 15 mm beside a curved slide.
-            assert!((found - sampled).abs() < 20.0, "{found} {sampled} {ball:?} {model:?}");
         });
+    }
+
+    #[test]
+    fn closest_point_beside_a_curved_slide() {
+        let model = BallModel::default();
+        for (speed, side) in [(6000.0, 1500.0), (5000.0, 3000.0), (3000.0, 5000.0), (7000.0, 5000.0)] {
+            let ball = BallState { spin: Vec2::new(0.0, side) / model.radius, ..kicked(speed, 0.0, 0.0) };
+            let path: Vec<Vec2> = (0..8000)
+                .map(|i| predict(&ball, &model, Duration::from_micros(i * 500)).position.truncate())
+                .collect();
+            for_seeds(1000, |seed| {
+                let mut rng = Rng::new(seed);
+                let point = path[rng.below(4000) as usize] + rng.in_circle(Vec2::ZERO, 8000.0);
+                let nearest = path.iter().map(|p| p.distance(point)).fold(f32::INFINITY, f32::min);
+                let found = closest_point_on_path(&ball, &model, point, 0.0).position.distance(point);
+                assert!(found - nearest < 2.0, "{found} {nearest} for {point}, {speed} {side}");
+            });
+        }
     }
 
     #[test]
@@ -757,14 +744,16 @@ mod tests {
         // Lands at 2000 mm, hops 120 mm high to 2752 mm, and 27 mm high after that.
         let (model, ball) = (BallModel::default(), kicked(3000.0, 0.0, 3270.0));
         let point = Vec2::new(1000.0, 300.0);
-        let closest = |max_height| closest_point_on_path(&ball, &model, point, max_height).x;
-        assert_close!(closest(600.0), 1000.0, 1e-2);
-        assert_close!(closest(150.0), 2000.0, 1e-2);
-        assert_close!(closest(100.0), 2752.0, 1e-1);
-        assert!(closest(0.0) > 3000.0);
+        let closest = |max_height| closest_point_on_path(&ball, &model, point, max_height);
+        assert_close!(closest(600.0).position.x, 1000.0, 1e-2);
+        assert_close!(closest(600.0).after.as_secs_f64(), 1.0 / 3.0, 1e-5);
+        assert_close!(closest(150.0).position.x, 2000.0, 1e-2);
+        assert_close!(closest(150.0).after.as_secs_f64(), 2.0 / 3.0, 1e-5);
+        assert_close!(closest(100.0).position.x, 2752.0, 1e-1);
+        assert!(closest(0.0).position.x > 3000.0);
         // On its way down it can already be met.
         let falling = BallState { position: Vec3::new(0.0, 0.0, 100.0), ..kicked(3000.0, 0.0, -2000.0) };
-        assert_eq!(closest_point_on_path(&falling, &model, Vec2::ZERO, 150.0), Vec2::ZERO);
+        assert_eq!(closest_point_on_path(&falling, &model, Vec2::ZERO, 150.0).position, Vec2::ZERO);
     }
 
     #[test]
@@ -793,17 +782,16 @@ mod tests {
                 spin: Vec2::new(any(10.0), any(0.0)),
                 last_seen: Timestamp::ZERO,
             };
-            let distance = any(2000.0);
             predict(&ball, &model, secs(0.7));
             rest_position(&ball, &model);
             next_touchdown(&ball, &model);
-            time_to_travel(&ball, &model, distance);
             closest_point_on_path(&ball, &model, Vec2::new(any(1.0), 0.0), any(150.0));
         });
 
         // Without friction the ball keeps its speed, and without slide friction it rolls.
         let ice = BallModel { roll_deceleration: 0.0, slide_deceleration: 0.0, ..Default::default() };
         assert_eq!(predict(&kicked(1000.0, 0.0, 0.0), &ice, secs(2.0)).position.x, 2000.0);
-        assert_eq!(time_to_travel(&kicked(1000.0, 0.0, 0.0), &ice, 500.0), Some(secs(0.5)));
+        let on_ice = closest_point_on_path(&kicked(1000.0, 0.0, 0.0), &ice, Vec2::new(500.0, 9.0), 0.0);
+        assert_eq!(on_ice, PathPoint { position: Vec2::new(500.0, 0.0), after: secs(0.5) });
     }
 }
