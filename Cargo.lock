@@ -174,9 +174,12 @@ dependencies = [
  "base",
  "config",
  "flate2",
+ "libc",
  "proto",
  "record",
  "socket2",
+ "testkit",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -656,6 +659,7 @@ dependencies = [
  "libloading",
  "proto",
  "record",
+ "testkit",
  "windows-sys 0.61.2",
 ]
 
