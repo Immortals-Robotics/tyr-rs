@@ -43,7 +43,7 @@ pub struct Toml {
 
 impl Toml {
     /// A value without the spaces and comments around it.
-    fn new(value: &Value) -> Self {
+    pub fn new(value: &Value) -> Self {
         let value = value.clone().decorated("", "");
         Self { text: value.to_string(), value }
     }
@@ -76,7 +76,7 @@ pub fn source_name(source: Source) -> &'static str {
         Source::Default => "default",
         Source::Project => "project",
         Source::User => "this machine",
-        Source::Edit => "edit, not saved",
+        Source::Edit => "edit",
     }
 }
 
@@ -124,7 +124,7 @@ fn value_text(value: &Value) -> String {
 
 /// Whether two TOML texts say the same value: `600` and `600.0` do, and so do `[1,2]` and
 /// `[1, 2]`.
-fn same_value(a: &Toml, b: &Toml) -> bool {
+pub fn same_value(a: &Toml, b: &Toml) -> bool {
     fn same(a: &Value, b: &Value) -> bool {
         match (a, b) {
             (Value::Integer(a), Value::Integer(b)) => a.value() == b.value(),
@@ -157,8 +157,9 @@ pub struct Recorded {
     pub defaults: Vec<Toml>,
     /// The value of each entry at the cursor. `None` when it is not recorded.
     pub values: Vec<Option<Toml>>,
-    /// The values the recording started from, before any change.
-    pub initial: Vec<Option<Toml>>,
+    /// The values the modules run with at the cursor, as the stack last recorded them in full.
+    /// A value that waits for a restart is the old one here.
+    pub running: Vec<Option<Toml>>,
     /// For each entry, its positions in [`Self::changes`].
     pub history: Vec<Vec<usize>>,
     /// Every change of the session, oldest first, also those after the cursor.
@@ -172,6 +173,10 @@ pub struct Recorded {
     values_record: Option<u64>,
     values_version: u64,
     values_problems: Vec<String>,
+    /// The first values of the session: what a value that needs a restart runs with.
+    startup: Vec<Option<Toml>>,
+    /// The newest config version of which every edit is known to be saved.
+    saved_version: u64,
     change_problems: Vec<String>,
     change_records: usize,
     /// How many of `changes` are at or before the cursor.
@@ -233,11 +238,17 @@ impl Recorded {
             self.values_record = values;
             self.read_values(reader);
         }
+        if new_schema {
+            let first = reader.stream(StreamId::config(ConfigPart::Values)).first();
+            // One that cannot be read is among the problems when the cursor is at it.
+            let first = first.and_then(|record| read_document(reader, *record).ok());
+            self.startup = self.values_in(first.as_ref().map(|(_, doc)| doc));
+        }
 
         let applied = self.changes.partition_point(|change| change.time <= cursor);
         if new_values || !new.is_empty() || applied != self.applied {
             if new_values || applied < self.applied {
-                self.values.clone_from(&self.initial);
+                self.values.clone_from(&self.running);
                 self.version = self.values_record.map(|_| self.values_version);
                 self.applied = 0;
             }
@@ -258,6 +269,11 @@ impl Recorded {
         self.by_path.get(path).and_then(|index| self.entries.get(*index))
     }
 
+    /// The value at the cursor of the entry with this path.
+    pub fn value(&self, path: &str) -> Option<&Toml> {
+        self.by_path.get(path).and_then(|index| self.values.get(*index)?.as_ref())
+    }
+
     /// Whether the change at this position of [`Self::changes`] is at or before the cursor.
     pub fn is_applied(&self, change: usize) -> bool {
         change < self.applied
@@ -271,9 +287,36 @@ impl Recorded {
     /// Whether the entry was changed to a value that the stack does not use yet, because
     /// something has to restart first.
     pub fn is_pending(&self, index: usize) -> bool {
-        let (now, before) = (&self.values[index], &self.initial[index]);
+        let (now, running) = (&self.values[index], &self.running[index]);
         self.entries[index].restart != Restart::Live
-            && matches!((now, before), (Some(now), Some(before)) if !same_value(now, before))
+            && matches!((now, running), (Some(now), Some(running)) if !same_value(now, running))
+    }
+
+    /// Takes in what the running stack says of its configuration: how many edits wait for a
+    /// save, and at which version. Only of the stack that records this session.
+    pub fn note_status(&mut self, pending: u32, version: u64) {
+        if pending == 0 && self.saved_version != version {
+            self.saved_version = version;
+            self.generation += 1;
+        }
+    }
+
+    /// Whether the value at the cursor is an edit that is not saved. An approximation from the
+    /// recorded changes, because the recording does not say which edits wait: a reset that
+    /// waits for a save is not seen, and a save does not come back as a change, so it is
+    /// known only from the status of the stack ([`Self::note_status`]). Without one, an edit
+    /// counts as not saved.
+    pub fn is_unsaved(&self, index: usize) -> bool {
+        self.saved_value(index).is_some()
+    }
+
+    /// The value an entry had before its edits that are not saved. `None` without any.
+    pub fn saved_value(&self, index: usize) -> Option<&Toml> {
+        let applied = self.history[index].iter().rev().filter(|change| self.is_applied(**change));
+        let edits = applied
+            .map(|change| &self.changes[*change])
+            .take_while(|change| change.value.source == Source::Edit && change.version > self.saved_version);
+        edits.last().map(|first| &first.value.old)
     }
 
     fn read_changes(&mut self, reader: &Reader, record: u64) {
@@ -288,36 +331,53 @@ impl Recorded {
     }
 
     fn read_values(&mut self, reader: &Reader) {
-        self.initial = vec![None; self.entries.len()];
         self.values_problems.clear();
-        let Some(record) = self.values_record else { return };
-        let parsed = config_text(reader, record).and_then(|(version, text)| {
-            let doc = text.parse::<DocumentMut>().map_err(|error| error.to_string())?;
-            Ok((version, doc))
-        });
-        match parsed {
-            Ok((version, doc)) => {
+        let document = self.values_record.map(|record| read_document(reader, record));
+        let document = match document {
+            Some(Ok((version, doc))) => {
                 self.values_version = version;
-                self.initial = self.entries.iter().map(|entry| lookup(&doc, &entry.path)).collect();
+                Some(doc)
             }
-            Err(problem) => self.values_problems.push(format!("config values: {problem}")),
-        }
+            Some(Err(problem)) => {
+                self.values_problems.push(format!("config values: {problem}"));
+                None
+            }
+            None => None,
+        };
+        self.running = self.values_in(document.as_ref());
+    }
+
+    /// The value a document has for each entry.
+    fn values_in(&self, doc: Option<&DocumentMut>) -> Vec<Option<Toml>> {
+        self.entries.iter().map(|entry| lookup(doc?, &entry.path)).collect()
     }
 
     /// Applies the changes that follow on those that are applied, up to position `end`.
     fn apply_until(&mut self, end: usize) {
         for change in &self.changes[self.applied..end] {
-            // One written before the values is already in them.
-            if self.values_record.is_none_or(|values| change.record < values) {
+            let Some(values) = self.values_record else { continue };
+            let index = self.by_path.get(&change.value.path).copied();
+            // One written before the values is already in them, unless it still waits for a
+            // restart: the values are what the modules run with.
+            let waits = |index: usize| {
+                self.entries[index].restart != Restart::Live && self.running[index] == self.startup[index]
+            };
+            if change.record < values && !index.is_some_and(waits) {
                 continue;
             }
-            self.version = Some(change.version);
-            if let Some(index) = self.by_path.get(&change.value.path) {
-                self.values[*index] = Some(change.value.new.clone());
+            self.version = self.version.max(Some(change.version));
+            if let Some(index) = index {
+                self.values[index] = Some(change.value.new.clone());
             }
         }
         self.applied = end;
     }
+}
+
+/// The version and the content of a values record.
+fn read_document(reader: &Reader, record: u64) -> Result<(u64, DocumentMut), String> {
+    let (version, text) = config_text(reader, record)?;
+    Ok((version, text.parse::<DocumentMut>().map_err(|error| error.to_string())?))
 }
 
 /// The version and the text of a config record.
@@ -331,8 +391,9 @@ fn config_text(reader: &Reader, record: u64) -> Result<(u64, &str), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::demo::stack::Cfg;
     use crate::testing::{Recording, START, TempDir, at};
-    use config::Kind;
+    use config::{Kind, Store};
     use record::store::{SegmentSize, Writer};
 
     const SIZE: SegmentSize = SegmentSize { bytes: 1 << 20, rows: 1 << 10 };
@@ -422,6 +483,98 @@ mod tests {
             assert_eq!(recorded.is_pending(0), pending, "{seconds}");
         }
         assert_eq!(recorded.problems().count(), 1, "the broken change is reported");
+    }
+
+    type Edit = fn(&mut Store<Cfg>) -> Vec<config::Change>;
+
+    /// Records what a real store does with `edits`, as the stack does it: a second for each,
+    /// the values the modules run with and the changes.
+    fn edited(label: &str, edits: &[Edit]) -> Recording {
+        let dir = TempDir::new(label);
+        let mut writer = Writer::create(dir.path(), START, START, "test", SIZE).unwrap();
+        let mut store = Store::<Cfg>::open(dir.path().join("config.toml"), dir.path().join("user.toml"));
+        let mut put = |part, version, text: &str| {
+            writer.config(part, version, at(version as f64 - 1.0), text.as_bytes()).unwrap();
+        };
+        put(ConfigPart::Schema, 1, &config::schema_toml(store.schema()));
+        put(ConfigPart::Values, 1, &config::to_text(&store.running()));
+        for (number, edit) in edits.iter().enumerate() {
+            let (changes, version) = (edit(&mut store), number as u64 + 2);
+            if !changes.is_empty() {
+                put(ConfigPart::Values, version, &config::to_text(&store.running()));
+                put(ConfigPart::Change, version, &config::changes_toml(&changes));
+            }
+        }
+        writer.close();
+        Recording::open(dir)
+    }
+
+    #[test]
+    fn a_value_that_waits_for_a_restart_waits_also_after_other_edits() {
+        let recording = edited(
+            "restart",
+            &[
+                |store| store.set("shell.tick_rate", "200").unwrap(),
+                |store| store.set("soccer.goalie.box_notch", "900.0").unwrap(),
+                |store| store.revert("shell.tick_rate"),
+            ],
+        );
+        let mut recorded = Recorded::default();
+        for (seconds, rate, waits, version) in
+            [(0.0, "100", false, 1), (1.0, "200", true, 2), (2.0, "200", true, 3), (3.0, "100", false, 4)]
+        {
+            recorded.update(&recording.reader, 1, at(seconds));
+            let index = recorded.by_path["shell.tick_rate"];
+            assert_eq!(value(&recorded, "shell.tick_rate"), rate, "at {seconds} s");
+            assert_eq!((recorded.is_pending(index), recorded.version), (waits, Some(version)));
+            assert_eq!(recorded.running[index].as_ref().unwrap().text, "100");
+        }
+    }
+
+    #[test]
+    fn an_edit_is_unsaved_until_it_is_reverted_reset_or_saved() {
+        let recording = edited(
+            "unsaved",
+            &[
+                |store| store.set("soccer.goalie.box_notch", "900.0").unwrap(),
+                |store| store.set("soccer.goalie.box_notch", "950.0").unwrap(),
+                |store| store.set("vision.merge_distance", "200.0").unwrap(),
+                |store| store.revert("soccer.goalie"),
+                |store| store.reset("vision", Source::Default),
+                |store| store.set("vision.merge_distance", "210.0").unwrap(),
+            ],
+        );
+        let mut recorded = Recorded::default();
+        let unsaved = |recorded: &Recorded| {
+            ["soccer.goalie.box_notch", "vision.merge_distance"].map(|path| {
+                let index = recorded.by_path[path];
+                assert_eq!(recorded.is_unsaved(index), recorded.saved_value(index).is_some());
+                recorded.saved_value(index).map(|value| value.text.clone())
+            })
+        };
+        let (notch, merge) = (Some("600.0".to_string()), Some("150.0".to_string()));
+        for (seconds, expected) in [
+            (0.0, [None, None]),
+            (1.0, [notch.clone(), None]),
+            (2.0, [notch.clone(), None]),
+            (3.0, [notch, merge.clone()]),
+            (4.0, [None, merge.clone()]),
+            (5.0, [None, None]),
+            (6.0, [None, merge]),
+        ] {
+            recorded.update(&recording.reader, 1, at(seconds));
+            assert_eq!(unsaved(&recorded), expected, "at {seconds} s");
+        }
+
+        // The stack says that version 2 had nothing to save any more, and later that all has.
+        recorded.update(&recording.reader, 1, at(3.0));
+        recorded.note_status(0, 2);
+        assert_eq!(unsaved(&recorded)[0].as_deref(), Some("900.0"), "only what came after the save");
+        recorded.note_status(2, 4);
+        assert_eq!(unsaved(&recorded)[1].as_deref(), Some("150.0"), "a save that is not over");
+        let generation = recorded.generation;
+        recorded.note_status(0, 4);
+        assert_eq!((unsaved(&recorded), recorded.generation), ([None, None], generation + 1));
     }
 
     /// More changes than one update takes in, twice a second, to three entries of which the

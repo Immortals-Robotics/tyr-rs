@@ -1,10 +1,12 @@
 //! Which call sites the viewer shows, and how it names where an item came from.
 //!
-//! This is the viewer's own choice of what to look at, and it works on any recording. It is
-//! not the switch that makes the stack emit a site or not; that one is in the stack.
+//! That is the viewer's own choice of what to look at, and it works on any recording. It is
+//! not the switch that makes the stack emit a site or not. That one is in the stack, and
+//! [`Switched`] remembers how this window set it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use base::msg::control::Request;
 use base::{Module, TeamColor};
 use toml_edit::{Array, Table, value};
 
@@ -49,6 +51,46 @@ impl SiteFilter {
         let hidden = table.get("hidden").and_then(|hidden| hidden.as_array());
         let sites = hidden.into_iter().flatten().filter_map(|site| u32::try_from(site.as_integer()?).ok());
         Self { hidden: sites.collect(), generation: 0 }
+    }
+}
+
+/// The call sites that this window told the stack to record or not, against what their
+/// emitters declare.
+///
+/// It is what was sent and not what is so, because the stack does not report its switches:
+/// one that somebody else set is not known here. The demo is such a case. Its stack switches
+/// on the sites that are off by default by itself, so that there is something to see, and
+/// they show as declared here until somebody switches them. Giving one back to what is
+/// declared then really switches it off.
+#[derive(Debug, Default)]
+pub struct Switched {
+    /// The directory of the stack's recording. Another one is another run, with no switches.
+    session: String,
+    forced: HashMap<u32, bool>,
+}
+
+impl Switched {
+    /// Forgets everything unless the stack is still recording the same session.
+    pub fn follow(&mut self, session: &str) {
+        if self.session != session {
+            self.session = session.to_string();
+            self.forced.clear();
+        }
+    }
+
+    /// Whether the site is forced on or off. `None` for one that is left as declared.
+    pub fn forced(&self, site: u32) -> Option<bool> {
+        self.forced.get(&site).copied()
+    }
+
+    /// Remembers a switch, and returns the request that makes it. `None` leaves the site as
+    /// its emitter declared it.
+    pub fn switch(&mut self, site: u32, on: Option<bool>) -> Request {
+        match on {
+            Some(on) => _ = self.forced.insert(site, on),
+            None => _ = self.forced.remove(&site),
+        }
+        Request::Site { id: site, on }
     }
 }
 
@@ -114,6 +156,32 @@ mod tests {
         filter.save(&mut table);
         let loaded = SiteFilter::load(&table);
         assert!(!loaded.is_visible(u32::MAX) && !loaded.is_visible(3) && loaded.is_visible(4));
+    }
+
+    #[test]
+    fn a_switch_is_remembered_until_it_is_given_back() {
+        let mut switched = Switched::default();
+        switched.follow("a");
+        assert_eq!(switched.forced(7), None);
+        assert_eq!(switched.switch(7, Some(false)), Request::Site { id: 7, on: Some(false) });
+        switched.switch(8, Some(true));
+        switched.follow("a");
+        assert_eq!((switched.forced(7), switched.forced(8)), (Some(false), Some(true)));
+        // Also for a site that is not remembered: somebody else may have switched it.
+        assert_eq!(switched.switch(9, None), Request::Site { id: 9, on: None });
+        switched.switch(7, None);
+        assert_eq!((switched.forced(7), switched.forced(8)), (None, Some(true)));
+    }
+
+    #[test]
+    fn the_switches_of_one_run_of_the_stack_are_not_those_of_the_next() {
+        let mut switched = Switched::default();
+        switched.follow("a");
+        switched.switch(7, Some(true));
+        switched.follow("b");
+        assert_eq!(switched.forced(7), None);
+        switched.follow("a");
+        assert_eq!(switched.forced(7), None);
     }
 
     #[test]

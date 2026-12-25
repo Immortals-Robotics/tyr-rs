@@ -1,22 +1,27 @@
 //! The tree of call sites, to choose which ones the viewer shows.
 //!
 //! A call site emits exactly one kind of thing, so draws, plots and logs are switched
-//! separately. The switches are the viewer's own ([`SiteFilter`]): they work on any
-//! recording and do not reach the stack. Whether the stack emits a site at all is decided
-//! there, so the layers, which are switches of the stack, are listed but cannot be changed.
+//! separately. The checkboxes are the viewer's own ([`SiteFilter`]): they work on any
+//! recording and do not reach the stack.
+//!
+//! The column "Recorded" is something else: whether the stack that is running emits a site at
+//! all. What is not recorded is nowhere, whatever the checkboxes say. A layer is only that:
+//! the viewer has nothing of it to hide.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use base::Timestamp;
+use egui::containers::menu::MenuButton;
 use egui::{Align2, Checkbox, Color32, FontId, RichText, Sense, TextStyle, Ui, vec2};
 use record::item::SiteKind;
 use record::reader::Reader;
 use toml_edit::{Array, Table, value};
 
+use super::config::why_not_live;
 use super::{Cx, Session};
 use crate::index::Index;
 use crate::settings;
-use crate::sites::{self, SiteFilter, split_file};
+use crate::sites::{self, SiteFilter, Switched, split_file};
 use crate::timefmt;
 use crate::widgets::search::{self, Query};
 use crate::widgets::table::{self, Column, Row, Spec, TableState};
@@ -27,10 +32,13 @@ use crate::widgets::{centred_note, level_color, level_name, tree_indent};
 const REBUILD: f64 = 0.3;
 /// How long a revealed site stays highlighted, in seconds.
 const FLASH: f64 = 2.5;
-const IN_THE_STACK: &str = "Switched in the stack: a layer that is off emits nothing. \
-     Switching it from here comes with the live controls.";
+const IN_THE_STACK: &str = "A layer is a switch of the stack: while it is off, nothing in it is \
+     recorded. The column Recorded switches it.";
 const NEVER_USED: &str = "Never used in this recording: its layer or level is off in the stack, or \
-     its code did not run. Switching it on from here comes with the live controls.";
+     its code did not run. The column Recorded switches it on in a running stack.";
+/// Told apart from the colours of the kinds and levels beside it.
+const FORCED_ON: Color32 = Color32::from_rgb(0x4a, 0xde, 0x80);
+const FORCED_OFF: Color32 = Color32::from_rgb(0xf4, 0x72, 0xb6);
 
 pub struct State {
     search: String,
@@ -328,6 +336,41 @@ enum Click {
     ToggleFile(String),
     Set(Vec<(u32, SiteKind)>, bool),
     Solo(Vec<(u32, SiteKind)>),
+    /// Has the stack record these or not, or leaves them as declared.
+    Record(Vec<u32>, Option<bool>),
+}
+
+/// The switch in the stack, as the rows see it.
+struct Recording<'a> {
+    switched: &'a Switched,
+    /// Why nothing can be switched now.
+    locked: Option<&'static str>,
+    /// What is shown is a session of the stack whose switches are remembered.
+    known: bool,
+}
+
+/// What the stack was told about a site or about all sites of a branch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Told {
+    /// Nothing, and whether they are recorded then. `None` when some are and some are not.
+    Declared(Option<bool>),
+    Forced(bool),
+    Mixed,
+}
+
+impl Told {
+    fn of<'a>(mut leaves: impl Iterator<Item = &'a Leaf>, forced: impl Fn(u32) -> Option<bool>) -> Self {
+        let one = |leaf: &Leaf| match forced(leaf.id) {
+            Some(on) => Self::Forced(on),
+            None => Self::Declared(Some(leaf.kind.on_by_default())),
+        };
+        let Some(first) = leaves.next().map(one) else { return Self::Declared(None) };
+        leaves.map(one).fold(first, |all, next| match (all, next) {
+            _ if all == next => all,
+            (Self::Declared(_), Self::Declared(_)) => Self::Declared(None),
+            _ => Self::Mixed,
+        })
+    }
 }
 
 pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
@@ -365,18 +408,31 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
         ui.ctx().request_repaint_after_secs((until - now) as f32);
     }
 
-    // The names get the width that the two narrow columns leave, whatever the pane's size.
-    const COLUMNS: [Column; 3] = [
-        Column { title: "Call site", width: 0.0 },
+    // The names get the width that the narrow columns leave, whatever the pane's size.
+    const COLUMNS: [Column; 4] = [
+        Column { title: "Shown in this viewer", width: 0.0 },
+        Column { title: "Recorded", width: RECORDED },
         Column { title: "Used", width: USED },
         Column { title: "", width: ONLY },
     ];
+    const RECORDED: f32 = 96.0;
     const USED: f32 = 66.0;
     const ONLY: f32 = 56.0;
-    let names = (ui.available_width() - USED - ONLY).max(100.0);
-    let mut table_state = TableState { widths: vec![names, USED, ONLY], sort: None };
+    let names = (ui.available_width() - RECORDED - USED - ONLY).max(100.0);
+    let mut table_state = TableState { widths: vec![names, RECORDED, USED, ONLY], sort: None };
     let id = ui.scope_id().with("tree");
     let mut click = None;
+    let stack_session = cx.stack.status.map(|status| status.session);
+    if let Some(stack_session) = &stack_session {
+        cx.switched.follow(stack_session.as_str());
+    }
+    let recording = Recording {
+        switched: cx.switched,
+        locked: (!cx.stack.live).then(|| why_not_live(cx, &session)),
+        // A paused view is still of the stack's session, by the name the stack gave it.
+        known: cx.stack.live
+            || stack_session.is_some_and(|stack| std::path::Path::new(stack.as_str()) == session.dir),
+    };
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let height = ui.spacing().interact_size.y + 1.0;
@@ -387,7 +443,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
             if flash.is_some_and(|(site, _)| is_site(line, site)) {
                 row.mark(Color32::from_rgb(0xf5, 0x9e, 0x0b).gamma_multiply(0.35));
             }
-            if let Some(clicked) = tree_row(row, line, cx.sites, &session) {
+            if let Some(clicked) = tree_row(row, line, cx.sites, &recording, &session) {
                 click = Some(clicked);
             }
         });
@@ -405,6 +461,10 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
         Some(Click::Solo(chosen)) => {
             let all = state.tree.leaves().map(|(_, _, leaf)| (leaf.id, leaf.kind));
             solo(cx.sites, &chosen, all);
+        }
+        Some(Click::Record(..)) if !cx.stack.live => {}
+        Some(Click::Record(sites, on)) => {
+            sites.into_iter().for_each(|site| cx.stack.send(cx.switched.switch(site, on)));
         }
     }
 }
@@ -477,10 +537,19 @@ fn tri_box(ui: &mut Ui, tri: Tri, text: &str, hover: &str) -> Option<bool> {
     response.clicked().then_some(tri != Tri::All)
 }
 
-fn tree_row(row: &mut Row<'_>, line: &Line<'_>, filter: &SiteFilter, session: &Session<'_>) -> Option<Click> {
+fn tree_row(
+    row: &mut Row<'_>,
+    line: &Line<'_>,
+    filter: &SiteFilter,
+    recording: &Recording<'_>,
+    session: &Session<'_>,
+) -> Option<Click> {
     let response = row.response.clone();
     let hovered = response.contains_pointer();
     let mut click = None;
+    let told = Told::of(line.leaves.iter().copied(), |site| {
+        recording.switched.forced(site).filter(|_| recording.known)
+    });
     let used: u64 = line.leaves.iter().map(|leaf| leaf.count).sum();
 
     row.cell(|ui| {
@@ -503,11 +572,14 @@ fn tree_row(row: &mut Row<'_>, line: &Line<'_>, filter: &SiteFilter, session: &S
                 indent(ui, 2, None);
                 let layer = leaf.kind == SiteKind::Layer;
                 let mut visible = filter.is_visible(leaf.id);
-                let checkbox = ui.add_enabled(!layer, {
-                    // Whether the stack has it on is not known here.
-                    Checkbox::without_text(&mut visible).indeterminate(layer)
-                });
-                if checkbox.changed() {
+                if layer {
+                    // The width of a checkbox, so that the names stay in line.
+                    ui.add_space(ui.spacing().icon_width + ui.spacing().item_spacing.x);
+                } else if ui
+                    .checkbox(&mut visible, "")
+                    .on_hover_text("Show this in the viewer. The stack is not touched")
+                    .changed()
+                {
                     click = Some(Click::Set(line.switchable(), visible));
                 }
                 let weak = leaf.count == 0 || layer || !visible;
@@ -517,7 +589,18 @@ fn tree_row(row: &mut Row<'_>, line: &Line<'_>, filter: &SiteFilter, session: &S
                     text = text.weak();
                 }
                 ui.add(egui::Label::new(text).truncate().show_tooltip_when_elided(false).selectable(false));
+                if let Some(note) = why_no_data(leaf, told) {
+                    let note = RichText::new(note).weak().italics();
+                    ui.add(
+                        egui::Label::new(note).truncate().show_tooltip_when_elided(false).selectable(false),
+                    );
+                }
             }
+        }
+    });
+    row.cell(|ui| {
+        if let Some(on) = record_menu(ui, told, recording.locked, line.leaves.len()) {
+            click = Some(Click::Record(line.leaves.iter().map(|leaf| leaf.id).collect(), on));
         }
     });
     let count = if used == 0 { "-".to_string() } else { short(used) };
@@ -543,6 +626,68 @@ fn tree_row(row: &mut Row<'_>, line: &Line<'_>, filter: &SiteFilter, session: &S
     click
 }
 
+/// Why a site has nothing to show, where that is the stack's doing.
+fn why_no_data(leaf: &Leaf, told: Told) -> Option<&'static str> {
+    let layer = leaf.kind == SiteKind::Layer;
+    match told {
+        // Only what is inside a layer is counted, so of the layer itself nothing is known.
+        Told::Declared(Some(false)) if layer => Some("off by default"),
+        Told::Declared(Some(false)) if leaf.count == 0 => Some("off by default, no data"),
+        Told::Forced(false) if layer || leaf.count > 0 => Some("no new data"),
+        Told::Forced(false) => Some("no data"),
+        _ => None,
+    }
+}
+
+/// The switch of the stack for the sites of a row: what they were told, and a menu to tell
+/// them something else. Returns what was chosen.
+fn record_menu(ui: &mut Ui, told: Told, locked: Option<&str>, sites: usize) -> Option<Option<bool>> {
+    // Not whether that is on or off: somebody else may have switched it.
+    let (text, color) = match told {
+        Told::Declared(_) => ("as declared", ui.visuals().text_color()),
+        Told::Forced(true) => ("forced on", FORCED_ON),
+        Told::Forced(false) => ("forced off", FORCED_OFF),
+        Told::Mixed => ("mixed", ui.visuals().text_color()),
+    };
+    let button = egui::Button::new(RichText::new(text).color(color)).small();
+    let mut chosen = None;
+    ui.add_enabled_ui(locked.is_none(), |ui| {
+        let (response, _) = MenuButton::from_button(button).ui(ui, |ui| {
+            if sites > 1 {
+                ui.weak(format!("The stack is to record these {sites} call sites:"));
+            } else {
+                ui.weak("The stack is to record this call site:");
+            }
+            for (on, label) in
+                [(None, "as declared in the code"), (Some(true), "forced on"), (Some(false), "forced off")]
+            {
+                let now = match told {
+                    Told::Declared(_) => on.is_none(),
+                    Told::Forced(forced) => on == Some(forced),
+                    Told::Mixed => false,
+                };
+                // Not left out when it is so already: somebody else may have switched it since.
+                if ui.selectable_label(now, label).clicked() {
+                    chosen = Some(on);
+                    ui.close();
+                }
+            }
+        });
+        let state = match told {
+            Told::Declared(_) => {
+                "Whether the stack records it: as its code declares, as far as this window knows"
+            }
+            Told::Forced(_) => "Whether the stack records it: switched from this window",
+            Told::Mixed => "Whether the stack records them: some are switched from this window",
+        };
+        response.on_hover_text(format!("{state}. Click to change it")).on_disabled_hover_text(format!(
+            "{state}. It cannot be switched: {}",
+            locked.unwrap_or_default()
+        ));
+    });
+    chosen
+}
+
 /// Leaves the room of [`tree_indent`] before the widgets of a row.
 fn indent(ui: &mut Ui, depth: usize, open: Option<bool>) {
     let rect = ui.max_rect();
@@ -557,7 +702,7 @@ fn branch(ui: &mut Ui, line: &Line<'_>, depth: usize, name: RichText, filter: &S
     let tri = Tri::of(line.leaves.iter().copied(), filter);
     let hover = match tri {
         Tri::Empty => IN_THE_STACK,
-        _ => "Show or hide everything below that passes the search",
+        _ => "Show or hide everything below that passes the search, in this viewer",
     };
     let set = tri_box(ui, tri, "", hover);
     ui.add(egui::Label::new(name).truncate().selectable(false));
@@ -728,6 +873,37 @@ mod tests {
         filter.set_visible(4, false);
         assert_eq!(of(&filter, 0), Tri::None, "a layer is not the viewer's to show or hide");
         assert_eq!(Tri::of([leaf(9, SiteKind::Layer, "x")].iter(), &filter), Tri::Empty);
+    }
+
+    #[test]
+    fn a_branch_says_what_the_stack_was_told_about_all_below() {
+        let tree = small();
+        let leaves = || tree.crates[1].files[0].leaves.iter();
+        let mut switched = Switched::default();
+        let told =
+            |switched: &Switched, leaf: usize| Told::of(leaves().skip(leaf), |site| switched.forced(site));
+        assert_eq!(told(&switched, 0), Told::Declared(None), "the layer is off, the others on");
+        assert_eq!(told(&switched, 3), Told::Declared(Some(false)));
+        assert_eq!(Told::of([].iter(), |_| None), Told::Declared(None));
+        switched.switch(5, Some(true));
+        assert_eq!((told(&switched, 3), told(&switched, 0)), (Told::Forced(true), Told::Mixed));
+
+        // The menu of the branch switches every site below it, layers too.
+        leaves().for_each(|leaf| _ = switched.switch(leaf.id, Some(false)));
+        assert_eq!(told(&switched, 0), Told::Forced(false));
+        assert_eq!(switched.forced(6), None, "in another file");
+        leaves().for_each(|leaf| _ = switched.switch(leaf.id, None));
+        assert_eq!(told(&switched, 0), Told::Declared(None));
+    }
+
+    #[test]
+    fn a_site_without_data_says_that_the_stack_leaves_it_out() {
+        let debug = Leaf { count: 0, ..leaf(1, SiteKind::Log(Level::Debug), "x") };
+        assert_eq!(why_no_data(&debug, Told::Declared(Some(false))), Some("off by default, no data"));
+        assert_eq!(why_no_data(&debug, Told::Forced(true)), None, "its code did not run yet");
+        let draw = leaf(2, SiteKind::Draw, "x");
+        assert_eq!(why_no_data(&draw, Told::Declared(Some(true))), None);
+        assert_eq!(why_no_data(&draw, Told::Forced(false)), Some("no new data"));
     }
 
     #[test]

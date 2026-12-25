@@ -55,7 +55,18 @@ are built.
 - What Rust does: hiding is the viewer's own state, kept with its settings and keyed by the
   recorder's site id (file relative to the workspace, kind and name), and it applies to
   drawings, plots and logs separately. Whether a site emits at all is the stack's setting
-  and its declared default; the viewer will change it over the control socket.
+  and its declared default; a second column of the tree changes it over the control socket,
+  and shows what this window sent, because the stack does not report its switches.
+
+### A config edit is applied at once and saved only on request
+- Kind: design
+- TyrSharp: `Gui/Views/ConfigsView.cs`, `Common/Config/Storage.cs`
+- What C# does: an edit is written to the project file 0.2 s later, so every experiment lands
+  in the committed file; lists cannot grow or shrink, and null values cannot be edited.
+- What Rust does: an edit goes to the running stack and comes back through the recording. A
+  file is written only from a dialog that lists every edit it knows of, with its old value
+  and the file it goes to. Every kind of value has an editor. Editing needs a view that
+  follows the stack's own session; anything else is read-only and says why.
 
 ### Logs in time order
 - Kind: design

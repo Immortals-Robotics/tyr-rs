@@ -28,6 +28,7 @@ fn show(state: &mut State, sites: &mut SiteFilter, session: Session<'_>) {
                 pick: &mut Default::default(),
                 step_by: &mut None,
                 sites,
+                switched: &mut Default::default(),
                 actions: &mut Vec::new(),
                 gl: None,
                 root: session.dir,
