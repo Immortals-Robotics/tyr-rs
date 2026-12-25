@@ -29,6 +29,7 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "macros",
+ "testkit",
 ]
 
 [[package]]
@@ -174,9 +175,12 @@ dependencies = [
  "base",
  "config",
  "flate2",
+ "libc",
  "proto",
  "record",
  "socket2",
+ "testkit",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -667,6 +671,8 @@ dependencies = [
  "libloading",
  "proto",
  "record",
+ "testkit",
+ "toml_edit",
  "windows-sys 0.61.2",
 ]
 

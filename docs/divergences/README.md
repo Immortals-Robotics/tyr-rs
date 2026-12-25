@@ -34,9 +34,11 @@ down as a bug.
 - [base-geom.md](base-geom.md): geometry
 - [base-numeric.md](base-numeric.md): filters, fits, random numbers
 - [base-msg.md](base-msg.md): messages between modules, field geometry
+- [base-ball.md](base-ball.md): ball trajectory model
 - [config.md](config.md): configuration
 - [record.md](record.md): debug data and recording
 - [io.md](io.md): protocols, sockets, wire conversion
+- [shell.md](shell.md): stopping, command ownership, tick timing
 - [nav.md](nav.md): trajectories, obstacles, path planning
 
 Module ports add `vision.md`, `referee.md` and `soccer.md`.
