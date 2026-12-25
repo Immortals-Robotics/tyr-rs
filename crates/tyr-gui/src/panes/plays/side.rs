@@ -55,7 +55,10 @@ pub fn list(ui: &mut Ui, side: &mut Side<'_>) {
     ScrollArea::vertical().id_salt("list").max_height(0.42 * ui.available_height()).show(ui, |ui| {
         ui.set_width(width);
         for (index, chance) in chances.iter().enumerate() {
-            row(ui, side, index, *chance);
+            // The menu of a row before may have deleted a play.
+            if index < side.book.list.len() {
+                row(ui, side, index, *chance);
+            }
         }
     });
 }
@@ -141,7 +144,6 @@ fn move_buttons(ui: &mut Ui, side: &mut Side<'_>, index: usize) {
 }
 
 fn new(side: &mut Side<'_>) {
-    // Around where the ball is now, since that is what somebody looks at.
     let name = edit::free_name(side.book, "new play");
     let mut play = Play { name: name.as_str().into(), ..Play::default() };
     edit::add_runner(&mut play, Vec2::new(1000.0, 0.0), side.field);

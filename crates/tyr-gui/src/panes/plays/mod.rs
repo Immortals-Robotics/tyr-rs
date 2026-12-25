@@ -59,15 +59,13 @@ pub struct State {
     problems: Vec<String>,
     /// What the file says. `None` until it was read.
     in_file: Option<Box<Playbook>>,
-    /// A save is on its way.
-    saving: bool,
-    /// Somebody else changed the plays in the file while there were edits here, which a save would
-    /// undo.
-    changed_outside: bool,
+    /// What the file said when the edits here began. When it says something else now, a save would
+    /// undo what somebody else did.
+    base: Option<Box<Playbook>>,
     /// The file dialog that is open; it answers from its own thread.
     picking: Option<Receiver<Option<PathBuf>>>,
-    /// Edits that a window before this one had not saved.
-    draft: Option<Playbook>,
+    /// Edits that a window before this one had not saved, and what they are based on.
+    draft: Option<(Playbook, Playbook)>,
     history: History,
     /// The number of the play that is shown.
     chosen: usize,
@@ -102,8 +100,7 @@ impl Default for State {
             file: None,
             problems: vec![],
             in_file: None,
-            saving: false,
-            changed_outside: false,
+            base: None,
             picking: None,
             draft: None,
             history: History::default(),
@@ -158,6 +155,14 @@ impl State {
         self.in_file.as_ref().is_some_and(|in_file| *in_file != self.history.book)
     }
 
+    fn is_changed_outside(&self) -> bool {
+        self.is_unsaved() && self.base != self.in_file
+    }
+
+    fn is_saving(&self) -> bool {
+        self.file.as_ref().is_some_and(File::is_saving)
+    }
+
     /// The try, when it is what the playback shows.
     fn shown_try(&self) -> Option<&Tried> {
         self.tried.as_deref().filter(|_| self.playback.show == Show::Tried)
@@ -165,6 +170,10 @@ impl State {
 }
 
 pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
+    if ui.input(|input| input.pointer.any_pressed()) {
+        // What was typed until now is a step of its own.
+        state.history.settle(false);
+    }
     follow_file(ui.ctx(), state);
     follow_trial(state);
     follow_stack(cx, state);
@@ -211,7 +220,10 @@ fn timed(state: &State) -> Option<Timing> {
 fn follow_file(ctx: &egui::Context, state: &mut State) {
     if let Some(picked) = state.picking.as_ref().and_then(|picking| picking.try_recv().ok()) {
         state.picking = None;
-        if let Some(path) = picked {
+        if state.is_unsaved() || state.is_saving() {
+            // The dialog does not stop anybody from editing in the meantime.
+            state.problems = vec!["The other file was not opened: save or undo the edits first.".into()];
+        } else if let Some(path) = picked {
             state.path = path;
             state.file = None;
             state.in_file = None;
@@ -224,24 +236,27 @@ fn follow_file(ctx: &egui::Context, state: &mut State) {
             Err(error) => state.problems = vec![format!("Cannot open {}: {error}", state.path.display())],
         }
     }
-    while let Some(contents) = state.file.as_ref().and_then(File::poll) {
+    while let Some(contents) = state.file.as_mut().and_then(File::poll) {
         let was_unsaved = state.is_unsaved();
-        let is_first = state.in_file.is_none();
         state.pace = contents.pace;
         state.problems = contents.problems;
-        state.saving &= contents.saved.is_none();
-        let is_news = contents.saved.is_none() && state.in_file.as_ref() != Some(&contents.book);
-        state.changed_outside = was_unsaved && (is_news || state.changed_outside && contents.saved.is_none());
-        if is_first {
+        if state.in_file.is_none() {
             state.history.restart(*contents.book);
-            if let Some(draft) = state.draft.take() {
+            if let Some((draft, base)) = state.draft.take() {
                 *state.history.book = draft;
+                state.base = Some(Box::new(base));
             }
-        } else if !was_unsaved {
+        } else if !was_unsaved && contents.saved.is_none() {
             // Somebody else changed the file. It can be undone like an edit.
             state.history.book = contents.book.clone();
         }
         state.in_file = Some(contents.book);
+        if contents.saved == Some(true) {
+            state.base = state.in_file.clone();
+        }
+    }
+    if !state.is_unsaved() && state.base != state.in_file {
+        state.base = state.in_file.clone();
     }
 }
 
@@ -267,15 +282,17 @@ fn follow_stack(cx: &Cx<'_>, state: &mut State) {
 }
 
 fn save_file(state: &mut State) {
-    if let Some(file) = &state.file {
-        file.save(&state.history.book);
-        state.saving = true;
+    if let (Some(file), Some(in_file)) = (&mut state.file, &state.in_file) {
+        file.save(&state.history.book, in_file);
     }
 }
 
 /// Undo, redo, save, copy, delete and the playback, while the pointer is over the pane.
 fn keys(ui: &mut Ui, state: &mut State) {
-    if ui.ctx().egui_wants_keyboard_input() || !ui.rect_contains_pointer(ui.max_rect()) {
+    if ui.ctx().egui_wants_keyboard_input()
+        || state.before_drag.is_some()
+        || !ui.rect_contains_pointer(ui.max_rect())
+    {
         return;
     }
     let pressed = |modifiers, key| ui.input_mut(|input| input.consume_key(modifiers, key));
@@ -286,7 +303,7 @@ fn keys(ui: &mut Ui, state: &mut State) {
     if pressed(Modifiers::COMMAND, Key::Z) {
         state.history.undo();
     }
-    if pressed(Modifiers::COMMAND, Key::S) && state.is_unsaved() {
+    if pressed(Modifiers::COMMAND, Key::S) && state.is_unsaved() && !state.is_saving() {
         save_file(state);
     }
     if pressed(Modifiers::COMMAND, Key::D) {
@@ -320,7 +337,7 @@ fn toolbar(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
         ui.horizontal_wrapped(|ui| {
             let name = state.path.display().to_string();
             let unsaved = state.is_unsaved();
-            let can_open = state.picking.is_none() && !unsaved && !state.saving;
+            let can_open = state.picking.is_none() && !unsaved && !state.is_saving();
             let open = ui.add_enabled(can_open, Button::new(name));
             let open = open.on_hover_text("The configuration file that the plays are in. Click for another");
             if open.on_disabled_hover_text("Save or undo first").clicked() {
@@ -332,7 +349,8 @@ fn toolbar(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
             } else {
                 "Ctrl+S"
             };
-            if ui.add_enabled(unsaved && !state.saving, Button::new(text)).on_hover_text(hint).clicked() {
+            if ui.add_enabled(unsaved && !state.is_saving(), Button::new(text)).on_hover_text(hint).clicked()
+            {
                 save_file(state);
             }
             let undo = ui.add_enabled(state.history.can_undo(), Button::new("Undo"));
@@ -351,7 +369,7 @@ fn toolbar(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
                 state.fitted = true;
             }
             if unsaved {
-                let note = if state.changed_outside {
+                let note = if state.is_changed_outside() {
                     "Not saved, and the file has other changes now: a save replaces them"
                 } else {
                     "Not saved"
@@ -378,11 +396,15 @@ fn stack_note(cx: &Cx<'_>, state: &State) -> Option<&'static str> {
 
 fn pick_file(ctx: &egui::Context, state: &mut State) {
     let (sender, receiver) = channel();
-    let dialog = rfd::AsyncFileDialog::new().set_title("Open a configuration").add_filter("TOML", &["toml"]);
-    let dir = state.path.parent().filter(|dir| dir.is_dir()).map(Path::to_path_buf);
-    let dialog = dir.map_or(dialog.clone(), |dir| dialog.set_directory(dir));
+    let dir = state.path.parent().map(Path::to_path_buf);
     let ctx = ctx.clone();
     let spawned = std::thread::Builder::new().name("dialog".into()).spawn(move || {
+        let dialog =
+            rfd::AsyncFileDialog::new().set_title("Open a configuration").add_filter("TOML", &["toml"]);
+        let dialog = match dir.filter(|dir| dir.is_dir()) {
+            Some(dir) => dialog.set_directory(dir),
+            None => dialog,
+        };
         let picked = crate::block_on(dialog.pick_file());
         // The window may be gone by now; then nobody is asking any more.
         let _ = sender.send(picked.map(|file| file.path().to_path_buf()));
@@ -493,7 +515,8 @@ fn start_trial(ctx: &egui::Context, state: &mut State) {
     let setup =
         Setup { config: state.path.clone(), play, ball, opponents: state.opponents, seed: state.seed };
     let ctx = ctx.clone();
-    match Trial::start(setup, &mut state.scratch, move || ctx.request_repaint()) {
+    let shown = state.tried.as_ref().map(|tried| tried.session.as_path());
+    match Trial::start(setup, &mut state.scratch, shown, move || ctx.request_repaint()) {
         Ok(trial) => state.trial = Some(trial),
         Err(error) => state.trial_problem = Some(format!("Cannot start a thread: {error}")),
     }
@@ -503,6 +526,10 @@ fn start_trial(ctx: &egui::Context, state: &mut State) {
 fn field(ui: &mut Ui, state: &mut State) {
     let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
     let rect = response.rect;
+    if response.is_pointer_button_down_on() {
+        // A text field keeps the keys until something else is clicked, and a drag is no click.
+        ui.memory_mut(|memory| memory.stop_text_input());
+    }
     if state.fitted {
         // The run-off beyond the lines has nothing to show but the goals.
         state.camera.fit(rect, FIELD.playing_area(1.5 * FIELD.goal_depth).max);
@@ -608,13 +635,8 @@ fn clicks(response: &Response, view: &View, state: &mut State) {
         && let Some(play) = state.history.book.list.get_mut(state.chosen)
     {
         state.selected = edit::append(play, point.runner, at(pos), &FIELD).or(selected);
-    } else if response.clicked() {
-        match hot {
-            Some(Part::Point(point)) => state.selected = Some(point),
-            // The first click of two must not take away what the second one adds to.
-            None if response.double_clicked() => {}
-            _ => {}
-        }
+    } else if let (true, Some(Part::Point(point))) = (response.clicked(), hot) {
+        state.selected = Some(point);
     }
     if response.secondary_clicked()
         && let Some(pos) = pos
@@ -723,8 +745,10 @@ pub fn save(state: &State, out: &mut Table) {
     out["opponents"] = value(i64::from(state.opponents));
     out["mirrored"] = value(state.mirrored);
     // What is not saved survives a window that was closed by mistake.
-    if let Some(draft) = state.draft.as_ref().or(state.is_unsaved().then_some(&*state.history.book)) {
+    let edits = state.base.as_deref().filter(|_| state.is_unsaved()).map(|base| (&*state.history.book, base));
+    if let Some((draft, base)) = state.draft.as_ref().map(|(draft, base)| (draft, base)).or(edits) {
         out["draft"] = value(config::to_text(draft));
+        out["draft_base"] = value(config::to_text(base));
     }
 }
 
@@ -737,82 +761,14 @@ pub fn load(table: &Table) -> State {
     let opponents = settings::get_i64(table, "opponents").unwrap_or(11);
     state.opponents = opponents.clamp(0, 11) as u8;
     state.mirrored = settings::get_bool(table, "mirrored").unwrap_or(false);
-    let draft = settings::get_str(table, "draft").map(config::from_text::<Playbook>);
-    state.draft = draft.filter(|(_, problems)| problems.is_empty()).map(|(draft, _)| draft);
+    let book = |name| {
+        let (book, problems) = config::from_text::<Playbook>(settings::get_str(table, name)?);
+        problems.is_empty().then_some(book)
+    };
+    // Without a base the file counts as changed, and the pane warns of that.
+    state.draft = book("draft").map(|draft| (draft, book("draft_base").unwrap_or_default()));
     state
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::testing::TempDir;
-
-    fn restarted(state: &State) -> State {
-        let mut table = Table::new();
-        save(state, &mut table);
-        let doc: toml_edit::DocumentMut = table.to_string().parse().unwrap();
-        load(doc.as_table())
-    }
-
-    fn follow_until(state: &mut State, done: impl Fn(&State) -> bool) {
-        let ctx = egui::Context::default();
-        let start = std::time::Instant::now();
-        while !done(state) {
-            assert!(start.elapsed().as_secs() < 20, "the file never said so: {:?}", state.problems);
-            follow_file(&ctx, state);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
-
-    fn weight(state: &State) -> f32 {
-        state.history.book.list[0].weight
-    }
-
-    #[test]
-    fn edits_survive_a_restart_and_a_change_from_outside() {
-        let dir = TempDir::new("plays-pane");
-        std::fs::create_dir_all(dir.path()).unwrap();
-        let path = dir.path().join("config.toml");
-        let write = |weight: u32| {
-            std::fs::write(&path, format!("soccer.plays.list = [{{ name = \"one\", weight = {weight} }}]"))
-                .unwrap();
-        };
-        write(1);
-        let mut state = State { path: path.clone(), opponents: 3, mirrored: true, ..State::default() };
-        follow_until(&mut state, |state| state.in_file.is_some());
-        assert!(weight(&state) == 1.0 && !state.is_unsaved() && restarted(&state).draft.is_none());
-
-        // Without edits here the pane shows what the file says now.
-        write(22);
-        follow_until(&mut state, |state| weight(state) == 22.0);
-        assert!(!state.is_unsaved() && !state.changed_outside);
-
-        state.history.book.list[0].weight = 5.0;
-        state.history.settle(false);
-        write(33);
-        follow_until(&mut state, |state| state.changed_outside);
-        assert!(weight(&state) == 5.0 && state.is_unsaved());
-
-        let mut state = restarted(&state);
-        assert_eq!((state.path.as_path(), state.opponents, state.mirrored), (path.as_path(), 3, true));
-        // Even when nobody looks at the pane before the window closes again.
-        state = restarted(&state);
-        follow_until(&mut state, |state| state.in_file.is_some());
-        assert!(weight(&state) == 5.0 && state.is_unsaved());
-        save_file(&mut state);
-        follow_until(&mut state, |state| !state.saving);
-        assert!(!state.is_unsaved());
-        assert!(std::fs::read_to_string(&path).unwrap().contains("weight = 5.0"));
-        state.history.undo();
-        assert_eq!(weight(&state), 33.0, "the draft can be undone");
-    }
-
-    #[test]
-    fn broken_settings_give_the_defaults() {
-        let text = "file = 3\nchosen = -4\nopponents = 400\ndraft = \"list = 3\"";
-        let doc: toml_edit::DocumentMut = text.parse().unwrap();
-        let state = load(doc.as_table());
-        assert_eq!((state.path.as_path(), state.chosen, state.opponents), (Path::new(DEFAULT_FILE), 0, 11));
-        assert!(state.draft.is_none());
-    }
-}
+mod tests;

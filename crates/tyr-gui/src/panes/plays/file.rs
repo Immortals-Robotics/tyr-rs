@@ -1,9 +1,10 @@
 //! The configuration file that has the playbook, read and written on a thread of its own: a disk
 //! that is asleep or far away must not stop the window, which may be holding robots.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use base::Duration;
 use base::msg::BallModel;
@@ -18,6 +19,10 @@ const PLAYS: &str = "soccer.plays";
 const USER: &str = "user.toml";
 /// How often the file is looked at for changes from outside.
 const LOOK: std::time::Duration = std::time::Duration::from_millis(400);
+/// Between two looks at a file that is about to be written.
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(10);
+/// How long the end of the window waits for a save.
+const LONGEST_SAVE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The part of the stack's configuration that the pane is about. A test in `soccer` guards the names
 /// and the defaults.
@@ -73,11 +78,18 @@ pub struct Contents {
     pub saved: Option<bool>,
 }
 
+/// Asks for `book` to be written, over the plays that the pane knows to be in the file.
+struct Save {
+    book: Playbook,
+    known: Playbook,
+}
+
 pub struct File {
-    pub path: PathBuf,
     /// `None` once the thread is to end.
-    asks: Option<Sender<Box<Playbook>>>,
+    asks: Option<Sender<Box<Save>>>,
     answers: Receiver<Contents>,
+    /// A save is not answered yet.
+    is_saving: bool,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -89,34 +101,46 @@ impl File {
         let project = path.to_path_buf();
         let run = move || serve(&project, &for_thread, &to_window, wake);
         let thread = std::thread::Builder::new().name("plays file".into()).spawn(run)?;
-        Ok(Self { path: path.to_path_buf(), asks: Some(asks), answers, thread: Some(thread) })
+        Ok(Self { asks: Some(asks), answers, is_saving: false, thread: Some(thread) })
     }
 
-    /// Asks for `book` to be written. The answer comes with [`Self::poll`].
-    pub fn save(&self, book: &Playbook) {
+    /// Asks for `book` to be written. The answer comes with [`Self::poll`]. Nothing is written when
+    /// the file does not have the plays `known` any more, so that nobody's work is lost unseen.
+    pub fn save(&mut self, book: &Playbook, known: &Playbook) {
         if let Some(asks) = &self.asks {
             // The thread is gone only after a panic, and then no answer comes either.
-            let _ = asks.send(Box::new(*book));
+            self.is_saving = asks.send(Box::new(Save { book: *book, known: *known })).is_ok();
         }
     }
 
+    pub fn is_saving(&self) -> bool {
+        self.is_saving
+    }
+
     /// What the file says, when there is news.
-    pub fn poll(&self) -> Option<Contents> {
-        self.answers.try_recv().ok()
+    pub fn poll(&mut self) -> Option<Contents> {
+        let contents = self.answers.try_recv().ok()?;
+        self.is_saving &= contents.saved.is_none();
+        Some(contents)
     }
 }
 
 impl Drop for File {
     fn drop(&mut self) {
         self.asks = None;
-        if let Some(thread) = self.thread.take() {
-            // A save that is going on is finished first.
-            let _ = thread.join();
+        // A save that is going on is finished first. Otherwise there is nothing to wait for, and the
+        // thread may be stuck in a disk that does not answer.
+        let end = Instant::now() + LONGEST_SAVE;
+        while self.is_saving
+            && self.thread.as_ref().is_some_and(|thread| !thread.is_finished())
+            && Instant::now() < end
+        {
+            std::thread::sleep(SETTLE);
         }
     }
 }
 
-fn serve(path: &Path, asks: &Receiver<Box<Playbook>>, answers: &Sender<Contents>, wake: impl Fn()) {
+fn serve(path: &Path, asks: &Receiver<Box<Save>>, answers: &Sender<Contents>, wake: impl Fn()) {
     let mut store = Store::<Root>::open(path, USER);
     let mut before = None;
     // Whether the last save worked, and what was wrong with it.
@@ -131,8 +155,8 @@ fn serve(path: &Path, asks: &Receiver<Box<Playbook>>, answers: &Sender<Contents>
             wake();
         }
         match asks.recv_timeout(LOOK) {
-            Ok(book) => {
-                failed = save(&mut store, &book);
+            Ok(ask) => {
+                failed = save(&mut store, &ask);
                 saved = Some(failed.is_empty());
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -147,10 +171,17 @@ fn serve(path: &Path, asks: &Receiver<Box<Playbook>>, answers: &Sender<Contents>
 }
 
 /// Returns what went wrong.
-fn save(store: &mut Store<Root>, book: &Playbook) -> Vec<String> {
+fn save(store: &mut Store<Root>, Save { book, known }: &Save) -> Vec<String> {
+    // The store takes a change over when it has seen it twice.
+    store.poll();
+    std::thread::sleep(SETTLE);
+    store.poll();
     if store.problems().iter().any(|problem| problem.path.starts_with(PLAYS)) {
         // What could not be read is not in the pane, so writing the pane's plays would delete it.
         return vec!["Not saved. Correct the plays in the file first, or they would be lost.".into()];
+    }
+    if store.value().soccer.plays != *known {
+        return vec!["Not saved, because the plays in the file have just changed.".into()];
     }
     for (path, value) in [(LIST, book.list.to_toml()), (ENABLED, book.enabled.to_toml())] {
         if let Err(problem) = store.set(path, &value.to_string()) {
@@ -208,7 +239,7 @@ mod tests {
         let text = "# Ours\n[vision]\ncamera_timeout = \"2s\"\n\n[soccer.profiles.normal]\nspeed = 2500.0\n\n\
                     [[soccer.plays.list]]\nname = \"first\"\nweight = 3.0\n";
         std::fs::write(&path, text).unwrap();
-        let file = File::open(&path, || {}).unwrap();
+        let mut file = File::open(&path, || {}).unwrap();
         let first = wait(&file, |_| true);
         assert_eq!((first.problems.len(), first.pace.speed), (0, 2500.0));
         assert_eq!(first.book.list[0].name.as_str(), "first");
@@ -216,7 +247,7 @@ mod tests {
         let mut book = *first.book;
         book.list[0].weight = 7.0;
         assert!(book.list.push(Play { name: "second".into(), ..Play::default() }));
-        file.save(&book);
+        file.save(&book, &first.book);
         let answer = wait(&file, |contents| contents.saved.is_some());
         assert_eq!((answer.saved, &*answer.book), (Some(true), &book));
         let written = std::fs::read_to_string(&path).unwrap();
@@ -242,13 +273,35 @@ mod tests {
             std::fs::create_dir(dir.path()).unwrap();
             let path = dir.path().join("config.toml");
             std::fs::write(&path, text).unwrap();
-            let file = File::open(&path, || {}).unwrap();
+            let mut file = File::open(&path, || {}).unwrap();
             assert!(!wait(&file, |_| true).problems.is_empty(), "{text}");
-            file.save(&Playbook { list: [Play::default()].into_iter().collect(), ..Playbook::default() });
+            let book = Playbook { list: [Play::default()].into_iter().collect(), ..Playbook::default() };
+            file.save(&book, &Playbook::default());
             let answer = wait(&file, |contents| contents.saved.is_some());
             assert_eq!(answer.saved, Some(false), "{text}");
             assert!(!answer.problems.is_empty());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         }
+    }
+
+    #[test]
+    fn a_change_that_nobody_has_seen_is_not_overwritten() {
+        let dir = TempDir::new("plays-raced");
+        std::fs::create_dir(dir.path()).unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[[soccer.plays.list]]\nname = \"mine\"\n").unwrap();
+        let mut file = File::open(&path, || {}).unwrap();
+        let known = wait(&file, |_| true).book;
+        let theirs = "[[soccer.plays.list]]\nname = \"theirs\"\n";
+        std::fs::write(&path, theirs).unwrap();
+        let mut book = *known;
+        book.list[0].weight = 7.0;
+        file.save(&book, &known);
+        let answer = wait(&file, |contents| contents.saved.is_some());
+        assert_eq!((answer.saved, answer.book.list[0].name.as_str()), (Some(false), "theirs"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+        // Now it has been seen.
+        file.save(&book, &answer.book);
+        assert_eq!(wait(&file, |contents| contents.saved.is_some()).saved, Some(true));
     }
 }

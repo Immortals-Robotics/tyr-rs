@@ -88,19 +88,21 @@ pub struct Trial {
 }
 
 impl Trial {
-    /// Starts one in a new directory of `scratch`. `wake` is called when it is done.
+    /// Starts one in a new directory of `scratch`, while the pane shows the one that recorded
+    /// `shown`. `wake` is called when it is done.
     pub fn start(
         setup: Setup,
         scratch: &mut Scratch,
+        shown: Option<&Path>,
         wake: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
-        let (dir, old) = scratch.next();
+        let (dir, old) = scratch.next(shown);
         let stop = Arc::new(AtomicBool::new(false));
         let (sender, outcome) = channel();
         let stopped = Arc::clone(&stop);
         let thread = std::thread::Builder::new().name("play trial".into()).spawn(move || {
             for old in old {
-                // A session takes some megabytes. What cannot be removed now goes at the end.
+                // A session takes 64 MB. What cannot be removed now goes at the end.
                 let _ = std::fs::remove_dir_all(old);
             }
             let outcome = run(setup, &dir, &stopped).map(Box::new);
@@ -258,7 +260,7 @@ fn read(session: &Path, stop: &AtomicBool) -> Result<Read, String> {
 pub struct Scratch {
     dir: PathBuf,
     count: u32,
-    /// The last tries that nobody opened, oldest first.
+    /// The tries that nobody opened.
     left: Vec<PathBuf>,
 }
 
@@ -272,10 +274,13 @@ impl Default for Scratch {
 }
 
 impl Scratch {
-    /// A new directory for a try, and the ones that are to be removed: all but the last before it.
-    fn next(&mut self) -> (PathBuf, Vec<PathBuf>) {
+    /// A new directory for a try, and the ones that are to be removed: all but the one that recorded
+    /// `shown`.
+    fn next(&mut self, shown: Option<&Path>) -> (PathBuf, Vec<PathBuf>) {
         self.count += 1;
-        let old = self.left.drain(..self.left.len().saturating_sub(1)).collect();
+        let is_shown = |dir: &PathBuf| shown.is_some_and(|shown| shown.starts_with(dir));
+        let (kept, old) = self.left.drain(..).partition(is_shown);
+        self.left = kept;
         let dir = self.dir.join(self.count.to_string());
         self.left.push(dir.clone());
         (dir, old)
@@ -320,19 +325,22 @@ mod tests {
     }
 
     #[test]
-    fn tries_are_cleaned_up_but_for_one_that_is_open() {
+    fn only_the_tries_that_somebody_looks_at_are_kept() {
         let mut scratch = Scratch::default();
-        let mut make = |keep: bool| {
-            let (dir, old) = scratch.next();
+        let mut make = |shown: Option<&PathBuf>| {
+            let (dir, old) = scratch.next(shown.map(PathBuf::as_path));
             old.iter().for_each(|dir| std::fs::remove_dir_all(dir).unwrap());
-            std::fs::create_dir_all(dir.join("sessions/a")).unwrap();
-            if keep {
-                scratch.keep(&dir.join("sessions/a"));
-            }
-            dir
+            let session = dir.join("sessions/a");
+            std::fs::create_dir_all(&session).unwrap();
+            session
         };
-        let dirs = [true, false, false, false].map(&mut make);
-        assert_eq!(dirs.each_ref().map(|dir| dir.exists()), [true, false, true, true]);
+        let first = make(None);
+        // Two that come to nothing: the first is still what the pane shows.
+        let nothing = [make(Some(&first)), make(Some(&first))];
+        assert!(first.exists() && !nothing[0].exists());
+        scratch.keep(&first);
+        let (_, old) = scratch.next(Some(&nothing[1]));
+        assert!(old.is_empty(), "the other pane still shows the first one");
         let all = scratch.dir.clone();
         drop(scratch);
         assert!(!all.exists());

@@ -251,6 +251,8 @@ tool, config edits and call-site switches.
   simulator: the pane starts `tyr try`, the program beside its own, and reads its recording. The
   GUI still links neither the AI nor the simulator.
 - Edits that were not saved are kept in the GUI's settings and are there again in the next window.
+  When the plays in the file were changed by somebody else since the edits began, the pane says so,
+  and a save that would overwrite a change that was not shown yet is refused.
 - The names and defaults of the values that the pane reads are guarded by a test in
   `soccer/src/cfg.rs`.
 
@@ -290,8 +292,9 @@ tool, config edits and call-site switches.
 - The plays are drawn and tried on the field of division A, whatever field the stack sees.
 - The play as it is drawn has no opponents and no robot in another one's way. Only a try shows
   those.
-- A try takes a recording of some megabytes in the directory for temporary files. The last ones
-  are removed with the window, and stay behind when it is ended by a signal.
+- A try leaves a recording of 64 MB in the directory for temporary files. The one that is shown,
+  and each that was opened in the field pane, stay until the window is closed, or for good when
+  it is ended by a signal.
 - The file with the plays is opened from the directory that the GUI was started in, not from the
   stack's. Its name is a button in the pane, which opens another file.
 - One gamepad is used at a time, the first one found. Its buttons cannot be assigned. On

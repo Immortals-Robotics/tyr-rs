@@ -45,8 +45,8 @@ pub fn timing(play: &Play, from: Vec2, pace: &Pace) -> Timing {
 
     let mut runs = [(Duration::ZERO, Duration::ZERO); MAX_RUNNERS];
     for ((run, runner), time) in runs.iter_mut().zip(&play.runners).zip(&times) {
-        // With the order to kick everybody goes who has not gone before.
-        let start = (order - ahead((runner, time))).max(Duration::ZERO).min(order);
+        // One with a short way still waits after the order to kick, to arrive with the ball.
+        let start = (order - ahead((runner, time))).max(Duration::ZERO);
         *run = (start, start + *time);
     }
     let kick = order + pace.kicker_delay;
@@ -151,11 +151,14 @@ mod tests {
         let short = runner(&[[1000.0, -1000.0], [2500.0, -1000.0]], false);
         let mut early = short;
         early.early = Duration::from_millis(300);
-        let timing = timing(&play(&[long, short, early]), FROM, &pace());
+        // One that has less far to go than the ball.
+        let shortest = runner(&[[3000.0, -1000.0], [3300.0, -1000.0]], false);
+        let timing = timing(&play(&[long, short, early, shortest]), FROM, &pace());
         let after = |slot: usize| (timing.arrival - timing.runs[slot].1).as_secs_f32();
         assert_eq!(timing.runs[0].0, Duration::ZERO, "the longest run sets the pace");
         assert!(after(0).abs() < 1e-3 && after(1).abs() < 1e-3, "{timing:?}");
         assert!((after(2) - 0.3).abs() < 1e-3, "{timing:?}");
+        assert!(after(3).abs() < 1e-3 && timing.runs[3].0 > timing.kick, "{timing:?}");
         let there = timing.ball(timing.arrival).truncate().distance(Vec2::new(3500.0, -500.0));
         assert!(there < 5.0, "{there}");
         assert_eq!(timing.ball(Duration::ZERO).truncate(), FROM);

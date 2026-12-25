@@ -61,21 +61,22 @@ pub fn part_at(
     at: Vec2,
     reach: f32,
 ) -> Option<(Part, Vec2)> {
-    let nearest = |parts: &mut dyn Iterator<Item = (Part, Vec2)>| {
-        let near = parts.filter(|(_, place)| place.distance(at) <= reach);
-        near.min_by(|a, b| a.1.distance(at).total_cmp(&b.1.distance(at)))
-    };
     let runner = selected.map(|point| point.runner);
     let points = || points(play).map(|(point, place)| (Part::Point(point), place));
     let own = |(part, _): &(Part, Vec2)| matches!(part, Part::Point(point) if Some(point.runner) == runner);
-    nearest(&mut points().filter(own))
-        .or_else(|| nearest(&mut [(Part::Ball, ball), (Part::Target, play.ball.target)].into_iter()))
-        .or_else(|| nearest(&mut points()))
+    nearest(points().filter(own), at, reach)
+        .or_else(|| nearest([(Part::Ball, ball), (Part::Target, play.ball.target)].into_iter(), at, reach))
+        .or_else(|| nearest(points(), at, reach))
         .or_else(|| {
             let legs = runner.into_iter().flat_map(|runner| legs(play, runner));
-            nearest(&mut legs.map(|(point, place)| (Part::Leg(point), place)))
+            nearest(legs.map(|(point, place)| (Part::Leg(point), place)), at, reach)
         })
         .or_else(|| side_at(play.area, at, reach))
+}
+
+fn nearest(parts: impl Iterator<Item = (Part, Vec2)>, at: Vec2, reach: f32) -> Option<(Part, Vec2)> {
+    let near = parts.filter(|(_, place)| place.distance(at) <= reach);
+    near.min_by(|a, b| a.1.distance(at).total_cmp(&b.1.distance(at)))
 }
 
 /// Where a side or a corner of the area is.
