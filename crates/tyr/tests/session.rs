@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use base::ids::{Module, TeamColor};
 use base::time::Timestamp;
-use config::{Change, Kind, RecordedChange, Restart, Source};
+use config::{Change, Restart, Source};
 use record::reader::{Body, Reader, State, StreamId};
 use record::recorder::Room;
 use record::store::{ConfigPart, SegmentSize};
@@ -81,15 +81,9 @@ fn a_session_holds_the_config_and_what_was_recorded() {
     };
     let (values, problems) = config::from_text::<Cfg>(&text(ConfigPart::Values));
     assert_eq!((values, problems), (cfg, vec![]));
-    let mut schema = config::schema::<Cfg>();
+    let schema = config::schema::<Cfg>();
     assert!(schema.iter().any(|entry| entry.path == "shell.safety.world_timeout"));
-    for entry in &mut schema {
-        // The text does not have the limits of the integer type, nor the doc comments of groups.
-        if let Kind::Int { min, max } = &mut entry.kind {
-            (*min, *max) = (i64::MIN, i64::MAX);
-        }
-        entry.groups.iter_mut().for_each(String::clear);
-    }
+    assert!(schema.iter().any(|entry| entry.groups.iter().any(|doc| !doc.is_empty())));
     assert_eq!(config::parse_schema(&text(ConfigPart::Schema)), Ok(schema));
 
     let ty = reader.type_of::<Arbitrated>().unwrap().number;
@@ -111,9 +105,9 @@ fn a_change_records_all_values_and_the_change() {
         old: "100".into(),
         new: "250".into(),
         source: Source::Edit,
-        restart: Restart::Live,
+        restart: Restart::Process,
     };
-    session::record_config(&mut rec, 2, NOW, &cfg, &[change]);
+    session::record_config(&mut rec, 2, NOW, &cfg, std::slice::from_ref(&change));
     session::record_config(&mut rec, 3, NOW, &Cfg::default(), &[]);
     let (stats, result) = started.recorder.stop();
     result.unwrap();
@@ -132,12 +126,6 @@ fn a_change_records_all_values_and_the_change() {
     });
     assert_eq!(rates, [100, 250, 100]);
     let changes = config::parse_changes(&text(ConfigPart::Change, 2).unwrap());
-    let change = RecordedChange {
-        path: "shell.tick_rate".into(),
-        old: "100".into(),
-        new: "250".into(),
-        source: Source::Edit,
-    };
     assert_eq!(changes, Ok(vec![change]));
     assert_eq!(text(ConfigPart::Change, 3), None);
 }

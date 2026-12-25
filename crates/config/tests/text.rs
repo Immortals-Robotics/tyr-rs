@@ -8,8 +8,8 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use base::rng::Rng;
 use base::{Angle, Duration, FixedStr, FixedVec, RobotArray, Vec2};
 use config::{
-    Change, Config, Entry, Kind, RecordedChange, Restart, Source, TextError, changes_toml, parse_changes,
-    parse_schema, schema, schema_toml,
+    Change, Config, Entry, Kind, Restart, Source, TextError, changes_toml, parse_changes, parse_schema,
+    schema, schema_toml,
 };
 use toml_edit::DocumentMut;
 
@@ -65,27 +65,9 @@ struct Everything {
     item: Item,
 }
 
-/// What the text does not have, as the parser fills it in.
-fn as_parsed(entries: &mut [Entry]) {
-    fn widen(kind: &mut Kind) {
-        match kind {
-            Kind::Int { min, max } => (*min, *max) = (i64::MIN, i64::MAX),
-            Kind::Array { item, .. } | Kind::List { item, .. } => widen(item),
-            Kind::PerRobot(item) | Kind::Optional(item) => widen(item),
-            Kind::Struct(entries) => as_parsed(entries),
-            _ => {}
-        }
-    }
-    for entry in entries {
-        widen(&mut entry.kind);
-        entry.groups.iter_mut().for_each(String::clear);
-    }
-}
-
-fn round_trip(mut entries: Vec<Entry>) {
+fn round_trip(entries: Vec<Entry>) {
     let text = schema_toml(&entries);
     let back = parse_schema(&text).unwrap();
-    as_parsed(&mut entries);
     assert_eq!(back, entries, "{text}");
     assert_eq!(schema_toml(&back), text);
 }
@@ -122,6 +104,10 @@ fn the_schema_is_plain_toml() {
     assert_eq!((int["user"].as_bool(), int["restart"].as_str()), (Some(true), Some("module")));
     assert!(!int.contains_key("unit") && !int.contains_key("min") && !int.contains_key("step"));
     assert_eq!(entry("text")["default"].as_str(), Some("it's \"quoted\" \\\nand\ttwo lines"));
+    assert!(!int.contains_key("groups"), "it is in none");
+    let groups = x["groups"].as_array().unwrap();
+    assert_eq!(groups.iter().map(|group| group.as_str().unwrap()).collect::<Vec<_>>(), ["A group"]);
+    assert_eq!(kind("int"), "{ int = [-2147483648, 2147483647] }");
     assert_eq!(kind("text"), "{ text = 64 }");
     assert_eq!(kind("array"), r#"{ array = { len = 2, item = "vec2" } }"#);
     assert!(
@@ -141,7 +127,7 @@ fn the_text_has_the_documented_form() {
     let text = changes_toml(&[a_change("a.b", "100", "[1.0, 2.0]", Source::User)]);
     assert_eq!(
         text,
-        "changes = [\n  { path = \"a.b\", old = 100, new = [1.0, 2.0], source = \"user\" },\n]\n"
+        "changes = [\n  { path = \"a.b\", old = 100, new = [1.0, 2.0], source = \"user\", restart = \"live\" },\n]\n"
     );
 }
 
@@ -161,6 +147,8 @@ fn every_kind_round_trips() {
     let kinds = [
         Kind::Bool,
         Kind::Int { min: 0, max: 255 },
+        Kind::Int { min: i64::MIN, max: i64::MAX },
+        Kind::Int { min: 0, max: i64::MAX },
         Kind::Float,
         Kind::Duration,
         Kind::Angle,
@@ -185,7 +173,8 @@ fn any_text_round_trips() {
     for text in ["", "a\nb", "a\r\nb", "'''", "\"\"\"\n'''", "\\", "\u{1}\u{7f}", "mm/s² ]}", "# no comment"]
     {
         let entry = an_entry(Kind::Enum(vec![text.into()]));
-        round_trip(vec![Entry { path: text.into(), doc: text.into(), unit: text.into(), ..entry }]);
+        let groups = vec![text.into(), String::new()];
+        round_trip(vec![Entry { path: text.into(), doc: text.into(), unit: text.into(), groups, ..entry }]);
     }
 }
 
@@ -196,17 +185,12 @@ fn changes_round_trip() {
     let mut changes = vec![];
     for source in sources {
         for pair in values.windows(2) {
-            changes.push(a_change("a.b", pair[0], pair[1], source));
+            for restart in [Restart::Live, Restart::Module, Restart::Process] {
+                changes.push(Change { restart, ..a_change("a.b", pair[0], pair[1], source) });
+            }
         }
     }
-    let recorded = |change: &Change| RecordedChange {
-        path: change.path.clone(),
-        old: change.old.clone(),
-        new: change.new.clone(),
-        source: change.source,
-    };
-    let expected: Vec<_> = changes.iter().map(recorded).collect();
-    assert_eq!(parse_changes(&changes_toml(&changes)), Ok(expected));
+    assert_eq!(parse_changes(&changes_toml(&changes)), Ok(changes));
     assert_eq!(parse_changes(&changes_toml(&[])), Ok(vec![]));
 }
 
@@ -224,6 +208,11 @@ fn the_error_names_the_item_and_the_key() {
         ("type = \"bool\"", "type = \"boo\"", item(0, "type")),
         ("type = \"bool\"", "type = []", item(0, "type")),
         ("type = \"bool\"", "type = {}", item(0, "type")),
+        ("int = [-2147483648, ", "int = [", item(1, "type")),
+        ("int = [-2147483648, ", "int = [0.5, ", item(1, "type")),
+        ("int = [-2147483648, ", "int = [0, 0, ", item(1, "type")),
+        ("groups = [\"A group\"]", "groups = [1]", item(11, "groups")),
+        ("groups = [\"A group\"]", "groups = \"A group\"", item(11, "groups")),
         ("text = 64", "text = -1", item(2, "type")),
         ("text = 64", "text = 64, list = 1", item(2, "type")),
         ("len = 2, ", "", item(7, "type")),
@@ -258,6 +247,7 @@ fn the_error_names_the_item_and_the_key() {
         (", old = 1", "new"),
         (", old = 1, new = 2", "source"),
         (", old = 1, new = 2, source = \"User\"", "source"),
+        (", old = 1, new = 2, source = \"user\"", "restart"),
     ] {
         assert_eq!(change(fields), TextError::Item { list: "changes", index: 0, key });
     }
