@@ -5,12 +5,13 @@
 //! begins at the last snapshot of the state before the cursor, which are 2 s apart. Both sessions stay
 //! open, so switching is a matter of a frame.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use base::{Duration, Timestamp};
 use egui::{Button, ComboBox, Key, RichText, Ui};
 
+use crate::panes::plays::file::USER;
 use crate::panes::{Action, Cx};
 use crate::source::Source;
 use crate::timefmt;
@@ -25,6 +26,8 @@ pub const SWITCH: Key = Key::R;
 
 pub struct State {
     length: Option<i64>,
+    /// The replay uses the configuration file as it is saved now, and not what was recorded.
+    from_file: bool,
     running: Option<Running>,
     pair: Option<Pair>,
     scratch: Scratch,
@@ -61,6 +64,8 @@ struct Order {
     session: PathBuf,
     from: Duration,
     to: Option<Duration>,
+    /// Instead of the recorded configuration.
+    config: Option<PathBuf>,
     dir: PathBuf,
     /// What no one looks at any more.
     old: Vec<PathBuf>,
@@ -75,13 +80,20 @@ struct Report {
     result: String,
     /// The first output that differs.
     differs: Option<Timestamp>,
-    /// Some module could not go on from the snapshot, or the new code panicked.
+    /// Some module could not go on from the snapshot, the new code panicked, or something is wrong with
+    /// the configuration file.
     warns: bool,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { length: Some(10), running: None, pair: None, scratch: Scratch::new("replays") }
+        Self {
+            length: Some(10),
+            from_file: false,
+            running: None,
+            pair: None,
+            scratch: Scratch::new("replays"),
+        }
     }
 }
 
@@ -91,9 +103,16 @@ impl State {
         (self.running, self.pair) = (None, None);
     }
 
-    /// Starts a replay of the original from the cursor on. `shown` is the session on the screen.
-    pub fn start(&mut self, shown: &Source, cursor: Timestamp, ctx: &egui::Context) -> Result<(), String> {
-        let order = self.order(shown, cursor);
+    /// Starts a replay of the original from the cursor on. `shown` is the session on the screen, and
+    /// `config` the configuration file.
+    pub fn start(
+        &mut self,
+        shown: &Source,
+        cursor: Timestamp,
+        config: &Path,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        let order = self.order(shown, cursor, config);
         let work = move |stop: &AtomicBool| run(order, stop);
         let ctx = ctx.clone();
         // One that is going on is not wanted any more.
@@ -104,7 +123,7 @@ impl State {
         Ok(())
     }
 
-    fn order(&mut self, shown: &Source, cursor: Timestamp) -> Order {
+    fn order(&mut self, shown: &Source, cursor: Timestamp, config: &Path) -> Order {
         let (original, replayed) = match &self.pair {
             Some(pair) if pair.replay_shown => (&pair.other, Some(shown)),
             Some(pair) => (shown, Some(&pair.other)),
@@ -113,7 +132,8 @@ impl State {
         let from = cursor - original.range().0;
         let to = self.length.map(|seconds| from + Duration::from_secs(seconds));
         let (dir, old) = self.scratch.next(replayed.map(|source| source.dir.as_path()));
-        Order { session: original.dir.clone(), from, to, dir, old }
+        let config = self.from_file.then(|| config.to_path_buf());
+        Order { session: original.dir.clone(), from, to, config, dir, old }
     }
 
     /// Once a run is done, shows what came out, at the moment that it was asked for. Who went back to
@@ -204,7 +224,7 @@ fn seconds(time: Duration) -> String {
 }
 
 fn run(order: Order, stop: &AtomicBool) -> Result<Done, String> {
-    let Order { session, from, to, dir, old } = order;
+    let Order { session, from, to, config, dir, old } = order;
     tyr::remove(old);
     let record = dir.join("sessions");
     let said = tyr::run(&dir, stop, |command| {
@@ -212,9 +232,16 @@ fn run(order: Order, stop: &AtomicBool) -> Result<Done, String> {
         if let Some(to) = to {
             command.arg("--to").arg(seconds(to));
         }
+        if let Some(config) = &config {
+            command.arg("--config").arg(config).arg("--user").arg(USER);
+        }
         command.arg("--record").arg(&record);
     })?;
-    Ok(Done { session: tyr::session_in(&record)?, report: report(&said) })
+    let mut report = report(&said);
+    if let Some(config) = config {
+        report.text = format!("with the configuration in {}\n{}", config.display(), report.text);
+    }
+    Ok(Done { session: tyr::session_in(&record)?, report })
 }
 
 /// A line of the log without the time, the level and the module.
@@ -247,14 +274,15 @@ fn report(said: &str) -> Report {
         // There is not much room for it, and the whole text is in the tooltip.
         result: result.replace(" outputs", ""),
         differs,
-        warns: ["started afresh", "panicked in the replay"]
-            .iter()
-            .any(|what| lines.iter().any(|line| line.contains(what))),
+        warns: said.lines().any(|line| line.split(' ').nth(1) == Some("WARN"))
+            || lines
+                .iter()
+                .any(|line| line.contains("started afresh") || line.contains("panicked in the replay")),
     }
 }
 
 /// The controls, from the right end of what is free in the row.
-pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
+pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, config: &Path) {
     let Some(session) = cx.session else { return };
     if state.running.is_some() {
         if ui.button("Cancel").clicked() {
@@ -263,7 +291,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
         ui.label("Replaying");
         ui.spinner();
     } else {
-        length(ui, &mut state.length);
+        choices(ui, state, config);
         // At the end there is nothing to replay; a session that is followed is always there.
         let any = cx.transport.cursor < state.end(session.range.1);
         let button = ui.add_enabled(any, Button::new("Replay from here"));
@@ -272,8 +300,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
              does. After a change build it first: cargo build -p tyr, with --release if this window was \
              built so.\n\
              It begins at the last snapshot before the cursor, up to 2 s earlier, so at the cursor the AI \
-             is in a state that it made itself. The configuration is the recorded one. The world does not \
-             answer: robots and ball go on as they did in the recording.",
+             is in a state that it made itself. The world does not answer: robots and ball go on as they did in the recording.",
         );
         let why_not = "Nothing was recorded after the cursor. Go back to the moment first.";
         if button.on_disabled_hover_text(why_not).clicked() {
@@ -293,15 +320,27 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     }
 }
 
-fn length(ui: &mut Ui, length: &mut Option<i64>) {
+fn choices(ui: &mut Ui, state: &mut State, config: &Path) {
     let name = |length: Option<i64>| length.map_or("to the end".into(), |seconds| format!("{seconds} s"));
-    let combo = ComboBox::from_id_salt("replay length").width(76.0).selected_text(name(*length));
+    let mut chosen = name(state.length);
+    if state.from_file {
+        chosen += ", file";
+    }
+    let combo = ComboBox::from_id_salt("replay length").width(76.0).selected_text(chosen);
     let combo = combo.show_ui(ui, |ui| {
         for choice in LENGTHS {
-            ui.selectable_value(length, choice, name(choice));
+            ui.selectable_value(&mut state.length, choice, name(choice));
         }
+        ui.separator();
+        ui.selectable_value(&mut state.from_file, false, "Recorded configuration")
+            .on_hover_text("The values that the stack had, with every change made while it ran");
+        ui.selectable_value(&mut state.from_file, true, format!("{} as it is now", config.display()))
+            .on_hover_text(format!(
+                "What a stack has that starts now: this file, with {USER} on top. Edits that were not \
+                 saved are not in it. The pane Plays chooses the file."
+            ));
     });
-    combo.response.on_hover_text("How much is replayed from the cursor on");
+    combo.response.on_hover_text("How much is replayed from the cursor on, and with which configuration");
 }
 
 /// What came out different, and the way to it.
@@ -353,6 +392,9 @@ mod tests {
         assert_eq!(report(""), Report::default());
         let panics = "1.5s INFO shell 2 ticks panicked in the replay and not in the original, the first is x";
         assert!(report(panics).warns);
+        let typo = "1.5s WARN shell project file, line 1 column 1, `a`: unknown\n1.5s INFO shell all 3 outputs \
+                    are the same";
+        assert!(report(typo).warns && !report(&typo.replace("WARN", "INFO")).warns);
     }
 
     #[test]
@@ -420,28 +462,32 @@ mod tests {
 
     #[test]
     fn a_replay_is_always_one_of_the_original() {
+        let config = Path::new("data/my.toml");
         let (original, replays) = (TempDir::new("order"), TempDir::new("order-replays"));
         crate::demo::write(original.path(), START, 4.0).unwrap();
         let mut shown = Some(Source::open(original.path(), || {}).unwrap());
         let (mut state, mut transport) = (State::default(), Transport::default());
         replayed(&mut state, &mut shown, &mut transport, &replays);
         // As if this one had left what is on the screen.
-        let first = state.order(shown.as_ref().unwrap(), START);
+        let first = state.order(shown.as_ref().unwrap(), START, config);
         assert_eq!((first.from, first.to), (Duration::ZERO, Some(Duration::from_secs(10))));
+        assert_eq!(first.config, None, "the recorded one, unless asked otherwise");
+        state.from_file = true;
         state.length = None;
         for replay_shown in [true, false] {
             assert_eq!(state.is_shown(), replay_shown);
             let pair = state.pair.as_mut().unwrap();
             let replay = if replay_shown { shown.as_mut().unwrap() } else { &mut pair.other };
             replay.dir = first.dir.join("sessions/replay");
-            let order = state.order(shown.as_ref().unwrap(), START + Duration::from_millis(2500));
+            let order = state.order(shown.as_ref().unwrap(), START + Duration::from_millis(2500), config);
             assert_eq!(order.session, original.path());
+            assert_eq!(order.config.as_deref(), Some(config));
             assert_eq!((order.from, order.to), (Duration::from_millis(2500), None));
             assert!(!order.old.contains(&first.dir), "it is still open");
             state.switch(&mut shown, &mut transport);
         }
         state.forget();
-        let order = state.order(shown.as_ref().unwrap(), START);
+        let order = state.order(shown.as_ref().unwrap(), START, config);
         assert!(order.old.contains(&first.dir));
     }
 

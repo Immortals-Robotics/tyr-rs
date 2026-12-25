@@ -145,6 +145,11 @@ struct InUse {
 }
 
 impl State {
+    /// The configuration file that the plays come from. The GUI knows no other.
+    pub fn config(&self) -> &Path {
+        &self.path
+    }
+
     fn play(&self) -> Option<&Play> {
         self.history.book.list.get(self.chosen)
     }

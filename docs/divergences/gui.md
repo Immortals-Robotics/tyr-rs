@@ -270,6 +270,10 @@ tool, config edits and call-site switches.
   or a zoom that it does not have is cut to what it has, and is back with the original. The bar says
   how many outputs differ and goes to the first one.
 - Who went back to live while the replay was still running stays there, and gets to it with R.
+- The configuration is the recorded one, with every change that was made while the stack ran, or the
+  file as it is saved now. With the file, a value that was changed or a new default in the code
+  shows. It is the file that the pane `Plays` names, with the `user.toml` of this machine on top, as
+  for a stack that starts now.
 - The original can be a session that is still being recorded. A replay of a replay does not exist:
   the button always takes the original.
 - The new AI runs from the last snapshot, up to 2 s before the cursor. So what it does at the cursor
@@ -309,9 +313,8 @@ tool, config edits and call-site switches.
 - A try leaves a recording of 64 MB in the directory for temporary files. The one that is shown,
   and each that was opened in the field pane, stay until the window is closed, or for good when
   it is ended by a signal.
-- "Replay from here" uses the configuration that was recorded. A changed value in the file, or a new
-  default in the code, does not show in it; `tyr replay --config FILE` on the command line does
-  that. It also does not use `--watch`, so each change needs a press of the button.
+- "Replay from here" does not use `--watch`, so each change needs a press of the button. Edits of a
+  running stack's configuration that were not saved are not in a replay with the file.
 - A replay takes 64 MB or more in the directory for temporary files. The last one is kept until the
   window is closed, or for good when it is ended by a signal.
 - The file with the plays is opened from the directory that the GUI was started in, not from the

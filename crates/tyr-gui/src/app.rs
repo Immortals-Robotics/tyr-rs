@@ -319,7 +319,8 @@ impl App {
                 }
                 Action::Replay => {
                     if let Some(source) = &self.source
-                        && let Err(problem) = self.replay.start(source, self.transport.cursor, ctx)
+                        && let Err(problem) =
+                            self.replay.start(source, self.transport.cursor, self.panes.plays.config(), ctx)
                     {
                         self.notices.say(problem);
                     }
@@ -464,9 +465,9 @@ impl eframe::App for App {
                 panes::robots::take_over(&mut cx, &mut self.panes.robots);
             }
             controls::notices(&ctx, notices_top, &mut self.notices);
-            egui::Panel::bottom("timeline")
-                .resizable(false)
-                .show(ui, |ui| timeline::ui(ui, &mut cx, &mut self.timeline, &mut self.replay));
+            egui::Panel::bottom("timeline").resizable(false).show(ui, |ui| {
+                timeline::ui(ui, &mut cx, &mut self.timeline, &mut self.replay, self.panes.plays.config());
+            });
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                 self.tree.ui(&mut Dock { cx: &mut cx, panes: &mut self.panes }, ui);
             });
