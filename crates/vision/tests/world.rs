@@ -99,15 +99,19 @@ fn a_robot_that_leaves_is_dropped() {
     let gone = scene.now;
     scene.robots.pop();
     let lifetime = vision.cfg.robot.invisible_lifetime;
+    let mut quality = vision.robot(YELLOW, 1).unwrap().quality;
+    assert!(quality > 0.4, "{quality}");
     vision.watch(&mut scene, gone + lifetime + ms(100), |scene, world| {
         if let Some(robot) = world.team(YELLOW).get(base::RobotId::from_index(1)) {
             assert!(scene.now - gone < lifetime + ms(50), "kept for {}", scene.now - gone);
             // Meanwhile it says how long it has not been seen, and that less and less of
             // the recent frames show it.
             assert!(robot.last_seen <= gone);
-            assert!(robot.quality <= 1.0);
+            assert!(robot.quality <= quality, "{} after {quality}", robot.quality);
+            quality = robot.quality;
         }
     });
+    assert!(quality < 0.05, "{quality}");
     assert_eq!(vision.world.team(YELLOW).len(), 1);
     assert!(vision.robot(YELLOW, 0).is_some());
 }
@@ -342,20 +346,31 @@ fn a_ball_kicked_into_a_robot_stays_on_the_ground() {
 fn a_ball_lost_in_the_air_is_put_on_the_ground() {
     let mut scene = kick_scene(8, Angle::from_deg(20.0));
     let mut vision = Vision::new(&scene);
+    // The trackers give up before the ball would have landed.
+    vision.cfg.ball.invisible_lifetime = ms(200);
     vision.watch(&mut scene, START + ms(500), |_, _| {});
     let from = scene.ball_at(scene.now).unwrap().position.truncate();
     scene.set_ball(kicked(from, Vec3::new(2500.0, 900.0, 4000.0)));
-    vision.watch(&mut scene, START + ms(900), |_, _| {});
+    let kick = scene.now;
+    vision.watch(&mut scene, kick + ms(350), |_, _| {});
     let flying = vision.world.ball.unwrap();
     assert!(flying.position.z > 500.0, "{flying:?}");
 
-    // It flies out of sight: over the wall, or too high for the cameras. TyrSharp leaves it
-    // hanging in the air where it was, for as long as it stays lost.
+    // It flies out of sight: over the wall, or too high for the cameras. As long as a
+    // tracker lives, the fit says where it is.
     scene.ball = None;
-    vision.watch(&mut scene, START + ms(2500), |_, _| {});
+    vision.watch(&mut scene, kick + ms(500), |_, _| {});
+    let unseen = vision.world.ball.unwrap();
+    assert!(unseen.position.z > 500.0 && unseen.last_seen < kick + ms(370), "{unseen:?}");
+    // Then it is lost, 150 ms before it would have come down. TyrSharp leaves it hanging in
+    // the air where it was, for as long as it stays lost.
+    vision.watch(&mut scene, kick + ms(660), |_, _| {});
     let lost = vision.world.ball.unwrap();
     assert_eq!((lost.position.z, lost.velocity, lost.spin), (0.0, Vec3::ZERO, Vec2::ZERO));
-    assert!(lost.last_seen < START + ms(920));
+    assert!(lost.position.truncate().distance(unseen.position.truncate()) < 400.0);
+    assert!(lost.last_seen < kick + ms(370));
+    vision.watch(&mut scene, kick + ms(2500), |_, _| {});
+    assert_eq!(vision.world.ball, Some(lost));
 }
 
 #[test]
@@ -451,8 +466,7 @@ fn the_same_packets_give_the_same_world() {
 #[test]
 fn the_clocks_of_the_camera_computers_do_not_matter() {
     let reference = busy_scene(|_| {}, |vision, frame| vision.see(frame));
-    // One computer is three seconds ahead, the other five hours behind, and one of them
-    // takes four times as long to send its packets.
+    // One computer is three seconds ahead, the other five hours behind.
     let skewed = busy_scene(
         |scene| {
             scene.cameras[0].clock = Duration::from_secs(3);

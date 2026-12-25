@@ -439,6 +439,87 @@ mod tests {
     }
 
     #[test]
+    fn frames_that_never_came_count_against_a_robot() {
+        let world = World::new();
+        let mut camera = Camera::new(0);
+        let robot = Vec2::new(1000.0, 0.0);
+        for ms in (0..700).step_by(10) {
+            assert!(world.see(&mut camera, &with_robot(frame(ms), YELLOW, 4, robot)));
+        }
+        let quality = |camera: &Camera| camera.robot(YELLOW, RobotId::from_index(4)).unwrap().quality();
+        assert_eq!(quality(&camera), 1.0);
+        // Nine frames are lost on the network. The robot was not seen in them.
+        assert!(world.see(&mut camera, &with_robot(frame(790), YELLOW, 4, robot)));
+        assert_eq!(quality(&camera), 55.0 / 64.0);
+    }
+
+    #[test]
+    fn a_robot_another_camera_knows_brings_its_velocity() {
+        let mut world = World::new();
+        let velocity = Vec2::new(2000.0, 0.0);
+        let known = RobotState { position: Vec2::new(1000.0, 0.0), velocity, ..Default::default() };
+        world.robots[BLUE.index()].insert(RobotId::from_index(1), known);
+        let other = RobotState { position: Vec2::new(-2000.0, 0.0), ..known };
+        world.robots[BLUE.index()].insert(RobotId::from_index(2), other);
+        let mut camera = Camera::new(0);
+        // Blue 1 comes into view where it is known to be. Blue 2 is seen 2 m from where it
+        // is known: whatever that is, it does not move like the robot over there.
+        let packet = with_robot(frame(0), BLUE, 1, Vec2::new(1050.0, 0.0));
+        let packet = with_robot(packet, BLUE, 2, Vec2::new(-2000.0, 2000.0));
+        assert!(world.see(&mut camera, &packet));
+        let later = camera.time() + Duration::from_millis(100);
+        let at = |id| camera.robot(BLUE, RobotId::from_index(id)).unwrap().position_at(later);
+        assert_eq!(at(1), Vec2::new(1250.0, 0.0));
+        assert_eq!(at(2), Vec2::new(-2000.0, 2000.0));
+    }
+
+    #[test]
+    fn a_robot_that_drives_out_through_the_wall_is_gone() {
+        let world = World::new();
+        let wall = world.field.walled_area(0.0).max.x;
+        let mut camera = Camera::new(0);
+        // 3 m/s towards the wall, and then it is carried off before it gets there.
+        for step in 0..30 {
+            let robot = Vec2::new(wall - 950.0 + 30.0 * step as f32, 0.0);
+            assert!(world.see(&mut camera, &with_robot(frame(step * 10), YELLOW, 4, robot)));
+        }
+        let tracker = camera.robot(YELLOW, RobotId::from_index(4)).unwrap();
+        assert!(tracker.position_at(camera.time()).x < wall - 50.0);
+        // Its tracker goes on at 3 m/s. No robot is beyond the wall, so it is dropped long
+        // before it would be for not being seen.
+        for step in 30..35 {
+            assert!(world.see(&mut camera, &frame(step * 10)));
+        }
+        assert!(Duration::from_millis(50) < world.cfg.robot.invisible_lifetime);
+        assert!(camera.robot(YELLOW, RobotId::from_index(4)).is_none());
+    }
+
+    #[test]
+    fn a_ball_in_the_air_does_not_bounce_off_robots() {
+        // The ball goes at 2 m/s towards a robot and is lost from sight 200 mm before it.
+        let after_the_robot = |height: f32| {
+            let mut world = World::new();
+            let robot = RobotState { position: Vec2::new(500.0, 0.0), ..Default::default() };
+            world.robots[BLUE.index()].insert(RobotId::from_index(1), robot);
+            world.ball = Some(BallState { position: Vec3::new(0.0, 0.0, height), ..Default::default() });
+            let mut camera = Camera::new(0);
+            for step in 0..15 {
+                let ball = Vec2::new(20.0 * step as f32, 0.0);
+                assert!(world.see(&mut camera, &with_ball(frame(step * 10), ball)));
+            }
+            for step in 15..40 {
+                assert!(world.see(&mut camera, &frame(step * 10)));
+            }
+            camera.balls(None).trackers[0].position_at(camera.time()).x
+        };
+        // On the ground it stops at the robot. Known to be above the robots, it carries on:
+        // what the camera follows is the flight, seen on the ground.
+        let (rolling, flying) = (after_the_robot(0.0), after_the_robot(300.0));
+        assert!(rolling < 500.0 - 90.0, "{rolling}");
+        assert!(flying > 700.0, "{flying}");
+    }
+
+    #[test]
     fn a_lost_ball_says_nothing_about_how_a_new_one_moves() {
         // The ball was lost at the origin, where it is published at rest. It rolls back into
         // view at 2 m/s. A tracker that took "at rest" for knowledge would be slow to give it up.

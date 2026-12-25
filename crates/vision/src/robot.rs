@@ -81,6 +81,7 @@ impl Default for RobotTracker {
 impl RobotTracker {
     /// Starts at a detection captured at `time`. `known` is the robot's filtered state when
     /// another camera already tracks it: its velocity saves the filter the time to find it.
+    /// Where the robot is, this camera sees for itself.
     pub fn new(
         detection: &RobotDetection,
         known: Option<&RobotState>,
@@ -88,12 +89,10 @@ impl RobotTracker {
         cfg: &RobotCfg,
     ) -> Self {
         let (xy, w) = (cfg.initial_variance, cfg.initial_variance_heading);
-        let (position, velocity, velocity_variance, heading, rate) = match known {
-            Some(robot) => (robot.position, robot.velocity, xy, robot.angle, robot.angular_velocity),
-            None => {
-                let heading = detection.angle.unwrap_or(Angle::ZERO);
-                (detection.position, Vec2::ZERO, cfg.initial_velocity_variance, heading, 0.0)
-            }
+        let position = detection.position;
+        let (velocity, velocity_variance, heading, rate) = match known {
+            Some(robot) => (robot.velocity, xy, detection.angle.unwrap_or(robot.angle), robot.angular_velocity),
+            None => (Vec2::ZERO, cfg.initial_velocity_variance, detection.angle.unwrap_or(Angle::ZERO), 0.0),
         };
         Self {
             position: PositionFilter::new(position, velocity, xy, velocity_variance, time),
@@ -359,7 +358,10 @@ mod tests {
         };
         let tracker = RobotTracker::new(&detection(Vec2::new(110.0, 0.0), -175.0), Some(&known), T0, &cfg());
         let robot = merge([&tracker].into_iter(), T0 + FRAME, &cfg()).unwrap();
-        assert_close!(robot.position.x, 115.0, 1e-3);
+        // From where this camera sees it, not from where the others had it a moment ago, as
+        // TyrSharp does.
+        assert_close!(robot.position.x, 110.0 + 15.0, 1e-3);
+        assert_close!(robot.angle.deg(), -175.0 + (2.0f32 * 0.01).to_degrees(), 1e-3);
         assert_close!(robot.angular_velocity, 2.0, 1e-6);
     }
 }
