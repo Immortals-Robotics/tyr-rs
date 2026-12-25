@@ -27,10 +27,12 @@ use crate::sites::{SiteFilter, Switched};
 use crate::source::Source;
 use crate::transport::{Mode, Transport};
 use crate::widgets::icons;
-use crate::{layout, settings, timefmt, timeline};
+use crate::{layout, replay, settings, timefmt, timeline};
 
 pub struct App {
     source: Option<Source>,
+    /// Below `source`, which reads what this removes at the end.
+    replay: replay::State,
     /// Why the last session could not be opened.
     problem: Option<String>,
     transport: Transport,
@@ -101,6 +103,7 @@ impl App {
         let app_table = table("app");
         let mut app = Self {
             source: None,
+            replay: replay::State::default(),
             problem: None,
             transport: Transport::default(),
             step_by: None,
@@ -167,11 +170,17 @@ impl App {
             Ok(source) => {
                 self.transport.open(source.range(), source.is_live());
                 self.step_by = None;
+                self.replay.forget();
                 self.source = Some(source);
                 self.problem = None;
             }
             Err(error) => self.problem = Some(format!("Cannot open {}: {error}", dir.display())),
         }
+    }
+
+    fn close(&mut self) {
+        self.replay.forget();
+        self.source = None;
     }
 
     /// Starts a demo, which plays the stack too, on a port of its own. From then on the
@@ -180,7 +189,7 @@ impl App {
     fn open_demo(&mut self, ctx: &egui::Context) {
         // The session being shown goes first: on Windows its files cannot be replaced
         // while they are mapped.
-        self.source = None;
+        self.close();
         self.demo = None;
         match demo::start_live() {
             Ok(live) => {
@@ -194,7 +203,7 @@ impl App {
 
     /// Ends the demo and looks for a real stack again.
     fn close_demo(&mut self, ctx: &egui::Context) {
-        self.source = None;
+        self.close();
         self.demo = None;
         self.connect(self.port, ctx);
     }
@@ -300,7 +309,7 @@ impl App {
         for action in std::mem::take(&mut self.actions) {
             match action {
                 Action::Open(dir) => self.open(&dir, ctx),
-                Action::Close => self.source = None,
+                Action::Close => self.close(),
                 Action::SetRoot(root) => self.root = root,
                 Action::PickFolder => self.pick_folder(ctx),
                 Action::Focus(pane) => layout::focus(&mut self.tree, pane),
@@ -308,6 +317,14 @@ impl App {
                     panes::filter::reveal(&mut self.panes.filter, site);
                     layout::focus(&mut self.tree, Pane::Filter);
                 }
+                Action::Replay => {
+                    if let Some(source) = &self.source
+                        && let Err(problem) = self.replay.start(source, self.transport.cursor, ctx)
+                    {
+                        self.notices.say(problem);
+                    }
+                }
+                Action::SwitchReplay => self.replay.switch(&mut self.source, &mut self.transport),
             }
         }
     }
@@ -323,6 +340,9 @@ impl eframe::App for App {
             }
         }
 
+        if let Some(problem) = self.replay.poll(&mut self.source, &mut self.transport, &ctx) {
+            self.notices.say(problem);
+        }
         if let Some(source) = &mut self.source {
             source.poll();
             let wall = f64::from(ctx.input(|input| input.stable_dt)).min(0.1);
@@ -346,6 +366,7 @@ impl eframe::App for App {
                 dir: &source.dir,
                 state: source.state,
                 range: source.range(),
+                zero: source.zero,
             });
             let stack_dir = view.status.as_ref().map(|status| Path::new(status.session.as_str()));
             let live = view.connected
@@ -426,7 +447,7 @@ impl eframe::App for App {
                         ui.separator();
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             let problem = self.source.as_ref().and_then(|source| source.problem.as_deref());
-                            status(ui, &cx, problem);
+                            status(ui, &cx, problem, self.replay.is_shown());
                         });
                     });
                 });
@@ -445,7 +466,7 @@ impl eframe::App for App {
             controls::notices(&ctx, notices_top, &mut self.notices);
             egui::Panel::bottom("timeline")
                 .resizable(false)
-                .show(ui, |ui| timeline::ui(ui, &mut cx, &mut self.timeline));
+                .show(ui, |ui| timeline::ui(ui, &mut cx, &mut self.timeline, &mut self.replay));
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                 self.tree.ui(&mut Dock { cx: &mut cx, panes: &mut self.panes }, ui);
             });
@@ -466,7 +487,7 @@ impl eframe::App for App {
             self.close_demo(&ctx);
         }
         if menu.close {
-            self.source = None;
+            self.close();
         }
         if menu.reset_layout {
             self.tree = layout::default();
@@ -697,6 +718,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Shift ← →", "One second back or forwards"),
     ("Home End", "The start or the end of the session"),
     ("[ ]", "Play slower or faster"),
+    ("R", "Show the original or its replay"),
     ("Ctrl+O", "Open a session"),
     ("Esc", "Emergency stop of the connected stack. First it leaves a text, a menu or a pick on the field"),
     ("Gamepad Start", "Emergency stop too, whatever the window shows. Try it before you count on it"),
@@ -728,6 +750,9 @@ fn shortcuts(ctx: &egui::Context, cx: &mut Cx<'_>, menu: &mut Menu) {
             let stream = step_stream(&session, *cx.step_by);
             cx.transport.step(stream.map_or(&[], |stream| &stream.starts), forward);
         }
+    }
+    if pressed(Modifiers::NONE, replay::SWITCH) {
+        cx.actions.push(Action::SwitchReplay);
     }
     if pressed(Modifiers::NONE, Key::Home) {
         cx.transport.seek(range.0);
@@ -782,11 +807,12 @@ pub fn step_stream<'a>(
 
 const LIVE: Color32 = Color32::from_rgb(0x4a, 0xde, 0x80);
 const BEHIND: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);
+const REPLAY: Color32 = Color32::from_rgb(0xe8, 0x79, 0xf9);
 const RECORDED: Color32 = Color32::from_rgb(0x60, 0xa5, 0xfa);
 
 /// Always in view: what is being looked at, and how fresh each module's data is at the
 /// cursor.
-fn status(ui: &mut Ui, cx: &Cx<'_>, problem: Option<&str>) {
+fn status(ui: &mut Ui, cx: &Cx<'_>, problem: Option<&str>, is_replay: bool) {
     let Some(session) = &cx.session else {
         ui.weak("No session");
         return;
@@ -795,6 +821,7 @@ fn status(ui: &mut Ui, cx: &Cx<'_>, problem: Option<&str>) {
     let (color, label) = match (session.state, cx.transport.mode) {
         (SessionState::Live, Mode::Follow) => (LIVE, "LIVE".to_string()),
         (SessionState::Live, _) => (BEHIND, format!("{} BEHIND LIVE", timefmt::span(behind).to_uppercase())),
+        _ if is_replay => (REPLAY, "REPLAY OF".to_string()),
         (SessionState::Closed, _) => (RECORDED, "RECORDED".to_string()),
         (SessionState::Crashed, _) => (RECORDED, "RECORDED (its writer crashed)".to_string()),
         (SessionState::Damaged, _) => (BEHIND, "RECORDED (damaged)".to_string()),

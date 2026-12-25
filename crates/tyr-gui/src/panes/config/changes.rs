@@ -80,7 +80,7 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Cx<'_>, session: &Session<'_>, state: &
             (style.visuals.weak_text_color(), style.visuals.weak_text_color())
         };
         let show = |value: &Toml| entry.map_or_else(|| value.text.clone(), |entry| display(entry, value));
-        row.text(&timefmt::session(*time, session.range.0), font.clone(), color);
+        row.text(&timefmt::session(*time, session.zero), font.clone(), color);
         row.text(&value.path, font.clone(), color);
         row.text(&show(&value.old), font.clone(), color);
         row.text(&show(&value.new), font.clone(), new_color);

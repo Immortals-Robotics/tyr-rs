@@ -560,7 +560,7 @@ impl<'a> Notes<'a> {
 fn changed_note(recorded: &Recorded, index: usize, session: &Session<'_>) -> Option<String> {
     let history = &recorded.history[index];
     let passed = history.iter().rfind(|change| recorded.is_applied(**change));
-    let time = |change: usize| timefmt::session(recorded.changes[change].time, session.range.0);
+    let time = |change: usize| timefmt::session(recorded.changes[change].time, session.zero);
     match passed {
         Some(change) => Some(format!("changed at {}", time(*change))),
         None => history.first().map(|change| format!("will change at {}", time(*change))),
@@ -612,7 +612,7 @@ fn entry_tooltip(ui: &mut Ui, session: &Session<'_>, recorded: &Recorded, index:
     }
     for &position in &history[history.len().saturating_sub(SHOWN)..] {
         let change = &recorded.changes[position];
-        let time = timefmt::session(change.time, session.range.0);
+        let time = timefmt::session(change.time, session.zero);
         let (old, new) = (display(entry, &change.value.old), display(entry, &change.value.new));
         ui.label(format!("{time}  {old} to {new}"));
     }

@@ -117,7 +117,7 @@ pub(super) fn ui(
 
 fn chart(ui: &mut Ui, frame: &Frame<'_>, plot: &mut Plot, last: bool, outcome: &mut Outcome) {
     let (from, to) = frame.window;
-    let start = frame.session.range.0;
+    let start = frame.session.zero;
     let values = plot.values.unwrap_or_else(|| {
         let shown = plot.series.iter().filter(|series| missing(frame, series).is_none());
         let lines = shown.flat_map(|series| series.lines.iter().zip(series.hidden));
@@ -494,7 +494,7 @@ pub(super) fn apply(outcome: &Outcome, window: &mut Window, session: &Session<'_
     if let Some((factor, around)) = outcome.zoom {
         window.zoom(factor, around, (end - start).as_secs_f64());
     }
-    let time = (start + Duration::from_secs_f64(outcome.seek?)).clamp(start, end);
+    let time = (session.zero + Duration::from_secs_f64(outcome.seek?)).clamp(start, end);
     window.hold(time);
     Some(time)
 }

@@ -16,9 +16,9 @@ use record::item::Level;
 use crate::app::step_stream;
 use crate::index::{Index, MarkerKind, TickStream, log_text};
 use crate::panes::{Cx, STALE, Session};
-use crate::timefmt;
 use crate::transport::{Mode, SPEEDS, Transport};
 use crate::widgets::{centred_note, level_color, team_color};
+use crate::{replay, timefmt};
 
 /// Heights of the two rows. The panel keeps them without a session too.
 const CONTROLS: f32 = 28.0;
@@ -46,8 +46,9 @@ const MODULE_COLOR: Color32 = Color32::from_rgb(0x64, 0x74, 0x8b);
 /// Nothing here outlives the open session, so nothing is saved.
 #[derive(Default)]
 pub struct State {
-    /// The serial number of the session the rest is about.
+    /// The serial number of the session the rest is about, and what its times count from.
     session: u64,
+    zero: Timestamp,
     /// The stretch of time in view. `None` shows the whole session.
     zoom: Option<View>,
     /// The cursor, the mode and the newest time of the last frame.
@@ -58,14 +59,16 @@ pub struct State {
     columns: Columns,
 }
 
-pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
+pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, replay: &mut replay::State) {
     let Some(session) = cx.session else {
         let size = vec2(ui.available_width(), CONTROLS + GAP + STRIP);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         return centred_note(ui, rect, "No session open");
     };
     if state.session != session.serial {
-        *state = State { session: session.serial, ..State::default() };
+        let zoom = kept_zoom(state, session.zero, session.range);
+        let newest = session.range.1;
+        *state = State { session: session.serial, zero: session.zero, zoom, newest, ..State::default() };
     }
     follow_time(state, cx.transport, session.range);
     if !state.errors.update(session.index) {
@@ -75,10 +78,20 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     ui.spacing_mut().item_spacing.y = GAP;
     let size = vec2(ui.available_width(), CONTROLS);
     let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    let mut right = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(layout));
+    replay::ui(&mut right, cx, replay);
+    let free = row.with_max_x(right.min_rect().left() - GAP);
     let layout = egui::Layout::left_to_right(egui::Align::Center);
-    let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(layout));
-    controls(&mut row_ui, cx, state, &session);
+    let mut left = ui.new_child(egui::UiBuilder::new().max_rect(free).layout(layout));
+    controls(&mut left, cx, state, &session);
     strip(ui, cx.transport, state, &session);
+}
+
+/// The view for the session that is shown now, which lies in `range`. An original and its replay count
+/// from the same moment and are looked at in turn, so there it stays.
+fn kept_zoom(state: &State, zero: Timestamp, range: (Timestamp, Timestamp)) -> Option<View> {
+    state.zoom.filter(|_| state.zero == zero).map(|view| view.panned(Duration::ZERO, range))
 }
 
 /// Lets the view grow with a live session and keeps the cursor in it.
@@ -156,15 +169,20 @@ fn controls(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, session: &Session<'
     ui.separator();
 
     let cursor = cx.transport.cursor;
-    ui.label(RichText::new(timefmt::session(cursor, range.0)).monospace().size(20.0).strong())
-        .on_hover_text("Time of the cursor since the session began (Shift + arrow keys: one second)");
-    ui.label(RichText::new(format!("/ {}", timefmt::session(range.1, range.0))).monospace().weak())
-        .on_hover_text("Length of the session (Home: its start, End: its end)");
-    ui.separator();
-    ui.label(RichText::new(format!("{} UTC", timefmt::clock(cursor))).monospace().weak())
-        .on_hover_text(format!("{} UTC, on the clock of the stack", timefmt::date(cursor)));
-
-    if let Some(view) = state.zoom {
+    ui.label(RichText::new(timefmt::session(cursor, session.zero)).monospace().size(20.0).strong())
+        .on_hover_text(
+            "Time of the cursor since the session began, for a replay the original (Shift + arrow keys: one \
+             second)",
+        );
+    // What can be done without gives way in a narrow window.
+    if ui.available_width() > 90.0 {
+        let end = format!("/ {}", timefmt::session(range.1, session.zero));
+        ui.label(RichText::new(end).monospace().weak())
+            .on_hover_text("The end of the session (Home: its start, End: its end)");
+    }
+    if let Some(view) = state.zoom
+        && ui.available_width() > 120.0
+    {
         ui.separator();
         let whole = ui.button("Whole session").on_hover_text(format!(
             "The timeline shows {}. Show all of the session (double-click the timeline)",
@@ -173,6 +191,11 @@ fn controls(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, session: &Session<'
         if whole.clicked() {
             state.zoom = None;
         }
+    }
+    if ui.available_width() > 160.0 {
+        ui.separator();
+        ui.label(RichText::new(format!("{} UTC", timefmt::clock(cursor))).monospace().weak())
+            .on_hover_text(format!("{} UTC, on the clock of the stack", timefmt::date(cursor)));
     }
 }
 
@@ -618,7 +641,7 @@ fn strip(ui: &mut Ui, transport: &mut Transport, state: &mut State, session: &Se
 
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
-    paint_axis(ui, &painter, view, rect, range.0);
+    paint_axis(ui, &painter, view, rect, session.zero);
     paint_markers(&painter, view, &rows, index, known_until);
     paint_alerts(&painter, &rows, &state.columns);
     paint_lanes(&painter, view, &rows, &state.columns, index);
@@ -633,7 +656,7 @@ fn strip(ui: &mut Ui, transport: &mut Transport, state: &mut State, session: &Se
     paint_cursor(ui, &painter, view, rect, transport.cursor);
 
     if let (Some(hit), Some(pointer)) = (hit, response.hover_pos()) {
-        let time = timefmt::session(view.time(rect, pointer.x), range.0);
+        let time = timefmt::session(view.time(rect, pointer.x), session.zero);
         // Above both rows, where it covers neither the strip nor the time of the cursor.
         let above = pos2(pointer.x, rect.top() - GAP - CONTROLS);
         let mut tooltip = Tooltip::for_enabled(&response).gap(8.0);
@@ -662,7 +685,7 @@ fn hit(
     session: &Session<'_>,
     known_until: Timestamp,
 ) -> Hit {
-    let (index, start) = (session.index, session.range.0);
+    let (index, start) = (session.index, session.zero);
     let time = view.time(rows.all, pointer.x);
     let nothing = Hit { text: String::new(), snap: None };
     let near = (view.time(rows.all, pointer.x - REACH), view.time(rows.all, pointer.x + REACH));
@@ -995,6 +1018,21 @@ mod tests {
         state.zoom = Some(view(2000, 3000));
         follow_time(&mut state, &transport(ms(11_000), Mode::Follow), RANGE);
         assert_eq!(state.zoom, Some(view(10_000, 11_000)));
+    }
+
+    #[test]
+    fn the_view_stays_between_an_original_and_its_replay() {
+        let paused = Transport { cursor: ms(6000), mode: Mode::Paused, speed: 1.0 };
+        let replay = (ms(5000), ms(9000));
+        let state = State { zoom: Some(view(5500, 6500)), zero: ms(1000), ..State::default() };
+        let zoom = kept_zoom(&state, ms(1000), replay);
+        let mut shown = State { zoom, newest: replay.1, ..State::default() };
+        follow_time(&mut shown, &paused, replay);
+        assert_eq!(shown.zoom, Some(view(5500, 6500)));
+
+        assert_eq!(kept_zoom(&state, ms(1001), RANGE), None, "another session");
+        let early = State { zoom: Some(view(2000, 3000)), zero: ms(1000), ..State::default() };
+        assert_eq!(kept_zoom(&early, ms(1000), replay), Some(view(5000, 6000)));
     }
 
     #[test]

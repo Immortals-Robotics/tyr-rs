@@ -40,6 +40,9 @@ of its own:
 cargo run -p tyr -- replay PATH --from 63.5 --to 66 --record DIR
 ```
 
+"Replay from here" in the GUI does this from the moment that is on the screen, and shows the original
+and the result in turn. It runs the `tyr` beside it, so build that after each change.
+
 ## The GUI
 
 ```sh

@@ -77,9 +77,11 @@ recording, recorded time) and the in-process simulator (virtual time).
 | `tyr-gui` | the viewer, the controls of a running stack and the editor for plays | base, config, record, io, playbook, the egui crates |
 
 `tyr-gui` never links a module crate or `tyr`; `io` is for `io::control`, its socket to the
-stack. To try a play it starts `tyr try`, the program beside its own. It is not part of the deterministic stack, so it uses std maths, threads and clocks
-freely, and the no-allocation rule does not apply to it. Shared widgets are plain functions
-in `tyr_gui::widgets`; a pane is a `State` struct and `ui`, `save` and `load` functions.
+stack. To try a play it starts `tyr try`, and to replay from the cursor `tyr replay`, the
+program beside its own (`tyr_gui::tyr`). It is not part of the deterministic stack, so it uses
+std maths, threads and clocks freely, and the no-allocation rule does not apply to it. Shared
+widgets are plain functions in `tyr_gui::widgets`; a pane is a `State` struct and `ui`, `save`
+and `load` functions.
 Only `tyr_gui::link` touches the control socket: a pane sends through `Cx::stack`, and a
 control that acts on what the screen shows is enabled only while `Cx::stack.live`.
 `docs/divergences/gui.md` lists how it differs from the TyrSharp GUI.

@@ -103,6 +103,7 @@ impl Recording {
             dir: self.dir.path(),
             state: State::Closed,
             range: self.reader.time_range(),
+            zero: self.reader.time_range().0,
         }
     }
 }

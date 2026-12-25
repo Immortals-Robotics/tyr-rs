@@ -121,6 +121,9 @@ pub struct Session<'a> {
     pub state: SessionState,
     /// The first and the newest timestamp.
     pub range: (Timestamp, Timestamp),
+    /// What the times on the screen count from: the start of the session, or for a replay that of the
+    /// original, so that a moment reads the same in both.
+    pub zero: Timestamp,
 }
 
 /// A tick of one stream as it relates to a moment.
@@ -159,6 +162,10 @@ pub enum Action {
     Focus(Pane),
     /// Show a call site in the filter pane.
     RevealSite(u32),
+    /// Replay the session from the cursor on, see [`crate::replay`].
+    Replay,
+    /// Show the original instead of its replay, or the other way round.
+    SwitchReplay,
 }
 
 /// The running stack, as a pane sees it for one frame.

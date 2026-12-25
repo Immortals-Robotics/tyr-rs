@@ -297,12 +297,13 @@ fn plots(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, session: &Session<'_>)
         let rect = ui.available_rect_before_wrap();
         return centred_note(ui, rect, "Click a series in the list to plot it.");
     }
-    let (start, end) = session.range;
+    let zero = session.zero;
     let cursor = cx.transport.cursor;
-    let window = state.window.place(cursor, start, (end - start).as_secs_f64());
-    let at = |seconds| start + base::Duration::from_secs_f64(seconds);
+    let ends = ((session.range.0 - zero).as_secs_f64(), (session.range.1 - zero).as_secs_f64());
+    let window = state.window.place(cursor, zero, ends);
+    let at = |seconds| zero + base::Duration::from_secs_f64(seconds);
     let view = View {
-        start,
+        start: zero,
         from: at(window.0),
         to: at(window.1),
         pixels: chart::chart_pixels(ui.available_width()),

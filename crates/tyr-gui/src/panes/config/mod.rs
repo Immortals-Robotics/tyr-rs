@@ -199,7 +199,7 @@ fn take_back(path: &str, back: Back) -> Option<Request> {
 
 fn heading(ui: &mut Ui, cx: &Cx<'_>, session: &Session<'_>, state: &mut State, requests: &mut Vec<Request>) {
     ui.horizontal_wrapped(|ui| {
-        let time = timefmt::session(cx.transport.cursor, session.range.0);
+        let time = timefmt::session(cx.transport.cursor, session.zero);
         match cx.config.version {
             Some(version) if state.live => {
                 ui.weak(format!("The running configuration, version {version}. Edits apply at once."));
