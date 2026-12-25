@@ -1,38 +1,29 @@
 //! Seeded random streams, one per concern, so changing one feature's use of
 //! randomness never perturbs another's.
 
-use rand::{Rng, SeedableRng};
-use rand_xoshiro::Xoshiro256PlusPlus;
+use base::rng::Rng;
 
 /// All random streams used by the core.
 #[derive(Debug, Clone)]
 pub struct Rngs {
     /// Gaussian measurement noise (positions, angles, area).
-    pub vision_noise: Xoshiro256PlusPlus,
+    pub vision_noise: Rng,
     /// Detection dropouts, spurious detections, occlusion sampling jitter.
-    pub vision_dropout: Xoshiro256PlusPlus,
+    pub vision_dropout: Rng,
     /// Robot command / response loss (used by the net layer through the world).
-    pub packet_loss: Xoshiro256PlusPlus,
+    pub packet_loss: Rng,
     /// Ordering shuffles (multiple balls in one frame).
-    pub shuffle: Xoshiro256PlusPlus,
+    pub shuffle: Rng,
     /// Physics imperfections: kick direction/speed error, per-robot dribbler draws.
-    pub physics: Xoshiro256PlusPlus,
+    pub physics: Rng,
     /// Static per-camera calibration warps and phases (drawn once per camera rig).
-    pub calibration: Xoshiro256PlusPlus,
+    pub calibration: Rng,
 }
 
 impl Rngs {
-    /// Create every stream from one seed. Streams must be independent:
-    /// derive each from `seed` mixed with a distinct stream id.
+    /// Every stream from one seed, each independent of the others.
     pub fn from_seed(seed: u64) -> Self {
-        let mk = |stream: u64| {
-            let mut s = [0u8; 32];
-            s[..8].copy_from_slice(&seed.to_le_bytes());
-            s[8..16].copy_from_slice(&stream.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
-            s[16..24].copy_from_slice(&(!seed).to_le_bytes());
-            s[24..32].copy_from_slice(&(stream ^ 0xD1B5_4A32_D192_ED03).to_le_bytes());
-            Xoshiro256PlusPlus::from_seed(s)
-        };
+        let mk = |stream| Rng::stream(seed, stream);
         Self {
             vision_noise: mk(1),
             vision_dropout: mk(2),
@@ -49,22 +40,22 @@ impl Rngs {
 /// Consumes exactly two uniforms per call (plus retries for the degenerate
 /// `u1 == 0` draw, which cannot happen in practice), so a given stream always
 /// produces the same sequence for the same sequence of calls.
-pub fn normal<R: Rng>(rng: &mut R, stddev: f64) -> f64 {
+pub fn normal(rng: &mut Rng, stddev: f64) -> f64 {
     if stddev <= 0.0 {
         return 0.0;
     }
     // `random::<f64>()` yields [0, 1); reject 0 so `ln` stays finite.
-    let mut u1 = rng.random::<f64>();
+    let mut u1 = rng.f64();
     while u1 <= f64::MIN_POSITIVE {
-        u1 = rng.random::<f64>();
+        u1 = rng.f64();
     }
-    let u2 = rng.random::<f64>();
+    let u2 = rng.f64();
     let r = (-2.0 * u1.ln()).sqrt();
     r * (std::f64::consts::TAU * u2).cos() * stddev
 }
 
 /// Draw a 2D vector of independent normal samples (x first, then y).
-pub fn normal_vec2<R: Rng>(rng: &mut R, stddev: f64) -> crate::types::Vec2 {
+pub fn normal_vec2(rng: &mut Rng, stddev: f64) -> crate::types::Vec2 {
     let x = normal(rng, stddev);
     let y = normal(rng, stddev);
     crate::types::Vec2::new(x, y)
@@ -72,37 +63,37 @@ pub fn normal_vec2<R: Rng>(rng: &mut R, stddev: f64) -> crate::types::Vec2 {
 
 /// Draw a uniform sample from `[lo, hi)`. Returns `lo` for an empty or
 /// degenerate range, and consumes exactly one uniform per call.
-pub fn uniform<R: Rng>(rng: &mut R, lo: f64, hi: f64) -> f64 {
+pub fn uniform(rng: &mut Rng, lo: f64, hi: f64) -> f64 {
     if lo.is_nan() || hi.is_nan() || hi <= lo {
         return lo;
     }
-    lo + rng.random::<f64>() * (hi - lo)
+    lo + rng.f64() * (hi - lo)
 }
 
 /// Draw a unit vector with a uniformly distributed direction.
-pub fn unit_vec2<R: Rng>(rng: &mut R) -> crate::types::Vec2 {
+pub fn unit_vec2(rng: &mut Rng) -> crate::types::Vec2 {
     let a = uniform(rng, 0.0, std::f64::consts::TAU);
     crate::types::Vec2::new(a.cos(), a.sin())
 }
 
 /// Bernoulli trial with probability `p` (clamped to 0..=1).
-pub fn chance<R: Rng>(rng: &mut R, p: f64) -> bool {
+pub fn chance(rng: &mut Rng, p: f64) -> bool {
     if p <= 0.0 {
         return false;
     }
     if p >= 1.0 {
         return true;
     }
-    rng.random::<f64>() < p
+    rng.f64() < p
 }
 
 /// In-place Fisher-Yates shuffle driven by a seeded stream.
-pub fn shuffle<R: Rng, T>(rng: &mut R, items: &mut [T]) {
+pub fn shuffle<T>(rng: &mut Rng, items: &mut [T]) {
     if items.len() < 2 {
         return;
     }
     for i in (1..items.len()).rev() {
-        let j = rng.random_range(0..=i);
+        let j = rng.below(i as u32 + 1) as usize;
         items.swap(i, j);
     }
 }

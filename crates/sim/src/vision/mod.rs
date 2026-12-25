@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 use crate::ball::Ball;
 use crate::field::FieldGeometry;
 use crate::params::{BallParams, CameraConfig, CameraPhase, Realism, VisionConfig};
+use base::rng::Rng;
+
 use crate::rng::{Rngs, chance, normal, normal_vec2, uniform, unit_vec2};
 use crate::robot::Robot;
 use crate::types::{RobotId, SimTime, Team, Vec2, Vec3};
@@ -180,7 +182,7 @@ struct WarpBasis {
 impl WarpBasis {
     /// Draw a basis and normalise it over the `extent` (half length, half
     /// width) of the playing area.
-    fn draw(rng: &mut impl rand::Rng, extent: Vec2, length: f64) -> Self {
+    fn draw(rng: &mut Rng, extent: Vec2, length: f64) -> Self {
         let mut terms = [(Vec2::X, 0.0); WARP_HARMONICS];
         for term in terms.iter_mut() {
             let dir = unit_vec2(rng);
@@ -248,13 +250,7 @@ struct CameraState {
 }
 
 impl CameraState {
-    fn draw(
-        rng: &mut impl rand::Rng,
-        phase: CameraPhase,
-        locked_fraction: f64,
-        extent: Vec2,
-        warp_length: f64,
-    ) -> Self {
+    fn draw(rng: &mut Rng, phase: CameraPhase, locked_fraction: f64, extent: Vec2, warp_length: f64) -> Self {
         // Draw in a fixed order so a camera's state depends only on the seed
         // and its index, not on the phase mode.
         let free_fraction = uniform(rng, 0.0, 1.0);

@@ -9,10 +9,7 @@ publish.workspace = true
 [dependencies]
 base.workspace = true
 glam = { workspace = true, features = ["serde"] }
-rand.workspace = true
-rand_xoshiro.workspace = true
 serde.workspace = true
-thiserror.workspace = true
 
 [dev-dependencies]
 testkit.workspace = true

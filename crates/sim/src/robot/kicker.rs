@@ -3,7 +3,7 @@
 //! `kick_direction_stddev`, `chip_angle_stddev`, `kick_speed_factor_stddev`;
 //! `docs/sim/calibration/dynamics.md` §4-5).
 
-use rand::Rng;
+use base::rng::Rng;
 
 use crate::params::{BallParams, Realism};
 use crate::rng::normal;
@@ -73,12 +73,12 @@ pub fn in_kick_zone(robot: &Robot, ball: &BallState, params: &BallParams) -> boo
 /// `1 + N(0, kick_speed_factor_stddev)` clamped to `[0.5, 1.5]` and then to
 /// the spec maximum. Zero stddevs draw nothing and reproduce the exact kick.
 /// The event reports the speed and elevation actually applied.
-pub fn try_kick<R: Rng>(
+pub fn try_kick(
     robot: &mut Robot,
     ball: &mut BallState,
     params: &BallParams,
     realism: &Realism,
-    rng: &mut R,
+    rng: &mut Rng,
 ) -> Option<Event> {
     let commanded = robot.command.kick_speed?;
     if commanded <= 0.0 || !robot.kicker.charged {
@@ -138,7 +138,6 @@ mod tests {
     use crate::params::{KickerParams, RobotSpecs};
     use crate::rng::Rngs;
     use crate::types::{RobotCommand, RobotId, Team};
-    use rand_xoshiro::Xoshiro256PlusPlus;
 
     fn specs_with_max(max_linear: f64) -> RobotSpecs {
         let base = RobotSpecs::default();
@@ -149,7 +148,7 @@ mod tests {
         Robot::new(RobotId::new(Team::Blue, 0), specs, Vec2::ZERO, 0.0)
     }
 
-    fn rng() -> Xoshiro256PlusPlus {
+    fn rng() -> Rng {
         Rngs::from_seed(42).physics
     }
 

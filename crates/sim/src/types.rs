@@ -278,36 +278,47 @@ pub enum Event {
 }
 
 /// Stable error codes reported over the wire.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SimError {
     /// A teleport specified some but not all required coordinates.
-    #[error("PARTIAL_COORD: {0}")]
     PartialCoord(String),
     /// `by_force` combined with a non-zero velocity.
-    #[error("VELOCITY_FORCE: {0}")]
     VelocityForce(String),
     /// `teleport_safely` requires both x and y.
-    #[error("TELEPORT_SAFELY_PARTIAL: {0}")]
     TeleportSafelyPartial(String),
     /// Creating a robot requires a position.
-    #[error("CREATE_NOPOS_ROBOT: {0}")]
     CreateNoPosRobot(String),
     /// Robot specs failed validation.
-    #[error("INVALID_SPEC: {0}")]
     InvalidSpec(String),
     /// A robot command holds a NaN or infinite number.
-    #[error("INVALID_COMMAND: {0}")]
     InvalidCommand(String),
     /// Feature not supported by this simulator.
-    #[error("UNSUPPORTED: {0}")]
     Unsupported(String),
     /// Unknown robot.
-    #[error("UNKNOWN_ROBOT: {0}")]
     UnknownRobot(RobotId),
     /// Requested step is not a whole number of substeps.
-    #[error("INVALID_STEP: {0}")]
     InvalidStep(String),
 }
+
+/// `CODE: detail`.
+impl core::fmt::Display for SimError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let code = self.code();
+        match self {
+            SimError::PartialCoord(detail)
+            | SimError::VelocityForce(detail)
+            | SimError::TeleportSafelyPartial(detail)
+            | SimError::CreateNoPosRobot(detail)
+            | SimError::InvalidSpec(detail)
+            | SimError::InvalidCommand(detail)
+            | SimError::Unsupported(detail)
+            | SimError::InvalidStep(detail) => write!(f, "{code}: {detail}"),
+            SimError::UnknownRobot(robot) => write!(f, "{code}: {robot}"),
+        }
+    }
+}
+
+impl core::error::Error for SimError {}
 
 impl SimError {
     /// The stable wire code (text before the colon).
