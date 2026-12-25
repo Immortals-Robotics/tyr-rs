@@ -6,7 +6,7 @@
 #![allow(unsafe_code)]
 
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
@@ -123,6 +123,16 @@ pub(crate) fn path(dir: &Path, segment: u32) -> PathBuf {
     dir.join(format!("{segment:06}.seg"))
 }
 
+/// Whether the process that was creating a session died before the magic of its first segment
+/// was in place: the file is missing, or shorter than a magic, or starts with zeros.
+pub(crate) fn is_unfinished(session: &Path) -> bool {
+    let mut magic = [0; MAGIC.len()];
+    match File::open(path(session, 0)).and_then(|mut file| file.read_exact(&mut magic)) {
+        Ok(()) => magic == [0; MAGIC.len()],
+        Err(error) => matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof),
+    }
+}
+
 /// Where payloads start: after the header and the whole row table.
 pub(crate) fn payload_start(row_cap: u32) -> usize {
     HEADER_BYTES + row_cap as usize * ROW_BYTES
@@ -133,7 +143,8 @@ fn word(map: &MmapRaw, at: usize) -> &AtomicU64 {
     assert!(at.is_multiple_of(8) && at + 8 <= HEADER_BYTES && map.len() >= HEADER_BYTES);
     // SAFETY: in bounds by the assertion, aligned because a mapping starts on a page, and
     // the state and row-count words are only ever accessed atomically once the segment is
-    // shared. A read-only mapping is only loaded from, see `load`.
+    // shared. A read-only mapping is only loaded from, see `load`. (On a 32-bit target even a
+    // relaxed 64-bit load may be implemented with a write; we have no such target.)
     unsafe { AtomicU64::from_ptr(map.as_mut_ptr().add(at).cast()) }
 }
 
@@ -157,7 +168,8 @@ impl SegmentWriter {
     pub(crate) fn create(dir: &Path, header: &Header) -> io::Result<Self> {
         let path = path(dir, header.segment);
         let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
-        let map = reserve(&file, header.bytes as u64).and_then(|()| MmapOptions::new().map_raw(&file));
+        let map =
+            reserve(&file, header.bytes as u64, preallocate).and_then(|()| MmapOptions::new().map_raw(&file));
         let map = match map {
             Ok(map) => map,
             Err(error) => {
@@ -210,31 +222,80 @@ impl SegmentWriter {
     }
 }
 
-/// Sets the file size and reserves the disk blocks. Writing through a mapping to a block
-/// that cannot be allocated kills the process, so a full disk has to show up here.
-fn reserve(file: &File, bytes: u64) -> io::Result<()> {
-    file.set_len(bytes)?;
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    {
-        use std::os::fd::AsRawFd as _;
-        unsafe extern "C" {
-            fn posix_fallocate(fd: i32, offset: i64, len: i64) -> i32;
-        }
-        const EINTR: i32 = 4;
-        const EINVAL: i32 = 22;
-        const EOPNOTSUPP: i32 = 95;
-        loop {
-            // SAFETY: the declaration matches the C prototype on 64-bit Linux, where `off_t`
-            // is 64 bits, and the descriptor is open for the duration of the call.
-            match unsafe { posix_fallocate(file.as_raw_fd(), 0, bytes as i64) } {
-                // The last two mean the file system cannot reserve.
-                0 | EINVAL | EOPNOTSUPP => break,
-                EINTR => {}
-                code => return Err(io::Error::from_raw_os_error(code)),
-            }
-        }
+/// Gives the new, empty `file` its size with every block allocated. Writing through a mapping
+/// to a block that cannot be allocated kills the process, so a full disk has to show up here.
+///
+/// `preallocate` asks the file system and says whether it could; if not, zeros are written.
+/// That is before the file is mapped, so nothing is ever written both ways at once.
+fn reserve(file: &File, bytes: u64, preallocate: fn(&File, u64) -> io::Result<bool>) -> io::Result<()> {
+    if preallocate(file, bytes)? {
+        return file.set_len(bytes);
+    }
+    let zeros = [0; 64 << 10];
+    let mut file = file;
+    let mut left = bytes;
+    while left > 0 {
+        let len = left.min(zeros.len() as u64);
+        file.write_all(&zeros[..len as usize])?;
+        left -= len;
     }
     Ok(())
+}
+
+/// Only a full disk is an error here. After any other refusal writing zeros either works or
+/// meets the real problem.
+#[cfg(target_os = "linux")]
+fn preallocate(file: &File, bytes: u64) -> io::Result<bool> {
+    use std::os::fd::AsRawFd as _;
+    let Ok(len) = libc::off_t::try_from(bytes) else { return Ok(false) };
+    loop {
+        // SAFETY: the descriptor is open for the duration of the call.
+        match unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, len) } {
+            0 => return Ok(true),
+            libc::EINTR => {}
+            libc::ENOSPC => return Err(io::Error::from_raw_os_error(libc::ENOSPC)),
+            _ => return Ok(false),
+        }
+    }
+}
+
+/// See the Linux version. The blocks are reserved beyond the end of the file, and `set_len`
+/// then moves the end over them.
+#[cfg(target_os = "macos")]
+fn preallocate(file: &File, bytes: u64) -> io::Result<bool> {
+    use std::os::fd::AsRawFd as _;
+    let Ok(len) = libc::off_t::try_from(bytes) else { return Ok(false) };
+    let mut store = libc::fstore_t {
+        fst_flags: libc::F_ALLOCATEALL,
+        fst_posmode: libc::F_PEOFPOSMODE,
+        fst_offset: 0,
+        fst_length: len,
+        fst_bytesalloc: 0,
+    };
+    loop {
+        // SAFETY: the descriptor is open for the duration of the call, and `F_PREALLOCATE`
+        // takes a pointer to an `fstore_t`, which outlives it.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &raw mut store) } != -1 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::ENOSPC) => return Err(error),
+            _ => return Ok(false),
+        }
+    }
+}
+
+/// NTFS allocates the blocks when the size is set.
+#[cfg(windows)]
+fn preallocate(_: &File, _: u64) -> io::Result<bool> {
+    Ok(true)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn preallocate(_: &File, _: u64) -> io::Result<bool> {
+    Ok(false)
 }
 
 /// A segment mapped read-only.
@@ -317,5 +378,47 @@ impl SegmentReader {
             return None;
         }
         self.bytes(row.offset as usize, row.len as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_file(dir: &Path, name: &str) -> (PathBuf, File) {
+        let path = dir.join(format!("tyr-record-{}-{name}", std::process::id()));
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path);
+        (path, file.unwrap())
+    }
+
+    /// With and without a file system that can reserve.
+    #[test]
+    fn a_reserved_file_has_its_size_and_its_blocks() {
+        // Not a multiple of what is written at once.
+        const BYTES: u64 = (200 << 10) + 24;
+        let ways: [fn(&File, u64) -> io::Result<bool>; 2] = [preallocate, |_, _| Ok(false)];
+        for (index, way) in ways.into_iter().enumerate() {
+            let (path, file) = new_file(&std::env::temp_dir(), &format!("reserve-{index}"));
+            reserve(&file, BYTES, way).unwrap();
+            assert_eq!(file.metadata().unwrap().len(), BYTES);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                assert!(file.metadata().unwrap().blocks() * 512 >= BYTES, "way {index} left a sparse file");
+            }
+            assert!(std::fs::read(&path).unwrap().iter().all(|byte| *byte == 0));
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// See `a_full_disk_is_an_error` in `tests/session.rs` for how to run it.
+    #[test]
+    #[ignore = "needs a small file system in TYR_SMALL_DISK"]
+    fn a_full_disk_is_an_error_without_preallocation() {
+        let dir = PathBuf::from(std::env::var_os("TYR_SMALL_DISK").unwrap());
+        let (path, file) = new_file(&dir, "full");
+        let error = reserve(&file, 1 << 30, |_, _| Ok(false)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        std::fs::remove_file(path).unwrap();
     }
 }

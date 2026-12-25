@@ -46,6 +46,12 @@ impl<'a> Payload<'a> {
         quote!(#path { #(#members: #locals),* })
     }
 
+    /// Folds the `MEM` of every field into `__hash`.
+    fn memory(&self) -> TokenStream {
+        let mems = self.types.iter().map(|ty| constant(ty, "MEM"));
+        quote!(#(__hash.write(&#mems.to_le_bytes());)*)
+    }
+
     fn size(&self) -> TokenStream {
         let sizes = self.types.iter().map(|ty| constant(ty, "SIZE"));
         quote!((0usize #(+ #sizes)*))
@@ -101,7 +107,7 @@ fn constant(ty: &Type, name: &str) -> TokenStream {
 
 fn derive(mut input: DeriveInput) -> Result<TokenStream> {
     reject_attributes(&input.attrs)?;
-    let (size, kind, write, read) = match &input.data {
+    let Parts { size, memory, kind, write, read } = match &input.data {
         Data::Struct(data) => structure(&data.fields)?,
         Data::Enum(data) => enumeration(&input.ident, data.variants.iter())?,
         Data::Union(data) => {
@@ -124,6 +130,12 @@ fn derive(mut input: DeriveInput) -> Result<TokenStream> {
                 size: <Self as ::base::schema::Record>::SIZE,
                 kind: #kind,
             };
+            const MEM: u64 = {
+                let mut __hash = ::base::hash::Fnv::new();
+                __hash.write(&::base::schema::mem_of::<Self>().to_le_bytes());
+                #memory
+                __hash.finish()
+            };
             #[inline]
             fn write(&self, __out: &mut [u8]) {
                 ::core::assert_eq!(__out.len(), <Self as ::base::schema::Record>::SIZE);
@@ -140,19 +152,27 @@ fn derive(mut input: DeriveInput) -> Result<TokenStream> {
     })
 }
 
-/// Size, `Kind`, and the bodies of `write` and `read`.
-type Parts = (TokenStream, TokenStream, TokenStream, TokenStream);
+/// What differs between a struct and an enum.
+struct Parts {
+    size: TokenStream,
+    memory: TokenStream,
+    kind: TokenStream,
+    /// The bodies of the two functions.
+    write: TokenStream,
+    read: TokenStream,
+}
 
 fn structure(fields: &Fields) -> Result<Parts> {
     let payload = Payload::new(fields)?;
     let (descriptions, braces) = (payload.descriptions(0), payload.braces(&quote!(Self)));
     let (write, read) = (payload.write(), payload.read());
-    Ok((
-        payload.size(),
-        quote!(::base::schema::Kind::Struct(#descriptions)),
-        quote!(let #braces = self; #write let _ = __out;),
-        quote!(#read ::core::option::Option::Some(#braces)),
-    ))
+    Ok(Parts {
+        size: payload.size(),
+        memory: payload.memory(),
+        kind: quote!(::base::schema::Kind::Struct(#descriptions)),
+        write: quote!(let #braces = self; #write let _ = __out;),
+        read: quote!(#read ::core::option::Option::Some(#braces)),
+    })
 }
 
 fn enumeration<'a>(name: &Ident, variants: impl ExactSizeIterator<Item = &'a Variant>) -> Result<Parts> {
@@ -163,7 +183,8 @@ fn enumeration<'a>(name: &Ident, variants: impl ExactSizeIterator<Item = &'a Var
         let message = format!("Record: {} variants do not fit the u8 tag (at most 256)", variants.len());
         return Err(Error::new(name.span(), message));
     }
-    let (mut sizes, mut kinds, mut writes, mut reads) = (vec![], vec![], vec![], vec![]);
+    let (mut sizes, mut memory) = (vec![], TokenStream::new());
+    let (mut kinds, mut writes, mut reads) = (vec![], vec![], vec![]);
     let mut next_tag = 0;
     for variant in variants {
         reject_attributes(&variant.attrs)?;
@@ -176,23 +197,25 @@ fn enumeration<'a>(name: &Ident, variants: impl ExactSizeIterator<Item = &'a Var
         let (descriptions, braces) = (payload.descriptions(1), payload.braces(&quote!(Self::#ident)));
         let (write, read) = (payload.write(), payload.read());
         sizes.push(payload.size());
+        memory.extend(payload.memory());
         kinds.push(quote!(::base::schema::VariantDesc { name: #name, tag: #tag, fields: #descriptions }));
         writes.push(quote!(#braces => { __tag.copy_from_slice(&[#tag]); #write __out.fill(0); }));
         reads.push(quote!(#tag => { #read ::core::option::Option::Some(#braces) }));
     }
-    Ok((
-        quote!({
+    Ok(Parts {
+        size: quote!({
             let mut __max = 0usize;
             #(if #sizes > __max { __max = #sizes; })*
             1 + __max
         }),
-        quote!(::base::schema::Kind::Enum(&[#(#kinds),*])),
-        quote!(let (__tag, __out) = __out.split_at_mut(1); match self { #(#writes)* }),
-        quote! {
+        memory,
+        kind: quote!(::base::schema::Kind::Enum(&[#(#kinds),*])),
+        write: quote!(let (__tag, __out) = __out.split_at_mut(1); match self { #(#writes)* }),
+        read: quote! {
             let (__tag, __bytes) = __bytes.split_first()?;
             match *__tag { #(#reads)* _ => ::core::option::Option::None }
         },
-    ))
+    })
 }
 
 /// The variant's discriminant. Rust itself rejects two variants with the same one.

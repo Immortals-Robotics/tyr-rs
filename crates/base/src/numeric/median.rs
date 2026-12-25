@@ -5,24 +5,19 @@ use glam::Vec2;
 use crate::angle::Angle;
 use crate::containers::Ring;
 
-/// The middle value, or the mean of the two middle ones. Reorders `values`.
-/// `None` when there are none.
+/// The middle value, or the upper of the two middle ones: always one of `values`, never a
+/// value between them that nobody measured. Reorders `values`. `None` when there are none.
 pub fn median(values: &mut [f32]) -> Option<f32> {
-    let middle = values.len() / 2;
-    let odd = !values.len().is_multiple_of(2);
     if values.is_empty() {
         return None;
     }
-    let (lower, upper, _) = values.select_nth_unstable_by(middle, f32::total_cmp);
-    if odd {
-        return Some(*upper);
-    }
-    let below = lower.iter().copied().max_by(f32::total_cmp)?;
-    Some((below + *upper) * 0.5)
+    let (_, middle, _) = values.select_nth_unstable_by(values.len() / 2, f32::total_cmp);
+    Some(*middle)
 }
 
 /// The median direction. The samples are ordered by the turn from their mean direction, so
-/// neither the ±180° seam nor an outlier decides where the circle is cut.
+/// neither the ±180° seam nor an outlier decides where the circle is cut. Of two middle ones
+/// it is the counter-clockwise one.
 pub fn median_angle<const N: usize>(samples: &Ring<Angle, N>) -> Option<Angle> {
     let sum: Vec2 = samples.iter().map(|angle| angle.to_vec()).sum();
     let mean = Angle::from_vec(sum);
@@ -50,7 +45,7 @@ mod tests {
     fn median_agrees_with_sorting() {
         assert_eq!(median(&mut []), None);
         assert_eq!(median(&mut [4.0]), Some(4.0));
-        assert_eq!(median(&mut [4.0, 1.0]), Some(2.5));
+        assert_eq!(median(&mut [4.0, 1.0]), Some(4.0), "the upper of two");
         let seed = 9;
         let mut rng = Rng::new(seed);
         for case in 0..500 {
@@ -58,17 +53,22 @@ mod tests {
             let mut values: Vec<f32> = (0..1 + case % 12).map(|_| rng.below(6) as f32 - 3.0).collect();
             let mut sorted = values.clone();
             sorted.sort_by(f32::total_cmp);
-            let (a, b) = (sorted[(sorted.len() - 1) / 2], sorted[sorted.len() / 2]);
-            assert_eq!(median(&mut values), Some((a + b) / 2.0), "seed {seed} case {case}: {sorted:?}");
+            assert_eq!(
+                median(&mut values),
+                Some(sorted[sorted.len() / 2]),
+                "seed {seed} case {case}: {sorted:?}"
+            );
         }
     }
 
     #[test]
-    fn median_is_symmetric() {
-        // TyrSharp takes the upper of the two middle values, so mirrored samples do not give
-        // the mirrored median: it answers 3 and then -2.
-        assert_eq!(median(&mut [1.0, 2.0, 3.0, 9.0]), Some(2.5));
-        assert_eq!(median(&mut [-1.0, -2.0, -3.0, -9.0]), Some(-2.5));
+    fn flickering_between_two_gaps_never_gives_the_blocker_between_them() {
+        let mut samples = [-30.0, 30.0].repeat(5);
+        for _ in 0..2 {
+            let got = degrees(&samples).unwrap();
+            assert!((got - 30.0).abs() < 1e-4, "{got}");
+            samples.reverse();
+        }
     }
 
     #[test]
@@ -80,7 +80,7 @@ mod tests {
         };
         near(degrees(&[30.0]), 30.0);
         near(degrees(&[178.0, -179.0, 179.0]), 179.0);
-        near(degrees(&[-178.0, 178.0]), 180.0);
+        near(degrees(&[-178.0, 178.0]), -178.0);
         // Only the last ten count.
         near(degrees(&[90.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]), 1.0);
     }
