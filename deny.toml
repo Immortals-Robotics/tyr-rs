@@ -23,14 +23,14 @@ deny = [
   # Not used by our code. The simulator crates came with them and are the only ones of ours
   # that may name them, until they are moved to our own code: docs/sim/README.md. The other
   # wrappers are third-party crates that depend on them.
-  { crate = "serde", wrappers = ["sim", "sim-logtool"] },
-  { crate = "serde_json", wrappers = ["sim-logtool"] },
+  { crate = "serde", wrappers = ["sim"] },
+  { crate = "serde_json", reason = "sim-logtool writes its JSON itself" },
   { crate = "toml", wrappers = ["sim-cli"] },
   { crate = "thiserror", wrappers = ["protox", "protox-parse"] },
-  { crate = "anyhow", wrappers = ["sim-net", "sim-cli", "sim-logtool", "prost-derive"] },
+  { crate = "anyhow", wrappers = ["sim-net", "sim-cli", "prost-derive"] },
   { crate = "tracing", wrappers = ["sim-net", "sim-cli", "tracing-subscriber"] },
   { crate = "tracing-subscriber", wrappers = ["sim-cli"] },
-  { crate = "clap", wrappers = ["sim-cli", "sim-logtool"] },
+  { crate = "clap", wrappers = ["sim-cli"] },
   { crate = "crossbeam-channel", wrappers = ["sim-net"] },
 ]
 

@@ -1,6 +1,6 @@
 //! Small robust-statistics and least-squares helpers (no external crates).
 
-use serde::Serialize;
+use crate::json::json_fields;
 
 /// Sorted copy without NaNs.
 pub(crate) fn sorted(v: &[f64]) -> Vec<f64> {
@@ -45,7 +45,7 @@ pub(crate) fn mean(v: &[f64]) -> f64 {
 
 /// Robust summary of a sample: median, MAD-sigma, standard error of the
 /// median (1.2533 * sigma / sqrt(n)), quantiles and n.
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Summary {
     pub(crate) n: usize,
     pub(crate) median: f64,
@@ -61,6 +61,8 @@ pub(crate) struct Summary {
     pub(crate) min: f64,
     pub(crate) max: f64,
 }
+
+json_fields!(Summary { n, median, sigma, se, mean, p05, p25, p75, p95, min, max });
 
 impl Summary {
     pub(crate) fn of(v: &[f64]) -> Summary {
@@ -205,7 +207,7 @@ pub(crate) fn local_quadratic(t: &[f64], y: &[f64], t0: f64) -> Option<(f64, f64
 }
 
 /// ASCII histogram: fixed bins in `[lo, hi)`, bar width proportional to count.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct Histogram {
     pub(crate) lo: f64,
     pub(crate) hi: f64,
@@ -214,6 +216,8 @@ pub(crate) struct Histogram {
     pub(crate) below: usize,
     pub(crate) above: usize,
 }
+
+json_fields!(Histogram { lo, hi, bin, counts, below, above });
 
 impl Histogram {
     pub(crate) fn new(v: &[f64], lo: f64, hi: f64, bins: usize) -> Histogram {

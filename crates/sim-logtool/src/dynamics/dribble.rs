@@ -4,12 +4,11 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
-
 use super::kicks::TrackerKick;
 use super::load::{Game, Team};
 use super::stats::{self, Histogram, Summary, hypot};
 use super::track::{BallSample, RobotSample, RobotTracks, nearest_idx};
+use crate::json::{Object, json_fields, object};
 
 /// Mouth zone in the robot frame: ball centre x range and |y| limit [m].
 const ZONE_X: (f64, f64) = (0.05, 0.14);
@@ -45,7 +44,7 @@ struct HeldSample {
     omega: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct DribbleEpisode {
     pub(crate) game: String,
     pub(crate) team: Team,
@@ -66,6 +65,26 @@ pub(crate) struct DribbleEpisode {
     pub(crate) end_omega: f64,
     pub(crate) end_speed: f64,
 }
+
+json_fields!(DribbleEpisode {
+    game,
+    team,
+    robot,
+    t0,
+    duration,
+    n,
+    max_speed,
+    max_accel,
+    max_omega,
+    median_lx,
+    median_ly,
+    end,
+    end_a_h,
+    end_a_l,
+    end_a_abs,
+    end_omega,
+    end_speed
+});
 
 fn robot_sample_at(track: &[RobotSample], t: f64, cam: u32) -> Option<&RobotSample> {
     let i = nearest_idx(track, t, |s| s.t)?;
@@ -231,9 +250,9 @@ pub(crate) fn analyse(
     GameDribble { episodes, held, held_team }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct DribbleResult {
-    pub(crate) thresholds: serde_json::Value,
+    pub(crate) thresholds: Object,
     pub(crate) n_episodes: usize,
     pub(crate) n_held_samples: usize,
     pub(crate) ends: Vec<(String, usize)>,
@@ -271,6 +290,39 @@ pub(crate) struct DribbleResult {
     pub(crate) episodes: Vec<DribbleEpisode>,
     pub(crate) text: String,
 }
+
+json_fields!(DribbleResult {
+    thresholds,
+    n_episodes,
+    n_held_samples,
+    ends,
+    lx_static,
+    lx_moving,
+    radial_static,
+    ly_all,
+    lx_per_team,
+    lx_vs_accel,
+    lx_by_accel,
+    held_accel_p95,
+    held_accel_p99,
+    held_accel_max,
+    held_omega_p95,
+    held_omega_p99,
+    held_speed_p95,
+    episode_max_accel,
+    loss_accel_abs,
+    loss_accel_heading,
+    loss_accel_lateral,
+    loss_omega,
+    loss_speed,
+    loss_braking_fraction,
+    survival,
+    survival_braking,
+    hist_lx,
+    hist_loss_accel,
+    episodes,
+    text
+});
 
 pub(crate) fn aggregate(
     episodes: Vec<DribbleEpisode>,
@@ -395,12 +447,12 @@ pub(crate) fn aggregate(
     text += &hist_lx.render("held ball lx histogram [m]", 40);
     text += &hist_loss_accel.render("robot |a| at ball loss [m/s^2]", 40);
     DribbleResult {
-        thresholds: serde_json::json!({
+        thresholds: object! {
             "zone_x_m": ZONE_X, "zone_y_m": ZONE_Y, "max_gap_s": MAX_GAP, "min_duration_s": MIN_DURATION,
             "min_samples": MIN_SAMPLES, "carry_speed": CARRY_SPEED, "static_speed": STATIC_SPEED,
             "loss_robot_speed": LOSS_ROBOT_SPEED, "loss_kick_window_s": LOSS_KICK_WINDOW,
             "loss_ball_x_m": LOSS_BALL_X, "loss_ball_y_m": LOSS_BALL_Y, "loss_accel_window_s": LOSS_ACCEL_WINDOW,
-        }),
+        },
         n_episodes: episodes.len(),
         n_held_samples: held.len(),
         ends: ends.into_iter().collect(),

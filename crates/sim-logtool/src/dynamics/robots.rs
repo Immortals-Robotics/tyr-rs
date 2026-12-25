@@ -5,11 +5,11 @@
 use std::collections::BTreeMap;
 
 use proto::referee::referee::Command;
-use serde::Serialize;
 
 use super::load::{Game, Team};
 use super::stats::{self, Histogram, Summary};
 use super::track::{RobotSample, RobotTracks};
+use crate::json::{Object, json_fields, object};
 
 /// Samples slower than this count as "at rest" [m/s].
 const REST_SPEED: f64 = 0.12;
@@ -26,10 +26,8 @@ const GLITCH_ACCEL: f64 = 25.0;
 const GLITCH_ALPHA: f64 = 400.0;
 
 /// One step response from rest.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct Step {
-    pub(crate) team: String,
-    pub(crate) t: f64,
     pub(crate) v_peak: f64,
     pub(crate) t10_90: f64,
     pub(crate) mean_accel: f64,
@@ -39,7 +37,7 @@ pub(crate) struct Step {
 }
 
 /// Per-team statistics.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct TeamStats {
     pub(crate) team: String,
     pub(crate) n_samples: usize,
@@ -77,6 +75,40 @@ pub(crate) struct TeamStats {
     /// Samples dropped as glitches (speed > 5 m/s, |a| > 25, |alpha| > 400).
     pub(crate) glitches: usize,
 }
+
+json_fields!(TeamStats {
+    team,
+    n_samples,
+    n_robots,
+    speed_p50,
+    speed_p95,
+    speed_p99,
+    speed_max,
+    tracker_speed_p99,
+    accel_up_p95,
+    accel_up_p99,
+    accel_brake_p95,
+    accel_brake_p99,
+    accel_abs_p95,
+    accel_abs_p99,
+    omega_p95,
+    omega_p99,
+    omega_max,
+    alpha_p95,
+    alpha_p99,
+    accel_vs_speed,
+    steps,
+    step_t10_90,
+    step_mean_accel,
+    step_peak_accel,
+    step_t_to_2,
+    fast_step_t10_90,
+    fast_step_mean_accel,
+    n_steps,
+    accel_noise_sigma,
+    alpha_noise_sigma,
+    glitches
+});
 
 #[derive(Default)]
 struct Pool {
@@ -148,7 +180,7 @@ impl RobotAccum {
                     pool.noise_al.push(s.alpha);
                 }
             }
-            for st in steps(track, &key) {
+            for st in steps(track) {
                 pool.steps.push(st);
             }
         }
@@ -169,7 +201,7 @@ impl RobotAccum {
 }
 
 /// Step responses from rest in one track.
-fn steps(track: &[RobotSample], team: &str) -> Vec<Step> {
+fn steps(track: &[RobotSample]) -> Vec<Step> {
     let mut out = Vec::new();
     let n = track.len();
     let mut i = 0;
@@ -245,8 +277,6 @@ fn steps(track: &[RobotSample], team: &str) -> Vec<Step> {
             let rise = b - a;
             if rise > 0.05 && peak_accel < 15.0 && v_peak < GLITCH_SPEED {
                 out.push(Step {
-                    team: team.to_string(),
-                    t: t0,
                     v_peak,
                     t10_90: rise,
                     mean_accel: 0.8 * v_peak / rise,
@@ -263,14 +293,16 @@ fn steps(track: &[RobotSample], team: &str) -> Vec<Step> {
     out
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct RobotResult {
-    pub(crate) thresholds: serde_json::Value,
+    pub(crate) thresholds: Object,
     pub(crate) teams: Vec<TeamStats>,
     pub(crate) hist_speed: Histogram,
     pub(crate) hist_accel_up: Histogram,
     pub(crate) text: String,
 }
+
+json_fields!(RobotResult { thresholds, teams, hist_speed, hist_accel_up, text });
 
 pub(crate) fn aggregate(acc: RobotAccum) -> RobotResult {
     let mut teams = Vec::new();
@@ -398,13 +430,13 @@ pub(crate) fn aggregate(acc: RobotAccum) -> RobotResult {
     text += &hist_speed.render("robot speed histogram, all teams [m/s]", 40);
     text += &hist_accel_up.render("robot speed-up acceleration histogram [m/s^2]", 40);
     RobotResult {
-        thresholds: serde_json::json!({
+        thresholds: object! {
             "rest_speed": REST_SPEED, "rest_duration_s": REST_DURATION, "step_window_s": STEP_WINDOW,
             "step_min_peak": STEP_MIN_PEAK, "tangent_min_speed": TANGENT_MIN_SPEED,
             "glitch_speed": GLITCH_SPEED, "glitch_accel": GLITCH_ACCEL, "glitch_alpha": GLITCH_ALPHA,
             "robot_jump_pos_m": super::track::ROBOT_JUMP_POS, "robot_jump_angle_rad": super::track::ROBOT_JUMP_ANGLE,
             "sg_half_window_samples": super::track::ROBOT_SG_HALF, "gating": "referee command != HALT",
-        }),
+        },
         teams,
         hist_speed,
         hist_accel_up,

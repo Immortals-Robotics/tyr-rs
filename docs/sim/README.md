@@ -409,11 +409,12 @@ cargo bench -p sim                 # the cost of a step
   (units, wheel-angle negation, spec merging, realism unpacking, the vision packet and the
   advertised ball model), the legacy grSim mapping, end-to-end UDP against a running
   simulator (`live.rs`), and the in-process step against the wire (`stack.rs`).
-- `sim-logtool` has no tests of its own. Its check is that it gives the same output as before
-  on the same well-formed log. On a damaged one it differs, because it now reads through the
-  stack's log reader and validating decoders: a message that fails validation (a referee
-  packet with a command the protocol does not have, for one) is counted as a decode error
-  and left out, and a log that ends inside a message is read up to there.
+- `sim-logtool` has tests for its command line and its JSON writer only. The check of the
+  analysis is that it gives the same output as before on the same well-formed log. On a
+  damaged one it differs, because it now reads through the stack's log reader and validating
+  decoders: a message that fails validation (a referee packet with a command the protocol does
+  not have, for one) is counted as a decode error and left out, and a log that ends inside a
+  message is read up to there.
 
 ## What is still as it came
 
@@ -425,11 +426,11 @@ thickness, goal height, ball radius, boundary width at the goal line), so it is 
 longer. Left for the follow-up:
 
 - **Third-party crates the rest of the workspace does not use.** `serde`, `toml`, `rand`,
-  `rand_xoshiro`, `thiserror`, `anyhow`, `tracing`, `clap`, `crossbeam-channel` and
-  `serde_json` are in `[workspace.dependencies]` for the simulator crates only. They go as the
-  code moves to what the stack already has: `#[derive(Config)]`, `base::rng`, plain error
-  enums, `std::sync::mpsc`, the shell's logging and command line. `sim` links into `tyr`
-  through the in-process driver, so its four come first.
+  `rand_xoshiro`, `thiserror`, `anyhow`, `tracing`, `clap` and `crossbeam-channel` are in
+  `[workspace.dependencies]` for the simulator crates only. They go as the code moves
+  to what the stack already has: `#[derive(Config)]`, `base::rng`, plain error enums,
+  `std::sync::mpsc`, the shell's logging and command line. `sim` links into `tyr` through the
+  in-process driver, so its four come first.
 - **Its own ids and field.** `sim::Team`, `sim::RobotId` and `sim::FieldGeometry` exist beside
   those of `base`; the adapter converts.
 - **Allocation.** A step allocates: robots live in a map and camera frames in vectors.

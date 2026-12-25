@@ -11,11 +11,10 @@
 //! A per-camera offset column absorbs the calibration offset between the two
 //! cameras in the overlap band. Thresholds are constants below.
 
-use serde::Serialize;
-
 use super::kicks::TrackerKick;
 use super::stats::{self, Histogram, Summary, lstsq};
 use super::track::BallSample;
+use crate::json::{Object, json_fields, object};
 
 /// No robot closer than this [m].
 pub(crate) const FREE_DIST: f64 = 0.25;
@@ -42,7 +41,7 @@ const OUTLIER_SIGMA: f64 = 4.0;
 const POOL_HALF: usize = 8;
 
 /// One fitted episode.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct Episode {
     pub(crate) game: String,
     pub(crate) competition: String,
@@ -83,6 +82,39 @@ pub(crate) struct Episode {
     /// True when the rolling ball reached rest inside the episode.
     pub(crate) to_rest: bool,
 }
+
+json_fields!(Episode {
+    game,
+    competition,
+    t0,
+    duration,
+    n,
+    cams,
+    v_start,
+    v_end,
+    dir,
+    length,
+    a_single,
+    rms_a,
+    a_slide,
+    a_roll,
+    t_switch,
+    v_switch,
+    slide_dur,
+    roll_dur,
+    rms_b,
+    c_a,
+    c_b,
+    rms_c,
+    v0_fit,
+    kick_dt,
+    kick_v0_tracker,
+    kick_v0_extrap,
+    bic_a_minus_b,
+    bic_a_minus_c,
+    bic_c_minus_b,
+    to_rest
+});
 
 /// Segment the free-rolling episodes of a ball track.
 pub(crate) fn segment(track: &[BallSample]) -> Vec<(usize, usize)> {
@@ -348,9 +380,9 @@ pub(crate) fn pooled_decel(track: &[BallSample], ep: &Episode) -> Vec<(f64, f64,
 pub(crate) type CompetitionRow = (String, Summary, Summary, Summary, Option<(f64, f64, f64, usize)>, usize);
 
 /// Aggregated rolling results.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct RollingResult {
-    pub(crate) thresholds: serde_json::Value,
+    pub(crate) thresholds: Object,
     pub(crate) n_episodes: usize,
     pub(crate) n_kick_anchored: usize,
     pub(crate) per_game: Vec<(String, usize)>,
@@ -400,6 +432,43 @@ pub(crate) struct RollingResult {
     pub(crate) episodes: Vec<Episode>,
     pub(crate) text: String,
 }
+
+json_fields!(RollingResult {
+    thresholds,
+    n_episodes,
+    n_kick_anchored,
+    per_game,
+    acc_roll,
+    acc_roll_slow_single,
+    acc_slide,
+    acc_slide_fast,
+    per_competition,
+    pooled_quadratic_fit,
+    k_switch,
+    k_switch_tracker_v0,
+    inertia_p,
+    inertia_p_se,
+    frac_b_beats_a,
+    frac_c_beats_a,
+    frac_b_beats_c,
+    median_bic_a_minus_b,
+    median_bic_a_minus_c,
+    median_bic_c_minus_b,
+    rms_a,
+    rms_b,
+    rms_c,
+    pooled_decel_fit,
+    drag_b,
+    drag_a,
+    decel_vs_speed,
+    roll_vs_direction,
+    by_start_speed,
+    hist_a_roll,
+    hist_a_slide,
+    hist_k,
+    episodes,
+    text
+});
 
 /// Aggregate episodes.
 pub(crate) fn aggregate(episodes: Vec<Episode>, pooled: &[(f64, f64, f64, String)]) -> RollingResult {
@@ -594,7 +663,7 @@ pub(crate) fn aggregate(episodes: Vec<Episode>, pooled: &[(f64, f64, f64, String
     text += &hist_a_slide.render("a_slide histogram", 40);
     text += &hist_k.render("k_switch histogram", 40);
     RollingResult {
-        thresholds: serde_json::json!({
+        thresholds: object! {
             "free_dist_m": FREE_DIST, "ground_z_m": GROUND_Z, "start_speed": START_SPEED,
             "end_speed": END_SPEED, "jump_speed": JUMP_SPEED, "jump_angle_rad": JUMP_ANGLE,
             "max_gap_s": MAX_GAP, "min_duration_s": MIN_DURATION, "min_samples": MIN_SAMPLES,
@@ -602,7 +671,7 @@ pub(crate) fn aggregate(episodes: Vec<Episode>, pooled: &[(f64, f64, f64, String
             "acc_roll_selection": "roll_dur >= 0.4 s",
             "acc_slide_selection": "slide_dur >= 0.12 s, v_start > 1.5, roll_dur > 0.15",
             "k_selection": "kick-anchored, slide_dur >= 0.05, roll_dur >= 0.2, a_slide > 1",
-        }),
+        },
         n_episodes: episodes.len(),
         n_kick_anchored: ks.len(),
         per_game: per_game.into_iter().collect(),

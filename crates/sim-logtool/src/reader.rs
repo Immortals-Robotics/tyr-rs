@@ -2,13 +2,13 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
 use io::gamelog::{self, LogFile, MessageType};
 use proto::Message;
 use proto::referee::Referee;
 use proto::tracker::TrackerWrapperPacket;
 use proto::vision::WrapperPacket;
 
+use crate::error::Error;
 use crate::output::progress;
 
 /// One decoded message.
@@ -40,13 +40,13 @@ pub(crate) struct LogReader {
 }
 
 impl LogReader {
-    pub(crate) fn open(path: &Path) -> Result<Self> {
-        let input = gamelog::open(path).with_context(|| format!("open {}", path.display()))?;
+    pub(crate) fn open(path: &Path) -> Result<Self, Error> {
+        let input = gamelog::open(path).map_err(|error| Error::Open(path.to_path_buf(), error))?;
         Ok(Self { input, count: 0, decode_errors: 0, path: path.to_path_buf() })
     }
 
     /// Read the next message; `Ok(None)` at end of file.
-    pub(crate) fn next_entry(&mut self) -> Result<Option<Entry>> {
+    pub(crate) fn next_entry(&mut self) -> Result<Option<Entry>, Error> {
         let message = match self.input.next() {
             Ok(Some(message)) => message,
             Ok(None) => return Ok(None),
@@ -56,7 +56,7 @@ impl LogReader {
                 return Ok(None);
             }
             Err(error) => {
-                return Err(error).with_context(|| format!("read the message after {}", self.count));
+                return Err(Error::Read { path: self.path.clone(), after: self.count, error });
             }
         };
         self.count += 1;

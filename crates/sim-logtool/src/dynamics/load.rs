@@ -4,10 +4,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::Result;
 use proto::common::RobotId;
 use proto::referee::Command;
 
+use crate::error::Error;
+use crate::json::{Json, json_fields};
 use crate::reader::{LogReader, Record};
 
 /// Raw ball detection (one camera, one frame).
@@ -32,8 +33,7 @@ pub(crate) struct RawRobot {
 }
 
 /// Team colour.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Team {
     Yellow,
     Blue,
@@ -45,6 +45,12 @@ impl Team {
             Team::Yellow => "yellow",
             Team::Blue => "blue",
         }
+    }
+}
+
+impl From<Team> for Json {
+    fn from(team: Team) -> Self {
+        team.name().into()
     }
 }
 
@@ -105,15 +111,17 @@ pub(crate) struct RefSample {
 }
 
 /// Camera calibration.
-#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Camera {
     pub(crate) id: u32,
     /// World position of the optical centre [m].
     pub(crate) pos: [f64; 3],
 }
 
+json_fields!(Camera { id, pos });
+
 /// Ball model as advertised by the vision geometry packet.
-#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct AdvertisedModels {
     pub(crate) acc_slide: Option<f64>,
     pub(crate) acc_roll: Option<f64>,
@@ -123,8 +131,17 @@ pub(crate) struct AdvertisedModels {
     pub(crate) damping_z: Option<f64>,
 }
 
+json_fields!(AdvertisedModels {
+    acc_slide,
+    acc_roll,
+    k_switch,
+    damping_xy_first_hop,
+    damping_xy_other_hops,
+    damping_z
+});
+
 /// Field geometry [m].
-#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Field {
     pub(crate) length: f64,
     pub(crate) width: f64,
@@ -133,8 +150,10 @@ pub(crate) struct Field {
     pub(crate) boundary_width: f64,
 }
 
+json_fields!(Field { length, width, goal_width, goal_depth, boundary_width });
+
 /// Summary of a tracker source seen in the log.
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct SourceInfo {
     pub(crate) name: String,
     pub(crate) frames: u64,
@@ -176,7 +195,7 @@ fn team_of(robot: RobotId) -> Team {
 
 /// Load a log. `prefer_source` picks the tracker source by substring, else
 /// the source with the most frames having a 3D ball and velocities wins.
-pub(crate) fn load(path: &Path, prefer_source: Option<&str>) -> Result<Game> {
+pub(crate) fn load(path: &Path, prefer_source: Option<&str>) -> Result<Game, Error> {
     let mut reader = LogReader::open(path)?;
     let mut raw = Vec::new();
     let mut per_source: BTreeMap<String, Vec<TrkFrame>> = BTreeMap::new();

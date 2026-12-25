@@ -7,12 +7,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-anyhow.workspace = true
-clap.workspace = true
 io.workspace = true
 proto.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 
 [lints]
 workspace = true
