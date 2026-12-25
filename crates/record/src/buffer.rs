@@ -126,20 +126,23 @@ impl Buffer {
         total.logs = total.logs.saturating_add(more.logs);
     }
 
-    /// Appends one item whose payload `write` fills in, or counts it as dropped. Nothing is
-    /// visible until the payload is complete, so a panic in `write` leaves no partial item.
+    /// Appends one item whose payload `write` fills in, or counts it as dropped. `write` runs
+    /// either way. Nothing is visible until the payload is complete, so a panic in `write`
+    /// leaves no partial item.
     #[inline]
     pub(crate) fn push(&mut self, kind: u8, aux: u8, site: u32, write: impl FnOnce(&mut Writer<'_>)) -> bool {
-        if let Some((header, room)) = self.bytes[self.len..].split_first_chunk_mut::<HEADER>() {
-            let mut writer = Writer { room, at: 0, overflow: false };
-            write(&mut writer);
-            if let (false, Ok(size)) = (writer.overflow, u16::try_from(writer.at)) {
-                let [size_0, size_1] = size.to_le_bytes();
-                let [site_0, site_1, site_2, site_3] = site.to_le_bytes();
-                *header = [kind, aux, size_0, size_1, site_0, site_1, site_2, site_3];
-                self.len += HEADER + size as usize;
-                return true;
-            }
+        let (header, room) = match self.bytes[self.len..].split_first_chunk_mut::<HEADER>() {
+            Some((header, room)) => (Some(header), room),
+            None => (None, &mut [][..]),
+        };
+        let mut writer = Writer { room, at: 0, overflow: false };
+        write(&mut writer);
+        if let (Some(header), false, Ok(size)) = (header, writer.overflow, u16::try_from(writer.at)) {
+            let [size_0, size_1] = size.to_le_bytes();
+            let [site_0, site_1, site_2, site_3] = site.to_le_bytes();
+            *header = [kind, aux, size_0, size_1, site_0, site_1, site_2, site_3];
+            self.len += HEADER + size as usize;
+            return true;
         }
         self.dropped.count(kind);
         false
@@ -155,7 +158,7 @@ impl Buffer {
 pub(crate) struct Writer<'a> {
     room: &'a mut [u8],
     at: usize,
-    pub(crate) overflow: bool,
+    overflow: bool,
 }
 
 impl Writer<'_> {

@@ -63,7 +63,7 @@ const NO_INDEX: u16 = 0xffff;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Item<'a> {
-    /// Identifies the call site: a hash of its file, line and column.
+    /// Identifies the call site: a hash of its file, kind and name. See [`crate::sink`].
     pub site: u32,
     pub body: Body<'a>,
 }
@@ -91,10 +91,12 @@ pub enum Body<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Site<'a> {
     pub kind: SiteKind,
-    /// The layer or plot name; empty for draws and logs.
+    /// The format string of a log, the name of a plot, and for layers and draws their path of
+    /// layers, a draw's ending in its shape: `candidates/circle`.
     pub name: &'a str,
     /// Relative to the workspace, with forward slashes on every platform.
     pub file: &'a str,
+    /// Of the call that was described: calls with the same kind, name and file are one site.
     pub line: u32,
     pub column: u16,
 }
@@ -119,6 +121,13 @@ impl SiteKind {
         }
     }
 
+    /// Whether the layers around a site are part of its name.
+    #[inline]
+    pub(crate) const fn is_in_layers(self) -> bool {
+        matches!(self, Self::Layer | Self::Draw)
+    }
+
+    #[inline]
     pub(crate) const fn to_byte(self) -> u8 {
         match self {
             Self::Layer => 0,

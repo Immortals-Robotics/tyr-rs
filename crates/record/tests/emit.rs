@@ -217,7 +217,7 @@ fn a_site_is_described_once_per_install_at_the_callers_line() {
     let found = sites(&buffer);
     assert_eq!(found.len(), 2);
     let (draw_id, draw_site) = found[0];
-    assert_eq!((draw_site.kind, draw_site.name), (SiteKind::Draw, ""));
+    assert_eq!((draw_site.kind, draw_site.name), (SiteKind::Draw, "circle"));
     assert_eq!((draw_site.file, draw_site.line), ("crates/record/tests/emit.rs", line));
     assert_eq!((found[1].1.kind, found[1].1.line), (SiteKind::Log(Level::Info), line + 4));
     let order: Vec<_> = decode(buffer.as_bytes()).map(|item| item.site).collect();
@@ -227,6 +227,130 @@ fn a_site_is_described_once_per_install_at_the_callers_line() {
     buffer.clear();
     emit_into(&mut buffer, CTX, emit);
     assert_eq!(buffer.as_bytes(), once, "the next tick describes its sites again");
+}
+
+/// What each item is and the name of its site.
+fn named(buffer: &Buffer) -> Vec<(SiteKind, String)> {
+    let sites = sites(buffer);
+    let name = |item: Item<'_>| {
+        if matches!(item.body, Body::Site(_)) {
+            return None;
+        }
+        let (_, site) = sites.iter().find(|(id, _)| *id == item.site).expect("a description");
+        Some((site.kind, site.name.to_owned()))
+    };
+    decode(buffer.as_bytes()).filter_map(name).collect()
+}
+
+#[test]
+fn calls_that_share_a_location_are_their_own_sites() {
+    macro_rules! checked {
+        ($ok:expr) => {
+            log::trace!("checking");
+            if !$ok {
+                log::error!("check failed");
+            }
+        };
+    }
+    macro_rules! mark {
+        ($at:expr) => {
+            log::debug!("marking {:?}", $at);
+            draw::circle($at, 50.0, Color::RED);
+            draw::point($at, Color::RED);
+        };
+    }
+    macro_rules! pid {
+        ($p:expr, $i:expr, $d:expr) => {
+            plot!("p", $p);
+            plot!("i", $i);
+            plot!("d", $d);
+        };
+    }
+    #[track_caller]
+    fn show_target(at: Vec2) {
+        plot!("target x", at.x);
+        plot!("target y", at.y);
+    }
+    let emit = || {
+        checked!(false);
+        mark!(Vec2::ZERO);
+        pid!(1.0, 2.0, 3.0);
+        show_target(Vec2::ONE);
+    };
+    // Twice in one install, so that the thread's table answers too.
+    let buffer = emitted(|| (0..2).for_each(|_| emit()));
+    let expected = [
+        (SiteKind::Log(Level::Error), "check failed"),
+        (SiteKind::Draw, "circle"),
+        (SiteKind::Draw, "point"),
+        (SiteKind::Plot, "p"),
+        (SiteKind::Plot, "i"),
+        (SiteKind::Plot, "d"),
+        (SiteKind::Plot, "target x"),
+        (SiteKind::Plot, "target y"),
+    ]
+    .map(|(kind, name)| (kind, name.to_owned()));
+    assert_eq!(named(&buffer), [expected.clone(), expected].concat());
+}
+
+#[test]
+fn a_site_is_known_by_its_name_and_not_by_its_line() {
+    let buffer = emitted(|| {
+        draw::circle(Vec2::ZERO, 1.0, Color::RED);
+        log::info!("robot {} lost", 1);
+
+        draw::circle(Vec2::ZERO, 2.0, Color::RED);
+        log::info!("robot {} lost", 2);
+        log::warn!("robot {} lost", 3);
+    });
+    let [(circle, _), (lost, _), (circle_2, _), (lost_2, _), (warning, _)] = sites(&buffer)[..] else {
+        panic!()
+    };
+    assert_eq!((circle, lost), (circle_2, lost_2));
+    assert_ne!(lost, warning);
+}
+
+#[test]
+fn layers_are_part_of_the_names_of_what_is_drawn_in_them() {
+    let mark = || draw::circle(Vec2::ZERO, 1.0, Color::RED);
+    let emit = || {
+        layer("a", || {
+            mark();
+            layer("b", || {
+                mark();
+                plot!("speed", 1.0);
+            });
+            mark();
+        });
+        layer("b", mark);
+        mark();
+        let _ = std::panic::catch_unwind(|| layer("a", || panic!("on purpose")));
+        mark();
+    };
+    // A layer that is off hides the ones in it, so each round finds one level more.
+    let (mut switched, mut buffer) = (Vec::new(), Buffer::new(1 << 16));
+    for _ in 0..3 {
+        buffer.clear();
+        buffer.filter = Filter::new(&switched);
+        emit_into(&mut buffer, CTX, emit);
+        let layers = sites(&buffer).into_iter().filter(|(_, site)| site.kind == SiteKind::Layer);
+        switched = layers.map(|(site, _)| Override { site, enabled: true }).collect();
+    }
+    let names: Vec<_> = named(&buffer).into_iter().map(|(_, name)| name).collect();
+    assert_eq!(names, ["a/circle", "a/b/circle", "speed", "a/circle", "b/circle", "circle", "circle"]);
+}
+
+/// Otherwise a module whose iterator has a side effect would depend on the buffer's fill.
+#[test]
+fn a_polyline_runs_its_iterator_to_the_end_whatever_the_room() {
+    let pulled = |capacity: usize| {
+        let (mut buffer, mut pulled) = (Buffer::new(capacity), 0);
+        emit_into(&mut buffer, CTX, || {
+            draw::polyline((0..1000).map(|_| Vec2::ONE).inspect(|_| pulled += 1), Color::RED);
+        });
+        (pulled, buffer.dropped().draws)
+    };
+    assert_eq!([1 << 16, 200, 70].map(pulled), [(1000, 0), (1000, 1), (1000, 1)]);
 }
 
 struct CountsFormats<'a>(&'a Cell<u32>);
