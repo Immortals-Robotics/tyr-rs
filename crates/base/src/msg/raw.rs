@@ -229,7 +229,9 @@ pub enum Command {
     Timeout {
         team: TeamColor,
     },
-    /// Only in old game logs. It does not change the state of play.
+    /// Deprecated, but the game controller still sends one packet of it per goal, with a new
+    /// command counter, and then repeats the running command under that counter. It does
+    /// not change the state of play.
     Goal {
         team: TeamColor,
     },
