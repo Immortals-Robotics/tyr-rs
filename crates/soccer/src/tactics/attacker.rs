@@ -33,6 +33,13 @@ const MAX_WAIT_OFFSET: f32 = 1000.0;
 /// The largest angle at the robot between where the ball comes from and where it should go
 /// for a one-touch, rad. The front is flat: beyond this the ball slips off it.
 const MAX_ONE_TOUCH_ANGLE: f32 = PI / 3.0;
+/// An opponent has the ball when it is this close to it, mm, and the ball moves away from it
+/// or past it slower than this, mm/s. The robot then goes for the ball where it is: a path
+/// that the opponent will change says nothing. A pass of ours that rolls by an opponent is
+/// not challenged.
+const CHALLENGE: (f32, f32) = (500.0, 1000.0);
+/// The robot stops challenging beyond these.
+const CHALLENGE_OVER: (f32, f32) = (600.0, 1500.0);
 /// The ball rolls to its target by itself when its direction is off by less than this, rad.
 const ON_TARGET_ANGLE: f32 = PI / 12.0;
 
@@ -108,6 +115,8 @@ fn next_phase(ctx: &Ctx<'_>, me: &Me, direction: Angle, phase: Phase) -> Option<
     let arriving = || ball_comes(ctx, me) && has_imminent_impact(ctx, me, None);
 
     match phase {
+        Phase::Start | Phase::Intercept if opponent_has_ball(ctx, CHALLENGE) => Some(Phase::Kick),
+
         Phase::Start if kickable => Some(Phase::Kick),
         Phase::Start if arriving() => Some(Phase::Receive),
         Phase::Start => Some(Phase::Intercept),
@@ -125,6 +134,7 @@ fn next_phase(ctx: &Ctx<'_>, me: &Me, direction: Angle, phase: Phase) -> Option<
         Phase::TurnAndShoot if rolling => Some(Phase::Intercept),
         Phase::TurnAndShoot => Some(Phase::Kick),
 
+        Phase::Kick if opponent_has_ball(ctx, CHALLENGE_OVER) => None,
         Phase::Kick if speed > TOO_FAST_TO_KICK => Some(Phase::Intercept),
         Phase::Kick if !kickable && distance > LOST_WHILE_KICKING => Some(Phase::Intercept),
         Phase::Kick => None,
@@ -139,6 +149,14 @@ fn ball_to_target(ctx: &Ctx<'_>, me: &Me, decision: &Decision) -> Angle {
         .map(|target| target - ctx.ball_pos())
         .find(|way| way.length() > TOO_CLOSE)
         .map_or(me.angle, Angle::from_vec)
+}
+
+/// An opponent is within `reach` of the ball, and the ball no faster than `speed` relative to
+/// it.
+fn opponent_has_ball(ctx: &Ctx<'_>, (reach, speed): (f32, f32)) -> bool {
+    ctx.opp().iter().any(|(_, robot)| {
+        robot.position.distance(ctx.ball_pos()) < reach && robot.velocity.distance(ctx.ball_vel()) < speed
+    })
 }
 
 /// The ball rolls towards the robot's side and will pass within reach.
@@ -234,6 +252,39 @@ mod tests {
         assert_eq!(after(&scene, Phase::Kick), Phase::Kick);
         scene.ball(Vec2::ZERO, Vec2::new(5500.0, 0.0));
         assert_eq!(after(&scene, Phase::Start), Phase::Intercept);
+    }
+
+    #[test]
+    fn an_opponent_that_has_the_ball_is_challenged() {
+        let mut scene = Scene::new();
+        scene.us(1, -2000.0, 0.0);
+        let mut phases = |opponent_at: f32, opponent_speed: f32| {
+            // Across the field, with the opponent behind the ball.
+            scene.ball(Vec2::ZERO, Vec2::new(0.0, 2000.0));
+            scene.them(4, 0.0, -opponent_at).velocity = Vec2::new(0.0, opponent_speed);
+            [Phase::Start, Phase::Intercept, Phase::Kick].map(|phase| after(&scene, phase))
+        };
+        assert_eq!(phases(450.0, 2000.0), [Phase::Kick; 3]);
+        // Between the limits the robot keeps to what it does.
+        assert_eq!(phases(550.0, 2000.0), [Phase::Intercept, Phase::Intercept, Phase::Kick]);
+        assert_eq!(phases(450.0, 750.0), [Phase::Intercept, Phase::Intercept, Phase::Kick]);
+        assert_eq!(phases(650.0, 2000.0), [Phase::Intercept; 3]);
+        // The ball leaves the opponent behind.
+        assert_eq!(phases(450.0, 0.0), [Phase::Intercept; 3]);
+    }
+
+    #[test]
+    fn a_pass_past_an_opponent_is_still_received() {
+        let mut scene = Scene::new();
+        scene.us(1, 2500.0, 0.0);
+        scene.ball(Vec2::ZERO, Vec2::new(3000.0, 0.0));
+        let alone = [Phase::Start, Phase::Intercept].map(|phase| after(&scene, phase));
+        for beside in [200.0, 300.0, 450.0] {
+            scene.them(4, 0.0, beside);
+            let phases = [Phase::Start, Phase::Intercept].map(|phase| after(&scene, phase));
+            assert_eq!(phases, alone, "opponent {beside} mm beside the ball");
+            assert!(!phases.contains(&Phase::Kick));
+        }
     }
 
     #[test]
