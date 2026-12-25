@@ -29,6 +29,10 @@ struct Desk {
     state: State,
     config: Recorded,
     held: Manual,
+    /// Robots that the stack has as held and this window does not.
+    elsewhere: Vec<Robot>,
+    /// "Take over" of the top row is clicked in the next frame.
+    take_over: bool,
     selected: Option<Robot>,
     pick: Pick,
     live: bool,
@@ -55,6 +59,8 @@ impl Desk {
             state: State::default(),
             config: Recorded::default(),
             held: Manual::default(),
+            elsewhere: vec![],
+            take_over: false,
             selected: Some(THREE),
             pick: Pick::default(),
             live: true,
@@ -110,6 +116,7 @@ impl Desk {
                     live: self.live,
                     demo: false,
                     held: &mut self.held,
+                    elsewhere: &self.elsewhere,
                 },
                 transport: &mut self.transport,
                 ops: &ops,
@@ -123,6 +130,9 @@ impl Desk {
                 gl: None,
                 root: session.dir,
             };
+            if std::mem::take(&mut self.take_over) {
+                take_over(&mut cx, &mut self.state);
+            }
             if self.shown {
                 let builder = egui::UiBuilder::new().max_rect(PANE);
                 ui.scope_builder(builder, |ui| super::ui(ui, &mut cx, &mut self.state));
@@ -194,6 +204,35 @@ fn note_texts(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
         egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| note_texts(shape, out)),
         _ => {}
     }
+}
+
+#[test]
+fn no_robot_is_taken_while_others_are_held_elsewhere() {
+    let mut desk = Desk::new("elsewhere");
+    // A window that is gone left blue 4. The stack takes the first orders of this window as
+    // the whole set, so taking blue 3 would hand blue 4 to the AI.
+    desk.elsewhere = vec![FOUR];
+    desk.frame(&[]);
+    for button in ["Hold", "Bench"] {
+        desk.click(button);
+        assert!(desk.held.orders.is_empty(), "{button} took a robot: {:?}", desk.held);
+    }
+    desk.selected = Some(FOUR);
+    desk.frame(&[]);
+    assert!(desk.shows("held by hand, but not by this window"));
+    desk.click("Hold");
+    assert!(desk.held.orders.is_empty(), "blue 4 was taken alone: {:?}", desk.held);
+
+    // Taken over, it stands still, and the stack has heard of it from this window.
+    desk.take_over = true;
+    desk.frame(&[]);
+    assert_eq!(desk.held.orders.mask(), 1 << 4);
+    assert_eq!(order_of(&desk.held, FOUR), Some(ManualOrder::Hold));
+    desk.elsewhere.clear();
+    desk.selected = Some(THREE);
+    desk.frame(&[]);
+    desk.click("Hold");
+    assert_eq!(desk.held.orders.mask(), 1 << 3 | 1 << 4, "now another robot is taken beside it");
 }
 
 #[test]

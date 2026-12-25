@@ -169,12 +169,17 @@ pub struct Stack<'a> {
     /// The robots held by hand and their orders. A pane changes it; the window repeats it to
     /// the stack for as long as it is drawn, and shows it whichever pane is in front.
     pub held: &'a mut Manual,
+    /// Robots that the stack has as held by hand and this window does not hold: a window
+    /// that is gone left them, or another one has them. While there are any, the first
+    /// robot taken here would give them back to the AI, because the stack takes the orders
+    /// of a new holder as the whole set. So they are taken over or given back first.
+    pub elsewhere: &'a [Robot],
 }
 
 impl<'a> Stack<'a> {
     /// No stack: what a pane sees of a recording that nobody is writing.
     pub fn none(held: &'a mut Manual) -> Self {
-        Self { link: None, connected: false, status: None, live: false, demo: false, held }
+        Self { link: None, connected: false, status: None, live: false, demo: false, held, elsewhere: &[] }
     }
 
     /// Sends `request` at once. A refusal is shown by the window.

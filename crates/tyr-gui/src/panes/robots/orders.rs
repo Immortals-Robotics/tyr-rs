@@ -392,6 +392,22 @@ impl Hands {
         put(held, robot, ManualOrder::Bench { command });
     }
 
+    /// Takes robots that the stack has as held by somebody else, each as `on_bench` says:
+    /// on the bench and halted, or standing still. A robot of another team than the ones
+    /// held here is left, since taking it would give those back.
+    pub fn take_over(&mut self, held: &mut Manual, robots: impl Iterator<Item = (Robot, bool)>) {
+        for (robot, on_bench) in robots {
+            if order_of(held, robot).is_some() || other_team_held(held, robot.0).is_some() {
+                continue;
+            }
+            if on_bench {
+                self.put_on_bench(held, robot);
+            } else {
+                self.hold(held, robot, None);
+            }
+        }
+    }
+
     pub fn give_back(&mut self, held: &mut Manual, robot: Robot) {
         if held.team == robot.0 {
             held.orders.remove(robot.1);
@@ -511,6 +527,25 @@ mod tests {
         assert_eq!(hands.of(FOUR).draft.kind, Kind::GoTo);
         hands.send(&mut held, FOUR);
         assert!(matches!(order_of(&held, FOUR), Some(ManualOrder::GoTo { .. })));
+    }
+
+    #[test]
+    fn robots_that_are_taken_over_stand_still_and_stay_on_the_bench() {
+        let (mut hands, mut held) = (Hands::default(), Manual::default());
+        let robot = |id| (TeamColor::Blue, RobotId::from_index(id));
+        let other = (TeamColor::Yellow, RobotId::from_index(1));
+        hands.take_over(&mut held, [(robot(2), false), (robot(5), true), (other, false)].into_iter());
+        assert_eq!((held.team, held.orders.mask()), (TeamColor::Blue, 1 << 2 | 1 << 5));
+        assert_eq!(order_of(&held, robot(2)), Some(ManualOrder::Hold));
+        assert!(is_on_bench(&held, robot(5)) && command(&held, robot(5)).halt);
+
+        // One that this window drives already goes on as it was.
+        hands.of(robot(2)).draft = Draft { target: Some(Vec2::new(100.0, 0.0)), ..Draft::default() };
+        hands.send(&mut held, robot(2));
+        let driving = order_of(&held, robot(2));
+        hands.take_over(&mut held, [(robot(2), false), (robot(7), false)].into_iter());
+        assert_eq!(order_of(&held, robot(2)), driving);
+        assert_eq!(held.orders.mask(), 1 << 2 | 1 << 5 | 1 << 7);
     }
 
     #[test]

@@ -26,6 +26,9 @@ pub struct TeamOps {
     /// When the last commands of this team were recorded, which is how old the owners, halts
     /// and commands below are.
     pub commanded: Option<Timestamp>,
+    /// When what people told the stack was last recorded for this team, which is how old
+    /// the orders below are. Long ago, for a team that nobody plays any more.
+    pub ordered: Option<Timestamp>,
     /// By robot id.
     pub robots: [RobotOps; MAX_ROBOTS],
 }
@@ -270,7 +273,8 @@ impl Cache {
 fn decode(reader: &Reader, [operator, arbitrated, feedback]: Records) -> TeamOps {
     let message = |record: Option<u64>| message(reader, record);
     let mut ops = TeamOps::default();
-    if let Some((_, value)) = message(operator) {
+    if let Some((time, value)) = message(operator) {
+        ops.ordered = Some(time);
         add_operator(&mut ops, &value);
     }
     if let Some((time, value)) = message(arbitrated) {
@@ -516,21 +520,26 @@ mod tests {
 
     #[test]
     fn every_halt_cause_of_the_stack_is_said_in_words() {
-        // The variants of `HaltCause` in the stack, by their recorded names.
-        let causes = [
-            "Stopped",
-            "ManualTimeout",
-            "Referee",
-            "StaleWorld",
-            "StaleCommands",
-            "NoCommand",
-            "OwnerChanged",
-            "InvalidOrder",
-            "Off",
-        ];
+        use base::msg::shell::HaltCause as Cause;
+        // Does not compile when the stack gets a cause that is not in this chain.
+        let after = |cause| match cause {
+            Cause::Stopped => Some(Cause::ManualTimeout),
+            Cause::ManualTimeout => Some(Cause::Referee),
+            Cause::Referee => Some(Cause::StaleWorld),
+            Cause::StaleWorld => Some(Cause::StaleCommands),
+            Cause::StaleCommands => Some(Cause::NoCommand),
+            Cause::NoCommand => Some(Cause::OwnerChanged),
+            Cause::OwnerChanged => Some(Cause::InvalidOrder),
+            Cause::InvalidOrder => Some(Cause::Off),
+            Cause::Off => None,
+        };
+        let causes: Vec<_> = std::iter::successors(Some(Cause::Stopped), |cause| after(*cause)).collect();
+        assert_eq!(causes.len(), 9);
         for cause in causes {
-            let words = halt_reason(cause);
-            assert!(words != cause && words.contains(' '), "{cause} is shown as {words}");
+            // A variant is recorded by its name.
+            let name = format!("{cause:?}");
+            let words = halt_reason(&name);
+            assert!(words != name && words.contains(' '), "{name} is shown as {words}");
         }
         assert_eq!(halt_reason("SomethingNew"), "SomethingNew");
     }

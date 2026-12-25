@@ -16,15 +16,19 @@
 //! stack's `shell.safety.manual_timeout` (200 ms unless it was changed), then one tick of
 //! the stack.
 //!
-//! A stop is the one request that is not given up when the connection fails. It goes ahead
-//! of everything else, and to the next connection too if this one ends before the stack has
-//! answered it, for [`STOP_KEPT`].
+//! A stop is the one request that is not given up when the connection fails or there is
+//! none. It goes ahead of everything else, and to the next connection too if this one ends
+//! before the stack has answered it, for [`STOP_KEPT`]. A stack that hangs is the case a stop
+//! is most needed in: its connection is kept beside the attempts at a new one, and the stop
+//! is written to it, where the stack finds it first when it wakes.
+//! A stop that was asked for as the window closes is still sent.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use base::Timestamp;
 use base::msg::Manual;
 use base::msg::control::{Reply, Request, Status};
 use io::control::{Client, MAX_UNANSWERED};
@@ -40,6 +44,10 @@ const MANUAL_PERIOD: Duration = Duration::from_millis(33);
 /// Orders that the window has not renewed for this long are not repeated any more, and are
 /// not taken up again. Three frames of a window that holds robots.
 pub const HELD_FRESH: Duration = Duration::from_millis(100);
+/// A machine that slept did not count the time on the clock [`HELD_FRESH`] is measured
+/// with, and neither did the stack. The clock on the wall did: orders that are this much
+/// older by it have lapsed too. Longer than any step that keeps a clock in time.
+const SLEPT: Duration = Duration::from_secs(1);
 /// A stack that owes a reply for this long is taken for hung.
 const SILENCE: Duration = Duration::from_secs(1);
 /// How often the thread looks for replies. The socket does not wake it.
@@ -70,6 +78,10 @@ pub struct View {
     pub status: Option<Status>,
     /// A stop was asked for and no stack has answered it yet.
     pub stop_unanswered: bool,
+    /// The stack's time, to within a status period before, when it last gave every held
+    /// robot back to the AI because this window asked. Whatever a recording says of
+    /// robots held before then is out of date.
+    pub gave_back: Option<Timestamp>,
 }
 
 /// A request that was not carried out.
@@ -97,7 +109,23 @@ pub enum Hold {
 struct Shared {
     view: View,
     refusals: Vec<Refusal>,
-    held: Option<(Manual, Instant)>,
+    held: Option<Held>,
+}
+
+/// The orders by hand as the window last said them, and when.
+#[derive(Clone, Copy)]
+struct Held {
+    manual: Manual,
+    at: Instant,
+    wall: SystemTime,
+}
+
+impl Held {
+    /// Whether the window has said them again in time.
+    fn is_fresh(&self, now: Instant, wall: SystemTime) -> bool {
+        let slept = wall.duration_since(self.wall).is_ok_and(|passed| passed >= SLEPT);
+        now.duration_since(self.at) < HELD_FRESH && !slept
+    }
 }
 
 enum Order {
@@ -151,15 +179,13 @@ impl Link {
         if !state.view.connected || state.view.epoch != epoch {
             return Hold::Dropped;
         }
-        let now = Instant::now();
-        let lapsed = |(before, at): &(Manual, Instant)| {
-            !before.orders.is_empty() && now.duration_since(*at) >= HELD_FRESH
-        };
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let lapsed = |before: &Held| !before.manual.orders.is_empty() && !before.is_fresh(now, wall);
         if state.held.as_ref().is_some_and(lapsed) {
             state.held = None;
             return Hold::Lapsed;
         }
-        state.held = Some((*manual, now));
+        state.held = Some(Held { manual: *manual, at: now, wall });
         Hold::Taken
     }
 }
@@ -182,9 +208,7 @@ pub fn describe(request: &Request) -> String {
         Request::Status => "status".into(),
         Request::Stop => STOP.into(),
         Request::Rearm { .. } => "re-arm".into(),
-        Request::Manual { manual } if manual.orders.is_empty() => {
-            "give the held robots back to the AI".into()
-        }
+        Request::Manual { manual } if manual.orders.is_empty() => GIVE_BACK.into(),
         Request::Manual { .. } => BY_HAND.into(),
         Request::Team { team, run } => format!("switch the AI of {team} {}", if *run { "on" } else { "off" }),
         Request::ConfigSet { path, value } => format!("set {} = {}", path.as_str(), value.as_str()),
@@ -200,12 +224,15 @@ pub fn describe(request: &Request) -> String {
 }
 
 const STOP: &str = "stop";
+const GIVE_BACK: &str = "give the held robots back to the AI";
 const BY_HAND: &str = "orders by hand";
 
 /// A request without its reply.
 enum Owed {
     /// What a pane asked for, as [`describe`] calls it.
     Asked(String),
+    /// Orders by hand with nobody in them, asked for to give every robot back.
+    GiveBack,
     Stop,
     Status,
     /// The held orders, repeated.
@@ -269,31 +296,76 @@ impl Waiting {
         lock(shared).refusals.extend(refusals);
     }
 
-    /// Gives up a stop that waited for [`STOP_KEPT`]. Returns whether it did.
-    fn expire_stop(&mut self, shared: &Mutex<Shared>) -> bool {
+    /// Gives up a stop that waited for [`STOP_KEPT`]. `written` says that it is in the line
+    /// to a stack that hangs.
+    fn expire_stop(&mut self, written: bool, shared: &Mutex<Shared>, changed: &impl Fn()) {
         if self.stop.is_none_or(|asked| asked.elapsed() < STOP_KEPT) {
-            return false;
+            return;
         }
         self.stop = None;
         let mut state = lock(shared);
         state.view.stop_unanswered = false;
-        let why = format!("no stack answered it within {} s", STOP_KEPT.as_secs());
+        let kept = STOP_KEPT.as_secs();
+        let why = if written {
+            format!("the stack did not answer it within {kept} s; it finds the stop when it wakes")
+        } else {
+            format!("no stack answered it within {kept} s")
+        };
         state.refusals.push(Refusal { what: STOP.into(), why });
-        true
+        drop(state);
+        changed();
     }
+}
+
+/// The connection to a stack that stopped answering. It may only hang, and then it reads
+/// what is written here when it wakes, before anything a new connection brings.
+struct Silent {
+    client: Client,
+    /// The waiting stop was written to it.
+    stop_sent: bool,
+}
+
+/// Writes the waiting stop to the stack that hangs, once.
+fn stop_the_silent(silent: &mut Option<Silent>, waiting: &Waiting) {
+    let Some(Silent { client, stop_sent }) = silent else { return };
+    if waiting.stop.is_none() {
+        *stop_sent = false;
+    } else if !*stop_sent {
+        match client.send(&Request::Stop) {
+            Ok(()) => *stop_sent = true,
+            // It did not hang, it is gone.
+            Err(_) => *silent = None,
+        }
+    }
+}
+
+/// Why a connection ended.
+enum Ended {
+    Failed(String),
+    /// The stack owes a reply for [`SILENCE`].
+    Silent,
 }
 
 fn run(port: u16, shared: &Mutex<Shared>, orders: &Receiver<Order>, changed: impl Fn()) {
     let mut waiting = Waiting::default();
+    let mut silent: Option<Silent> = None;
     loop {
-        waiting.expire_stop(shared);
+        waiting.expire_stop(silent.as_ref().is_some_and(|silent| silent.stop_sent), shared, &changed);
         let mut conn = match Client::connect(port, CONNECT_TIMEOUT) {
             Ok(client) => {
+                // Whatever was written to the old connection, this one says it again.
+                silent = None;
                 let now = Instant::now();
                 let mut state = lock(shared);
                 let (epoch, stop_unanswered) = (state.view.epoch + 1, state.view.stop_unanswered);
-                state.view =
-                    View { connected: true, epoch, problem: String::new(), status: None, stop_unanswered };
+                state.view = View {
+                    connected: true,
+                    epoch,
+                    problem: String::new(),
+                    status: None,
+                    stop_unanswered,
+                    gave_back: None,
+                };
                 // What was held for a stack before this one is not this one's business.
                 state.held = None;
                 drop(state);
@@ -317,7 +389,7 @@ fn run(port: u16, shared: &Mutex<Shared>, orders: &Receiver<Order>, changed: imp
                 if new {
                     changed();
                 }
-                if !refuse_for(RETRY, shared, orders, &mut waiting, &changed) {
+                if !refuse_for(RETRY, shared, orders, &mut waiting, &mut silent, &changed) {
                     return;
                 }
                 continue;
@@ -328,22 +400,33 @@ fn run(port: u16, shared: &Mutex<Shared>, orders: &Receiver<Order>, changed: imp
             // Everything that was asked for in one frame, so that a stop among it goes first.
             loop {
                 match order {
-                    Ok(Order::Quit) | Err(RecvTimeoutError::Disconnected) => return,
+                    Ok(Order::Quit) | Err(RecvTimeoutError::Disconnected) => {
+                        return last_words(&mut conn, &waiting);
+                    }
                     Ok(Order::Request(request)) => waiting.take(*request, shared),
                     Err(RecvTimeoutError::Timeout) => break,
                 }
                 order = orders.try_recv().map_err(|_| RecvTimeoutError::Timeout);
             }
-            if let Err(error) = step(&mut conn, &mut waiting, shared, &changed) {
-                break error;
+            if let Err(ended) = step(&mut conn, &mut waiting, shared, &changed) {
+                break ended;
             }
         };
-        let why = format!("the connection ended: {ended}");
+        let Conn { client, owed, stop_sent, .. } = conn;
+        let problem = match ended {
+            Ended::Failed(problem) => problem,
+            Ended::Silent => {
+                silent = Some(Silent { client, stop_sent });
+                "the stack does not answer".into()
+            }
+        };
+        let why = format!("the connection ended: {problem}");
         let mut state = lock(shared);
-        state.view = View { connected: false, problem: ended, status: None, ..state.view.clone() };
+        state.view = View { connected: false, problem, status: None, ..state.view.clone() };
         state.held = None;
-        let lost = conn.owed.into_iter().filter_map(|owed| match owed {
+        let lost = owed.into_iter().filter_map(|owed| match owed {
             Owed::Asked(what) => Some(Refusal { what, why: why.clone() }),
+            Owed::GiveBack => Some(Refusal { what: GIVE_BACK.into(), why: why.clone() }),
             // The stop is tried again; the others were the thread's own.
             Owed::Stop | Owed::Status | Owed::Manual => None,
         });
@@ -354,17 +437,28 @@ fn run(port: u16, shared: &Mutex<Shared>, orders: &Receiver<Order>, changed: imp
     }
 }
 
-/// Refuses what is asked for while there is no stack, for `time`. `false` when the link
-/// is to end.
+/// Sends a stop that has not gone out, as the link ends: a window that is closed right
+/// after a stop has still stopped the robots. Nothing else is worth sending, because the
+/// stack carries out only the stop of a client that has left.
+fn last_words(conn: &mut Conn, waiting: &Waiting) {
+    if waiting.stop.is_some() && !conn.stop_sent {
+        let _ = conn.send(&Request::Stop, Owed::Stop);
+    }
+}
+
+/// Refuses what is asked for while there is no stack, for `time`, except a stop: that
+/// waits for a stack, and is written to one that hangs. `false` when the link is to end.
 fn refuse_for(
     time: Duration,
     shared: &Mutex<Shared>,
     orders: &Receiver<Order>,
     waiting: &mut Waiting,
+    silent: &mut Option<Silent>,
     changed: &impl Fn(),
 ) -> bool {
     let until = Instant::now() + time;
     loop {
+        stop_the_silent(silent, waiting);
         match orders.recv_timeout(until.saturating_duration_since(Instant::now())) {
             Ok(Order::Quit) | Err(RecvTimeoutError::Disconnected) => return false,
             Err(RecvTimeoutError::Timeout) => return true,
@@ -383,9 +477,9 @@ fn step(
     waiting: &mut Waiting,
     shared: &Mutex<Shared>,
     changed: &impl Fn(),
-) -> Result<(), String> {
+) -> Result<(), Ended> {
     let now = Instant::now();
-    let failed = |error: Error| error.to_string();
+    let failed = |error: Error| Ended::Failed(error.to_string());
     let mut news = false;
     if waiting.stop.is_some() && !conn.stop_sent {
         conn.send(&Request::Stop, Owed::Stop).map_err(failed)?;
@@ -396,7 +490,9 @@ fn step(
         && let Some(request) = waiting.asked.pop_front()
     {
         let what = describe(&request);
-        if let Err(error) = conn.send(&request, Owed::Asked(what.clone())) {
+        let gives_back = matches!(request, Request::Manual { manual } if manual.orders.is_empty());
+        let owed = if gives_back { Owed::GiveBack } else { Owed::Asked(what.clone()) };
+        if let Err(error) = conn.send(&request, owed) {
             let why = format!("the connection ended: {error}");
             lock(shared).refusals.push(Refusal { what, why });
             return Err(failed(error));
@@ -409,8 +505,8 @@ fn step(
     let room = conn.owed.len() < OWN_AT_ONCE;
     if room && now >= conn.next_manual {
         conn.next_manual = now + MANUAL_PERIOD;
-        let held = lock(shared).held.filter(|(_, at)| now.duration_since(*at) < HELD_FRESH);
-        if let Some((manual, _)) = held {
+        let held = lock(shared).held.filter(|held| held.is_fresh(now, SystemTime::now()));
+        if let Some(Held { manual, .. }) = held {
             let mask = manual.orders.mask();
             // The first one with nobody in it gives the last robots back. After it there is
             // nothing to say.
@@ -442,6 +538,14 @@ fn step(
                     news = true;
                 }
                 (_, Reply::Status { status }) => state.view.status = Some(status),
+                (Owed::GiveBack, Reply::Done) => {
+                    state.view.gave_back = state.view.status.map(|status| status.time);
+                    news = true;
+                }
+                (Owed::GiveBack, Reply::Refused { why }) => {
+                    state.refusals.push(Refusal { what: GIVE_BACK.into(), why: why.as_str().into() });
+                    news = true;
+                }
                 (_, Reply::Done) => {}
                 (Owed::Manual, Reply::Refused { why }) => {
                     // Orders that reach the stack later than this are of the old epoch, and
@@ -470,7 +574,7 @@ fn step(
     }
     result.map_err(failed)?;
     if !conn.owed.is_empty() && now.duration_since(conn.waiting_since) > SILENCE {
-        return Err("the stack does not answer".into());
+        return Err(Ended::Silent);
     }
     Ok(())
 }
@@ -487,6 +591,8 @@ mod tests {
     struct Stack {
         server: Server,
         asked: Vec<Request>,
+        /// The connection each entry of `asked` came on.
+        on: Vec<u64>,
         /// Why a request is refused, if it is.
         refuse: fn(&Request) -> Option<&'static str>,
     }
@@ -497,17 +603,18 @@ mod tests {
         }
 
         fn on(server: Server) -> Self {
-            Self { server, asked: vec![], refuse: |_| None }
+            Self { server, asked: vec![], on: vec![], refuse: |_| None }
         }
 
         /// Answers for `time`, or until `done` says so.
         fn serve(&mut self, time: Duration, mut done: impl FnMut(&[Request]) -> bool) -> bool {
             let until = Instant::now() + time;
             while Instant::now() < until {
-                let (asked, refuse) = (&mut self.asked, self.refuse);
-                self.server.poll(Timestamp::from_nanos(0), |_, request| {
+                let (asked, on, refuse) = (&mut self.asked, &mut self.on, self.refuse);
+                self.server.poll(Timestamp::from_nanos(0), |arrived, request| {
                     if !matches!(request, Request::Status) {
                         asked.push(*request);
+                        on.push(arrived.connection);
                     }
                     match (request, refuse(request)) {
                         (Request::Status, _) => {
@@ -736,6 +843,71 @@ mod tests {
         let refused =
             Refusal { what: "switch the AI of blue on".into(), why: "no stack is connected".into() };
         assert_eq!(link.take_refusals(), [refused]);
+    }
+
+    #[test]
+    fn the_window_learns_that_the_stack_gave_every_robot_back() {
+        let mut stack = Stack::new();
+        let link = Link::start(stack.server.local_port(), || {}).unwrap();
+        assert!(stack.serve(LONG, |_| link.view().status.is_some()));
+        assert_eq!(link.view().gave_back, None);
+        link.send(Request::Manual { manual: Manual::default() });
+        assert!(stack.serve(LONG, |_| link.view().gave_back.is_some()));
+        assert_eq!(link.take_refusals(), []);
+
+        // A stack that still has a holder says no, and then nothing was given back.
+        let mut stack = Stack::new();
+        stack.refuse = |request| matches!(request, Request::Manual { .. }).then_some("another holds");
+        let link = Link::start(stack.server.local_port(), || {}).unwrap();
+        assert!(stack.serve(LONG, |_| link.view().status.is_some()));
+        link.send(Request::Manual { manual: Manual::default() });
+        let mut refusals = vec![];
+        assert!(stack.serve(LONG, |_| {
+            refusals.extend(link.take_refusals());
+            !refusals.is_empty()
+        }));
+        let what = "give the held robots back to the AI".into();
+        assert_eq!(refusals, [Refusal { what, why: "another holds".into() }]);
+        assert_eq!(link.view().gave_back, None);
+    }
+
+    #[test]
+    fn a_stop_is_written_to_a_stack_that_hangs() {
+        let mut stack = Stack::new();
+        let link = Link::start(stack.server.local_port(), || {}).unwrap();
+        link.send(Request::Team { team: TeamColor::Blue, run: false });
+        assert!(stack.serve(LONG, |asked| !asked.is_empty()));
+        // The stack hangs: it reads nothing, and the link gives it up.
+        let until = Instant::now() + LONG;
+        while link.view().connected && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(link.view().problem, "the stack does not answer");
+        link.send(Request::Stop);
+        link.send(Request::Team { team: TeamColor::Blue, run: true });
+        while !link.view().stop_unanswered && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Time for the stop to be written, and less than it takes to look for a stack again.
+        std::thread::sleep(Duration::from_millis(50));
+
+        // It wakes, and finds the stop where it left off, before any new connection.
+        stack.serve(Duration::from_millis(20), |asked| asked.len() > 1);
+        assert_eq!(stack.asked[1], Request::Stop, "{:?}", stack.asked);
+        assert_eq!(stack.on[1], stack.on[0], "the stop came on another connection");
+        assert!(stack.serve(LONG, |_| !link.view().stop_unanswered));
+        // Only the stop: switching a team on is not something to do late.
+        assert!(stack.asked[1..].iter().all(|request| *request == Request::Stop), "{:?}", stack.asked);
+    }
+
+    #[test]
+    fn a_stop_asked_for_as_the_window_closes_is_still_sent() {
+        let mut stack = Stack::new();
+        let link = Link::start(stack.server.local_port(), || {}).unwrap();
+        assert!(stack.serve(LONG, |_| link.view().connected));
+        link.send(Request::Stop);
+        drop(link);
+        assert!(stack.serve(LONG, |asked| asked.contains(&Request::Stop)));
     }
 
     #[test]

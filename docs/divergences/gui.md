@@ -137,12 +137,17 @@ tool, config edits and call-site switches.
 - Esc is not the stop while it has something to leave first: a text field, an open menu or a
   pick on the field (which is taken back after 20 s without an answer). The row says which
   it is at that moment; the STOP button always stops.
-- A stop is the one request that is not given up when the connection fails: it goes ahead of
-  everything that waits, and to the next connection for up to 5 s. Until a stack has
-  answered it the row says that it is not confirmed.
+- A stop is the one request that is not given up when the connection fails or there is none:
+  STOP and Esc are taken whenever the window looks for a stack. The stop goes ahead of
+  everything that waits, and to the next connection for up to 5 s. A stack that stopped
+  answering may only hang, so its connection is kept and the stop is written to it, where
+  the stack finds it first when it wakes. Until a stack has answered, the row says that the
+  stop is not confirmed, and a notice says so when it is given up. A stop that was asked for
+  as the window closes is still sent.
 - A demo plays a stack of its own inside the window, and STOP then stops only that. The menu
-  does not start a demo while a real stack is connected, the top bar says DEMO STACK for as
-  long as it runs, and closing it looks for a real stack again.
+  does not start a demo while a real stack is connected. For as long as the demo runs the
+  top bar says DEMO STACK, the button is STOP DEMO, and its stop reads DEMO STOPPED and that
+  no robot hears it. Closing the demo looks for a real stack again.
 
 ### One owner per robot, shown
 - Kind: design
@@ -168,12 +173,17 @@ tool, config edits and call-site switches.
   (200 ms by default, 2 s at most), then one tick: 310 ms by default.
 - Nothing comes back by itself. Robots that were let go stay with the hand and halted; they
   do not return to the AI. When the window is drawn again it holds them standing still (on
-  the bench: halted) and says so, and what they were doing has to be sent again. A window
-  that was closed leaves its robots halted, and any window shows them as held elsewhere and
-  can take them or give them back.
+  the bench: halted) and says so, and what they were doing has to be sent again. The same
+  holds for a machine that slept, which the clock on the wall shows.
+- A window that was closed, or lost its connection, leaves its robots halted. Any window
+  shows them as held elsewhere, also while their team's AI is off, and offers two things in
+  the top row: Take over, which holds every one of them from this window as it was (standing
+  still, or on the bench and halted), and Give all back to the AI. Until one of the two is
+  done no robot can be taken by hand. The stack takes the orders of a new holder as the
+  whole set, so taking one robot would hand the others to the AI without a word.
 - Orders belong to one connection: a stack that restarts is not handed what the one before
   held, and orders the stack refuses, because another window holds robots, are dropped and
-  not tried again.
+  not tried again. The window says which robots it does not hold any more.
 - An edited order does nothing until Send. The bench command is built from the input of the
   frame: keys and the kick button act only while they are held down and the pane has the
   focus, and a bench robot that is not tended is halted until that halt is released. HALT
@@ -196,11 +206,22 @@ tool, config edits and call-site switches.
 - The stack does not record which config edits wait for a save. The config pane works it
   out from the recorded changes; a reset that waits for a save is not seen.
 - A robot counts as held elsewhere from what the recording shows, so only while the screen
-  follows the running stack.
+  follows the running stack, and about half a second late. The stack does not say who is
+  held, and it records nothing for a team that nobody plays. So robots that another window
+  gave back while their team's AI was off still show as held elsewhere here, until this
+  window gives all back too. And in the half second before the screen shows robots that
+  another window just left, taking a robot here still hands those to the AI. Both end when
+  the stack reports the held robots in its status and refuses a new holder that does not
+  take all of them; the core has been asked for that.
+- A window that stalled holds its robots standing still when it is drawn again, also when
+  another window gave them back to the AI in between.
+- A machine that sleeps stops the stack with it. Robots that the AI plays go on when it
+  wakes; only the ones held by hand are halted for it.
+- The directory a demo writes to stays behind when the viewer is ended by a signal.
 - The stack reports its recording directory in 256 bytes. A longer path is cut, the screen
   is then never taken for the stack's session, and only the stop and the AI switches work.
 - A notice lies over the top right corner of the panes for 12 s or until it is closed, and
-  covers what is under it.
+  covers what is under it. It stays while the pointer is on it.
 - In the dialog that lists what a save writes, the file column goes by where a value is
   declared to belong; the stack writes a value that the per-machine file overrides to that
   file.

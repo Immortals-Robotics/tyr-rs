@@ -43,9 +43,11 @@ pub struct State {
     /// The pane was drawn in this frame.
     shown: bool,
     /// The robots of each team that have a row, a bit for each, for as long as the view stays
-    /// live. A row that went when vision loses its robot would move everything below it under
-    /// a pointer that is about to click there.
+    /// live on one session. A row that went when vision loses its robot would move everything
+    /// below it under a pointer that is about to click there.
     rows: [u16; 2],
+    /// The session `rows` are of.
+    rows_from: Option<u64>,
     world: Option<World>,
     /// The session and the record that `world` was read from.
     world_from: Option<(u64, u64)>,
@@ -61,6 +63,7 @@ impl Default for State {
             selected: None,
             shown: false,
             rows: [0; 2],
+            rows_from: None,
             world: None,
             world_from: None,
         }
@@ -104,8 +107,10 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     controls::halt_override(ui, cx);
     let team = &cx.ops[state.team.index()];
     let there = listed(team, state.world.as_ref(), state.team, cx.stack.held);
-    if !cx.stack.live {
+    let serial = cx.session.map(|session| session.serial);
+    if !cx.stack.live || state.rows_from != serial {
         state.rows = [0; 2];
+        state.rows_from = serial;
     }
     let rows = &mut state.rows[state.team.index()];
     *rows |= there;
@@ -123,6 +128,18 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     egui::ScrollArea::vertical().id_salt("controls").auto_shrink(false).show(ui, |ui| {
         controls::ui(ui, cx, state, pane);
     });
+}
+
+/// Takes the robots that are held by hand elsewhere into this window's hands, as the top
+/// row offers it. One that the recording shows on the bench stays there.
+pub fn take_over(cx: &mut Cx<'_>, state: &mut State) {
+    let recorded = cx.ops;
+    let on_bench = |(team, id): Robot| {
+        let robot = &recorded[team.index()].robots[id.index()];
+        robot.owner == Some(Owner::Bench) || robot.order.as_ref().is_some_and(|order| order.kind == "Bench")
+    };
+    let robots = cx.stack.elsewhere.iter().map(|robot| (*robot, on_bench(*robot)));
+    state.hands.take_over(cx.stack.held, robots);
 }
 
 /// Makes every held robot stand still, after a time in which the window was not drawn.
@@ -236,11 +253,11 @@ const LOW_BATTERY: std::ops::RangeInclusive<f32> = 5.0..=60.0;
 const COLUMNS: [Column; 9] = [
     Column { title: "Id", width: 24.0 },
     Column { title: "By", width: 44.0 },
-    Column { title: "State", width: 164.0 },
+    Column { title: "State", width: 150.0 },
     // Wide enough for `go to -10000, -10000`: a coordinate that is cut reads as another one.
     Column { title: "Order", width: 130.0 },
     Column { title: "Battery", width: 50.0 },
-    Column { title: "Kicker", width: 94.0 },
+    Column { title: "Kicker", width: 98.0 },
     Column { title: "Ball", width: 34.0 },
     Column { title: "Temp", width: 40.0 },
     Column { title: "Heard", width: 52.0 },

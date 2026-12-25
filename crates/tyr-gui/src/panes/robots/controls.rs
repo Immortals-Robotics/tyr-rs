@@ -101,7 +101,15 @@ fn ownership(
                     ui.add_enabled(why_not.is_none(), Button::new(text).selected(on)).on_hover_text(hint);
                 response.on_disabled_hover_text(why_not.unwrap_or_default()).clicked() && !closes_list
             };
-        let take = off.or(other.as_deref());
+        // And taking any robot would give those back that are held elsewhere.
+        let elsewhere = (!cx.stack.elsewhere.is_empty()).then(|| {
+            format!(
+                "{} are held by hand, and not by this window. Take them over or give them back first, \
+                 in the top row: the stack would give them back to the AI for this robot.",
+                crate::controls::names(cx.stack.elsewhere.iter().copied())
+            )
+        });
+        let take = off.or(other.as_deref()).or(elsewhere.as_deref());
         let hint = "Take it from the AI. It stands still until it gets an order.";
         if button(ui, held.is_some() && !on_bench, "Hold", HAND, hint, take) && (held.is_none() || on_bench) {
             let seen = state.world.iter().flat_map(|world| &world.robots);
@@ -119,14 +127,13 @@ fn ownership(
         // On this line and cut to it, so that the buttons below stay where they are.
         let recorded = &cx.ops[team.index()].robots[id.index()];
         let halted = recorded.halted_by.as_ref().filter(|_| held.is_some());
-        let elsewhere =
-            held.is_none() && matches!(recorded.owner, Some(ops::Owner::Manual | ops::Owner::Bench));
+        let held_elsewhere = held.is_none() && cx.stack.elsewhere.contains(&robot);
         let note = match (off, halted) {
             (Some(why), _) => RichText::new(why).color(ui.visuals().warn_fg_color),
             (None, Some(cause)) => RichText::new(format!("does not move: {}", ops::halt_reason(cause)))
                 .color(ui.visuals().error_fg_color),
-            (None, None) if elsewhere => {
-                RichText::new("held by hand, but not by this window: Hold takes it over")
+            (None, None) if held_elsewhere => {
+                RichText::new("held by hand, but not by this window: Take over, in the top row")
                     .color(ui.visuals().warn_fg_color)
             }
             (None, None) => return,

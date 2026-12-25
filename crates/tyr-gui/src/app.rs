@@ -10,6 +10,7 @@ use std::time::Instant;
 use base::msg::Manual;
 use base::{Duration, TeamColor};
 use eframe::glow;
+use egui::containers::menu::{MenuButton, MenuConfig};
 use egui::{Color32, Key, Modifiers, RichText, Ui};
 use egui_tiles::{Tile, TileId, Tiles, Tree, UiResponse};
 use record::reader::State as SessionState;
@@ -68,6 +69,8 @@ pub struct App {
     epoch: u64,
     /// The robots `held` had in the frame before, and when that last became another set.
     /// What the recording says about who holds a robot is behind by a few frames then.
+    /// When the stack that is connected last gave every held robot back for this window.
+    gave_back: Option<base::Timestamp>,
     held_before: (TeamColor, u16),
     held_changed: Instant,
     /// The point of the field that is asked for, and since when.
@@ -139,6 +142,7 @@ impl App {
             config: Recorded::default(),
             stack_session: String::new(),
             epoch: 0,
+            gave_back: None,
             held_before: (TeamColor::default(), 0),
             held_changed: Instant::now(),
             pick_asked: None,
@@ -230,10 +234,20 @@ impl App {
             // A stack that comes back is not handed robots it never heard of, also when this
             // window was not drawn while it was away. And one that refused the orders is not
             // asked again until somebody takes a robot anew.
+            if !self.held.orders.is_empty() {
+                let team = self.held.team;
+                self.notices.say(format!(
+                    "This window does not hold {} any more: its connection to the stack ended or \
+                     the stack refused the orders. Robots that nobody holds now halt until they \
+                     are taken over or given back.",
+                    controls::names(self.held.orders.ids().map(|id| (team, id)))
+                ));
+            }
             self.held.orders.clear();
             self.holding = false;
             self.epoch = view.epoch;
         }
+        self.gave_back = self.gave_back.max(view.gave_back);
         let session = view.status.map(|status| status.session.as_str().to_string()).unwrap_or_default();
         if view.status.is_some() && session != self.stack_session {
             // The stack has begun a recording. It is shown unless the screen has a recording
@@ -247,6 +261,8 @@ impl App {
                 self.open(dir, ctx);
             }
             self.stack_session = session;
+            // Another run of the stack, with a clock of its own.
+            self.gave_back = None;
         }
         view
     }
@@ -268,14 +284,8 @@ impl App {
 
     /// Takes back a question for a point of the field that nobody answered for [`PICK_TIME`].
     fn expire_pick(&mut self, ctx: &egui::Context) {
-        let want = self.pick.want;
-        if want != self.pick_asked.map(|(want, _)| want) {
-            self.pick_asked = want.map(|want| (want, Instant::now()));
-        }
-        let Some((_, since)) = self.pick_asked else { return };
-        match PICK_TIME.checked_sub(since.elapsed()) {
-            Some(left) => ctx.request_repaint_after(left),
-            None => (self.pick.want, self.pick_asked) = (None, None),
+        if let Some(left) = expire_pick(&mut self.pick.want, &mut self.pick_asked, Instant::now()) {
+            ctx.request_repaint_after(left);
         }
     }
 
@@ -378,7 +388,7 @@ impl eframe::App for App {
             }
             let settled = self.held_changed.elapsed() >= RECORDING_LAG;
             let elsewhere = if live && settled {
-                held_elsewhere(ops, &self.held, self.transport.cursor)
+                held_elsewhere(ops, &self.held, self.transport.cursor, self.gave_back)
             } else {
                 Vec::new()
             };
@@ -392,6 +402,7 @@ impl eframe::App for App {
                 live,
                 demo: self.demo.is_some(),
                 held: &mut self.held,
+                elsewhere: &elsewhere,
             };
             let mut cx = Cx {
                 session,
@@ -415,10 +426,10 @@ impl eframe::App for App {
                 // Before the emergency stop, which has the same key.
                 pick_keys(&ctx, cx.pick);
             }
-            if controls::stop_key(&ctx, cx.stack.connected, self.busy) {
+            if controls::stop_key(&ctx, cx.stack.link.is_some(), self.busy) {
                 cx.stack.send(base::msg::control::Request::Stop);
             }
-            let mut notices_top = 0.0;
+            let (mut notices_top, mut take_over) = (0.0, false);
             egui::Panel::top("top").show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
                     let demo = match (cx.stack.demo, cx.stack.connected) {
@@ -443,13 +454,15 @@ impl eframe::App for App {
                 let told = controls::Told {
                     problem: self.problem.as_deref(),
                     esc: controls::esc_now(&ctx, self.busy, cx.pick.want.is_some()),
-                    elsewhere: &elsewhere,
                     ignores_halt,
                     stop_unanswered: view.stop_unanswered,
                 };
-                controls::state_row(ui, &mut self.row, &mut cx.stack, &told);
+                take_over = controls::state_row(ui, &mut self.row, &mut cx.stack, &told).1;
                 notices_top = ui.max_rect().bottom();
             });
+            if take_over {
+                panes::robots::take_over(&mut cx, &mut self.panes.robots);
+            }
             controls::notices(&ctx, notices_top, &mut self.notices);
             egui::Panel::bottom("timeline")
                 .resizable(false)
@@ -563,20 +576,31 @@ impl SameDir {
 }
 
 /// The robots the recording shows held by hand or on the bench at `cursor` that `held` does
-/// not have. A team whose last commands are older than [`STALE`] says nothing about now:
-/// the stack records none for a team that nobody plays and nobody holds.
-fn held_elsewhere(ops: &[TeamOps; 2], held: &Manual, cursor: base::Timestamp) -> Vec<Robot> {
+/// not have.
+///
+/// Two records say it. The orders of a person, as the team's last tick saw them: they stay
+/// what they were when the person went away, and so does the record, since a team that
+/// nobody plays does not tick. For the same reason nothing is recorded when such robots
+/// are given back, so orders from before `gave_back`, when the stack last did that for this
+/// window, do not count. And the owner of each robot in the team's last commands, which
+/// says nothing about now when it is older than [`STALE`].
+fn held_elsewhere(
+    ops: &[TeamOps; 2],
+    held: &Manual,
+    cursor: base::Timestamp,
+    gave_back: Option<base::Timestamp>,
+) -> Vec<Robot> {
     let mut robots = Vec::new();
     for team in [TeamColor::Blue, TeamColor::Yellow] {
         let fresh =
             |time: base::Timestamp| cursor.as_nanos().saturating_sub(time.as_nanos()) <= STALE.as_nanos();
-        if !ops[team.index()].commanded.is_some_and(fresh) {
-            continue;
-        }
+        let commanded = ops[team.index()].commanded.is_some_and(fresh);
+        let ordered = ops[team.index()].ordered > gave_back;
         for id in base::RobotId::all() {
-            let by_hand =
-                matches!(ops[team.index()].robots[id.index()].owner, Some(Owner::Manual | Owner::Bench));
-            if by_hand && !(held.team == team && held.orders.get(id).is_some()) {
+            let robot = &ops[team.index()].robots[id.index()];
+            let owned = commanded && matches!(robot.owner, Some(Owner::Manual | Owner::Bench));
+            let left = ordered && robot.order.is_some();
+            if (owned || left) && !(held.team == team && held.orders.get(id).is_some()) {
                 robots.push((team, id));
             }
         }
@@ -613,7 +637,11 @@ enum Demo {
 }
 
 fn menu_bar(ui: &mut Ui, tree: &mut Tree<Pane>, menu: &mut Menu, demo: Demo) {
-    ui.menu_button("File", |ui| {
+    // A click on an item that is switched off must not close the menu: the click after it
+    // would land on whatever the menu covered. So only what an item did closes it.
+    let stays = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    MenuButton::new("File").config(stays).ui(ui, |ui| {
+        let before = (menu.open, menu.close, menu.demo, menu.close_demo);
         menu.open |= ui.add(egui::Button::new("Open…").shortcut_text("Ctrl+O")).clicked();
         menu.close |= ui.button("Close the session").clicked();
         ui.separator();
@@ -635,6 +663,9 @@ fn menu_bar(ui: &mut Ui, tree: &mut Tree<Pane>, menu: &mut Menu, demo: Demo) {
         ui.separator();
         if ui.button("Quit").clicked() {
             ui.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if before != (menu.open, menu.close, menu.demo, menu.close_demo) {
+            ui.close();
         }
     });
     ui.menu_button("View", |ui| {
@@ -702,6 +733,24 @@ fn shortcuts(ctx: &egui::Context, cx: &mut Cx<'_>, menu: &mut Menu) {
             cx.transport.change_speed(faster);
         }
     }
+}
+
+/// Takes back the question `want` when it has been open for [`PICK_TIME`]; `asked` is which
+/// one was open at the last call and since when. Returns how long it has left.
+fn expire_pick(
+    want: &mut Option<Want>,
+    asked: &mut Option<(Want, Instant)>,
+    now: Instant,
+) -> Option<std::time::Duration> {
+    if *want != asked.map(|(want, _)| want) {
+        *asked = want.map(|want| (want, now));
+    }
+    let (_, since) = (*asked)?;
+    let left = PICK_TIME.checked_sub(now.duration_since(since));
+    if left.is_none() {
+        (*want, *asked) = (None, None);
+    }
+    left
 }
 
 /// Esc takes back a question for a point of the field, and does nothing else then.
@@ -911,13 +960,71 @@ mod tests {
         ops[TeamColor::Yellow.index()].robots[3].owner = Some(Owner::Manual);
         let mut held = Manual { team: TeamColor::Blue, ..Manual::default() };
         held.orders.insert(THREE, ManualOrder::Hold);
-        let elsewhere = held_elsewhere(&ops, &held, now);
+        let elsewhere = held_elsewhere(&ops, &held, now, None);
         assert_eq!(elsewhere, [(TeamColor::Blue, RobotId::from_index(2)), (TeamColor::Yellow, THREE)]);
         held.orders.insert(RobotId::from_index(2), ManualOrder::Hold);
-        assert_eq!(held_elsewhere(&ops, &held, now), [(TeamColor::Yellow, THREE)]);
+        assert_eq!(held_elsewhere(&ops, &held, now, None), [(TeamColor::Yellow, THREE)]);
         // Yellow got its last commands a second ago: who had its robots then is not news.
-        ops[TeamColor::Yellow.index()].commanded = Some(now - Duration::from_secs(1));
-        assert_eq!(held_elsewhere(&ops, &held, now), []);
+        let yellow = TeamColor::Yellow.index();
+        let long_ago = now - Duration::from_secs(1);
+        ops[yellow].commanded = Some(long_ago);
+        assert_eq!(held_elsewhere(&ops, &held, now, None), []);
+        // But an order that a person left is: nobody plays yellow, so nothing newer can be
+        // recorded, and the stack still has yellow 5 as held.
+        ops[yellow].ordered = Some(long_ago);
+        ops[yellow].robots[5].order = Some(ops::Order::default());
+        let five = [(TeamColor::Yellow, RobotId::from_index(5))];
+        assert_eq!(held_elsewhere(&ops, &held, now, None), five);
+        assert_eq!(held_elsewhere(&ops, &held, now, Some(long_ago - Duration::from_secs(1))), five);
+        // Until the stack gave every robot back: that is not recorded for such a team either.
+        assert_eq!(held_elsewhere(&ops, &held, now, Some(long_ago)), []);
+        // Orders that somebody gives after that are news again.
+        ops[yellow].ordered = Some(now);
+        assert_eq!(held_elsewhere(&ops, &held, now, Some(long_ago)), five);
+    }
+
+    #[test]
+    fn a_question_for_a_point_is_taken_back_when_nobody_answers_it() {
+        let robot = (TeamColor::Blue, THREE);
+        let target = Want { robot, what: panes::PointOf::Target };
+        let aim = Want { robot, what: panes::PointOf::Aim };
+        let (mut want, mut asked, start) = (Some(target), None, Instant::now());
+        assert_eq!(expire_pick(&mut want, &mut asked, start), Some(PICK_TIME));
+        let later = start + PICK_TIME - Wall::from_secs(1);
+        assert_eq!(expire_pick(&mut want, &mut asked, later), Some(Wall::from_secs(1)));
+        // Another question has its own time.
+        want = Some(aim);
+        assert_eq!(expire_pick(&mut want, &mut asked, later), Some(PICK_TIME));
+        assert_eq!(expire_pick(&mut want, &mut asked, later + PICK_TIME), Some(Wall::ZERO));
+        assert_eq!(want, Some(aim));
+        assert_eq!(expire_pick(&mut want, &mut asked, later + PICK_TIME + Wall::from_millis(1)), None);
+        assert_eq!((want, asked), (None, None));
+        assert_eq!(expire_pick(&mut want, &mut asked, later), None, "nothing is asked");
+    }
+
+    #[test]
+    fn esc_takes_back_a_question_for_a_point_and_is_used_up_by_it() {
+        let ctx = egui::Context::default();
+        let key = egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let want = Want { robot: (TeamColor::Blue, THREE), what: panes::PointOf::Target };
+        let mut pick = Pick { want: Some(want), got: None };
+        let mut stops = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput { events: vec![key.clone()], ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                pick_keys(ui.ctx(), &mut pick);
+                stops.push(controls::stop_key(ui.ctx(), true, false));
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(pick.want, None);
+        assert_eq!(stops, [false, true], "the first Esc was the pick's, the second is the stop");
     }
 
     #[test]

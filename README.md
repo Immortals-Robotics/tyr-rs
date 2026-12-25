@@ -35,7 +35,7 @@ machine it connects to it, opens the session it records, and offers the controls
 emergency stop (also Esc) and re-arm, each team's AI switch, robots taken by hand or on the
 bench, config edits that are saved only on request, and debug call sites switched on and
 off. It is a separate program: when it is closed or crashes, the robots it held halt, until
-another window takes them or gives them back to the AI, and the rest play on. It needs
+another window takes them over or gives them back to the AI, and the rest play on. It needs
 OpenGL 3.3 or OpenGL ES 3.0.
 On Linux the window libraries are loaded at run time, as on any desktop: Wayland, or X11
 with `libxkbcommon-x11`.
