@@ -13,10 +13,12 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
+# A test that hangs must not run for the six hours GitHub allows, least of all on macOS.
 jobs:
   check:
     name: fmt, clippy, test (linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       # rust-toolchain.toml pins the version; rustup installs it on first use.
@@ -35,6 +37,7 @@ jobs:
   policy:
     name: dependency policy
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: cargo-deny
@@ -46,6 +49,7 @@ jobs:
   other-os:
     name: clippy, test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
