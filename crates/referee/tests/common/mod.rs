@@ -4,7 +4,7 @@
 #![allow(dead_code, unreachable_pub)]
 
 use base::msg::raw::{Command, Referee, SourceTime};
-use base::msg::{GameState, RefereeState, TickInfo};
+use base::msg::{BallState, GameState, RefereeState, TickInfo};
 use base::{Duration, TeamColor, Timestamp, Vec2};
 use referee::{Input, RefereeCfg, State, tick};
 
@@ -27,6 +27,9 @@ pub struct Match {
     /// Whether the game controller says how much time is left.
     pub countdown: bool,
     pub ball: Option<Vec2>,
+    /// Whether vision sees the ball. While it does not, the ball stays where it was put.
+    pub ball_seen: bool,
+    ball_last_seen: Timestamp,
     pub out: RefereeState,
     /// How often the module ticks. Packets go out every [`PACKET_PERIOD`] whatever this is.
     pub tick_period: Duration,
@@ -44,6 +47,8 @@ impl Match {
             packet: None,
             countdown: true,
             ball: Some(Vec2::new(100.0, -200.0)),
+            ball_seen: true,
+            ball_last_seen: start,
             out: RefereeState::default(),
             tick_period: ms(5),
             next_packet: start,
@@ -55,7 +60,10 @@ impl Match {
     /// module ticks once. The first command has counter 0, as after a start of the game
     /// controller.
     pub fn command(&mut self, command: Command) -> GameState {
+        let before = self.packet.unwrap_or_default();
         let time_left = match command {
+            // The one packet of a goal has the countdown of the command it interrupts.
+            Command::Goal { .. } => before.action_time_left.unwrap_or_default(),
             Command::FreeKick { .. } => ms(5_000),
             Command::PrepareKickoff { .. } | Command::PreparePenalty { .. } | Command::NormalStart => {
                 ms(10_000)
@@ -63,7 +71,6 @@ impl Match {
             Command::BallPlacement { .. } => ms(30_000),
             _ => ms(0),
         };
-        let before = self.packet.unwrap_or_default();
         self.packet = Some(Referee {
             command,
             command_counter: before.command_counter + u32::from(self.packet.is_some()),
@@ -98,13 +105,22 @@ impl Match {
             }
             self.next_packet += PACKET_PERIOD;
         }
+        self.tick_with(&packets);
+    }
+
+    /// One tick of the module with exactly these packets, whatever the game controller in
+    /// here would send.
+    pub fn tick_with(&mut self, packets: &[Referee]) {
+        if self.ball_seen {
+            self.ball_last_seen = self.now;
+        }
+        let ball = self.ball.map(|at| BallState {
+            position: at.extend(0.0),
+            last_seen: self.ball_last_seen,
+            ..Default::default()
+        });
         let info = TickInfo { index: self.ticks, time: self.now, dt: self.tick_period };
-        tick(
-            &mut self.state,
-            &Input { tick: info, packets: &packets, ball: self.ball },
-            &self.cfg,
-            &mut self.out,
-        );
+        tick(&mut self.state, &Input { tick: info, packets, ball }, &self.cfg, &mut self.out);
         self.ticks += 1;
         self.now += self.tick_period;
     }
@@ -140,7 +156,7 @@ impl Match {
     }
 
     /// The game controller's clock is not ours.
-    fn gc_time(&self, ours: Timestamp) -> SourceTime {
+    pub fn gc_time(&self, ours: Timestamp) -> SourceTime {
         SourceTime::from_nanos(ours.as_nanos() + 1_750_000_000_000_000_000)
     }
 }

@@ -7,8 +7,8 @@ use std::io::Read;
 use std::path::PathBuf;
 
 use base::msg::raw::{Command, Referee};
-use base::msg::{GameState, RefereeState, TickInfo};
-use base::{Duration, TeamColor, Timestamp, Vec2};
+use base::msg::{BallState, GameState, RefereeState, TickInfo};
+use base::{Duration, TeamColor, Timestamp, Vec2, Vec3};
 use io::gamelog::{self, MessageType, Reader};
 use proto::Message as _;
 use proto::common::Vector3;
@@ -134,8 +134,11 @@ fn replay<R: Read>(mut log: Reader<R>) -> Summary {
                 }
                 summary.tracker_frames += 1;
                 let first = packet.tracked_frame.as_ref().and_then(|frame| frame.balls.first());
-                let seen = first.map(|ball| Vec2::new(ball.pos.x, ball.pos.y) * 1000.0);
-                ball = seen.filter(|ball| ball.is_finite()).or(ball);
+                let seen = first.map(|ball| Vec3::new(ball.pos.x, ball.pos.y, 0.0) * 1000.0);
+                let seen = seen.filter(|at| at.is_finite());
+                ball = seen
+                    .map(|position| BallState { position, last_seen: now, ..Default::default() })
+                    .or(ball);
                 None
             }
             _ => continue,

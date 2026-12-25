@@ -5,7 +5,7 @@
 mod common;
 
 use base::msg::GameState;
-use base::msg::raw::{Command, Referee, SourceTime};
+use base::msg::raw::{Command, Referee, SourceTime, Stage};
 use base::{RobotId, TeamColor, Vec2};
 use common::{BLUE, Match, PACKET_PERIOD, YELLOW, ms};
 
@@ -221,21 +221,73 @@ fn a_goal_changes_nothing() {
     assert_eq!(game.command(Command::Goal { team: YELLOW }), GameState::Running);
     let goal = game.packet.unwrap();
     game.packet = Some(Referee { command: free_kick.command, ..goal });
+    assert!(goal.action_time_left.unwrap() > ms(4000), "a free kick given again would not time out");
     game.run(ms(200));
     assert_eq!(game.game(), GameState::Running, "the free kick is not given again");
 }
 
-/// After a start in the middle of a game, or a gap in the network, the first thing heard can
-/// be a normal start. TyrSharp logs a warning and keeps its state: no play at all after a
-/// start, the stop play for the rest of the action after a gap.
+/// When the goal is the first thing we hear, the command after it still counts.
 #[test]
-fn a_normal_start_out_of_nowhere_is_a_running_game() {
+fn a_goal_heard_first_does_not_hide_the_command() {
     let mut game = Match::new();
-    assert_eq!(game.command(Command::NormalStart), GameState::Running);
+    assert_eq!(game.command(Command::Goal { team: BLUE }), GameState::Unknown);
+    let goal = game.packet.unwrap();
+    game.packet = Some(Referee { command: Command::Halt, ..goal });
+    game.run(PACKET_PERIOD);
+    assert_eq!(game.game(), GameState::Halt);
+}
 
+/// When the operator takes back a command, or resets the match, the game controller's
+/// packets say halt under the counter and time of the command before. TyrSharp looks at the
+/// counter only and keeps playing.
+#[test]
+fn a_halt_under_an_old_counter_is_heard() {
+    for command in [Command::Stop, Command::ForceStart, Command::FreeKick { team: BLUE }] {
+        let mut game = Match::new();
+        game.command(Command::Halt);
+        game.command(command);
+        game.run(ms(300));
+        game.packet.as_mut().unwrap().command = Command::Halt;
+        game.run(PACKET_PERIOD);
+        assert_eq!(game.game(), GameState::Halt, "after {command:?}");
+    }
+}
+
+/// A normal start starts a kickoff or a penalty (rules 5.3.1). When we did not hear which,
+/// because we started in the middle of a game or the network was down, TyrSharp logs a
+/// warning and keeps its state: no play at all after a start, the stop play for the rest of
+/// the action after a gap.
+#[test]
+fn a_normal_start_out_of_nowhere_waits_for_its_kick() {
+    // The kick can still be on: keep off the ball until it is taken, by the ball
+    let mut game = Match::new();
+    assert_eq!(game.command(Command::NormalStart), GameState::Stop);
+    game.run(ms(2000));
+    assert_eq!(game.game(), GameState::Stop);
+    game.move_ball(Vec2::new(300.0, 0.0));
+    assert!(game.run_until(GameState::Running, ms(200)).is_some());
+
+    // or by the clock.
     let mut game = Match::new();
     game.command(Command::Stop);
-    assert_eq!(game.command(Command::NormalStart), GameState::Running);
+    game.packet.as_mut().unwrap().command_counter += 1;
+    assert_eq!(game.command(Command::NormalStart), GameState::Stop);
+    let waited = game.run_until(GameState::Running, ms(11_000)).expect("the time runs out");
+    assert!(waited >= ms(9_900), "{waited}");
+
+    // Its time is long over: the game is on.
+    let mut game = Match::new();
+    let late = Referee { arrival: game.now, command: Command::NormalStart, ..Default::default() };
+    game.tick_with(&[Referee { action_time_left: Some(-ms(180_000)), ..late }]);
+    assert_eq!(game.game(), GameState::Running);
+
+    // In a shootout it is a penalty, and only a command ends that.
+    let mut game = Match::new();
+    game.packet = Some(Referee { stage: Some(Stage::PenaltyShootout), ..Default::default() });
+    assert_eq!(game.command(Command::NormalStart), GameState::Stop);
+    game.move_ball(Vec2::new(3000.0, 0.0));
+    game.run(ms(12_000));
+    assert_eq!(game.game(), GameState::Stop);
 }
 
 #[test]
@@ -250,10 +302,68 @@ fn a_silent_game_controller_is_no_referee() {
     assert!((silence - PACKET_PERIOD..=silence + game.tick_period).contains(&waited), "{waited}");
     assert_eq!(game.out.action_time_left, None);
 
-    // The same command, heard again, counts.
+    // The game controller is where it was: so are we.
+    let back = game.now;
     game.packet = packet;
     game.run(PACKET_PERIOD);
     assert_eq!(game.game(), GameState::Running);
+    assert!(game.out.since >= back);
+}
+
+/// What a gap must not do: lose a penalty or a kickoff that is still on, or give a kick
+/// that was taken a second time.
+#[test]
+fn a_gap_loses_nothing_when_the_command_is_the_same_after_it() {
+    let mut penalty = Match::new();
+    penalty.command(Command::PreparePenalty { team: BLUE });
+    penalty.command(Command::NormalStart);
+    let mut taken = free_kick();
+    taken.move_ball(Vec2::new(500.0, 0.0));
+    taken.run(ms(200));
+    assert_eq!(taken.game(), GameState::Running);
+
+    for mut game in [penalty, kickoff(), free_kick(), taken] {
+        let before = game.game();
+        let packet = game.packet.take();
+        game.run(game.cfg.silence_timeout + ms(100));
+        assert_eq!(game.game(), GameState::Unknown);
+        game.packet = packet;
+        game.run(PACKET_PERIOD);
+        assert_eq!(game.game(), before);
+    }
+}
+
+/// A kick that is taken during the gap is taken.
+#[test]
+fn the_ball_is_watched_through_a_gap() {
+    let mut game = kickoff();
+    let packet = game.packet.take();
+    game.run(game.cfg.silence_timeout + ms(100));
+    game.move_ball(Vec2::new(700.0, 0.0));
+    game.run(ms(200));
+    assert_eq!(game.game(), GameState::Unknown);
+    game.packet = packet;
+    game.run(PACKET_PERIOD);
+    assert_eq!(game.game(), GameState::Running);
+}
+
+/// The normal start right after the prepare command we heard starts that kickoff, gap or
+/// not. One with commands missed between them starts we do not know what.
+#[test]
+fn a_normal_start_after_a_gap_starts_what_was_prepared_if_nothing_was_missed() {
+    let mut game = Match::new();
+    game.command(Command::PrepareKickoff { team: BLUE });
+    game.packet.take();
+    game.run(ms(3000));
+    game.packet = Some(Referee { command_counter: 0, ..Default::default() });
+    assert_eq!(game.command(Command::NormalStart), KICKOFF);
+
+    let mut game = Match::new();
+    game.command(Command::PrepareKickoff { team: BLUE });
+    game.packet.take();
+    game.run(ms(3000));
+    game.packet = Some(Referee { command_counter: 3, ..Default::default() });
+    assert_eq!(game.command(Command::NormalStart), GameState::Stop);
 }
 
 /// A missed packet or two is no silence.
@@ -279,6 +389,19 @@ fn ball_placement_carries_the_place() {
     game.move_ball(Vec2::new(900.0, 0.0));
     game.run(ms(40_000));
     assert_eq!(game.game(), placement);
+}
+
+/// The game controller can set the place anew while the command stands.
+#[test]
+fn ball_placement_follows_the_place() {
+    let mut game = Match::new();
+    game.command(Command::Stop);
+    assert_eq!(game.command(Command::BallPlacement { team: BLUE }), GameState::Stop);
+    for target in [Vec2::new(100.0, 200.0), Vec2::new(-300.0, 0.0)] {
+        game.packet.as_mut().unwrap().designated_position = Some(target);
+        game.run(PACKET_PERIOD);
+        assert_eq!(game.game(), GameState::BallPlacement { team: BLUE, target });
+    }
 }
 
 /// TyrSharp places the ball at the field centre when the packet has no position.
@@ -331,4 +454,97 @@ fn since_is_when_the_state_began_on_our_clock() {
     game.run(ms(3000));
     assert_eq!(game.out.since, begin);
     assert!(game.out.action_time_left.unwrap() < ms(2100), "the countdown did move");
+}
+
+/// Vision keeps a ball it has lost where it last saw it. If that was a bad frame, the ball
+/// is away for as long as it is lost, and that is not a kick.
+#[test]
+fn a_lost_ball_is_not_a_kicked_ball() {
+    let mut game = free_kick();
+    game.move_ball(Vec2::new(900.0, 0.0));
+    game.step();
+    game.ball_seen = false;
+    game.run(ms(2000));
+    assert_eq!(game.game(), FREE_KICK);
+    // Seen there again, it is.
+    game.ball_seen = true;
+    assert!(game.run_until(GameState::Running, ms(200)).is_some());
+}
+
+/// The game controller sends on every network interface it has, so an old packet can come
+/// by a longer way after a newer one.
+#[test]
+fn a_late_packet_does_not_bring_its_command_back() {
+    let mut game = Match::new();
+    game.command(Command::Stop);
+    let stop = Referee { sent: game.gc_time(game.now), ..game.packet.unwrap() };
+    game.command(Command::PrepareKickoff { team: BLUE });
+    assert_eq!(game.command(Command::NormalStart), KICKOFF);
+    game.run(ms(100));
+    game.tick_with(&[Referee { arrival: game.now, ..stop }]);
+    assert_eq!(game.game(), KICKOFF);
+}
+
+/// A game controller whose clock was set back, or another one, is late with every packet.
+/// It is heard once the one before it has been silent for long enough.
+#[test]
+fn an_older_clock_is_heard_after_a_silence() {
+    let mut game = Match::new();
+    game.command(Command::ForceStart);
+    let packet = game.packet.take().unwrap();
+    let mut states = Vec::new();
+    for sent in 0..40 {
+        let sent = SourceTime::from_nanos(sent);
+        let halt = Referee { command: Command::Halt, command_counter: 0, arrival: game.now, sent, ..packet };
+        game.tick_with(&[halt]);
+        game.run(PACKET_PERIOD - game.tick_period);
+        states.push(game.game());
+    }
+    let ignored = states.iter().filter(|&&game| game == GameState::Running).count();
+    assert_eq!(ignored as i64, game.cfg.silence_timeout.as_nanos() / PACKET_PERIOD.as_nanos());
+    assert!(states[ignored..].iter().all(|&game| game == GameState::Halt));
+}
+
+#[test]
+fn every_packet_of_a_tick_counts_in_order() {
+    let mut game = Match::new();
+    let packet = |game: &Match, counter, command| Referee {
+        arrival: game.now,
+        command_counter: counter,
+        command,
+        ..Default::default()
+    };
+    let kickoff = [
+        packet(&game, 1, Command::Stop),
+        packet(&game, 2, Command::PrepareKickoff { team: BLUE }),
+        packet(&game, 3, Command::NormalStart),
+    ];
+    game.tick_with(&kickoff);
+    assert_eq!(game.game(), KICKOFF);
+    let stop = [packet(&game, 4, Command::FreeKick { team: YELLOW }), packet(&game, 5, Command::Stop)];
+    game.tick_with(&stop);
+    assert_eq!(game.game(), GameState::Stop);
+}
+
+/// The game controller starts its countdown anew when a command is given again, and we
+/// measure the ball anew.
+#[test]
+fn a_command_given_again_starts_its_kick_again() {
+    let mut game = free_kick();
+    game.move_ball(Vec2::new(40.0, 0.0));
+    game.run(ms(200));
+    assert_eq!(game.command(Command::FreeKick { team: YELLOW }), FREE_KICK);
+    game.move_ball(Vec2::new(40.0, 0.0));
+    game.run(ms(200));
+    assert_eq!(game.game(), FREE_KICK, "80 mm from the first place, 40 from the second");
+}
+
+/// The shell stamps a packet on its receive thread, which can be a moment after the tick
+/// took its own time.
+#[test]
+fn since_is_never_after_the_tick() {
+    let mut game = Match::new();
+    let now = game.now;
+    game.tick_with(&[Referee { arrival: now + ms(3), ..Default::default() }]);
+    assert_eq!((game.game(), game.out.since), (GameState::Halt, now));
 }

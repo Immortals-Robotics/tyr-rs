@@ -3,7 +3,7 @@
 mod common;
 
 use base::msg::raw::{Command, Referee};
-use base::msg::{GameState, RefereeState, TickInfo};
+use base::msg::{BallState, GameState, RefereeState, TickInfo};
 use base::rng::Rng;
 use base::{Duration, TeamColor, Timestamp, Vec2};
 use common::ms;
@@ -21,11 +21,14 @@ fn play(seed: u64, mut check: impl FnMut(Option<&Referee>, &RefereeState, &Refer
     let mut heard: Option<Referee> = None;
     let mut ball = None;
     let mut silent = false;
+    // The command the game controller goes back to after the one packet of a goal.
+    let mut after_goal = None;
 
     for index in 0..2000 {
         let dt = ms(1 + i64::from(rng.below(30)));
         now += dt;
         if rng.below(40) == 0 {
+            let before = sending.command;
             let team = TeamColor::BOTH[rng.below(2) as usize];
             sending.command = [
                 Command::Halt,
@@ -40,6 +43,9 @@ fn play(seed: u64, mut check: impl FnMut(Option<&Referee>, &RefereeState, &Refer
                 Command::BallPlacement { team },
             ][rng.below(10) as usize];
             sending.command_counter += 1;
+            if matches!(sending.command, Command::Goal { .. }) {
+                after_goal = Some(before);
+            }
             sending.designated_position = (rng.below(4) > 0).then(|| Vec2::new(rng.range(-4e3, 4e3), 0.0));
             sending.action_time_left = match rng.below(3) {
                 0 => None,
@@ -60,12 +66,15 @@ fn play(seed: u64, mut check: impl FnMut(Option<&Referee>, &RefereeState, &Refer
 
         let lost = silent || rng.below(5) == 0;
         let packet = Referee { arrival: now, ..sending };
+        sending.command = after_goal.take().unwrap_or(sending.command);
         let packets: &[Referee] = if lost { &[] } else { core::slice::from_ref(&packet) };
         if !lost {
             heard = Some(packet);
         }
         let before = out;
         let info = TickInfo { index, time: now, dt };
+        let ball =
+            ball.map(|at| BallState { position: at.extend(0.0), last_seen: now, ..Default::default() });
         tick(&mut state, &Input { tick: info, packets, ball }, &cfg, &mut out);
 
         let in_touch = heard.as_ref().filter(|heard| now - heard.arrival <= cfg.silence_timeout);
@@ -78,16 +87,25 @@ fn play(seed: u64, mut check: impl FnMut(Option<&Referee>, &RefereeState, &Refer
 #[test]
 fn only_a_kick_ends_without_a_command() {
     testkit::for_seeds(300, |seed| {
-        let mut counter = None;
+        let (mut counter, mut command) = (None, None);
+        let mut silent = true;
         play(seed, |heard, before, now_state, now| {
             let Some(heard) = heard else {
                 assert_eq!(now_state.game, GameState::Unknown, "silence");
-                counter = None;
+                silent = true;
                 return;
             };
-            let command_is_new = counter.replace(heard.command_counter) != Some(heard.command_counter);
+            // New by its counter, or by what it says: the packets after a goal that was
+            // not heard can bring a command that was not heard either.
+            let goal = matches!(heard.command, Command::Goal { .. });
+            let mut command_is_new = counter.replace(heard.command_counter) != Some(heard.command_counter);
+            if !goal {
+                command_is_new |= command.replace(heard.command) != Some(heard.command);
+            }
+            let back = std::mem::take(&mut silent);
             let (was, is) = (before.game, now_state.game);
 
+            let guess = heard.command == Command::NormalStart && was == GameState::Stop;
             match heard.command {
                 Command::Halt => assert_eq!(is, GameState::Halt),
                 Command::Stop => assert_eq!(is, GameState::Stop),
@@ -102,13 +120,25 @@ fn only_a_kick_ends_without_a_command() {
                 Command::FreeKick { team } => {
                     assert!(is == GameState::FreeKick { team } || is == GameState::Running, "{is:?}");
                 }
-                Command::NormalStart => assert_ne!(is, GameState::Unknown),
+                Command::NormalStart => assert!(
+                    matches!(
+                        is,
+                        GameState::Kickoff { ready: true, .. }
+                            | GameState::Penalty { ready: true, .. }
+                            | GameState::Stop
+                            | GameState::Running
+                    ),
+                    "{is:?}"
+                ),
                 // It keeps what there was, also when that is nothing.
                 Command::Goal { .. } => {}
             }
-            if !command_is_new && was != is {
+            // After a silence the state from before it comes back, and the place of a ball
+            // placement can move at any time; the match above has checked both.
+            let placement = matches!(heard.command, Command::BallPlacement { .. });
+            if !command_is_new && !back && !placement && was != is {
                 let kick = matches!(was, GameState::Kickoff { ready: true, .. } | GameState::FreeKick { .. });
-                assert!(kick && is == GameState::Running, "{was:?} -> {is:?} without a command");
+                assert!((kick || guess) && is == GameState::Running, "{was:?} -> {is:?} without a command");
             }
             assert_eq!(was != is, before.since != now_state.since);
             assert!(now_state.since <= now);

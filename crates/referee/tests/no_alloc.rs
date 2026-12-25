@@ -2,9 +2,9 @@
 
 use std::slice;
 
-use base::msg::TickInfo;
 use base::msg::raw::{Command, Referee};
-use base::{Duration, Module, TeamColor, Timestamp, Vec2};
+use base::msg::{BallState, TickInfo};
+use base::{Duration, Module, TeamColor, Timestamp, Vec3};
 use record::buffer::Buffer;
 use record::item::{Body, decode};
 use record::sink::{Context, install};
@@ -50,7 +50,8 @@ fn a_match_without_an_allocation() {
                     ..Default::default()
                 };
                 // The ball rolls on, so every kick is taken.
-                let ball = Some(Vec2::new(info.index as f32 * 10.0, 0.0));
+                let position = Vec3::new(info.index as f32 * 10.0, 0.0, 0.0);
+                let ball = Some(BallState { position, last_seen: info.time, ..Default::default() });
                 tick(
                     &mut state,
                     &Input { tick: info, packets: slice::from_ref(&packet), ball },

@@ -23,10 +23,12 @@ are in [io.md](io.md): a missing placement position and an unknown side.
   noticed in 157 of 200 runs, because a lost packet leaves room for five calls, so on a real
   network it looks intermittent. The count never goes down either: one outlier every 20 frames
   adds up to a kick, and one moved frame seen in five calls is enough.
-- What Rust does: the ball has to be `ball_moved_distance` away for `ball_moved_hold` (50 ms)
-  without a break. Packets do not touch that.
+- What Rust does: the ball has to be seen `ball_moved_distance` away for `ball_moved_hold`
+  (50 ms) without a sighting nearer in between. The time is that of the sightings, so a ball
+  that vision has lost and keeps at the place of one bad frame is not a kick. Packets do not
+  touch any of it.
 - Test: `referee` test `rules::the_hold_is_time_and_packets_do_not_restart_it`,
-  `rules::the_ball_has_to_stay_away`
+  `rules::the_ball_has_to_stay_away`, `rules::a_lost_ball_is_not_a_kicked_ball`
 - Parity: every kickoff and free kick ends earlier than in C#, when the ball moves.
 
 ### A penalty turns into normal play
@@ -72,19 +74,27 @@ are in [io.md](io.md): a missing placement position and an unknown side.
 - What C# does: logs a warning and keeps the state. Started in the middle of a game it stays at
   `None`, for which no play exists, until the next command (run: 25 s of packets). After a gap in
   the network it plays the stop play through the whole action.
-- What Rust does: the game is `Running`. If a kickoff or penalty was in fact still to be taken,
-  we are wrong for at most its 10 s.
-- Test: `referee` test `rules::a_normal_start_out_of_nowhere_is_a_running_game`
+- What Rust does: a normal start starts a kickoff or a penalty (rules 5.3.1), and here we do not
+  know which or for whom. When its countdown is over, the game is `Running`. While it is not, the
+  state is `Stop`, which keeps us off the ball, until the ball moves or the countdown ends. In the
+  shootout stage it is a penalty, so `Stop` until the next command. A penalty in normal time that
+  we missed the preparation of does become `Running` when its ball moves.
+- Test: `referee` test `rules::a_normal_start_out_of_nowhere_waits_for_its_kick`
 - Parity: none in a match heard from its start.
 
 ### A command is known by its counter alone
 - Kind: bug
 - TyrSharp: `Referee/Referee.cs:35` at 568d84c
-- What C# does: a packet is a new command when its counter differs from the last one. A game
-  controller that is started again counts from zero, and when it is at the counter we saw last its
-  command is not heard. Run: STOP with counter 1, then HALT with counter 1: the state stays `Stop`.
-- What Rust does: a command is its counter and the time it was given.
-- Test: `referee` test `rules::a_restarted_game_controller_is_heard`
+- What C# does: a packet is a new command when its counter differs from the last one. The game
+  controller raises the counter for a command it gives, and not when the operator takes a command
+  back or resets the match: then its packets say halt under the counter and time of the command
+  before (`internal/app/engine`: revert and `ResetMatch`), and the robots play on. A game
+  controller that is started again can also be at the counter we saw last. Run: STOP with
+  counter 1, then HALT with counter 1: the state stays `Stop`.
+- What Rust does: a packet is a new command when its counter, the time of its command, or the
+  command itself differs.
+- Test: `referee` test `rules::a_halt_under_an_old_counter_is_heard`,
+  `rules::a_restarted_game_controller_is_heard`
 - Parity: none.
 
 ### Ball placement without a place
@@ -94,7 +104,7 @@ are in [io.md](io.md): a missing placement position and an unknown side.
   centre of the field, or the way there is kept free for the opponent.
 - What Rust does: the state is `Stop`, with a warning. `BallPlacement` always has its target.
 - Test: `referee` test `rules::ball_placement_without_a_place_is_a_stop`
-- Parity: none for packets of the game controller, which always have the position.
+- Parity: none for packets that have the position.
 
 ### An indirect free kick ends the referee thread
 - Kind: bug
@@ -111,9 +121,24 @@ are in [io.md](io.md): a missing placement position and an unknown side.
 - Kind: design
 - What C# does: keeps the last state for ever.
 - What Rust does: after `silence_timeout` (500 ms, twenty packets) the state is `Unknown`, in
-  which the AI halts: we would not hear a stop. The next packet counts as a new command.
-- Test: `referee` test `rules::a_silent_game_controller_is_no_referee`
+  which the AI halts: we would not hear a stop. The state from before is kept and comes back when
+  the game controller is heard again with the same command, so a gap does not lose a penalty or
+  give a free kick twice. The ball is watched through the gap.
+- Test: `referee` test `rules::a_silent_game_controller_is_no_referee`,
+  `rules::a_gap_loses_nothing_when_the_command_is_the_same_after_it`,
+  `rules::the_ball_is_watched_through_a_gap`
 - Parity: none while packets arrive.
+
+### Late packets are left out
+- Kind: design
+- What C# does: takes every packet as the newest.
+- What Rust does: a packet sent before the newest one we have is dropped. The game controller
+  sends on every network interface, so a copy can come by a longer way and bring back the command
+  before. After a silence any packet is taken, so a game controller whose clock was set back is
+  heard again after `silence_timeout`.
+- Test: `referee` test `rules::a_late_packet_does_not_bring_its_command_back`,
+  `rules::an_older_clock_is_heard_after_a_silence`
+- Parity: none for packets in order.
 
 ### A time limit of our own
 - Kind: design
@@ -137,6 +162,7 @@ are in [io.md](io.md): a missing placement position and an unknown side.
   theirs" of them. `Color` keeps the team of the last command that had one.
 - What Rust does: `GameState` carries the team where there is one, and nothing in the module knows
   which team we are.
+- Test: none; it is the type.
 - Parity: none.
 
 ## Open
