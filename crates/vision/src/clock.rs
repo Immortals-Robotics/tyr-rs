@@ -33,8 +33,8 @@
 //! between one frame and the next.
 //!
 //! A source without a fixed rate whose gaps vary by less than a millisecond passes for one
-//! with a beat, and its times are moved by a fifth of a millisecond on average: a simulator
-//! that steps by the wall clock turns [`ClockCfg::regular_frames`] off.
+//! with a beat, and its times are moved by a few tenths of a millisecond on average: a
+//! simulator that steps by the wall clock turns [`ClockCfg::regular_frames`] off.
 //!
 //! # The offset
 //!
@@ -70,9 +70,10 @@ pub struct ClockCfg {
 }
 
 /// The frames whose times bound the time of a new one, itself among them. When all of
-/// them are stamped late the time is late, so they are many more than the software takes to
-/// catch up, and few enough that an error in the period adds up to little.
-const BEAT_WINDOW: usize = 32;
+/// them are stamped late the time is late, as the stamp is, so they are more than the
+/// software takes to catch up. When the beat has moved the time is early, which no stamp
+/// is, until none of them is from before, so they are no more than that needs.
+const BEAT_WINDOW: usize = 16;
 /// A stamp a period late is told from an image left out by one of the next frames, this
 /// many at most: the software has caught up by then.
 const BEAT_TOLD: usize = 16;
@@ -130,7 +131,8 @@ impl Beat {
     /// when it was captured. Frames must come in the order they were taken.
     ///
     /// `None` is a frame without a time of its own, to be left out: the frame before it was
-    /// put on the beat that turns out to be this one's.
+    /// put on the beat that turns out to be this one's. Only a camera with a beat has such
+    /// frames.
     pub fn on_frame(&mut self, captured: SourceTime) -> Option<SourceTime> {
         let Some(before) = self.history.newest().copied() else {
             return Some(self.start(captured));
@@ -152,15 +154,17 @@ impl Beat {
         let period = self.period;
 
         // A time is late or on time, so the beats since the frame before are those that fit
-        // in, with a little room for a time that is early after all. They are counted from
-        // the line under all of the history and not from the time of the frame before:
-        // after a spell in which every stamp was late, that time is late too.
-        let since = captured - self.line() + period * BEAT_EARLY;
+        // in, with a little room for a time that is early after all. With a beat they are
+        // counted from the line under all of the history: after a spell in which every
+        // stamp was late, the line under the newest frames is late too. While the beat is
+        // looked for the period is a guess, whose error over all of the history is beats.
+        let had_beat = self.found;
+        let line = self.line(if had_beat { BEAT_HISTORY } else { BEAT_WINDOW });
+        let since = captured - line + period * BEAT_EARLY;
         let fit = (since.as_nanos() / period.as_nanos().max(1)).clamp(0, i64::from(u32::MAX));
         let mut beat = before.beat.wrapping_add(fit.max(1) as u32);
         let mut shared = false;
         if fit == 0
-            && self.found
             && let Some(frames) = self.frames_since_a_long_gap()
         {
             // Too soon for a beat of its own. A stamp a whole period late looks like an image
@@ -187,7 +191,7 @@ impl Beat {
         let time = self.history.iter().rev().take(BEAT_WINDOW).map(bound).fold(captured, SourceTime::min);
         self.found = self.has_a_beat();
         self.searched = if self.found { 0 } else { self.searched + 1 };
-        match (shared, self.found) {
+        match (shared && (had_beat || self.found), self.found) {
             (true, _) => None,
             (false, true) => Some(time),
             (false, false) => Some(captured),
@@ -210,7 +214,7 @@ impl Beat {
     }
 
     /// How many of the newest frames there are from the last one that came more than a beat
-    /// after the frame before it, if that is among the frames that bound a new one.
+    /// after the frame before it, if that is among the newest [`BEAT_TOLD`].
     fn frames_since_a_long_gap(&self) -> Option<usize> {
         let newer = self.history.iter().rev();
         let older = newer.clone().skip(1);
@@ -232,10 +236,12 @@ impl Beat {
         Some(gaps[gaps.len() / 2])
     }
 
-    /// When the newest frame was captured, by the line under the stamps of all the history.
-    fn line(&self) -> SourceTime {
+    /// When the newest frame was captured, by the line under the stamps of the newest
+    /// `frames`.
+    fn line(&self, frames: usize) -> SourceTime {
         let newest = self.history.newest().copied().unwrap_or_default();
-        let earliest = self.history.iter().map(|frame| self.late(frame)).min().unwrap_or_default();
+        let late = self.history.iter().rev().take(frames).map(|frame| self.late(frame));
+        let earliest = late.min().unwrap_or_default();
         SourceTime::from_nanos(newest.captured.as_nanos().saturating_add(earliest.as_nanos()))
     }
 
@@ -567,6 +573,74 @@ mod tests {
     }
 
     #[test]
+    fn the_count_wraps_at_a_stamp_just_under_a_period_late() {
+        // It is counted on the next beat, the first after the wrap, and nothing takes that
+        // back.
+        for seed in 0..5 {
+            let (mut stream, mut beat) = (Stream::new(seed), Beat::default());
+            for _ in 0..SETTLED {
+                beat.on_frame(stream.next(PERIOD, 12).1);
+            }
+            let mut wrapping = beat;
+            let newest = beat.history.newest().expect("frames were taken").beat;
+            for frame in wrapping.history.iter_mut() {
+                frame.beat = frame.beat.wrapping_add(u32::MAX - newest - 1);
+            }
+            stream.behind = PERIOD * 0.97 + Duration::from_millis(4);
+            for number in 0..200 {
+                let frame = stream.next(PERIOD, u32::MAX);
+                let time = beat.on_frame(frame.1);
+                assert_eq!(wrapping.on_frame(frame.1), time, "seed {seed} frame {number}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_beat_lost_in_a_long_lag_is_found_again() {
+        // The software is more than a period behind for a quarter of a second, and then
+        // catches up at once: too long ago for the late stamp to be told from an image left
+        // out, so the beat is lost. It is found again as at the start.
+        for seed in 0..20 {
+            let (mut stream, mut beat) = (Stream::new(seed), Beat::default());
+            let mut stamped = sender(START, 0.0);
+            let mut without = 0;
+            for number in 0..2000 {
+                let (taken, mut stamp) = stream.next(PERIOD, u32::MAX);
+                if (1000..=1020).contains(&number) {
+                    stamp = SourceTime::from_nanos(stamp.as_nanos() + (PERIOD * 1.05).as_nanos());
+                }
+                // The software stamps in order.
+                stamp = stamp.max(SourceTime::from_nanos(stamped.as_nanos() + 50_000));
+                stamped = stamp;
+                beat_error(&mut beat, (taken, stamp), false, PERIOD * 2.0, (seed, number));
+                without += u32::from(number >= 1000 && beat.period().is_none());
+            }
+            assert!(without <= BEAT_HISTORY as u32, "seed {seed}: {without} frames without a beat");
+        }
+    }
+
+    #[test]
+    fn a_beat_is_found_among_stamps_a_period_late() {
+        // 100 Hz, and the stalls of the league's vision computers: 9.5 ms is a stamp taken
+        // for an image left out, one frame in twelve.
+        let period = Duration::from_millis(10);
+        for seed in 0..20 {
+            let (mut stream, mut beat) = (Stream::new(seed), Beat::default());
+            let mut with = 0;
+            for _ in 0..4000 {
+                let stalled = stream.rng.below(12) == 0;
+                let (_, stamp) = stream.next(period, u32::MAX);
+                if stalled {
+                    stream.behind = stream.behind.max(Duration::from_micros(9_500));
+                }
+                beat.on_frame(SourceTime::from_nanos(stamp.as_nanos() + stream.behind.as_nanos()));
+                with += u32::from(beat.period().is_some());
+            }
+            assert!(with > 3000, "seed {seed}: a beat in {with} of 4000 frames");
+        }
+    }
+
+    #[test]
     fn a_clock_set_back_a_little_takes_no_beat_out() {
         // By less than the time between two frames, so the stamps go on rising. The first
         // one after it comes too soon, and no late stamp is to blame: the last image left
@@ -594,14 +668,14 @@ mod tests {
 
     #[test]
     fn a_beat_found_again_is_right_from_its_first_frame() {
-        for seed in 0..20 {
+        // For a while the camera takes a frame whenever it is ready.
+        for (seed, spell) in (0..20).flat_map(|seed| [(seed, 849), (seed, 1200)]) {
             let mut rng = Rng::new(seed);
             let mut beat = Beat::default();
             let mut taken = sender(START, 0.0);
             let mut found = 0;
             for number in 0..2400_u32 {
-                // For a while the camera takes a frame whenever it is ready.
-                let regular = !(800..1200).contains(&number);
+                let regular = !(800..spell).contains(&number);
                 let gap =
                     if regular { PERIOD.as_nanos() } else { 11_000_000 + i64::from(rng.below(4_000_000)) };
                 taken = SourceTime::from_nanos(taken.as_nanos() + gap);

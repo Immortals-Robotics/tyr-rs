@@ -55,28 +55,43 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
   (`vision::clock::Beat`): no later than any recent stamp plus the periods since. The period
   comes from the promptest stamps of two seconds. A camera whose stamps do not lie on a line
   keeps them, and `clock.regular_frames` turns it off.
-- Limits: a stamp a whole period late looks like an image left out. That frame is given out
-  a period late, and the frame that shows the mistake is left out, as it is on the beat
-  already given out: a stall of several periods costs a frame for each of them. A sender's
-  clock set back by less than the time between two frames looks the same, and takes out an
-  image that was left out in the 16 frames before it. A source without a fixed rate whose
-  gaps vary by less than a millisecond passes for a camera with a beat, and its times are
-  moved by 0.2 ms on average (2.7 ms at worst in a trial with random gaps): turn
-  `clock.regular_frames` off for a simulator that steps by the wall clock.
+- Limits, all in states that the three league logs show rarely or not at all:
+  - A stamp a whole period late looks like an image left out, which is far the more common
+    (one beat in five to eight has no frame; a stamp is that late 14 to 62 times a camera
+    and match). That frame is given out a period late, and the frame that shows the mistake
+    is left out, as it is on the beat already given out: a stall of several periods costs a
+    frame for each of them. The mistake shows within 16 frames or not at all: software
+    that stays a period behind for longer loses the beat, and the times are as sent until
+    it is found again, two seconds later.
+  - A sender's clock set back by less than the time between two frames looks like such a
+    stamp. It takes out an image that was left out in the 16 frames before it, and up to 15
+    frames come out most of a period early before the beat is lost.
+  - A camera that changes to two thirds, three quarters or two fifths of its rate without a
+    pause keeps the old beat, which half of its frames are still on, and the other frames
+    come out up to half an old period early. Any other change loses the beat, with up to
+    128 frames less than a period early at a slower rate, and finds the new one.
+  - A source without a fixed rate whose gaps vary by less than a millisecond passes for a
+    camera with a beat, and its times are moved by 0.2 to 0.5 ms on average (3 ms at worst
+    in a trial with random gaps): turn `clock.regular_frames` off for a simulator that steps by
+    the wall clock.
+  - Without a beat (the first two seconds, or lost) the times are as sent, also when the
+    software stamps the images that waited during a stall microseconds apart.
 - Test: `vision::clock::tests::late_frames_are_put_back_on_the_beat`,
   `an_image_left_out_is_not_a_late_frame`, `a_stamp_a_period_late_is_not_an_image_left_out`,
   `images_stamped_all_at_once_are_not_images_left_out`,
   `a_busy_spell_does_not_take_out_an_image_that_was_left_out`,
   `a_clock_set_back_a_little_takes_no_beat_out`, `a_camera_without_a_beat_keeps_its_times`,
   `a_new_rate_is_followed`, `a_beat_found_again_is_right_from_its_first_frame`,
+  `a_beat_lost_in_a_long_lag_is_found_again`, `a_beat_is_found_among_stamps_a_period_late`,
   `a_silence_starts_the_beat_anew`, `a_sender_clock_set_back_starts_the_beat_anew`,
-  `the_count_of_beats_wraps`;
+  `the_count_of_beats_wraps`, `the_count_wraps_at_a_stamp_just_under_a_period_late`;
   `vision::camera::tests::a_late_capture_time_goes_back_on_the_beat_unless_told_not_to` and
   `a_frame_on_the_beat_of_the_one_before_is_left_out`; on a
   chip of a real match, `vision::clips::a_chip_seen_by_one_camera_has_its_height` and
   `either_camera_alone_sees_the_same_chip`
-- Parity: on a recording, frames stamped late differ in time by up to a period (14 ms);
-  compare with `clock.regular_frames` off
+- Parity: on a recording, frames stamped late differ in time by up to a period (14 ms), and
+  the frames left out after a stamp a period late are not in the output; compare with
+  `clock.regular_frames` off
 
 ### A late packet is run as the newest frame
 - Kind: bug
@@ -743,10 +758,12 @@ RoboCup 2023 division A (TIGERs Mannheim against ZJUNlict) and RoboCup 2026 divi
   frame by frame (467.4 s, 2121.4 s, 3426.0 s): in each the detections move on at an even
   12 to 14 mm a frame, and the tracker's kick, like ours without the beat, starts at a frame
   stamped late.
-- Capture times are on a beat in 98 to 99 % of the frames, and after it by more than 1 ms in
-  4 to 6 % of them. The worst are at the latest that this measure can show, 15/16 of a
-  period (12.8 ms in 2026, 13.4 ms in 2023): some stamps are later than that, and are taken
-  for an image left out until the frames after them show otherwise.
+- The cameras send 57 to 65 frames a second on a beat of 70 to 73 Hz: one beat in five to
+  eight has no frame. Capture times are on a beat in 99.7 to 99.8 % of the frames (it is
+  lost 1 to 4 times a camera and match), and after it by more than 1 ms in 4 to 6 % of them.
+  The worst are at the latest that this measure can show, 15/16 of a period (12.8 ms in
+  2026, 13.4 ms in 2023): some stamps are later than that, and are taken for an image left
+  out until the frames after them show otherwise, 14 to 62 times a camera and match.
 
 What they leave open:
 
