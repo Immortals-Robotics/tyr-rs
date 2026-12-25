@@ -2,12 +2,11 @@
 //! grounded ball at a surface, evaluated with the simulator's collision kernel
 //! `v'_n = u_n + (u_n - v_n)(1 - k_n)`, `v'_t = k_t u_t + (1 - k_t) v_t`.
 
-use serde::Serialize;
-
 use super::kicks::TrackerKick;
 use super::load::{Game, Team};
 use super::stats::{self, Histogram, Summary, hypot, wrap_angle};
 use super::track::{BallSample, RobotTracks, robot_pose_at, robot_velocity_at};
+use crate::json::{Json, Object, json_fields, object};
 
 /// Velocity change between consecutive same-camera samples that flags an event [m/s].
 const JUMP: f64 = 0.5;
@@ -28,7 +27,7 @@ const MIN_TANGENT: f64 = 0.4;
 /// Goal post / wall proximity [m].
 const WALL_NEAR: f64 = 0.06;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Surface {
     Hull,
     Face,
@@ -37,18 +36,30 @@ pub(crate) enum Surface {
     Boundary,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Rebound,
     Captured,
     Other,
 }
 
+impl From<Surface> for Json {
+    fn from(surface: Surface) -> Self {
+        Self::Str(format!("{surface:?}"))
+    }
+}
+
+impl From<Outcome> for Json {
+    fn from(outcome: Outcome) -> Self {
+        Self::Str(format!("{outcome:?}"))
+    }
+}
+
 /// Closest-approach candidate: robot id, distance, ball x/y, robot x/y.
 type Approach = Option<((Team, u32), f64, f64, f64, f64, f64)>;
 
 /// One contact event.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct Contact {
     pub(crate) game: String,
     pub(crate) t: f64,
@@ -67,6 +78,23 @@ pub(crate) struct Contact {
     pub(crate) ball_speed_in: f64,
     pub(crate) ball_speed_out: f64,
 }
+
+json_fields!(Contact {
+    game,
+    t,
+    surface,
+    outcome,
+    robot,
+    phi_deg,
+    vn_in,
+    vn_out,
+    restitution,
+    k_n,
+    k_t,
+    robot_speed,
+    ball_speed_in,
+    ball_speed_out
+});
 
 fn median_velocity(ball: &[BallSample], t0: f64, t1: f64) -> Option<(f64, f64, usize)> {
     let a = ball.partition_point(|s| s.t < t0);
@@ -277,9 +305,9 @@ pub(crate) fn analyse(
     out
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct CollisionResult {
-    pub(crate) thresholds: serde_json::Value,
+    pub(crate) thresholds: Object,
     pub(crate) n_events: usize,
     pub(crate) counts: Vec<(String, String, usize)>,
     pub(crate) hull_k_n: Summary,
@@ -300,6 +328,28 @@ pub(crate) struct CollisionResult {
     pub(crate) contacts: Vec<Contact>,
     pub(crate) text: String,
 }
+
+json_fields!(CollisionResult {
+    thresholds,
+    n_events,
+    counts,
+    hull_k_n,
+    hull_k_t,
+    hull_restitution,
+    face_k_n,
+    face_k_t,
+    face_restitution,
+    face_captured_fraction,
+    hull_captured_fraction,
+    post_restitution,
+    goal_back_restitution,
+    boundary_restitution,
+    hull_e_vs_speed,
+    hist_hull_k_n,
+    hist_face_k_n,
+    contacts,
+    text
+});
 
 pub(crate) fn aggregate(contacts: Vec<Contact>) -> CollisionResult {
     let sel = |s: Surface, o: Option<Outcome>| -> Vec<&Contact> {
@@ -372,12 +422,12 @@ pub(crate) fn aggregate(contacts: Vec<Contact>) -> CollisionResult {
     text += &hist_hull_k_n.render("hull k_n histogram", 40);
     text += &hist_face_k_n.render("face k_n histogram", 40);
     CollisionResult {
-        thresholds: serde_json::json!({
+        thresholds: object! {
             "jump_mps": JUMP, "robot_r": ROBOT_R, "ball_r": BALL_R, "c2d": C2D, "contact_slack_m": CONTACT_SLACK,
             "kick_exclude_s": KICK_EXCLUDE, "v_window_s": V_WINDOW, "min_approach_mps": MIN_APPROACH,
             "min_tangent_mps": MIN_TANGENT, "wall_near_m": WALL_NEAR,
             "rebound": "relative normal out-speed > 0.15", "captured": "relative speed after < 0.3",
-        }),
+        },
         n_events: contacts.len(),
         counts: counts.into_iter().map(|((s, o), n)| (s, o, n)).collect(),
         hull_k_n,

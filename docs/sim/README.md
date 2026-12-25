@@ -415,11 +415,12 @@ cargo bench -p sim                 # the cost of a step
   (units, wheel-angle negation, spec merging, realism unpacking, the vision packet and the
   advertised ball model), the legacy grSim mapping, end-to-end UDP against a running
   simulator (`live.rs`), and the in-process step against the wire (`stack.rs`).
-- `sim-logtool` has no tests of its own. Its check is that it gives the same output as before
-  on the same well-formed log. On a damaged one it differs, because it now reads through the
-  stack's log reader and validating decoders: a message that fails validation (a referee
-  packet with a command the protocol does not have, for one) is counted as a decode error
-  and left out, and a log that ends inside a message is read up to there.
+- `sim-logtool` has tests for its command line and its JSON writer only. The check of the
+  analysis is that it gives the same output as before on the same well-formed log. On a
+  damaged one it differs, because it now reads through the stack's log reader and validating
+  decoders: a message that fails validation (a referee packet with a command the protocol does
+  not have, for one) is counted as a decode error and left out, and a log that ends inside a
+  message is read up to there.
 
 ## What is still as it came
 

@@ -2,11 +2,10 @@
 //! speed relation. Kick events come from the tracker (`kicked_ball`) and
 //! from an independent speed-jump detector on the raw ball track.
 
-use serde::Serialize;
-
 use super::load::{Game, Team};
 use super::stats::{self, Histogram, Summary, hypot, wrap_angle};
 use super::track::{BallSample, RobotTracks, robot_pose_at, robot_velocity_at};
+use crate::json::{Object, json_fields, object};
 
 /// A distinct tracker kick event (times already on the raw clock).
 #[derive(Debug, Clone, Copy)]
@@ -48,7 +47,7 @@ pub(crate) fn tracker_kicks(game: &Game) -> Vec<TrackerKick> {
 }
 
 /// One analysed kick.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct Kick {
     pub(crate) game: String,
     pub(crate) t: f64,
@@ -81,6 +80,29 @@ pub(crate) struct Kick {
     /// Found by the own detector too.
     pub(crate) own_detected: bool,
 }
+
+json_fields!(Kick {
+    game,
+    t,
+    team,
+    robot,
+    v_tracker,
+    vz_tracker,
+    chip,
+    v_peak_raw,
+    t_peak,
+    rise_frames,
+    rise_ms,
+    angle_err,
+    robot_theta,
+    robot_omega,
+    robot_v_heading,
+    v_in_normal,
+    v_in_speed,
+    ball_local,
+    clean,
+    own_detected
+});
 
 fn ball_window(track: &[BallSample], t0: f64, t1: f64) -> &[BallSample] {
     let a = track.partition_point(|s| s.t < t0);
@@ -298,9 +320,9 @@ pub(crate) fn detect_kicks(ball: &[BallSample], robots: &RobotTracks) -> Vec<f64
 }
 
 /// Aggregated kick results.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct KickResult {
-    pub(crate) thresholds: serde_json::Value,
+    pub(crate) thresholds: Object,
     pub(crate) n_tracker: usize,
     pub(crate) n_own: usize,
     pub(crate) n_tracker_matched_by_own: usize,
@@ -333,6 +355,36 @@ pub(crate) struct KickResult {
     pub(crate) kicks: Vec<Kick>,
     pub(crate) text: String,
 }
+
+json_fields!(KickResult {
+    thresholds,
+    n_tracker,
+    n_own,
+    n_tracker_matched_by_own,
+    n_own_matched_by_tracker,
+    speed_tracker_all,
+    speed_tracker_straight,
+    speed_tracker_chip,
+    speed_raw_peak_straight,
+    raw_over_tracker,
+    per_team_speed_p95,
+    angle_err_deg,
+    angle_err_deg_fast,
+    angle_err_deg_moving_ball,
+    angle_err_deg_still_ball,
+    angle_err_deg_clean,
+    angle_err_clean_hist,
+    angle_err_vs_omega_slope,
+    rise_frames,
+    rise_ms,
+    rise_hist,
+    incoming_vs_outgoing,
+    outgoing_vs_incoming_slope,
+    speed_hist,
+    angle_hist,
+    kicks,
+    text
+});
 
 pub(crate) fn aggregate(
     kicks: Vec<Kick>,
@@ -489,11 +541,11 @@ pub(crate) fn aggregate(
     text += &speed_hist.render("straight kick speed histogram [m/s]", 40);
     text += &angle_hist.render("angle error histogram [deg]", 40);
     KickResult {
-        thresholds: serde_json::json!({
+        thresholds: object! {
             "peak_window_s": PEAK_WINDOW, "incoming_window_s": INCOMING_WINDOW, "dir_min_dist_m": DIR_MIN_DIST,
             "dir_window_s": DIR_WINDOW, "detect_jump_mps": DETECT_JUMP, "detect_x_m": DETECT_X, "detect_y_m": DETECT_Y,
             "kick_separation_s": KICK_SEPARATION, "chip_if_vz_gt": 0.3,
-        }),
+        },
         n_tracker: kicks.len(),
         n_own,
         n_tracker_matched_by_own,

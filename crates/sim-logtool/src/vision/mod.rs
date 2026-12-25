@@ -14,21 +14,18 @@ mod stats;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
-use clap::Parser;
-use serde_json::{Value, json};
-
+use crate::error::Error;
+use crate::json::{Json, Object, object};
 use crate::output::{progress, report};
 use crate::reader::{LogReader, Record};
 use stats::{Binned, BinnedRate, Grid, Hist, Quantiles, Rate, Welford, r};
 
 /// Command-line arguments.
-#[derive(Debug, Parser)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct Args {
     /// Log files (`.log` or `.log.gz`).
     pub(crate) files: Vec<PathBuf>,
     /// Write the JSON report here (default: stdout summary only).
-    #[arg(long)]
     pub(crate) out: Option<PathBuf>,
 }
 
@@ -425,12 +422,12 @@ impl CamAcc {
         if dt > 0.0 && self.frames > 1 { (self.frames as f64 - 1.0) / dt } else { 0.0 }
     }
 
-    fn json(&mut self, with_coverage: bool) -> Value {
-        let mut v = json!({
+    fn json(&mut self, with_coverage: bool) -> Object {
+        let mut v = object! {
             "camera_id": self.id,
             "frames": self.frames,
             "frame_rate_hz": r(self.hz()),
-            "frame_period": {
+            "frame_period": object! {
                 "stats": self.gap.summary(),
                 "stats_excluding_gaps_over_3_periods": self.gap_clean.summary(),
                 "quantiles": self.gap_q.summary(),
@@ -438,17 +435,17 @@ impl CamAcc {
                 "zero_gaps": self.gap_zero,
                 "long_gaps_gt_1p8_period": self.gap_long,
             },
-            "t_sent_minus_t_capture": {
+            "t_sent_minus_t_capture": object! {
                 "stats": self.proc.summary(),
                 "quantiles": self.proc_q.summary(),
             },
-            "logger_recv_minus_t_sent": {
+            "logger_recv_minus_t_sent": object! {
                 "stats": self.transport.summary(),
                 "quantiles": self.transport_q.summary(),
                 "note": "logger clock has an arbitrary offset per log; only the spread is meaningful",
             },
             "frame_number_step": self.fn_step.summary(),
-            "detections": {
+            "detections": object! {
                 "empty_frames": self.empty_frames,
                 "empty_frame_ratio": r(self.empty_frames as f64 / self.frames.max(1) as f64),
                 "robot_detections": self.robot_dets,
@@ -463,7 +460,7 @@ impl CamAcc {
                 "ball_area_present": self.ball_area_present,
                 "ball_area_missing": self.ball_area_missing,
             },
-            "noise": {
+            "noise": object! {
                 "robot_x_slow": self.noise_x.summary(),
                 "robot_y_slow": self.noise_y.summary(),
                 "robot_phi_slow": self.noise_phi.summary(),
@@ -477,7 +474,7 @@ impl CamAcc {
                 "ball_area_at_rest_px": self.ball_area_noise.summary(),
                 "ball_area_at_rest_relative": self.ball_area_rel_noise.summary(),
             },
-            "dropouts": {
+            "dropouts": object! {
                 "robot_single_frame": self.robot_single_drop.summary(),
                 "robot_gap_frames_hist": self.robot_gap.summary(),
                 "robot_dropout_rate_incl_multi_frame_gaps": r(gap_rate(
@@ -489,7 +486,7 @@ impl CamAcc {
                     self.ball_gap.weighted_sum(), self.ball_dets)),
                 "ball_drop_vs_nearest_robot_dist": self.ball_drop_vs_robot_dist.summary(),
             },
-            "ball_visibility": {
+            "ball_visibility": object! {
                 "seen_vs_nearest_robot_dist": self.ball_seen_vs_robot_dist.summary(),
                 "dribbled": self.dribbled_ball_seen.summary(),
                 "free_gt_0p3m": self.free_ball_seen.summary(),
@@ -499,12 +496,12 @@ impl CamAcc {
                 "seen_vs_ball_speed": self.ball_seen_vs_speed.summary(),
                 "free_and_slow": self.ball_seen_free_at_rest.summary(),
             },
-            "completeness": {
+            "completeness": object! {
                 "robot_seen_in_region": self.robot_seen_in_region.summary(),
                 "robot_seen_in_core_region": self.robot_seen_core.summary(),
                 "robot_seen_vs_nadir_dist": self.robot_seen_vs_nadir.summary(),
             },
-            "systematic_offset_vs_tracker": {
+            "systematic_offset_vs_tracker": object! {
                 "dx": self.bias_x.summary(),
                 "dy": self.bias_y.summary(),
                 "radial_outward": self.bias_radial.summary(),
@@ -512,7 +509,7 @@ impl CamAcc {
                 "radial_vs_nadir_dist": self.bias_radial_vs_nadir.summary(),
                 "dphi": self.bias_phi.summary(),
             },
-            "ball_area": {
+            "ball_area": object! {
                 "area_px": self.area.summary(),
                 "k_px_m2": self.area_k.summary(),
                 "implied_focal_px_at_pixel_per_area_10": r(implied_focal(self.area_k.mean())),
@@ -520,9 +517,9 @@ impl CamAcc {
                 "k_vs_tracker_ball_z": self.area_k_vs_z.summary(),
                 "area_vs_tracker_ball_z": self.area_vs_z.summary(),
             },
-        });
+        };
         if with_coverage {
-            v["coverage"] = coverage_json(&self.grid);
+            v.insert("coverage".to_string(), coverage_json(&self.grid).into());
         }
         v
     }
@@ -540,7 +537,7 @@ fn implied_focal(k: f64) -> f64 {
     if denom <= 0.0 || k <= 0.0 { 0.0 } else { (k / denom).sqrt() }
 }
 
-fn coverage_json(grid: &Grid) -> Value {
+fn coverage_json(grid: &Grid) -> Object {
     let mask = grid.mask(0.02);
     let mut minx = f64::INFINITY;
     let mut maxx = f64::NEG_INFINITY;
@@ -560,13 +557,13 @@ fn coverage_json(grid: &Grid) -> Value {
         }
     }
     if cells == 0 {
-        return json!({ "cells": 0 });
+        return object! { "cells": 0 };
     }
-    json!({
+    object! {
         "cells": cells,
         "area_m2": r(cells as f64 * grid.step * grid.step),
         "bbox": [r(minx), r(miny), r(maxx), r(maxy)],
-    })
+    }
 }
 
 /// Statistics for one ordered camera pair.
@@ -628,21 +625,21 @@ impl PairAcc {
         self.gross_phi += o.gross_phi;
     }
 
-    fn json(&mut self) -> Value {
-        json!({
-            "capture_offset_s": {
+    fn json(&mut self) -> Object {
+        object! {
+            "capture_offset_s": object! {
                 "stats": self.dt.summary(),
                 "quantiles": self.dt_q.summary(),
                 "phase_hist_periods": self.dt_phase.summary(),
             },
-            "robot_pos_offset_m": {
+            "robot_pos_offset_m": object! {
                 "dx": self.dx.summary(),
                 "dy": self.dy.summary(),
                 "distance": self.dr.summary(),
                 "distance_quantiles": self.dr_q.summary(),
             },
-            "robot_phi_offset_rad": { "stats": self.dphi.summary(), "quantiles": self.dphi_q.summary() },
-            "static_only": {
+            "robot_phi_offset_rad": object! { "stats": self.dphi.summary(), "quantiles": self.dphi_q.summary() },
+            "static_only": object! {
                 "dx": self.dx_static.summary(),
                 "dy": self.dy_static.summary(),
                 "distance": self.dr_static.summary(),
@@ -650,7 +647,7 @@ impl PairAcc {
             },
             "rejected_as_mismatch": self.outliers,
             "gross_orientation_disagreements_gt_0p5rad": self.gross_phi,
-        })
+        }
     }
 }
 
@@ -741,10 +738,10 @@ impl GlobalAcc {
         self.geometry_interval.merge(&o.geometry_interval);
     }
 
-    fn json(&mut self) -> Value {
+    fn json(&mut self) -> Object {
         let rate =
             if self.robot_seconds > 0.0 { self.extra_near_robot as f64 / self.robot_seconds } else { 0.0 };
-        json!({
+        object! {
             "frames_with_multiple_balls": self.frames_multi_ball,
             "multi_ball_frames_without_tracker_match": self.multi_ball_unattributed,
             "extra_ball_detections": self.extra_balls,
@@ -763,7 +760,7 @@ impl GlobalAcc {
             "referee_command_switches": self.ref_switches,
             "processed_camera_frames": self.processed_frames,
             "frames_under_static_referee": self.static_frames,
-            "tracker_timestamp_minus_t_capture": {
+            "tracker_timestamp_minus_t_capture": object! {
                 "stats": self.tracker_lag.summary(),
                 "quantiles": self.tracker_lag_q.summary(),
             },
@@ -771,7 +768,7 @@ impl GlobalAcc {
             "geometry_changes": self.geometry_changes,
             "geometry_calibs_per_packet": self.geometry_calibs_per_packet.summary(),
             "geometry_interval_s": self.geometry_interval.summary(),
-        })
+        }
     }
 }
 
@@ -794,8 +791,8 @@ impl Calib {
         self.world.map(|w| (w[0], w[1], w[2]))
     }
 
-    fn json(&self) -> Value {
-        json!({
+    fn json(&self) -> Object {
+        object! {
             "camera_id": self.id,
             "focal_length_px": r(self.focal),
             "principal_point_px": [r(self.ppx), r(self.ppy)],
@@ -804,7 +801,7 @@ impl Calib {
             "t_m": self.t.map(r),
             "derived_camera_world_m": self.world.map(|w| w.map(r)),
             "image_px": [self.img.0, self.img.1],
-        })
+        }
     }
 }
 
@@ -916,8 +913,8 @@ impl Analyzer {
 }
 
 /// Analyse one log file.
-fn analyse(path: &Path) -> Result<LogAcc> {
-    let mut reader = LogReader::open(path).with_context(|| format!("open {}", path.display()))?;
+fn analyse(path: &Path) -> Result<LogAcc, Error> {
+    let mut reader = LogReader::open(path)?;
     let mut a = Analyzer::new(path.display().to_string());
     let mut first_ns: Option<i64> = None;
     let mut last_ns = 0i64;
@@ -1707,9 +1704,17 @@ fn wrap_pi(mut a: f64) -> f64 {
 // ---------------------------------------------------------------------------
 
 /// Overlap analysis derived from the per-camera coverage grids.
-fn overlap_json(acc: &LogAcc) -> Value {
+struct Overlap {
+    json: Object,
+    /// The simulator's `camera_overlap` [m] as the 90th percentile band width has it, 0 when
+    /// unknown.
+    from_band_p90: f64,
+}
+
+fn overlap(acc: &LogAcc) -> Overlap {
     if acc.cams.len() < 2 {
-        return json!({ "cameras": acc.cams.len(), "note": "single camera, no overlap" });
+        let json = object! { "cameras": acc.cams.len(), "note": "single camera, no overlap" };
+        return Overlap { json, from_band_p90: 0.0 };
     }
     let masks: Vec<Vec<bool>> = acc.cams.iter().map(|c| c.grid.mask(0.02)).collect();
     let grid = &acc.cams[0].grid;
@@ -1765,57 +1770,59 @@ fn overlap_json(acc: &LogAcc) -> Value {
     let bq = |f: f64| -> f64 {
         if band_x.is_empty() { 0.0 } else { band_x[((band_x.len() - 1) as f64 * f) as usize] }
     };
-    json!({
+    let from_band_p90 = r(bq(0.9) / 2.0);
+    let json = object! {
         "cameras": acc.cams.len(),
         "covered_cells": covered,
         "cells_covered_by_2plus": multi,
         "overlap_area_fraction": r(multi as f64 / covered.max(1) as f64),
-        "overlap_band_width_x_m": {
+        "overlap_band_width_x_m": object! {
             "p10": r(bq(0.10)), "p50": r(bq(0.5)), "p90": r(bq(0.9)), "max": r(bq(1.0)),
             "rows": band_x.len(),
         },
-        "manhattan_excess_m": {
+        "manhattan_excess_m": object! {
             "p50": r(q(0.5)), "p90": r(q(0.9)), "p95": r(q(0.95)), "p99": r(q(0.99)), "max": r(q(1.0)),
         },
         "implied_camera_overlap_m_from_band_p50": r(bq(0.5) / 2.0),
-        "implied_camera_overlap_m_from_band_p90": r(bq(0.9) / 2.0),
+        "implied_camera_overlap_m_from_band_p90": from_band_p90,
         "implied_camera_overlap_m_from_excess_p95": r(q(0.95) / 2.0),
-    })
+    };
+    Overlap { json, from_band_p90 }
 }
 
-fn log_json(acc: &mut LogAcc) -> Value {
-    let overlap = overlap_json(acc);
-    let cameras: Vec<Value> = acc.cams.iter_mut().map(|c| c.json(true)).collect();
-    let calib: Vec<Value> = acc.calib.values().map(Calib::json).collect();
-    let pairs: Vec<Value> = acc
+fn log_json(acc: &mut LogAcc) -> Object {
+    let overlap = overlap(acc).json;
+    let cameras: Vec<Object> = acc.cams.iter_mut().map(|c| c.json(true)).collect();
+    let calib: Vec<Object> = acc.calib.values().map(Calib::json).collect();
+    let pairs: Vec<Object> = acc
         .pairs
         .iter_mut()
         .map(|((i, j), p)| {
             let mut v = p.json();
-            v["cameras"] = json!([acc.cam_ids[*i], acc.cam_ids[*j]]);
+            v.insert("cameras".to_string(), [acc.cam_ids[*i], acc.cam_ids[*j]].into());
             v
         })
         .collect();
-    json!({
-        "file": acc.file,
+    object! {
+        "file": acc.file.clone(),
         "records": acc.records,
         "logger_span_s": r(acc.span),
-        "field_mm": acc.field.map(|f| json!({
+        "field_mm": acc.field.map(|f| object! {
             "length": f.0, "width": f.1, "goal_width": f.2,
             "boundary_width": f.3, "penalty_area_depth": f.4,
-        })),
+        }),
         "calibration": calib,
-        "tracker_sources": acc.tracker_sources,
-        "primary_tracker": acc.primary_tracker,
+        "tracker_sources": acc.tracker_sources.clone(),
+        "primary_tracker": acc.primary_tracker.clone(),
         "cameras": cameras,
         "camera_pairs": pairs,
         "coverage_overlap": overlap,
         "global": acc.global.json(),
-    })
+    }
 }
 
 /// Fold all logs into one all-cameras accumulator plus one pair accumulator.
-fn aggregate(logs: &[LogAcc]) -> (CamAcc, PairAcc, GlobalAcc, Value) {
+fn aggregate(logs: &[LogAcc]) -> (CamAcc, PairAcc, GlobalAcc, Vec<Object>) {
     let mut cam = CamAcc::new(u32::MAX);
     let mut pair = PairAcc::new();
     let mut global = GlobalAcc::new();
@@ -1823,8 +1830,8 @@ fn aggregate(logs: &[LogAcc]) -> (CamAcc, PairAcc, GlobalAcc, Value) {
     for l in logs {
         for c in &l.cams {
             cam.merge(c);
-            per_cam_rows.push(json!({
-                "file": l.file,
+            per_cam_rows.push(object! {
+                "file": l.file.clone(),
                 "camera_id": c.id,
                 "frames": c.frames,
                 "hz": r(c.hz()),
@@ -1836,17 +1843,17 @@ fn aggregate(logs: &[LogAcc]) -> (CamAcc, PairAcc, GlobalAcc, Value) {
                 "dribbled_ball_seen": r(c.dribbled_ball_seen.ratio()),
                 "free_ball_seen": r(c.free_ball_seen.ratio()),
                 "area_k_px_m2": r(c.area_k.mean()),
-            }));
+            });
         }
         for p in l.pairs.values() {
             pair.merge(p);
         }
         global.merge(&l.global);
     }
-    (cam, pair, global, json!(per_cam_rows))
+    (cam, pair, global, per_cam_rows)
 }
 
-fn recommended(cam: &mut CamAcc, pair: &mut PairAcc, global: &GlobalAcc, logs: &[LogAcc]) -> Value {
+fn recommended(cam: &mut CamAcc, pair: &mut PairAcc, global: &GlobalAcc, logs: &[LogAcc]) -> Object {
     let sigma_p = ((cam.noise_x.mean().powi(2) + cam.noise_y.mean().powi(2)) / 2.0).sqrt();
     let sigma_phi = cam.noise_phi.mean();
     let sigma_ball = cam.ball_noise.mean();
@@ -1874,10 +1881,8 @@ fn recommended(cam: &mut CamAcc, pair: &mut PairAcc, global: &GlobalAcc, logs: &
             if l.cams.len() < 2 {
                 continue;
             }
-            let v = overlap_json(l);
-            if let Some(x) = v["implied_camera_overlap_m_from_band_p90"].as_f64()
-                && x > 0.0
-            {
+            let x = overlap(l).from_band_p90;
+            if x > 0.0 {
                 w.push(x);
             }
         }
@@ -1888,7 +1893,7 @@ fn recommended(cam: &mut CamAcc, pair: &mut PairAcc, global: &GlobalAcc, logs: &
     let pair_rms = (pair.dx.rms().powi(2) + pair.dy.rms().powi(2)).sqrt();
     let per_cam_offset = pair_rms / 2f64.sqrt();
     let area_k = cam.area_k.mean();
-    json!({
+    object! {
         "stddev_robot_p": r(sigma_p),
         "stddev_robot_p_static_referee": r(
             ((cam.noise_x_static.mean().powi(2) + cam.noise_y_static.mean().powi(2)) / 2.0).sqrt()),
@@ -1931,19 +1936,19 @@ fn recommended(cam: &mut CamAcc, pair: &mut PairAcc, global: &GlobalAcc, logs: &
         "vision_processing_time": r(cam.proc.mean()),
         "frame_rate": r(hz),
         "cameras": r(ncams),
-        "ball_visibility_threshold_hint": {
+        "ball_visibility_threshold_hint": object! {
             "dribbled_seen_ratio": r(cam.dribbled_ball_seen.ratio()),
             "free_seen_ratio": r(cam.free_ball_seen.ratio()),
         },
         "focal_length_px_from_area": r(implied_focal(area_k)),
         "area_k_px_m2": r(area_k),
-    })
+    }
 }
 
 /// Entry point.
-pub(crate) fn run(args: Args) -> Result<()> {
+pub(crate) fn run(args: Args) -> Result<(), Error> {
     if args.files.is_empty() {
-        anyhow::bail!("no log files given");
+        return Err(Error::NoLogFiles);
     }
     let mut logs = Vec::new();
     for f in &args.files {
@@ -1961,7 +1966,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
     }
 
     let (mut cam, mut pair, global, per_cam_rows) = aggregate(&logs);
-    let rec = recommended(&mut cam, &mut pair, &global, &logs);
+    let rec = Json::from(recommended(&mut cam, &mut pair, &global, &logs));
 
     // stdout summary
     report(format_args!("\n=== vision calibration summary ({} logs) ===", logs.len()));
@@ -1993,14 +1998,14 @@ pub(crate) fn run(args: Args) -> Result<()> {
             ));
         }
     }
-    report(format_args!("\nrecommended: {}", serde_json::to_string_pretty(&rec)?));
+    report(format_args!("\nrecommended: {rec:#}"));
 
     if let Some(out) = &args.out {
-        let per_log: Vec<Value> = logs.iter_mut().map(log_json).collect();
-        let doc = json!({
+        let per_log: Vec<Object> = logs.iter_mut().map(log_json).collect();
+        let doc = Json::from(object! {
             "tool": "sim-logtool vision",
             "note": "units: metres, seconds, radians, pixels (raw wire units are mm/s and converted on read)",
-            "method": {
+            "method": object! {
                 "noise": "per (camera, object) 1 s windows of consecutive detections, \
                           linear-detrended; residual std is the per-frame noise. \
                           'slow' = fitted speed < 30 mm/s and < 20 mm end-to-end travel; \
@@ -2012,10 +2017,10 @@ pub(crate) fn run(args: Args) -> Result<()> {
                               filtered estimate, so it is never used as a position ground truth.",
             },
             "logs": per_log,
-            "aggregate": {
+            "aggregate": object! {
                 "all_cameras": cam.json(false),
                 "all_camera_pairs": pair.json(),
-                "global": { "merged": GlobalAcc::json(&mut global.clone()) },
+                "global": object! { "merged": GlobalAcc::json(&mut global.clone()) },
                 "per_camera_rows": per_cam_rows,
             },
             "recommended": rec,
@@ -2023,8 +2028,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
         if let Some(dir) = out.parent() {
             std::fs::create_dir_all(dir).ok();
         }
-        std::fs::write(out, serde_json::to_string_pretty(&doc)?)
-            .with_context(|| format!("write {}", out.display()))?;
+        std::fs::write(out, format!("{doc:#}")).map_err(|error| Error::Write(out.clone(), error))?;
         report(format_args!("\nwrote {}", out.display()));
     }
     Ok(())
