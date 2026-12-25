@@ -977,6 +977,43 @@ In the order of the layers: the frame, knowledge, skills, tactics.
 - Test: `soccer::tactics::placement::tests::a_pass_is_kicked_hard_enough_to_arrive`
 - Parity: placement passes are faster the longer they are.
 
+### Supporters attacked during their ball placement in our half
+- Kind: bug
+- TyrSharp: `Soccer/Plays/TheirBallPlacement.cs:24-34` at 568d84c
+- What C# does: sends every spare robot to an attacking zone wherever the ball is. The
+  placement ends with a free kick of the other team, and with the ball in our half they are
+  then out of place. C++ picked the zones by whether we defend
+  (`source/soccer/plays/their_place_ball.cpp`).
+- What Rust does: with the ball in our half the supporters take the zones that defend best,
+  as in C++.
+- Test: `soccer::plays::tests::supporters_defend_their_ball_placement_in_our_half`
+- Parity: only for their placements in our half.
+
+### We attacked while they were still taking their restart
+- Kind: bug
+- TyrSharp: `Soccer/Knowledge/Knowledge.Defense.cs:81-97` at 568d84c
+- What C# does: only the ball's place decides whether we defend. With their kickoff or free
+  kick in the other half, the team goes over to attack the moment the ball is in play,
+  although the other team has it. C++ stayed in defence for 2 s
+  (`source/soccer/helpers/calc_is_defending.cpp`).
+- What Rust does: stays in defence for `know.defense.after_their_restart`, 2 s by default,
+  from when their kickoff or free kick becomes open play.
+- Test: `soccer::know::defense::tests::after_their_restart_we_stay_in_defence_for_a_while`
+- Parity: only in those 2 s.
+
+### The attacker did not challenge an opponent at the ball
+- Kind: bug
+- TyrSharp: `Soccer/Tactics/Attacker.cs:43-47` and `:83-90` at 568d84c
+- What C# does: plans an interception for a ball that rolls, until it is slower than
+  100 mm/s. The path of a ball that an opponent dribbles or is about to kick says nothing
+  about where it will be. C++ went straight for it with an opponent within 500 mm of the ball
+  (`source/soccer/tactics/attacker.cpp`, `findKickerOpp`).
+- What Rust does: as C++, unless the ball is faster than 5 m/s, which nobody catches. It
+  goes on until the opponent is 600 mm from the ball; C++ changed between the two states
+  every tick while the ball rolled.
+- Test: `soccer::tactics::attacker::tests::an_opponent_at_the_ball_is_challenged`
+- Parity: only with an opponent that close to a rolling ball.
+
 ## Open questions
 
 Kept as in TyrSharp, for the team to decide. None blocks the port.

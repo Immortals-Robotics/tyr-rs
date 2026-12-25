@@ -32,12 +32,17 @@ pub struct Cfg {
     /// goal
     #[config(default = 100.0, unit = "mm", range = 0.0..=1000.0, step = 10.0)]
     pub goal_margin: f32,
+    /// For how long we stay in defence after the other team took a kickoff or a free kick,
+    /// wherever the ball is: it still has it then
+    #[config(default = Duration::from_secs(2), range = Duration::ZERO..=Duration::from_secs(10))]
+    pub after_their_restart: Duration,
 }
 
 /// What is known about the ball and our goal this tick.
 #[derive(Clone, Copy, Debug)]
 pub struct Defense {
-    /// The ball is in our half, with hysteresis around the halfway line.
+    /// The ball is in our half, with hysteresis around the halfway line, or the other team has
+    /// just taken a restart.
     pub is_defending: bool,
     /// The ball will cross our goal line in the goal or just beside it, if nothing stops it.
     /// False for one that comes to rest before the line.
@@ -70,6 +75,8 @@ impl Defense {
 #[repr(C)]
 pub struct Memory {
     pub is_defending: bool,
+    /// Open play goes on from a kickoff or a free kick of the other team.
+    their_restart: bool,
 }
 
 pub fn update(memory: &mut Memory, ctx: &Ctx<'_>) -> Defense {
@@ -78,6 +85,13 @@ pub fn update(memory: &mut Memory, ctx: &Ctx<'_>) -> Defense {
 
     let changes_side_at = if memory.is_defending { HALFWAY_MARGIN } else { -HALFWAY_MARGIN };
     memory.is_defending = ctx.ball_pos().x < changes_side_at;
+    match ctx.game {
+        Game::Kickoff { ours: false, .. } | Game::FreeKick { ours: false } => memory.their_restart = true,
+        Game::Running => {}
+        _ => memory.their_restart = false,
+    }
+    memory.is_defending |=
+        memory.their_restart && ctx.game == Game::Running && ctx.game_elapsed() < cfg.after_their_restart;
 
     let reach = ctx.field.goal_width / 2.0 + cfg.goal_margin;
     let shot = crossing(&ctx.ball, &ctx.world.ball_model, goal.x).filter(|shot| shot.y.abs() <= reach);
@@ -182,6 +196,43 @@ mod tests {
             assert!(at(400.0) && at(-400.0));
         }
         assert!(!at(600.0));
+    }
+
+    /// Ticks through `games`, each for a second and with the ball in the other half, and says
+    /// after how long in open play the defending ends, in tenths of a second.
+    fn defends_for(games: &[GameState]) -> usize {
+        let mut memory = Memory::default();
+        let mut scene = Scene::new();
+        scene.ball(Vec2::new(2000.0, 0.0), Vec2::ZERO);
+        let mut tick = |scene: &mut Scene, game, tenths| {
+            scene.game(game);
+            scene.world.referee.since = scene.world.time;
+            (0..tenths)
+                .take_while(|_| {
+                    let defending = update(&mut memory, &scene.ctx()).is_defending;
+                    scene.world.time += Duration::from_millis(100);
+                    defending || game != GameState::Running
+                })
+                .count()
+        };
+        for game in games {
+            tick(&mut scene, *game, 10);
+        }
+        tick(&mut scene, GameState::Running, 100)
+    }
+
+    #[test]
+    fn after_their_restart_we_stay_in_defence_for_a_while() {
+        let kickoff = |team| GameState::Kickoff { team, ready: true };
+        let free_kick = |team| GameState::FreeKick { team };
+        for game in [kickoff(THEM), free_kick(THEM)] {
+            assert_eq!(defends_for(&[GameState::Stop, game]), 20, "{game:?}");
+            // The game was stopped before it went on: that restart is over.
+            assert_eq!(defends_for(&[game, GameState::Stop]), 0, "{game:?}");
+        }
+        for game in [kickoff(US), free_kick(US), GameState::Stop] {
+            assert_eq!(defends_for(&[free_kick(THEM), GameState::Stop, game]), 0, "{game:?}");
+        }
     }
 
     #[test]

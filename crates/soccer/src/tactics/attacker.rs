@@ -8,9 +8,9 @@ use record::item::Align;
 use record::{Color, draw};
 
 use crate::ctx::{Ctx, Me};
-use crate::know::Know;
 use crate::know::attack::Decision;
 use crate::know::open_angle::CenterFilter;
+use crate::know::{Know, kicker_opp};
 use crate::order::Order;
 use crate::skills::kick::{kick_ball, one_touch, turn_and_shoot};
 use crate::skills::receive::{InterceptMem, has_imminent_impact, intercept, wait_for_ball};
@@ -33,6 +33,11 @@ const MAX_WAIT_OFFSET: f32 = 1000.0;
 /// The largest angle at the robot between where the ball comes from and where it should go
 /// for a one-touch, rad. The front is flat: beyond this the ball slips off it.
 const MAX_ONE_TOUCH_ANGLE: f32 = PI / 3.0;
+/// An opponent this close to the ball has it or is about to, mm. The robot then goes for the
+/// ball where it is: a path that the opponent will change says nothing.
+const CHALLENGE: f32 = 500.0;
+/// The robot stops challenging when the opponent is this far from the ball, mm.
+const CHALLENGE_OVER: f32 = 600.0;
 /// The ball rolls to its target by itself when its direction is off by less than this, rad.
 const ON_TARGET_ANGLE: f32 = PI / 12.0;
 
@@ -106,8 +111,11 @@ fn next_phase(ctx: &Ctx<'_>, me: &Me, direction: Angle, phase: Phase) -> Option<
     // A rolling ball that is already on its way to the target can be kicked on from behind.
     let kickable = !rolling || rolls_to_target(ctx, me, direction);
     let arriving = || ball_comes(ctx, me) && has_imminent_impact(ctx, me, None);
+    let opponent_within = |reach: f32| speed <= TOO_FAST_TO_KICK && kicker_opp(ctx, reach).is_some();
 
     match phase {
+        Phase::Start | Phase::Intercept if opponent_within(CHALLENGE) => Some(Phase::Kick),
+
         Phase::Start if kickable => Some(Phase::Kick),
         Phase::Start if arriving() => Some(Phase::Receive),
         Phase::Start => Some(Phase::Intercept),
@@ -126,6 +134,7 @@ fn next_phase(ctx: &Ctx<'_>, me: &Me, direction: Angle, phase: Phase) -> Option<
         Phase::TurnAndShoot => Some(Phase::Kick),
 
         Phase::Kick if speed > TOO_FAST_TO_KICK => Some(Phase::Intercept),
+        Phase::Kick if opponent_within(CHALLENGE_OVER) => None,
         Phase::Kick if !kickable && distance > LOST_WHILE_KICKING => Some(Phase::Intercept),
         Phase::Kick => None,
     }
@@ -234,6 +243,24 @@ mod tests {
         assert_eq!(after(&scene, Phase::Kick), Phase::Kick);
         scene.ball(Vec2::ZERO, Vec2::new(5500.0, 0.0));
         assert_eq!(after(&scene, Phase::Start), Phase::Intercept);
+    }
+
+    #[test]
+    fn an_opponent_at_the_ball_is_challenged() {
+        let mut scene = Scene::new();
+        scene.us(1, -2000.0, 0.0);
+        let mut phases = |opponent_at: f32, ball_speed: f32| {
+            // Across the field, with the opponent behind the ball.
+            scene.ball(Vec2::ZERO, Vec2::new(0.0, ball_speed));
+            scene.them(4, 0.0, -opponent_at);
+            [Phase::Start, Phase::Intercept, Phase::Kick].map(|phase| after(&scene, phase))
+        };
+        assert_eq!(phases(450.0, 2000.0), [Phase::Kick; 3]);
+        // Between the two distances the robot keeps to what it does.
+        assert_eq!(phases(550.0, 2000.0), [Phase::Intercept, Phase::Intercept, Phase::Kick]);
+        assert_eq!(phases(650.0, 2000.0), [Phase::Intercept; 3]);
+        // The opponent has shot. Nobody catches up with that.
+        assert_eq!(phases(450.0, 5500.0), [Phase::Intercept; 3]);
     }
 
     #[test]
