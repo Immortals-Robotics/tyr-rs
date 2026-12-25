@@ -1,10 +1,12 @@
 //! The window: a menu and status line at the top, the timeline at the bottom, the dock of
-//! panes between them. It owns the open session and the one time cursor.
+//! panes between them. It owns the open session, the one time cursor and the connection to
+//! the running stack.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
+use base::msg::Manual;
 use base::{Duration, TeamColor};
 use eframe::glow;
 use egui::{Color32, Key, Modifiers, RichText, Ui};
@@ -12,8 +14,10 @@ use egui_tiles::{Tile, TileId, Tiles, Tree, UiResponse};
 use record::reader::State as SessionState;
 use toml_edit::{DocumentMut, Item, Table};
 
+use crate::controls::{self, Notices};
 use crate::demo;
-use crate::panes::{self, Action, Cx, Pane, Panes, STALE, Session};
+use crate::link::{Link, View};
+use crate::panes::{self, Action, Cx, Pane, Panes, STALE, Session, Stack};
 use crate::sites::SiteFilter;
 use crate::source::Source;
 use crate::transport::{Mode, Transport};
@@ -38,7 +42,21 @@ pub struct App {
     /// A demo session that is being written.
     demo: Option<demo::Live>,
     gl: Option<Arc<glow::Context>>,
+    /// `None` when its thread could not be started.
+    link: Option<Link>,
+    /// The robots held by hand, repeated to the stack in every frame.
+    held: Manual,
+    /// Whether the last frame told the stack about held robots, so that the frame after the
+    /// last one is let go still says so.
+    holding: bool,
+    /// The recording directory the stack last reported, to notice when it starts another.
+    stack_session: String,
+    notices: Notices,
 }
+
+/// How often the window is drawn at least while it holds robots: often enough that the
+/// link never finds the orders stale.
+const HOLD_FRAME: std::time::Duration = std::time::Duration::from_millis(30);
 
 /// What to open at the start.
 pub enum Start {
@@ -50,7 +68,7 @@ pub enum Start {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, start: Start) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, start: Start, port: u16) -> Self {
         let saved = cc.storage.and_then(|storage| storage.get_string(settings::KEY));
         let doc: DocumentMut = saved.and_then(|text| text.parse().ok()).unwrap_or_default();
         let table = |name: &str| settings::table(&doc, name);
@@ -78,7 +96,13 @@ impl App {
             picking: None,
             demo: None,
             gl: cc.gl.clone(),
+            link: None,
+            held: Manual::default(),
+            holding: false,
+            stack_session: String::new(),
+            notices: Notices::default(),
         };
+        app.connect(port, &cc.egui_ctx);
         app.transport.speed = settings::get_f32(&app_table, "speed").unwrap_or(1.0).clamp(0.1, 10.0);
         match start {
             Start::Nothing => {}
@@ -119,9 +143,67 @@ impl App {
         match demo::start_live() {
             Ok(live) => {
                 self.open(&live.dir.clone(), ctx);
+                // The demo plays the stack too, on a port of its own.
+                self.connect(live.port, ctx);
                 self.demo = Some(live);
             }
             Err(error) => self.problem = Some(format!("Cannot write a demo session: {error}")),
+        }
+    }
+
+    /// Looks for a stack on `port` from now on, and forgets the one before.
+    fn connect(&mut self, port: u16, ctx: &egui::Context) {
+        self.link = None;
+        self.held = Manual::default();
+        self.holding = false;
+        self.stack_session.clear();
+        let ctx = ctx.clone();
+        match Link::start(port, move || ctx.request_repaint()) {
+            Ok(link) => self.link = Some(link),
+            Err(error) => self.problem = Some(format!("Cannot start the connection to the stack: {error}")),
+        }
+    }
+
+    /// Takes in what the link has learnt since the last frame.
+    fn poll_stack(&mut self, ctx: &egui::Context) -> View {
+        let Some(link) = &self.link else { return View::default() };
+        let view = link.view();
+        self.notices.add(link.take_refusals());
+        if let Some(due) = self.notices.expire() {
+            ctx.request_repaint_after(due);
+        }
+        if !view.connected {
+            // A stack that comes back is not handed robots it never heard of.
+            self.held.orders.clear();
+            self.holding = false;
+        }
+        let session = view.status.map(|status| status.session.as_str().to_string()).unwrap_or_default();
+        if view.status.is_some() && session != self.stack_session {
+            // The stack has begun a recording. It is shown unless the screen has a recording
+            // that somebody chose to look at instead.
+            let dir = Path::new(&session);
+            let showing = |source: &Source| same_dir(&source.dir, dir);
+            let watching = self.source.as_ref().is_none_or(|source| {
+                source.is_live() || same_dir(&source.dir, Path::new(&self.stack_session))
+            });
+            if !session.is_empty() && watching && !self.source.as_ref().is_some_and(showing) {
+                self.open(dir, ctx);
+            }
+            self.stack_session = session;
+        }
+        view
+    }
+
+    /// Repeats the held robots to the stack. Once per frame, after the panes had their say.
+    fn hold(&mut self, ctx: &egui::Context) {
+        let Some(link) = &self.link else { return };
+        let held = !self.held.orders.is_empty();
+        if held || self.holding {
+            link.hold(&self.held);
+        }
+        self.holding = held;
+        if held {
+            ctx.request_repaint_after(HOLD_FRAME);
         }
     }
 
@@ -183,6 +265,7 @@ impl eframe::App for App {
             }
         }
 
+        let view = self.poll_stack(&ctx);
         let mut menu = Menu::default();
         {
             // The index is locked for the frame; the worker waits with its next batch.
@@ -196,8 +279,22 @@ impl eframe::App for App {
                 state: source.state,
                 range: source.range(),
             });
+            let stack_dir = view.status.as_ref().map(|status| Path::new(status.session.as_str()));
+            let live = view.connected
+                && self.transport.mode == Mode::Follow
+                && session.zip(stack_dir).is_some_and(|(session, dir)| {
+                    session.is_live() && !dir.as_os_str().is_empty() && same_dir(session.dir, dir)
+                });
+            let stack = Stack {
+                link: self.link.as_ref(),
+                connected: view.connected,
+                status: view.status,
+                live,
+                held: &mut self.held,
+            };
             let mut cx = Cx {
                 session,
+                stack,
                 transport: &mut self.transport,
                 step_by: &mut self.step_by,
                 sites: &mut self.sites,
@@ -208,12 +305,24 @@ impl eframe::App for App {
             if !ctx.egui_wants_keyboard_input() {
                 shortcuts(&ctx, &mut cx, &mut menu);
             }
+            controls::keys(&ctx, &cx.stack);
             egui::Panel::top("top").show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
                     menu_bar(ui, &mut self.tree, &mut menu);
                     ui.separator();
-                    status(ui, &cx, self.source.as_ref().and_then(|source| source.problem.as_deref()));
+                    // The stack's controls keep their place at the right end; the status
+                    // takes what is left.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let port = self.link.as_ref().map(|link| link.port);
+                        controls::bar(ui, &cx.stack, port, &view.problem);
+                        ui.separator();
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let problem = self.source.as_ref().and_then(|source| source.problem.as_deref());
+                            status(ui, &cx, problem);
+                        });
+                    });
                 });
+                controls::banners(ui, &mut cx.stack, &mut self.notices);
                 if let Some(problem) = &self.problem {
                     ui.colored_label(ui.visuals().error_fg_color, problem);
                 }
@@ -229,6 +338,7 @@ impl eframe::App for App {
         if menu.open {
             self.pick_folder(&ctx);
         }
+        self.hold(&ctx);
         if menu.demo {
             self.open_demo(&ctx);
         }
@@ -265,6 +375,13 @@ impl eframe::App for App {
             panes::field::destroy(&mut self.panes.field, gl);
         }
     }
+}
+
+/// Whether two paths name one directory. Paths that cannot be resolved are compared as they
+/// are written.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let resolved = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    a == b || resolved(a) == resolved(b)
 }
 
 /// Adds the table `name` to the settings, filled by `fill`.
@@ -323,6 +440,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Home End", "The start or the end of the session"),
     ("[ ]", "Play slower or faster"),
     ("Ctrl+O", "Open a session"),
+    ("Esc", "Emergency stop of the connected stack"),
     ("F", "Fit the field to its pane (pointer over the field)"),
 ];
 

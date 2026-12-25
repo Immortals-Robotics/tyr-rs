@@ -739,21 +739,22 @@ mod tests {
         let mut state = demo("config-tree", 1.0);
         let rows = names(&state);
         assert_eq!(rows[..5], ["- shell", "  tick_rate", "  teams", "  - network", "    vision"]);
-        assert_eq!(rows[5..7], ["- soccer", "  name"], "declared after the groups of soccer");
-        assert_eq!(rows.len(), 12 + 9);
+        assert_eq!(rows[5..8], ["  - safety", "    manual_timeout", "    manual_ignores_halt"]);
+        assert_eq!(rows[8..10], ["- soccer", "  name"], "declared after the groups of soccer");
+        assert_eq!(rows.len(), 14 + 10);
 
         state.closed.extend(["soccer".to_string(), "vision.ball".to_string()]);
         rebuild(&mut state);
         let rows = names(&state);
-        assert_eq!(rows[5..], ["+ soccer", "- vision", "  merge_distance", "  + ball"]);
-        assert!(matches!(state.rows[5], Row::Group { values: 7, modified: 0, .. }), "{:?}", state.rows[5]);
-        assert!(matches!(state.rows[6], Row::Group { values: 2, modified: 1, .. }));
+        assert_eq!(rows[8..], ["+ soccer", "- vision", "  merge_distance", "  + ball"]);
+        assert!(matches!(state.rows[8], Row::Group { values: 7, modified: 0, .. }), "{:?}", state.rows[8]);
+        assert!(matches!(state.rows[9], Row::Group { values: 2, modified: 1, .. }));
     }
 
     #[test]
     fn filters_leave_what_was_asked_for() {
         let mut state = demo("config-filter", 10.0);
-        assert_eq!((state.passing, state.modified, state.changed), (12, 2, 3));
+        assert_eq!((state.passing, state.modified, state.changed), (14, 2, 3));
         state.only_modified = true;
         rebuild(&mut state);
         assert_eq!(

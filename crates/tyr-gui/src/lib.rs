@@ -15,9 +15,11 @@
 
 pub mod app;
 pub mod cfg;
+pub mod controls;
 pub mod demo;
 pub mod index;
 pub mod layout;
+pub mod link;
 pub mod numfmt;
 pub mod panes;
 pub mod settings;
@@ -44,7 +46,8 @@ const USAGE: &str = "\
 Usage: tyr-gui [PATH] [options]
 
   PATH          a recorded session, or a directory of sessions (default: sessions)
-  --demo        show a made-up session that keeps growing, as a running stack's does
+  --demo        show a made-up session that keeps growing, with a made-up stack to control
+  --port N      the control port of the stack on this machine (default: 5680)
   --write-demo DIR
                 write two minutes of the made-up session into the new directory DIR
   --help, -h    show this text
@@ -54,6 +57,7 @@ Usage: tyr-gui [PATH] [options]
 /// Runs the viewer with the arguments of the command line, the program name left out.
 pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
     let mut start = Start::Nothing;
+    let mut port = base::msg::control::PORT;
     let mut args = args;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -62,6 +66,13 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
                 return say(concat!("tyr-gui ", env!("CARGO_PKG_VERSION")), ExitCode::SUCCESS);
             }
             Some("--demo") => start = Start::Demo,
+            Some("--port") => {
+                let given = args.next().and_then(|port| port.to_str()?.parse().ok());
+                let Some(given) = given.filter(|port| *port != 0) else {
+                    return say("tyr-gui: --port needs a number from 1 to 65535", ExitCode::from(2));
+                };
+                port = given;
+            }
             Some("--write-demo") => {
                 let Some(dir) = args.next().map(PathBuf::from) else {
                     return say("tyr-gui: --write-demo needs a directory", ExitCode::from(2));
@@ -93,7 +104,7 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-    match eframe::run_native("tyr-gui", options, Box::new(|cc| Ok(Box::new(App::new(cc, start))))) {
+    match eframe::run_native("tyr-gui", options, Box::new(|cc| Ok(Box::new(App::new(cc, start, port))))) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => say(&format!("tyr-gui: cannot open a window: {error}"), ExitCode::FAILURE),
     }

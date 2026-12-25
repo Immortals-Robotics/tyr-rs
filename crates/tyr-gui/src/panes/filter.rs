@@ -679,7 +679,10 @@ mod tests {
         assert_eq!(tree.crates.len(), 1);
         assert_eq!((tree.crates[0].name.as_str(), tree.crates[0].files.len()), ("tyr-gui", 1));
         let file = &tree.crates[0].files[0];
-        assert_eq!((file.name.as_str(), file.path.as_str()), ("demo.rs", "crates/tyr-gui/src/demo.rs"));
+        assert_eq!(
+            (file.name.as_str(), file.path.as_str()),
+            ("demo/mod.rs", "crates/tyr-gui/src/demo/mod.rs")
+        );
         assert!(file.leaves.is_sorted_by_key(|leaf| kind_order(leaf.kind)));
         for pair in file.leaves.windows(2).filter(|pair| pair[0].kind == pair[1].kind) {
             assert!(pair[0].name <= pair[1].name);

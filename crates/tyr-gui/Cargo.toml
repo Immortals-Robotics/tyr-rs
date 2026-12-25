@@ -16,6 +16,7 @@ doc = false
 base.workspace = true
 config.workspace = true
 record.workspace = true
+io.workspace = true
 eframe.workspace = true
 egui.workspace = true
 egui_plot.workspace = true

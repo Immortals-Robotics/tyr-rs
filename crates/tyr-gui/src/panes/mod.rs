@@ -2,16 +2,20 @@
 //!
 //! A pane is a module with a `State` of plain data and a function
 //! `ui(ui, cx, state)`. It reads the session through [`Cx`], moves through time only
-//! through [`Cx::transport`], and asks for anything outside itself with an [`Action`].
+//! through [`Cx::transport`], tells the running stack what to do only through [`Cx::stack`],
+//! and asks for anything else outside itself with an [`Action`].
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use base::msg::Manual;
+use base::msg::control::{Request, Status};
 use base::{TeamColor, Timestamp};
 use eframe::glow;
 use record::reader::{Reader, State as SessionState, StreamId};
 
 use crate::index::Index;
+use crate::link::Link;
 use crate::sites::SiteFilter;
 use crate::transport::Transport;
 use crate::widgets::centred_note;
@@ -135,9 +139,39 @@ pub enum Action {
     RevealSite(u32),
 }
 
+/// The running stack, as a pane sees it for one frame.
+pub struct Stack<'a> {
+    pub link: Option<&'a Link>,
+    pub connected: bool,
+    /// The newest status. `None` without a stack, and for a moment after it was found.
+    pub status: Option<Status>,
+    /// The session on the screen is the one the stack is recording and the cursor follows
+    /// it, so what is shown is what is happening. A control that acts on what is shown, such
+    /// as sending a robot to a point of the field, is offered only then.
+    pub live: bool,
+    /// The robots held by hand and their orders. A pane changes it; the window repeats it to
+    /// the stack for as long as it is drawn, and shows it whichever pane is in front.
+    pub held: &'a mut Manual,
+}
+
+impl<'a> Stack<'a> {
+    /// No stack: what a pane sees of a recording that nobody is writing.
+    pub fn none(held: &'a mut Manual) -> Self {
+        Self { link: None, connected: false, status: None, live: false, held }
+    }
+
+    /// Sends `request` at once. A refusal is shown by the window.
+    pub fn send(&self, request: Request) {
+        if let Some(link) = self.link {
+            link.send(request);
+        }
+    }
+}
+
 pub struct Cx<'a> {
     /// `None` while no session is open.
     pub session: Option<Session<'a>>,
+    pub stack: Stack<'a>,
     pub transport: &'a mut Transport,
     /// The stream whose ticks the step keys go by. `None` steps by the first stream.
     pub step_by: &'a mut Option<(u8, Option<TeamColor>)>,
