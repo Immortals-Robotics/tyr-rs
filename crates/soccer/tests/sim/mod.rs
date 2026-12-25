@@ -105,6 +105,7 @@ impl Sim {
         let input = Input {
             tick: info,
             world: &self.world,
+            world_arrival: None,
             team: US,
             feedback: &self.feedback,
             manual: &self.manual,

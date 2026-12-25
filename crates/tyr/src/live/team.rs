@@ -244,7 +244,8 @@ mod tests {
                 let order = ManualOrder::GoTo { target: Vec2::splat(tick as f32 + 100.0), facing };
                 manual.orders.insert(RobotId::from_index(i), order);
             }
-            shared.world.publish(&World { frame, packet_arrival: Some(now), published: Some(now) });
+            let at = Some(now);
+            shared.world.publish(&World { frame, packet_arrival: at, frame_arrival: at, published: at });
             shared.manual.publish(&manual);
             if tick % 10 == 0 {
                 shared.filters.publish(Default::default());

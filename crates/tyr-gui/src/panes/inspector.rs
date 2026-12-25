@@ -313,6 +313,7 @@ impl<'a> Walk<'a> {
             ("dt", span(record.dt)),
             ("world", record.world.map_or_else(none, |id| plain(id.to_string()))),
             ("packet_arrival", record.packet_arrival.map_or_else(none, time)),
+            ("frame_arrival", record.frame_arrival.map_or_else(none, time)),
             ("world_published", record.world_published.map_or_else(none, time)),
             ("commands_sent", record.commands_sent.map_or_else(none, time)),
             ("packet to tick start", since_packet(Some(record.start))),

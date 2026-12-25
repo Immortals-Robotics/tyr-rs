@@ -66,7 +66,7 @@
 //! 1, for people: each that is not at its default, under `sim`, the seed included.
 
 use base::field::Division;
-use base::ids::TeamColor;
+use base::ids::{RobotId, TeamColor};
 use base::msg::shell::Operator;
 use base::msg::{Commands, Feedback, Manual};
 use base::time::{Duration, Timestamp};
@@ -85,7 +85,7 @@ use sim_net::datagrams::{self, Datagrams};
 pub use sim::adapter::{BallTruth, Event, Truth};
 
 use crate::headless::{Headless, referee_packet};
-use crate::modules::Modules;
+use crate::modules::{Modules, Roles};
 use crate::safety::{PanicCount, SharedLatch, check_at_link};
 use crate::shell_cfg::Cfg;
 use crate::streams::Source;
@@ -129,6 +129,8 @@ pub struct Scenario {
     /// What the referee says and when, in time since the start and in any order. Before the first of
     /// these there is no referee, and with none there never is one.
     pub referee: Vec<(Duration, RefereeOrder)>,
+    /// What else its packets say from the first one on. Orders can change it.
+    pub referee_setup: RefereeSetup,
     pub duration: Duration,
     /// The real vision, referee and AI, or the stand-ins that the shell's own tests use.
     pub modules: Modules,
@@ -145,6 +147,7 @@ impl Default for Scenario {
             robots: Default::default(),
             ball: Some(Vec2::ZERO),
             referee: vec![],
+            referee_setup: RefereeSetup::default(),
             duration: Duration::from_secs(10),
             modules: Modules::Real,
         }
@@ -158,11 +161,34 @@ pub struct Placed {
     pub angle: Angle,
 }
 
+/// What the referee's packets say beside the command.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RefereeSetup {
+    /// The robot that each team named as its keeper, by [`TeamColor::index`]. It need not be on the
+    /// field.
+    pub keeper: [RobotId; 2],
+    /// How many robots each team may have on the field, by [`TeamColor::index`].
+    pub allowed: [u8; 2],
+    /// The time that a team has for a kickoff, a penalty, a free kick or a ball placement. The
+    /// packets count it down from the command on, and below zero. It starts again at the normal
+    /// start of a kickoff or a penalty. `None` leaves the time out of the packets.
+    pub action_time: Option<Duration>,
+}
+
+/// Robot 0 keeps both goals, eleven robots are allowed, and there is no action time.
+impl Default for RefereeSetup {
+    fn default() -> Self {
+        Self { keeper: [RobotId::from_index(0); 2], allowed: [11; 2], action_time: None }
+    }
+}
+
 /// What a test can have the referee say. It is no game controller: it calls no fouls, keeps no
 /// score, and does not notice when something is done.
 ///
-/// All but `PositiveHalf` are the league's commands. The referee sends a packet at once for each order
-/// and goes on sending the newest state every 25 ms.
+/// Down to `BallPlacement` they are the league's commands. The others are no new command, and what
+/// they change stays so. The referee sends a packet at once for each order and goes on sending the
+/// newest state every 25 ms. Before the first command the packets say halt, as those of a game
+/// controller do when it starts.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RefereeOrder {
     Halt,
@@ -177,10 +203,16 @@ pub enum RefereeOrder {
     Timeout(TeamColor),
     /// The team has to bring the ball to this place.
     BallPlacement(TeamColor, Vec2),
-    /// This team has its goal on the +x side from now on. It is no new command, and it moves no
-    /// robot. Until the first one yellow has it, as in [`line_up`]. Before the first command the
-    /// packet says halt, as a game controller does when it starts.
+    /// This team has its goal on the +x side from now on. It moves no robot. Until the first one yellow
+    /// has it, as in [`line_up`].
     PositiveHalf(TeamColor),
+    /// See [`RefereeSetup::keeper`].
+    Keeper(TeamColor, RobotId),
+    /// See [`RefereeSetup::allowed`]. A yellow card takes one away.
+    Allowed(TeamColor, u8),
+    /// See [`RefereeSetup::action_time`]. It holds for the commands after this order, so it goes
+    /// before the free kick that it is meant for.
+    ActionTime(Option<Duration>),
 }
 
 /// A run between two steps. A test may read and change what is public here.
@@ -201,6 +233,9 @@ pub struct Run {
     /// What each team sent after the last tick, in the world frame. It reaches the simulator in the next
     /// step.
     pub commands: [Commands; 2],
+    /// The role that each team's AI gave to each robot in the last tick, with the places in it in the
+    /// world frame. `None` when the AI did not run or panicked, and for a stand-in.
+    pub roles: [Option<Roles>; 2],
     /// The time of the last tick.
     pub now: Timestamp,
     end: Timestamp,
@@ -247,11 +282,12 @@ pub fn start(scenario: &Scenario, jobs: Jobs, mut rec: Option<Producer>) -> Run 
         latch: SharedLatch::default(),
         feedback: TeamColor::BOTH.map(|team| Feedback { team, ..Feedback::default() }),
         commands: TeamColor::BOTH.map(|team| Commands { team, ..Commands::default() }),
+        roles: [None; 2],
         now: START,
         end: START + scenario.duration,
         period: scenario.cfg.shell.tick_period(),
         play: scenario.play,
-        referee: Referee::new(&scenario.referee),
+        referee: Referee::new(&scenario.referee, scenario.referee_setup),
         silent_at: START + SILENCE,
         panics: Default::default(),
         out: Output::default(),
@@ -355,6 +391,7 @@ fn tick(run: &mut Run, team: TeamColor, cfg: &Cfg) {
     if out.panic.is_some() {
         run.latch.tick_panicked(&mut run.panics[1 + i], now, safety);
     }
+    run.roles[i] = out.roles;
     run.commands[i] = check_at_link(&out.arbitrated.commands, run.latch.get(), now, safety);
 }
 
@@ -371,11 +408,14 @@ struct Referee {
     command_time: Timestamp,
     place: Option<Vec2>,
     positive_half: TeamColor,
+    setup: RefereeSetup,
+    /// When the time for the action of the command is up, if it has one.
+    action_end: Option<Timestamp>,
     bytes: Vec<u8>,
 }
 
 impl Referee {
-    fn new(script: &[(Duration, RefereeOrder)]) -> Self {
+    fn new(script: &[(Duration, RefereeOrder)], setup: RefereeSetup) -> Self {
         let at = |&(time, order): &(Duration, RefereeOrder)| (START + time.max(Duration::ZERO), order);
         let mut orders: Vec<_> = script.iter().map(at).collect();
         // Stable, so orders of the same time keep theirs.
@@ -389,6 +429,8 @@ impl Referee {
             counter: 0,
             place: None,
             positive_half: TeamColor::Yellow,
+            setup,
+            action_end: None,
             bytes: vec![],
         }
     }
@@ -411,6 +453,11 @@ impl Referee {
         let mut packet = referee_packet(self.command, stage, self.counter, self.command_time, now);
         packet.designated_position = self.place.map(|place| Point { x: place.x, y: place.y });
         packet.blue_team_on_positive_half = Some(self.positive_half == TeamColor::Blue);
+        for (i, team) in [&mut packet.yellow, &mut packet.blue].into_iter().enumerate() {
+            team.goalkeeper = self.setup.keeper[i].get().into();
+            team.max_allowed_bots = Some(self.setup.allowed[i].into());
+        }
+        packet.current_action_time_remaining = self.action_end.map(|end| (end - now).as_nanos() / 1000);
         self.bytes.clear();
         packet.encode(&mut self.bytes).expect("a vector grows as needed");
         (now, &self.bytes)
@@ -419,6 +466,21 @@ impl Referee {
     fn obey(&mut self, order: RefereeOrder, now: Timestamp) {
         let of = |team, yellow, blue| if team == TeamColor::Yellow { yellow } else { blue };
         let mut place = None;
+        let prepared = matches!(
+            self.command,
+            Command::PrepareKickoffYellow
+                | Command::PrepareKickoffBlue
+                | Command::PreparePenaltyYellow
+                | Command::PreparePenaltyBlue
+        );
+        let timed = match order {
+            RefereeOrder::Kickoff(_)
+            | RefereeOrder::Penalty(_)
+            | RefereeOrder::FreeKick(_)
+            | RefereeOrder::BallPlacement(..) => true,
+            RefereeOrder::NormalStart => prepared,
+            _ => false,
+        };
         self.command = match order {
             RefereeOrder::Halt => Command::Halt,
             RefereeOrder::Stop => Command::Stop,
@@ -440,10 +502,23 @@ impl Referee {
                 self.positive_half = team;
                 return;
             }
+            RefereeOrder::Keeper(team, id) => {
+                self.setup.keeper[team.index()] = id;
+                return;
+            }
+            RefereeOrder::Allowed(team, count) => {
+                self.setup.allowed[team.index()] = count;
+                return;
+            }
+            RefereeOrder::ActionTime(time) => {
+                self.setup.action_time = time;
+                return;
+            }
         };
         self.place = place;
         self.counter += 1;
         self.command_time = now;
+        self.action_end = self.setup.action_time.filter(|_| timed).map(|time| now + time);
     }
 }
 
@@ -512,12 +587,13 @@ mod tests {
     fn the_referee_sends_every_order_once_and_repeats_itself() {
         let ms = Duration::from_millis;
         let place = Vec2::new(-1500.0, 250.0);
-        let mut referee = Referee::new(&[
+        let script = [
             (ms(60), RefereeOrder::NormalStart),
             (ms(10), RefereeOrder::PositiveHalf(TeamColor::Blue)),
             (ms(60), RefereeOrder::BallPlacement(TeamColor::Yellow, place)),
             (ms(10), RefereeOrder::Kickoff(TeamColor::Yellow)),
-        ]);
+        ];
+        let mut referee = Referee::new(&script, RefereeSetup::default());
         let mut sent = vec![];
         while referee.next() <= START + ms(90) {
             let (at, bytes) = referee.send();
@@ -545,6 +621,6 @@ mod tests {
             (85, BallPlacement { team }, 3, 60, Some(place)),
         ];
         assert_eq!(sent, expected);
-        assert_eq!(Referee::new(&[]).next(), Timestamp::MAX);
+        assert_eq!(Referee::new(&[], RefereeSetup::default()).next(), Timestamp::MAX);
     }
 }

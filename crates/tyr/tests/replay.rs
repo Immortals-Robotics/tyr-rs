@@ -15,7 +15,9 @@ use base::msg::shell::{Arbitrated, HaltCause, Operator};
 use base::msg::{Commands, Facing, Feedback, GameState, ManualOrder, WorldFrame};
 use base::rng::Rng;
 use base::time::{Duration, Timestamp};
-use common::{Dir, SIZE, START, STEPS, TICKS, YELLOW, at, detections, record_scenario, record_scenario_of};
+use common::{
+    Dir, SIZE, START, STEPS, TICKS, YELLOW, at, detections, record_scenario, record_scenario_of, recording,
+};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use jobs::Jobs;
@@ -26,7 +28,7 @@ use record::reader::{Body, Entry, Reader, State, StreamId};
 use record::recorder::Producer;
 use record::store::{ConfigPart, TickRecord, Writer};
 use tyr::headless::{referee_packet, vision_packet};
-use tyr::modules::Modules;
+use tyr::modules::{Modules, Roles};
 use tyr::pipeline::{
     Perception, Team, TeamInput, TeamOutput, World, perception_packet, perception_record, perception_step,
     team_record, team_step,
@@ -220,6 +222,8 @@ fn copy_edited(from: &Path, to: &Path, keep: impl Fn(&Entry<'_>) -> bool, edit: 
                     writer.message(source, team, key, time, &value).unwrap();
                 } else if let Ok(value) = message.read::<Commands>() {
                     writer.message(source, team, key, time, &value).unwrap();
+                } else if let Ok(value) = message.read::<Roles>() {
+                    writer.message(source, team, key, time, &value).unwrap();
                 } else if let Ok(value) = message.read::<Arbitrated>() {
                     writer.message(source, team, key, time, &value).unwrap();
                 } else if let Ok(value) = message.read::<Operator>() {
@@ -405,6 +409,48 @@ fn a_session_with_gaps_replays_the_rest() {
     let report = gap("ticks", &|entry| matches!(entry.body, Body::Tick(_)));
     assert_eq!((report.compared, report.perception_ticks), (0, 0));
     assert!(report.to_string().ends_with("nothing to compare with"), "{report}");
+}
+
+/// Prevents: the AI sees another age of its world in replay than it did live. The arrival differs from
+/// that of the newest packet and from the time of the step here, so that no other time will do.
+#[test]
+fn the_ai_is_told_when_its_world_arrived() {
+    const TICKS: i64 = 30;
+    /// A step that had no frame.
+    const LOST: u64 = 20;
+    let root = Dir::new("replay-arrival");
+    let (mut h, recorder, dir) = recording(&root.0, Jobs::inline(), Modules::StandIn);
+    for i in 0..TICKS {
+        let now = at(10 * i);
+        if i % 3 == 0 {
+            let packet = vision_packet(0, i as u32, now - Duration::from_millis(4), &[], &detections(0));
+            h.feed(Source::Vision, now - Duration::from_millis(4), &packet.encode_to_vec());
+        }
+        let packet = referee_packet(Command::ForceStart, Stage::NormalFirstHalf, 1, START, now);
+        h.feed(Source::Referee, now - Duration::from_millis(1), &packet.encode_to_vec());
+        let arrival = at(30 * (i / 3) - 4);
+        assert_eq!(h.perceive(now).unwrap().frame_arrival, Some(arrival));
+        for team in TeamColor::BOTH {
+            let feedback = Feedback { team, ..Feedback::default() };
+            let out = h.tick_team(team, now, &Operator::playing(team), &feedback);
+            let force = out.commands.unwrap().robots.get(common::id(0)).unwrap().dribbler.unwrap().force;
+            let expected = 0.1 * (now - arrival).as_secs_f32() + 0.5 * (i % 2) as f32;
+            assert!((force - expected).abs() < 1e-6, "{force} {expected}");
+        }
+    }
+    recorder.stop().1.unwrap();
+    let report = replay(&dir, &OPTIONS);
+    assert!(report.passed(), "{report}");
+    assert_eq!(report.hash, h.hash());
+
+    // Without the step that made it, the teams get the recorded world.
+    let copy = root.0.join("copy");
+    copy_some(&dir, &copy, |entry| {
+        !(matches!(entry.body, Body::Tick(_)) && entry.source == Module::Vision as u8 && entry.key == LOST)
+    });
+    let report = replay(&copy, &OPTIONS);
+    assert_eq!((report.missing, report.mismatches), (3, 0), "the tick and a world for each team: {report}");
+    assert_eq!(report.team_ticks, [TICKS as u64; 2]);
 }
 
 /// In the live stack perception and the teams run at the same time. A team can start before
@@ -772,14 +818,23 @@ fn the_command_reports_and_checks() {
     };
     let (code, text) = tyr(&dir, &["--check"]);
     assert_eq!(code, Some(0), "{text}");
-    // The three that a panic cost the stand-ins are there.
-    let outputs = OUTPUTS + 3;
+    // The three that a panic cost the stand-ins are there, and roles with every set of commands.
+    let outputs = OUTPUTS + 3 + 2 * TICKS - 30;
     assert!(text.contains(&format!("all {outputs} outputs are the same")), "{text}");
     assert!(text.contains(&format!("{hash:016x}")), "{text}");
 
     let (code, text) = tyr(&dir, &["--config", config.to_str().unwrap()]);
     assert_eq!(code, Some(0), "differences are expected with another configuration: {text}");
     assert!(text.contains("outputs differ, the first is the Arbitrated of soccer yellow tick 1"), "{text}");
+
+    // Roles that are not there are missed, and in ticks that are not there nobody misses them.
+    let options = Options { modules: Modules::Real, ..OPTIONS };
+    let copy = root.0.join("roles");
+    copy_some(&dir, &copy, |entry| !(is_message(entry, "Roles") && entry.key == 130));
+    let report = replay(&copy, &options);
+    let first = report.first_missing.unwrap();
+    assert_eq!((report.missing, first.what, first.tick), (2, "Roles", 130));
+    assert_eq!((report.compared, report.mismatches), (outputs - 2, 0));
 
     let gaps = root.0.join("gaps");
     copy_some(&dir, &gaps, |entry| !matches!(entry.body, Body::Input(_)));

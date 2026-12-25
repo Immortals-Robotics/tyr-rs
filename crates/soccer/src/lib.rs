@@ -31,7 +31,7 @@ pub mod tactics;
 pub(crate) mod testing;
 
 use base::msg::{CommandOwner, Commands, Feedback, Kick, Manual, RobotCommand, TickInfo, WorldFrame};
-use base::{Angle, MAX_ROBOTS, Record, RobotArray, RobotId, TeamColor, Vec2};
+use base::{Angle, MAX_ROBOTS, Record, RobotArray, RobotId, TeamColor, Timestamp, Vec2};
 use jobs::Jobs;
 use nav::Request;
 use record::draw;
@@ -49,6 +49,9 @@ pub struct Input<'a> {
     pub tick: TickInfo,
     /// The newest world, turned so that our goal is at -x.
     pub world: &'a WorldFrame,
+    /// When the newest camera frame behind `world` arrived, on the stack's clock; `None` when
+    /// unknown.
+    pub world_arrival: Option<Timestamp>,
     /// The team this AI plays for.
     pub team: TeamColor,
     /// What our robots report about themselves.

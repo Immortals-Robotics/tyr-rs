@@ -6,7 +6,7 @@ mod common;
 use base::field::Division;
 use base::ids::{RobotId, TeamColor};
 use base::msg::shell::StopReason;
-use base::msg::{Facing, GameState, ManualOrder};
+use base::msg::{Facing, GameState, ManualOrder, RefereeState};
 use base::rng::Rng;
 use base::{Angle, Duration, RobotArray, Vec2};
 use common::{BLUE, Dir, SIZE, YELLOW, id};
@@ -19,8 +19,8 @@ use tyr::modules::Modules;
 use tyr::replay::{self, Options};
 use tyr::shell_cfg::Cfg;
 use tyr::simdrive::{
-    CONFIG_VERSION, Placed, RefereeOrder, Run, START, Scenario, Truth, hash, line_up, panics, start, step,
-    truth,
+    CONFIG_VERSION, Placed, RefereeOrder, RefereeSetup, Run, START, Scenario, Truth, hash, line_up, panics,
+    start, step, truth,
 };
 use tyr::streams::HEADLESS_ROOM;
 use tyr::{guard, session};
@@ -97,6 +97,7 @@ fn play(run: &mut Run, seed: u64) -> Truth {
         }
     }
     assert_eq!((run.now, panics(run)), (START + ms(3000), 0));
+    assert_eq!(run.roles, [None; 2], "a stand-in has none");
     truth(run)
 }
 
@@ -294,6 +295,125 @@ fn the_game_follows_the_script() {
         }
         assert_eq!(run.now, START + ms(4000), "to the end and not beyond");
     });
+}
+
+/// Runs to the end of a script with an order every 100 ms. Returns the referee's state as the stack saw
+/// it 30 ms after each, in which time another packet came.
+fn referee_after_each(orders: &[RefereeOrder], setup: RefereeSetup, modules: Modules) -> Vec<RefereeState> {
+    let script = orders.iter().enumerate().map(|(i, &order)| (ms(100 * i as i64), order));
+    let scenario = Scenario {
+        referee: script.collect(),
+        referee_setup: setup,
+        modules,
+        robots: line_up(Division::B, 3),
+        ..Scenario::default()
+    };
+    let mut run = start(&scenario, Jobs::inline(), None);
+    let mut seen = vec![];
+    for i in 0..orders.len() as i64 {
+        run_to(&mut run, ms(100 * i + 30));
+        seen.push(run.headless.world.frame.referee);
+    }
+    assert_eq!(panics(&run), 0);
+    seen
+}
+
+#[test]
+fn the_referee_names_keepers_and_how_many_may_play() {
+    for modules in [Modules::StandIn, Modules::Real] {
+        // Nobody on the field has the number 9.
+        let setup = RefereeSetup { keeper: [id(2), id(9)], allowed: [6, 8], ..RefereeSetup::default() };
+        let orders = [
+            RefereeOrder::Stop,
+            RefereeOrder::Keeper(YELLOW, id(15)),
+            RefereeOrder::Allowed(BLUE, 7),
+            RefereeOrder::Halt,
+            RefereeOrder::Keeper(BLUE, id(0)),
+            RefereeOrder::Allowed(YELLOW, 0),
+        ];
+        let seen = referee_after_each(&orders, setup, modules);
+        let said = |state: &RefereeState| {
+            (state.goalkeepers.map(|keeper| keeper.unwrap().get()), state.max_robots.map(|n| n.unwrap()))
+        };
+        let expected = [
+            ([2, 9], [6, 8]),
+            ([15, 9], [6, 8]),
+            ([15, 9], [6, 7]),
+            ([15, 9], [6, 7]),
+            ([15, 0], [6, 7]),
+            ([15, 0], [0, 7]),
+        ];
+        assert_eq!(seen.iter().map(said).collect::<Vec<_>>(), expected, "{modules:?}");
+        // These orders are no commands.
+        assert_eq!([seen[1].since, seen[2].since], [seen[0].since; 2]);
+        assert_eq!(seen[5].since, seen[3].since);
+
+        let seen = referee_after_each(&[RefereeOrder::Stop], RefereeSetup::default(), modules);
+        assert_eq!(said(&seen[0]), ([0, 0], [11, 11]), "unless told otherwise");
+    }
+}
+
+#[test]
+fn the_referee_counts_the_action_time_down() {
+    for modules in [Modules::StandIn, Modules::Real] {
+        let orders = [
+            RefereeOrder::FreeKick(YELLOW),
+            RefereeOrder::Stop,
+            RefereeOrder::Kickoff(BLUE),
+            // It starts again.
+            RefereeOrder::NormalStart,
+            // For the next command, and not for this one.
+            RefereeOrder::ActionTime(Some(ms(5000))),
+            RefereeOrder::BallPlacement(BLUE, Vec2::ZERO),
+            RefereeOrder::PositiveHalf(BLUE),
+            RefereeOrder::ForceStart,
+            RefereeOrder::Penalty(BLUE),
+            // Nothing was prepared when the last of these comes.
+            RefereeOrder::Stop,
+            RefereeOrder::NormalStart,
+            RefereeOrder::ActionTime(None),
+            RefereeOrder::FreeKick(BLUE),
+        ];
+        let setup = RefereeSetup { action_time: Some(ms(110)), ..RefereeSetup::default() };
+        let seen = referee_after_each(&orders, setup, modules);
+        let left: Vec<_> = seen.iter().map(|state| state.action_time_left).collect();
+        // The newest packet is 25 ms old when the order came 30 ms ago.
+        let expected = [
+            Some(110 - 25),
+            None,
+            Some(110 - 25),
+            Some(110 - 25),
+            Some(110 - 125),
+            Some(5000 - 25),
+            Some(5000 - 125),
+            None,
+            Some(5000 - 25),
+            None,
+            None,
+            None,
+            None,
+        ];
+        assert_eq!(left, expected.map(|time| time.map(ms)), "{modules:?}");
+
+        let seen = referee_after_each(&orders[..1], RefereeSetup::default(), modules);
+        assert_eq!(seen[0].action_time_left, None, "unless told otherwise");
+    }
+}
+
+/// Prevents: the time left is a number in the packets that nobody acts on.
+#[test]
+fn a_free_kick_is_over_when_its_time_is_up() {
+    let scenario = Scenario {
+        referee: vec![(ms(100), RefereeOrder::FreeKick(YELLOW))],
+        referee_setup: RefereeSetup { action_time: Some(ms(1000)), ..RefereeSetup::default() },
+        ..Scenario::default()
+    };
+    let mut run = start(&scenario, Jobs::inline(), None);
+    let game = |run: &Run| run.headless.world.frame.referee.game;
+    run_to(&mut run, ms(1000));
+    assert_eq!(game(&run), GameState::FreeKick { team: YELLOW });
+    run_to(&mut run, ms(1200));
+    assert_eq!(game(&run), GameState::Running);
 }
 
 #[test]

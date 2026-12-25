@@ -2,7 +2,7 @@
 //!
 //! They filter nothing and play nothing. Like the real ones they are pure: the same calls give
 //! the same results, on any number of workers. And what a driver hands them shows in what they
-//! make, the step, the index and the feedback too, so that a replay that gets one of them wrong
+//! make, the step, the index, the arrival of the world and the feedback too, so that a replay that gets one of them wrong
 //! gives other outputs. A few inputs make them panic, which nothing does to the real ones on
 //! purpose.
 
@@ -154,6 +154,8 @@ pub fn think(
     let plans = ours.map(|(id, &robot)| Plan { id, robot, command: RobotCommand::HALT });
     // A `Vec` that is dropped gives its memory back. Most of what a real tick puts here does not.
     let plans = bumpalo::collections::Vec::from_iter_in(plans, arena).into_bump_slice_mut();
+    // In 10 s, far from the numbers it is added to. No arrival is one that no test comes near.
+    let age = input.world_arrival.map_or(0.25, |arrival| 0.1 * (input.tick.time - arrival).as_secs_f32());
     jobs.for_each(plans, |_, plan| {
         if let Some(ManualOrder::GoTo { target, facing }) = input.manual.orders.get(plan.id) {
             assert!(target.is_finite(), "robot {} was sent to {target}", plan.id);
@@ -163,7 +165,7 @@ pub fn think(
         let odd = !input.tick.index.is_multiple_of(2);
         plan.command.dribbler = Some(Dribbler {
             speed: input.tick.dt.as_millis_f32(),
-            force: f32::from(u8::from(contact)) + 0.5 * f32::from(u8::from(odd)),
+            force: f32::from(u8::from(contact)) + 0.5 * f32::from(u8::from(odd)) + age,
         });
     });
     for plan in &*plans {

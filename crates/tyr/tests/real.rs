@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Instant;
 
-use base::ids::TeamColor;
+use base::ids::{Module, TeamColor};
 use base::msg::shell::Operator;
 use base::msg::{BallModel, BallState, Commands, Facing, Feedback, GameState, Kick, Manual, ManualOrder};
 use base::time::Duration;
@@ -20,6 +20,8 @@ use jobs::Jobs;
 use proto::Message as _;
 use proto::referee::{Command, Point, Stage};
 use proto::vision::{GeometryData, GeometryFieldSize};
+use record::reader::{Body, Reader, StreamId};
+use record::schema::Value;
 use tyr::headless::{referee_packet, vision_packet};
 use tyr::modules::{Ai, Modules, Referee, Vision};
 use tyr::pipeline::{
@@ -224,6 +226,8 @@ fn a_game_of_the_real_modules_comes_out_the_same() {
         assert_eq!((report.hash, report.panics), (hash, 0));
         let ticks = (LENGTH / (2 * STEP)) as u64;
         assert_eq!((report.perception_ticks, report.team_ticks), (2 * ticks, [ticks; 2]));
+        // The worlds, and in every tick of a team its commands, its roles and what was sent.
+        assert_eq!(report.compared, 2 * ticks + 2 * 3 * ticks);
     }
     assert_eq!(play(&root.0, seed).1, hash, "the same game from scratch");
 
@@ -233,6 +237,43 @@ fn a_game_of_the_real_modules_comes_out_the_same() {
     assert!(report.passed() && report.hash == other_hash, "{report}");
     let stand_ins = Options { modules: Modules::StandIn, ..options };
     assert!(!replay::run(&dir, &stand_ins, Jobs::inline()).unwrap().passed());
+}
+
+/// Prevents: a viewer, which does not have the type, cannot tell what the robots were there for, or
+/// shows the places in the roles of a team that saw the field turned on the wrong side.
+#[test]
+fn the_roles_can_be_read_without_their_type() {
+    let root = Dir::new("real-roles");
+    let (dir, ..) = play(&root.0, Cfg::default().shell.seed);
+    let reader = Reader::open(&dir).unwrap();
+    let ty = reader.types().iter().find(|ty| ty.schema.name == "Roles").unwrap().number;
+    let mut seen = BTreeSet::new();
+    let mut waiting = 0;
+    for team in TeamColor::BOTH {
+        let ticks = reader.stream(StreamId::message(Module::Soccer as u8, Some(team), ty));
+        assert_eq!(ticks.len() as i64, LENGTH / (2 * STEP));
+        for &number in ticks {
+            let Body::Message(message) = reader.get(number).unwrap().body else { panic!() };
+            let value = message.decode().unwrap();
+            let Some(Value::Robots(robots)) = value.field("robots") else { panic!("{value:?}") };
+            for (_, role) in robots {
+                let Value::Enum { variant, .. } = role else { panic!("{role:?}") };
+                seen.insert(variant.to_string());
+                // At its kickoff yellow waits in its own half, which is +x.
+                if team == YELLOW && *variant == "Waiter" {
+                    let Some(&Value::F32(x)) = role.field("target").and_then(|at| at.field("x")) else {
+                        panic!("{role:?}")
+                    };
+                    assert!(x > 0.0, "{role:?}");
+                    waiting += 1;
+                }
+            }
+        }
+    }
+    for role in ["Goalie", "Defender", "Attacker", "CircleBall", "BallPlacer", "PenaltyKicker"] {
+        assert!(seen.contains(role), "no {role} in {seen:?}");
+    }
+    assert!(waiting > 100, "{waiting}");
 }
 
 /// How long the steps of perception and the ticks of the teams took.
