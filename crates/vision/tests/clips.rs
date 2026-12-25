@@ -117,7 +117,10 @@ fn a_chip_seen_by_one_camera_has_its_height() {
 fn a_chip_seen_by_two_cameras_is_where_both_see_it() {
     const KICKED: f64 = 0.352;
     const LANDED: f64 = 1.13;
-    let seen = seen(include_str!("clips/flight95.clip"), None);
+    let text = include_str!("clips/flight95.clip");
+    let seen = seen(text, None);
+    let tracker = Clip::parse(text).tracker.iter().map(|(_, ball)| ball.z).fold(0.0, f32::max);
+    assert!(tracker < 100.0, "the clip is of a flight that the league's tracker missed, {tracker} mm");
 
     let highest = seen.highest(KICKED, LANDED);
     assert!((highest - apex(LANDED - KICKED)).abs() < 60.0, "{highest} mm, not {}", apex(LANDED - KICKED));

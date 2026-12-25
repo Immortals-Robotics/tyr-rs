@@ -201,6 +201,13 @@ struct Camera {
     /// The camera's beat as vision finds it, to say how late the capture times are.
     beat: Beat,
     on_beat: u64,
+    /// How often the beat was lost again.
+    beat_lost: u64,
+    /// Frames on a beat whose time was not after that of the frame before: vision leaves
+    /// them out.
+    not_later: u64,
+    /// The time of the frame before.
+    time: Option<base::msg::raw::SourceTime>,
     /// By how much each capture time was after its beat, µs.
     late: Vec<u32>,
 }
@@ -348,11 +355,16 @@ impl Stats {
             }
         }
         camera.number = Some(frame.number);
+        let had_beat = camera.beat.period().is_some();
         let on_beat = camera.beat.on_frame(frame.captured);
         if camera.beat.period().is_some() {
             camera.on_beat += 1;
             camera.late.push(((frame.captured - on_beat).as_nanos() / 1000) as u32);
+            camera.not_later += u64::from(camera.time.is_some_and(|before| on_beat <= before));
+        } else {
+            camera.beat_lost += u64::from(had_beat);
         }
+        camera.time = Some(on_beat);
         let stamps = self.captured.entry(frame.camera).or_default();
         stamps.push_back(frame.captured.as_nanos());
         if stamps.len() > CLIP_LEAD + 1 {
@@ -792,9 +804,11 @@ impl Stats {
                 100.0 * late.iter().filter(|late| **late > than).count() as f64 / late.len().max(1) as f64
             };
             line(format!(
-                "camera {id}: on a beat in {:.2} % of frames, now of {:.3} ms; capture times after it: median {} us, more than 1 ms in {:.2} %, 3 ms in {:.2} %, 6 ms in {:.2} %, worst {:.1} ms",
+                "camera {id}: on a beat in {:.2} % of frames, lost {} times, now of {:.3} ms, {} frames not after the one before; capture times after it: median {} us, more than 1 ms in {:.2} %, 3 ms in {:.2} %, 6 ms in {:.2} %, worst {:.1} ms",
                 100.0 * camera.on_beat as f64 / frames,
+                camera.beat_lost,
                 camera.beat.period().map_or(0.0, |period| period.as_secs_f64() * 1e3),
+                camera.not_later,
                 late.get(late.len() / 2).copied().unwrap_or(0),
                 later(1000),
                 later(3000),

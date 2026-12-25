@@ -383,6 +383,31 @@ mod tests {
     }
 
     #[test]
+    fn a_late_capture_time_goes_back_on_the_beat_unless_told_not_to() {
+        // Two seconds of frames every 10 ms, then one whose time is 6 ms late.
+        let late = |ms: i64| CameraFrame { captured: frame(ms + 6).captured, ..frame(ms) };
+        for regular in [true, false] {
+            let mut world = World::new();
+            world.cfg.clock.regular_frames = regular;
+            let mut camera = Camera::new(0);
+            for ms in (0..2000).step_by(10) {
+                assert!(world.see(&mut camera, &frame(ms)));
+            }
+            let before = camera.time();
+            assert!(world.see(&mut camera, &late(2000)));
+            let step = Duration::from_millis(if regular { 10 } else { 16 });
+            assert_eq!(camera.time() - before, step, "regular {regular}");
+
+            // The vision software is started again, and the beat is to be found again.
+            let first = CameraFrame { number: 0, ..frame(2010) };
+            assert!(world.see(&mut camera, &first));
+            let before = camera.time();
+            assert!(world.see(&mut camera, &CameraFrame { number: 1, ..late(2020) }));
+            assert_eq!(camera.time() - before, Duration::from_millis(16), "regular {regular}");
+        }
+    }
+
+    #[test]
     fn a_time_that_does_not_advance_is_not_a_frame() {
         let world = World::new();
         let mut camera = Camera::new(0);

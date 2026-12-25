@@ -55,14 +55,22 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
   (`vision::clock::Beat`): no later than any recent stamp plus the periods since. The period
   comes from the promptest stamps of two seconds. A camera whose stamps do not lie on a line
   keeps them, and `clock.regular_frames` turns it off.
+- Limits: a stamp a whole period late looks like an image left out. That frame is given out
+  a period late, and the frame that shows the mistake is left out, as it is on the beat
+  already given out. A source without a fixed rate whose gaps vary by less than a
+  millisecond passes for a camera with a beat, and its times are moved by 0.2 ms on average
+  (2.7 ms at worst in a trial with random gaps): turn `clock.regular_frames` off for a
+  simulator that steps by the wall clock.
 - Test: `vision::clock::tests::late_frames_are_put_back_on_the_beat`,
-  `an_image_left_out_is_not_a_late_frame`, `a_camera_without_a_beat_keeps_its_times`,
-  `a_new_rate_is_followed`, `a_silence_starts_the_beat_anew`,
-  `a_sender_clock_set_back_starts_the_beat_anew`; on a chip of a real match,
-  `vision::clips::a_chip_seen_by_one_camera_has_its_height` and
+  `an_image_left_out_is_not_a_late_frame`, `a_stamp_a_period_late_is_not_an_image_left_out`,
+  `a_camera_without_a_beat_keeps_its_times`, `a_new_rate_is_followed`,
+  `a_beat_found_again_is_right_from_its_first_frame`, `a_silence_starts_the_beat_anew`,
+  `a_sender_clock_set_back_starts_the_beat_anew`, `the_count_of_beats_wraps`;
+  `vision::camera::tests::a_late_capture_time_goes_back_on_the_beat_unless_told_not_to`; on a
+  chip of a real match, `vision::clips::a_chip_seen_by_one_camera_has_its_height` and
   `either_camera_alone_sees_the_same_chip`
-- Parity: on a recording, frames stamped late differ by up to 9 ms in time; compare with
-  `clock.regular_frames` off
+- Parity: on a recording, frames stamped late differ in time by up to a period (14 ms);
+  compare with `clock.regular_frames` off
 
 ### A late packet is run as the newest frame
 - Kind: bug
@@ -725,8 +733,14 @@ RoboCup 2023 division A (TIGERs Mannheim against ZJUNlict) and RoboCup 2026 divi
 - It has a kick where we slide or fly in 99.5 % of the cases, and we slide or fly at 93 to
   96 % of its kicks. With the capture times as sent it was 96 % in 2023 too, with six times
   as many of ours that it has no kick at: a late frame looks like a ball that speeds up.
+  Three of the 24 kicks of 2023 that we have only with the times as sent were looked at
+  frame by frame (467.4 s, 2121.4 s, 3426.0 s): in each the detections move on at an even
+  12 to 14 mm a frame, and the tracker's kick, like ours without the beat, starts at a frame
+  stamped late.
 - Capture times are on a beat in 98 to 99 % of the frames, and after it by more than 1 ms in
-  4 to 6 % of them, by 13 ms at worst.
+  4 to 6 % of them. The worst are at the latest that this measure can show, 15/16 of a
+  period (12.8 ms in 2026, 13.4 ms in 2023): some stamps are later than that, and are taken
+  for an image left out until the frames after them show otherwise.
 
 What they leave open:
 
@@ -735,8 +749,8 @@ What they leave open:
   tracker has one of them too.
 - **The height of a chip in one camera** is a tenth to a fifth short of what two cameras
   give, and the ball lands 50 ms early (`clips::either_camera_alone_sees_the_same_chip`). The
-  fit is within 2 mm of the detections, so it is what the camera's calibrated position is
-  good for, or a model of the image that misses something.
+  published ball is within 6 mm of its image in that camera, so it is what the camera's
+  calibrated position is good for, or a model of the image that misses something.
 - **After the first bounce** the published ball is up to 140 mm from its image. How much a
   bounce keeps is a config value that no log was fitted to.
 - **Jumps.** The ball is published more than 150 mm from where it was going 5, 24 and 74 times
