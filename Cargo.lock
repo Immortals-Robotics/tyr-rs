@@ -468,6 +468,7 @@ name = "record"
 version = "0.1.0"
 dependencies = [
  "base",
+ "libc",
  "memmap2",
 ]
 

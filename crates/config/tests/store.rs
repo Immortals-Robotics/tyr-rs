@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
-use base::{Duration, RobotArray};
+use base::{Duration, FixedVec, RobotArray};
 use config::{Change, Config, ProblemKind, Restart, SaveTo, Source, Store, from_text};
 
 #[derive(Config, Clone, PartialEq, Debug)]
@@ -37,6 +37,16 @@ struct Soccer {
     planner: Planner,
 }
 
+#[derive(Config, Clone, Copy, PartialEq, Debug)]
+struct Point {
+    /// First
+    #[config(default = 1.0)]
+    a: f32,
+    /// Second
+    #[config(default = 2)]
+    b: i32,
+}
+
 #[derive(Config, Clone, PartialEq, Debug)]
 struct Net {
     /// Network interface
@@ -48,6 +58,12 @@ struct Net {
     /// Corner points
     #[config(default = [0.0; 3])]
     points: [f32; 3],
+    /// A list of structs
+    #[config(default = FixedVec::new())]
+    list: FixedVec<Point, 4>,
+    /// Free text
+    #[config(default = String::new())]
+    text: String,
 }
 
 #[derive(Config, Clone, PartialEq, Debug)]
@@ -465,4 +481,280 @@ fn a_symlink_stays_a_symlink() {
     assert_eq!(store.save("", SaveTo::Home), (vec![], vec![]));
     assert!(fs::symlink_metadata(dir.project()).unwrap().is_symlink());
     assert_eq!(fs::read_to_string(&target).unwrap(), "soccer.goalie.notch = 800.0\n");
+}
+
+#[test]
+fn a_file_that_is_being_rewritten_is_not_saved_over() {
+    let project = "# tuned\n[soccer.goalie]\nnotch = 900.0\n[other]\nx = 1\n";
+    let dir = Dir::with(project, "");
+    let mut store = dir.open();
+    store.set("soccer.planner.steps", "7").unwrap();
+    // An editor truncates the file and writes it a moment later.
+    let mut editor = fs::File::create(dir.project()).unwrap();
+    let (changes, failed) = store.save("", SaveTo::Home);
+    assert_eq!((changes, failed.len()), (vec![], 1));
+    assert!(failed[0].kind == ProblemKind::File && failed[0].message.contains("try again"), "{failed:?}");
+    assert_eq!((dir.project_text().as_str(), store.pending().len()), ("", 1));
+    std::io::Write::write_all(&mut editor, project.replace("900", "901").as_bytes()).unwrap();
+    drop(editor);
+
+    let (changes, failed) = store.save("", SaveTo::Home);
+    assert_eq!((changes, failed), (vec![change(NOTCH, "900.0", "901.0", Source::Project)], vec![]));
+    let expected = project.replace("900", "901") + "\n[soccer.planner]\nsteps = 7\n";
+    assert_eq!(dir.open().value(), store.value());
+    assert_eq!(dir.project_text().len(), expected.len(), "{}", dir.project_text());
+}
+
+#[test]
+fn a_file_that_stays_empty_can_be_saved_to() {
+    let dir = Dir::with("soccer.goalie.notch = 700", "");
+    let mut store = dir.open();
+    fs::write(dir.project(), "").unwrap();
+    poll_twice(&mut store).unwrap();
+    store.set("soccer.planner.steps", "7").unwrap();
+    assert_eq!(store.save("", SaveTo::Home), (vec![], vec![]));
+    assert_eq!(dir.project_text(), "[soccer.planner]\nsteps = 7\n");
+}
+
+#[test]
+fn the_temporary_file_of_another_writer_is_left_alone() {
+    let dir = Dir::with("", "");
+    let mut store = dir.open();
+    let others = ["config.toml.tmp".to_string(), format!("config.toml.{}-0.tmp", std::process::id())];
+    for name in &others {
+        fs::write(dir.0.join(name), "theirs").unwrap();
+    }
+    store.set("soccer.planner.steps", "7").unwrap();
+    assert_eq!(store.save("", SaveTo::Home), (vec![], vec![]));
+    for name in &others {
+        assert_eq!(fs::read_to_string(dir.0.join(name)).unwrap(), "theirs");
+    }
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 4);
+}
+
+#[test]
+fn two_writers_do_not_destroy_the_file() {
+    const LINES: usize = 3000;
+    let dir = Dir::with(&"# padding\n".repeat(LINES), "");
+    std::thread::scope(|scope| {
+        for path in ["soccer.planner.steps", "soccer.planner.radius"] {
+            let dir = &dir;
+            scope.spawn(move || {
+                let mut store = dir.open();
+                for i in 0..25 {
+                    store.set(path, &format!("{}", i + 5)).unwrap();
+                    for problem in store.save("", SaveTo::Home).1 {
+                        // Windows also refuses to touch a file while the other one renames it.
+                        assert_eq!(problem.kind, ProblemKind::File, "{problem}");
+                    }
+                    if let Ok(text) = fs::read_to_string(dir.project()) {
+                        assert!(text.lines().count() >= LINES, "{} lines are left", text.lines().count());
+                    }
+                }
+            });
+        }
+    });
+    assert!(dir.project_text().lines().count() >= LINES);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2, "no temporary file is left");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_file_is_not_replaced_and_permissions_are_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Dir::with("soccer.planner.steps = 1\n", "");
+    let mut store = dir.open();
+    store.set("soccer.planner.steps", "7").unwrap();
+    let set_mode = |mode| fs::set_permissions(dir.project(), fs::Permissions::from_mode(mode)).unwrap();
+    set_mode(0o440);
+    let (_, failed) = store.save("", SaveTo::Home);
+    assert_eq!((failed.len(), failed[0].kind), (1, ProblemKind::File));
+    assert_eq!((dir.project_text().as_str(), store.pending().len()), ("soccer.planner.steps = 1\n", 1));
+    set_mode(0o600);
+    assert_eq!(store.save("", SaveTo::Home), (vec![], vec![]));
+    assert_eq!(dir.project_text(), "soccer.planner.steps = 7\n");
+    assert_eq!(fs::metadata(dir.project()).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn a_save_without_effect_is_refused() {
+    let project = "[net.kick]\n1 = 1.1\nfoo = 2.0\n";
+    let dir = Dir::with(project, "");
+    let mut store = dir.open();
+    store.set("net.kick", "{ 2 = 1.5 }").unwrap();
+    store.set("soccer.planner.steps", "7").unwrap();
+    let (_, failed) = store.save("", SaveTo::Home);
+    let [problem] = &failed[..] else { panic!("{failed:?}") };
+    assert_eq!((problem.kind, problem.path.as_str()), (ProblemKind::WrongType, "net.kick.foo"));
+    assert!(problem.message.contains("not saved") && problem.message.contains("`foo` is not a robot id"));
+    // The other edit to the same file is saved.
+    assert_eq!(dir.project_text(), format!("{project}\n[soccer.planner]\nsteps = 7\n"));
+    let pending: Vec<_> = store.pending().into_iter().map(|change| change.path).collect();
+    assert_eq!(pending, ["net.kick"]);
+}
+
+#[test]
+fn a_robot_whose_value_is_rejected_is_not_deleted() {
+    let project = "[net.kick]\n1 = 1.1\n5 = \"0.9\"\n";
+    let dir = Dir::with(project, "");
+    let mut store = dir.open();
+    store.set("net.kick", "{ 1 = 1.5 }").unwrap();
+    let (_, failed) = store.save("", SaveTo::Home);
+    assert_eq!(failed.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), ["net.kick.5"]);
+    assert_eq!(dir.project_text(), project);
+    store.set("net.kick", "{ 1 = 1.5, 5 = 0.9 }").unwrap();
+    assert_eq!(store.save("", SaveTo::Home), (vec![], vec![]));
+    assert_eq!(dir.project_text(), "[net.kick]\n1 = 1.5\n5 = 0.9\n");
+}
+
+#[test]
+fn a_line_break_in_a_string_is_not_a_line_ending() {
+    let dir = Dir::with("soccer.planner.steps = 1\r\n", "");
+    let mut store = dir.open();
+    let text = r#""a\nb\r\n\"\\\u0007é""#;
+    store.set("net.text", text).unwrap();
+    assert_eq!(store.save("", SaveTo::Home), (vec![], vec![]));
+    assert_eq!(store.pending(), []);
+    assert_eq!(dir.open().value().net.text, "a\nb\r\n\"\\\u{7}é");
+    let endings = |text: &str| (text.matches("\r\n").count(), text.matches('\n').count());
+    let (windows, all) = endings(&dir.project_text());
+    assert_eq!(windows, all);
+}
+
+#[test]
+fn mixed_line_endings_and_a_byte_order_mark_are_kept() {
+    let project =
+        "\u{feff}# a\r\nx = \"\"\"q\nr\r\ns\"\"\"\n[soccer.planner]\nsteps = 1\n# b\r\n[other]\r\ny = 1";
+    let dir = Dir::with(project, "");
+    let mut store = dir.open();
+    store.set("soccer.planner.steps", "3").unwrap();
+    assert_eq!(store.save("", SaveTo::Home), (vec![], vec![]));
+    assert_eq!(dir.project_text(), project.replace("steps = 1", "steps = 3"));
+}
+
+#[test]
+fn an_override_that_was_not_seen_decides_where_a_save_goes() {
+    let dir = Dir::with("soccer.planner.steps = 1\n", "");
+    let mut store = dir.open();
+    store.set("soccer.planner.steps", "7").unwrap();
+    fs::write(dir.user(), "soccer.planner.steps = 4\n").unwrap();
+    assert_eq!(store.save("", SaveTo::Home), (vec![], vec![]));
+    assert_eq!(dir.project_text(), "soccer.planner.steps = 1\n");
+    assert_eq!(dir.user_text(), "soccer.planner.steps = 7\n");
+}
+
+#[test]
+fn a_broken_user_file_stops_a_save_to_the_project() {
+    let dir = Dir::with("soccer.planner.steps = 1\n", "soccer.planner.steps = 4\nbroken = =\n");
+    let mut store = dir.open();
+    store.set("soccer.planner.steps", "7").unwrap();
+    let (_, failed) = store.save("", SaveTo::Home);
+    assert_eq!(
+        failed.iter().map(|p| (p.source, p.kind)).collect::<Vec<_>>(),
+        [(Source::User, ProblemKind::Syntax)]
+    );
+    assert_eq!(dir.project_text(), "soccer.planner.steps = 1\n");
+    assert_eq!(store.pending().len(), 1);
+}
+
+#[test]
+fn an_edit_of_one_robot_keeps_outside_changes_to_the_others() {
+    let dir = Dir::with("[net.kick]\n1 = 1.1\n2 = 1.2\n3 = 1.3\n4 = 1.4\n", "");
+    let mut store = dir.open();
+    // Changes robot 1 and removes robot 2.
+    store.set("net.kick", "{ 1 = 1.15, 3 = 1.3, 4 = 1.4 }").unwrap();
+    let outside = "[net.kick]\n1 = 1.1\n2 = 1.2\n3 = 0.8\n5 = 0.9 # calibrated\n";
+    fs::write(dir.project(), outside).unwrap();
+    let (old, new) = ("{ 1 = 1.15, 3 = 1.3, 4 = 1.4 }", "{ 1 = 1.15, 3 = 0.8, 5 = 0.9 }");
+    assert_eq!(poll_twice(&mut store), Some(vec![change("net.kick", old, new, Source::Edit)]));
+    assert_eq!(store.save("", SaveTo::Home), (vec![], vec![]));
+    assert_eq!(dir.project_text(), "[net.kick]\n1 = 1.15\n3 = 0.8\n5 = 0.9 # calibrated\n");
+    assert_eq!(store.pending(), []);
+}
+
+#[test]
+fn a_resized_list_keeps_comments_and_unknown_keys() {
+    let project =
+        "# header\n[[net.list]]\n# first\na = 5.0 # x\nold = 1\n[[net.list]]\na = 6.0\n[other]\nz = 1\n";
+    let dir = Dir::with(project, "");
+    let mut store = dir.open();
+    let mut save = |value: &str| {
+        store.set("net.list", value).unwrap();
+        assert_eq!(store.save("", SaveTo::Home), (vec![], vec![]), "{value}");
+        assert_eq!(store.pending(), [], "{value}");
+        dir.project_text()
+    };
+    let one = "# header\n[[net.list]]\n# first\na = 5.0 # x\nold = 1\nb = 2\n[other]\nz = 1\n";
+    assert_eq!(save("[{ a = 5.0, b = 2 }]"), one);
+    let two = one.replace("[other]", "\n[[net.list]]\na = 7.0\nb = 3\n[other]");
+    assert_eq!(save("[{ a = 5.0, b = 2 }, { a = 7.0, b = 3 }]"), two);
+    let none = save("[]");
+    assert!(none.contains("# header\nlist = []\n") && none.ends_with("[other]\nz = 1\n"), "{none}");
+}
+
+#[test]
+fn modules_keep_the_startup_value_of_a_restart_field() {
+    let dir = Dir::with("", "net.interface = \"eth0\"");
+    let mut store = dir.open();
+    assert_eq!(store.running(), *store.value());
+    let changes = store.set("net.interface", "\"eth1\"").unwrap();
+    assert_eq!(changes[0].restart, Restart::Module);
+    store.set(NOTCH, "700").unwrap();
+    assert_eq!(store.save("", SaveTo::Home), (vec![], vec![]));
+    assert_eq!(store.value().net.interface.as_str(), "eth1");
+    let running = store.running();
+    assert_eq!((running.net.interface.as_str(), running.soccer.goalie.notch), ("eth0", 700.0));
+    assert_eq!(dir.open().running().net.interface.as_str(), "eth1");
+}
+
+#[test]
+fn an_override_is_removed() {
+    let (project, user) =
+        ("[soccer.goalie]\nnotch = 700.0 # tuned\nother = 1\n", "soccer.goalie.notch = 800.0\n");
+    let dir = Dir::with(project, user);
+    let mut store = dir.open();
+    store.set(NOTCH, "900").unwrap();
+    assert_eq!(store.reset(NOTCH, Source::Project), [change(NOTCH, "900.0", "700.0", Source::Project)]);
+    assert_eq!(store.pending(), [change(NOTCH, "800.0", "700.0", Source::Project)]);
+    assert_eq!((source_of(&store, NOTCH), dir.user_text().as_str()), (Source::Project, user));
+    assert_eq!(store.revert(""), [change(NOTCH, "700.0", "800.0", Source::User)]);
+
+    store.reset("soccer.goalie", Source::Project);
+    assert_eq!(store.save("", SaveTo::Home), (vec![], vec![]));
+    assert_eq!((dir.project_text().as_str(), dir.user_text().as_str()), (project, ""));
+    assert_eq!(store.pending(), []);
+
+    fs::write(dir.user(), user).unwrap();
+    poll_twice(&mut store);
+    assert_eq!(store.reset("", Source::Default), [change(NOTCH, "800.0", "600.0", Source::Default)]);
+    assert_eq!(store.save("", SaveTo::Home), (vec![], vec![]));
+    assert_eq!((dir.project_text().as_str(), dir.user_text().as_str()), ("[soccer.goalie]\nother = 1\n", ""));
+    assert_eq!((store.pending(), source_of(&store, NOTCH)), (vec![], Source::Default));
+    // There is nothing left to remove.
+    assert_eq!((store.reset("", Source::Default), store.pending()), (vec![], vec![]));
+}
+
+#[test]
+fn a_change_with_the_same_time_and_length_is_seen() {
+    let dir = Dir::with("soccer.goalie.notch = 700", "");
+    let time = fs::metadata(dir.project()).unwrap().modified().unwrap();
+    let mut store = dir.open();
+    fs::write(dir.project(), "soccer.goalie.notch = 500").unwrap();
+    fs::File::options().write(true).open(dir.project()).unwrap().set_modified(time).unwrap();
+    assert_eq!(poll_twice(&mut store), Some(vec![change(NOTCH, "700.0", "500.0", Source::Project)]));
+}
+
+#[test]
+fn a_default_that_toml_cannot_hold_is_reported() {
+    #[derive(Config, Clone)]
+    struct Big {
+        /// Larger than any TOML integer
+        #[config(default = u64::MAX)]
+        x: u64,
+    }
+    let dir = Dir::with("", "");
+    let store = Store::<Big>::open(dir.project(), dir.user());
+    let [problem] = store.problems() else { panic!("{:?}", store.problems()) };
+    assert_eq!((problem.source, problem.kind), (Source::Default, ProblemKind::WrongType));
+    assert_eq!(from_text::<Big>(&store.text()).0.x, u64::MAX);
 }

@@ -1,5 +1,7 @@
 //! Regenerates the league protobuf code and fails when it differs from the committed files.
-//! `BLESS=1 cargo test -p proto` rewrites them.
+//! `BLESS=1 cargo test -p proto --test drift` rewrites them. Without `--test drift`, a unit test that
+//! fails on the changed files stops cargo before it gets here. The library has to compile first: if
+//! `src/gen` is broken, for example by a merge conflict, restore it from git and then bless.
 
 #![allow(clippy::unwrap_used)]
 
@@ -104,10 +106,37 @@ fn descriptors(root: &Path) -> FileDescriptorSet {
     set
 }
 
-fn rust_files(dir: &Path) -> Vec<PathBuf> {
+fn entries(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
     files.sort();
     files
+}
+
+fn proto_files(dir: &Path, names: &mut Vec<String>) {
+    for path in entries(dir) {
+        if path.is_dir() {
+            proto_files(&path, names);
+        } else if path.extension().is_some_and(|e| e == "proto") {
+            names.push(path.file_name().unwrap().to_str().unwrap().to_owned());
+        }
+    }
+}
+
+#[test]
+fn every_proto_file_is_compiled() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut present = Vec::new();
+    proto_files(&root.join("proto"), &mut present);
+    let set = descriptors(root);
+    let mut compiled: Vec<_> = set
+        .file
+        .iter()
+        .map(|f| f.name().rsplit('/').next().unwrap())
+        .filter(|&name| name != "any.proto")
+        .collect();
+    present.sort();
+    compiled.sort();
+    assert_eq!(present, compiled, "add the new file to FAMILIES and module()");
 }
 
 #[test]
@@ -123,17 +152,17 @@ fn generated_code_is_current() {
     if bless {
         let _ = fs::remove_dir_all(&committed);
         fs::create_dir_all(&committed).unwrap();
-        for file in rust_files(&fresh) {
+        for file in entries(&fresh) {
             fs::copy(&file, committed.join(file.file_name().unwrap())).unwrap();
         }
     }
 
     let names =
         |files: &[PathBuf]| -> Vec<_> { files.iter().map(|f| f.file_name().unwrap().to_owned()).collect() };
-    let (fresh, committed) = (rust_files(&fresh), rust_files(&committed));
-    assert_eq!(names(&fresh), names(&committed), "run BLESS=1 cargo test -p proto");
+    let (fresh, committed) = (entries(&fresh), entries(&committed));
+    assert_eq!(names(&fresh), names(&committed), "run BLESS=1 cargo test -p proto --test drift");
     for (new, old) in fresh.iter().zip(&committed) {
         let same = fs::read(new).unwrap() == fs::read(old).unwrap();
-        assert!(same, "{} is out of date: run BLESS=1 cargo test -p proto", old.display());
+        assert!(same, "{} is out of date: run BLESS=1 cargo test -p proto --test drift", old.display());
     }
 }

@@ -19,7 +19,8 @@ pub struct LineFit {
 /// flattens steep lines and has no answer for a vertical one.
 ///
 /// `None` when the points do not have a direction: fewer than two, all in one place, spread
-/// evenly around, or ending where they began.
+/// evenly around, or ending where they began. Noise has a direction too: the positions of a
+/// ball that stands still give an arbitrary one, so check first that it has travelled.
 pub fn fit_line(points: impl Iterator<Item = Vec2> + Clone) -> Option<LineFit> {
     let first = points.clone().next()?.as_dvec2();
     let (mut sum, mut last, mut count) = (DVec2::ZERO, first, 0.0);

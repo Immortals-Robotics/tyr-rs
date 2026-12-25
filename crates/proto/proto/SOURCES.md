@@ -1,7 +1,9 @@
 # Where the protocol files come from
 
 Unmodified copies, fetched on 2026-12-25 from `raw.githubusercontent.com` at the commits below.
-After changing one, run `BLESS=1 cargo test -p proto`.
+After changing one, run `BLESS=1 cargo test -p proto --test drift`. If `src/gen/` does not compile
+(a merge conflict, for example), restore it from git first. If a required field changed, update the
+shapes in `src/check.rs` too; `cargo test -p proto` names the message.
 
 | Directory | Repository | Path there | Commit (date) | Licence of the repository |
 |---|---|---|---|---|
