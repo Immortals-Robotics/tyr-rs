@@ -1,14 +1,17 @@
 //! The controls of the chosen robot: taking it over, orders by hand, the bench, and the
 //! override of the referee's halt. What they do is in [`super::orders`].
 
+use std::time::Instant;
+
 use base::containers::FixedStr;
 use base::msg::ManualOrder;
 use base::msg::control::Request;
 use base::{Angle, Vec2};
 use egui::{Button, Color32, ComboBox, DragValue, Id, Key, Rect, RichText, Sense, Ui, UiBuilder};
 
-use super::orders::{self, Bench, Draft, Input, Keys, KickDraft, KickKind, Kind, MAX_KICK};
+use super::orders::{self, Bench, Draft, Input, KickDraft, KickKind, Kind, MAX_KICK, Steer, Steering};
 use super::{BENCH, HAND, State};
+use crate::gamepad;
 use crate::ops;
 use crate::panes::{Action, Cx, Pane, PointOf, Robot, Want};
 use crate::widgets::team_color;
@@ -274,8 +277,11 @@ fn bench(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, robot: Robot, pane: Re
     let focused = ui.input(|input| input.focused);
     // Without all of these the robot is not tended, and so halted at the end of the frame.
     let tended = off.is_none() && focused && !stopped;
-    let mut driving = tended && state.hands.driving == Some(robot);
+    let steering = state.hands.steering.filter(|(steered, _)| tended && *steered == robot);
+    let mut steering = steering.map(|(_, by)| by);
+    let lost = state.hands.gamepad_lost.filter(|(lost, _)| *lost == robot).map(|(_, why)| why);
     let mut input = Input::default();
+    let mut kick = false;
 
     let frame = egui::Frame::new()
         .fill(BENCH.gamma_multiply(0.10))
@@ -298,10 +304,9 @@ fn bench(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, robot: Robot, pane: Re
             });
             ui.add_enabled_ui(!controls.halt, |ui| {
                 drive_row(ui, robot, controls, &mut input);
-                keys_row(ui, robot, controls, &mut driving);
+                steer_row(ui, robot, controls, &mut steering, cx.gamepad, lost);
                 row(ui, robot, "bench kick", |ui| {
-                    input.kick =
-                        hold_button(ui, "Kick", "Kicks when the ball is there, while this is held down");
+                    kick = hold_button(ui, "Kick", "Kicks when the ball is there, while this is held down");
                     kick_edit(ui, &mut controls.kick);
                     ui.separator();
                     ui.checkbox(&mut controls.dribble, "Dribble");
@@ -312,18 +317,35 @@ fn bench(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, robot: Robot, pane: Re
                     ui.add(force.max_decimals(1).suffix(" N"));
                 });
             });
-            driving &= !controls.halt;
+            if controls.halt {
+                steering = None;
+            }
         });
     });
 
-    driving &= !left_the_pane(ui, pane);
-    if driving {
-        input.keys = keys_down(ui);
+    if !tended {
+        return;
     }
-    if tended {
-        state.hands.driving = driving.then_some(robot);
-        state.hands.tend(cx.stack.held, robot, input);
+    if steering == Some(Steering::Keys) && left_the_pane(ui, pane) {
+        steering = None;
     }
+    if steering.is_some() {
+        state.hands.gamepad_lost = None;
+    }
+    state.hands.steering = steering.map(|by| (robot, by));
+    match steering {
+        None => {}
+        Some(Steering::Keys) => input.steer = keys_down(ui),
+        Some(Steering::Gamepad { .. }) => {
+            let drive = input.drive;
+            input = state.hands.read_gamepad(robot, cx.gamepad.pad.as_ref(), Instant::now());
+            input.drive = drive;
+        }
+    }
+    if kick {
+        input.kick = state.hands.of(robot).bench.kick.kick();
+    }
+    state.hands.tend(cx.stack.held, robot, input);
 }
 
 /// The halt and its release, each at its own place whichever of them can be used. A second
@@ -357,21 +379,67 @@ fn drive_row(ui: &mut Ui, robot: Robot, controls: &mut Bench, input: &mut Input)
     });
 }
 
-fn keys_row(ui: &mut Ui, robot: Robot, controls: &mut Bench, driving: &mut bool) {
-    row(ui, robot, "bench keys", |ui| {
-        let text = if *driving { "DRIVING WITH KEYS" } else { "Drive with keys" };
-        let button = Button::new(RichText::new(text).strong()).selected(*driving);
-        let button = if *driving { button.fill(BENCH.gamma_multiply(0.6)) } else { button };
+/// What steers the robot, and how fast. Every part keeps its width whatever it says, because the
+/// one that is clicked must not push another one under the pointer.
+fn steer_row(
+    ui: &mut Ui,
+    robot: Robot,
+    controls: &mut Bench,
+    steering: &mut Option<Steering>,
+    gamepad: &gamepad::View,
+    lost: Option<&str>,
+) {
+    row(ui, robot, "bench steer", |ui| {
+        let button = |on: bool, text: &str| {
+            let button = Button::new(RichText::new(text).strong()).selected(on);
+            let button = if on { button.fill(BENCH.gamma_multiply(0.6)) } else { button };
+            button.min_size(egui::vec2(140.0, 0.0))
+        };
+        let on = *steering == Some(Steering::Keys);
         let hint = "W S forward and back, A D left and right, Q E turn. Without a key it stands. \
                     A click outside this pane ends it.";
-        if ui.add(button).on_hover_text(hint).clicked() {
-            *driving = !*driving;
+        let text = if on { "DRIVING WITH KEYS" } else { "Drive with keys" };
+        if ui.add(button(on, text)).on_hover_text(hint).clicked() {
+            *steering = (!on).then_some(Steering::Keys);
         }
-        let speed = egui::Slider::new(&mut controls.key_speed, 0.0..=SPEED).max_decimals(0);
-        ui.add(speed.suffix(" mm/s"));
-        let turn = DragValue::new(&mut controls.key_turn).range(0.0..=TURN).speed(0.5).max_decimals(0);
+
+        let on = matches!(steering, Some(Steering::Gamepad { .. }));
+        let pad = gamepad.pad.as_ref();
+        let hint = format!(
+            "{}: the left stick drives and the right one turns. The lower one of the four buttons kicks \
+             flat and the right one chips, while it is held down. The triggers dribble. Start is the \
+             emergency stop, also when this is off. Try it before you count on it: on an uncommon \
+             gamepad it can be another button.",
+            pad.map_or("", |pad| &pad.name)
+        );
+        let why_not = if gamepad.problem.is_empty() { "No gamepad is connected" } else { &gamepad.problem };
+        let text = if on { "DRIVING WITH GAMEPAD" } else { "Drive with gamepad" };
+        let response = ui.add_enabled(pad.is_some(), button(on, text).min_size(egui::vec2(170.0, 0.0)));
+        if response.on_hover_text(hint).on_disabled_hover_text(why_not).clicked() {
+            *steering = pad.filter(|_| !on).map(|pad| Steering::Gamepad { id: pad.id, ready: false });
+        }
+
+        let speed = egui::Slider::new(&mut controls.steer_speed, 0.0..=SPEED).max_decimals(0);
+        ui.add(speed.suffix(" mm/s")).on_hover_text("With a key, or a stick pushed all the way");
+        let turn = DragValue::new(&mut controls.steer_turn).range(0.0..=TURN).speed(0.5).max_decimals(0);
         ui.add(turn.prefix("turn ").suffix(" deg"));
-        ui.weak("W A S D, Q E");
+    });
+    // A line that is always there and never longer than one, so that the rows below stay where
+    // they are.
+    row(ui, robot, "bench steer note", |ui| {
+        let waits = matches!(steering, Some(Steering::Gamepad { ready: false, .. }));
+        let note = match (*steering, lost) {
+            _ if waits => {
+                RichText::new("Let go of the gamepad once, then it drives.").color(ui.visuals().warn_fg_color)
+            }
+            (None, Some(lost)) => RichText::new(lost).color(ui.visuals().warn_fg_color),
+            (Some(Steering::Gamepad { .. }), _) => RichText::new(
+                "The lower button kicks, the right one chips, the triggers dribble. Start stops all.",
+            )
+            .weak(),
+            _ => RichText::new("Keys: W A S D and Q E").weak(),
+        };
+        ui.add(egui::Label::new(note).truncate());
     });
 }
 
@@ -394,20 +462,15 @@ fn left_the_pane(ui: &Ui, pane: Rect) -> bool {
     elsewhere || ui.egui_wants_keyboard_input()
 }
 
-fn keys_down(ui: &Ui) -> Keys {
+fn keys_down(ui: &Ui) -> Steer {
     ui.input(|input| {
         // With one of these a key is a shortcut and not a direction.
         if input.modifiers.ctrl || input.modifiers.alt || input.modifiers.command {
-            return Keys::default();
+            return Steer::default();
         }
-        Keys {
-            forward: input.key_down(Key::W),
-            back: input.key_down(Key::S),
-            left: input.key_down(Key::A),
-            right: input.key_down(Key::D),
-            turn_left: input.key_down(Key::Q),
-            turn_right: input.key_down(Key::E),
-        }
+        // Two opposite keys cancel out.
+        let axis = |plus, minus| f32::from(i8::from(input.key_down(plus)) - i8::from(input.key_down(minus)));
+        Steer { ahead: axis(Key::W, Key::S), left: axis(Key::A, Key::D), turn: axis(Key::Q, Key::E) }
     })
 }
 

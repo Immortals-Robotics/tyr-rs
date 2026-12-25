@@ -121,9 +121,12 @@ pub fn esc_now(ctx: &egui::Context, busy_before: bool, picking: bool) -> Esc {
 /// or changes its size, so that a button is where it was a moment ago.
 pub fn bar(ui: &mut Ui, stack: &Stack<'_>, port: Option<u16>, problem: &str) {
     let (name, hint) = if stack.demo {
-        ("STOP DEMO", "Stops the demo inside this window until it is re-armed (Esc). No robot hears it.")
+        (
+            "STOP DEMO",
+            "Stops the demo inside this window until it is re-armed (Esc, or Start on a gamepad). No robot hears it.",
+        )
     } else {
-        ("STOP", "Halts every robot of both teams until it is re-armed (Esc)")
+        ("STOP", "Halts every robot of both teams until it is re-armed (Esc, or Start on a gamepad)")
     };
     let stop = Button::new(RichText::new(name).strong().color(Color32::WHITE)).fill(STOP);
     // As wide as the longer of its two names.

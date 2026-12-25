@@ -141,6 +141,21 @@ pub struct Link {
     running: Receiver<()>,
 }
 
+/// Sends the emergency stop without the window, from any thread.
+#[derive(Clone)]
+pub struct Stopper {
+    shared: Arc<Mutex<Shared>>,
+    orders: Sender<Order>,
+}
+
+impl Stopper {
+    /// The same as [`Link::send`] with a stop. Does nothing once the link is gone.
+    pub fn stop(&self) {
+        lock(&self.shared).view.stop_unanswered = true;
+        let _ = self.orders.send(Order::Request(Box::new(Request::Stop)));
+    }
+}
+
 /// How long a link that is dropped waits for its thread, which may have been handed a stop
 /// just now.
 const LAST_WORDS: Duration = Duration::from_millis(100);
@@ -176,10 +191,14 @@ impl Link {
     /// stop, which waits for one.
     pub fn send(&self, request: Request) {
         if request == Request::Stop {
-            lock(&self.shared).view.stop_unanswered = true;
+            return self.stopper().stop();
         }
         // The thread ends only when the link is dropped.
         let _ = self.orders.send(Order::Request(Box::new(request)));
+    }
+
+    pub fn stopper(&self) -> Stopper {
+        Stopper { shared: Arc::clone(&self.shared), orders: self.orders.clone() }
     }
 
     /// Says what the window holds by hand right now. To be called in every frame while any

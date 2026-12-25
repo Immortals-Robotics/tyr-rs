@@ -32,11 +32,11 @@ cargo run -p tyr-gui -- --demo      # a made-up session that keeps growing, and 
 It shows what a stack recorded, while it runs or afterwards: field, timeline, plots, logs,
 configuration, robots and messages, all at one time cursor. When a stack runs on the same
 machine it connects to it, opens the session it records, and offers the controls: the
-emergency stop (also Esc) and re-arm, each team's AI switch, robots taken by hand or on the
-bench, config edits that are saved only on request, and debug call sites switched on and
-off. It is a separate program: when it is closed or crashes, the robots it held halt, until
-another window takes them over or gives them back to the AI, and the rest play on. It needs
-OpenGL 3.3 or OpenGL ES 3.0.
+emergency stop (also Esc, and Start on a gamepad) and re-arm, each team's AI switch, robots
+taken by hand or driven on the bench with keys or a gamepad, config edits that are saved only
+on request, and debug call sites switched on and off. It is a separate program: when it is
+closed or crashes, the robots it held halt, until another window takes them over or gives them
+back to the AI, and the rest play on. It needs OpenGL 3.3 or OpenGL ES 3.0.
 On Linux the window libraries are loaded at run time, as on any desktop: Wayland, or X11
 with `libxkbcommon-x11`.
 

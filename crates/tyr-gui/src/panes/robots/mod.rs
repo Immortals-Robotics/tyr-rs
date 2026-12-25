@@ -444,14 +444,14 @@ mod tests {
         let robot = (BLUE, RobotId::from_index(3));
         state.hands.hold(&mut held, robot, Some((Vec2::new(1.0, 2.0), Some(Angle::ZERO))));
         state.hands.put_on_bench(&mut held, robot);
-        state.hands.driving = Some(robot);
+        state.hands.steering = Some((robot, orders::Steering::Keys));
         let mut table = Table::new();
         save(&state, &mut table);
         let doc: toml_edit::DocumentMut = table.to_string().parse().unwrap();
         let mut loaded = load(doc.as_table());
         assert_eq!((loaded.team, loaded.low_battery), (TeamColor::Yellow, 14.0));
         assert_eq!(loaded.table, state.table);
-        assert_eq!(loaded.hands.driving, None);
+        assert_eq!(loaded.hands.steering, None);
         assert_eq!(*loaded.hands.of(robot), orders::Hand::default());
     }
 

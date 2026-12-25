@@ -15,6 +15,7 @@ use eframe::glow;
 use record::reader::{Reader, State as SessionState, StreamId};
 
 use crate::cfg::Recorded;
+use crate::gamepad;
 use crate::index::Index;
 use crate::link::Link;
 use crate::ops::TeamOps;
@@ -242,6 +243,7 @@ pub struct Cx<'a> {
     /// The one robot that is chosen in the whole window.
     pub selected: &'a mut Option<Robot>,
     pub pick: &'a mut Pick,
+    pub gamepad: &'a gamepad::View,
     /// The stream whose ticks the step keys go by. `None` steps by the first stream.
     pub step_by: &'a mut Option<(u8, Option<TeamColor>)>,
     pub sites: &'a mut SiteFilter,
