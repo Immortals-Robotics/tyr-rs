@@ -210,11 +210,7 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, out: &mut WorldF
         }
     }
 
-    let views = state
-        .cameras
-        .iter()
-        .map(|camera| camera.balls(kick::camera_position(&state.calibrations, camera.id)));
-    let merged = ball::merge(views, time, state.ball.as_ref(), frame_camera, &cfg.ball);
+    let mut merged = merge_ball(state, time, frame_camera, cfg);
 
     let mut event = None;
     if let (Some(merged), Some(id)) = (&merged, frame_camera)
@@ -235,12 +231,16 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, out: &mut WorldF
     let raw = merged.as_ref().and_then(|merged| merged.raw.as_ref());
     let fit = state.kicks.update(event.as_ref(), raw, &state.robots, &ctx);
 
-    if let (Some(merged), Some(fit)) = (&merged, &fit) {
-        for picked in &merged.trackers {
+    // Only with a new frame: a packet that is not taken must change nothing.
+    if let (Some(before), Some(fit), Some(_)) = (&merged, &fit, frame_camera) {
+        for picked in &before.trackers {
             if let Some(camera) = state.cameras.iter_mut().find(|camera| camera.id == picked.camera) {
                 camera.follow_kick(picked.tracker, fit, &model);
             }
         }
+        // The trackers of the other cameras are carried to now with what they have just
+        // learnt.
+        merged = merge_ball(state, time, frame_camera, cfg);
     }
 
     state.ball_tracked = merged.is_some();
@@ -295,6 +295,19 @@ fn seen_ball(
     }
     ball.last_seen = merged.last_seen;
     ball
+}
+
+fn merge_ball(
+    state: &State,
+    time: Timestamp,
+    frame_camera: Option<u32>,
+    cfg: &Config,
+) -> Option<ball::MergedBall> {
+    let views = state
+        .cameras
+        .iter()
+        .map(|camera| camera.balls(kick::camera_position(&state.calibrations, camera.id)));
+    ball::merge(views, time, state.ball.as_ref(), frame_camera, &cfg.ball)
 }
 
 fn on_geometry(state: &mut State, geometry: &Geometry, cfg: &Config) {

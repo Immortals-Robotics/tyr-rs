@@ -466,21 +466,56 @@ fn the_clocks_of_the_camera_computers_do_not_matter() {
     }
 }
 
+/// Like [`busy_scene`], with a pass that a second robot sends back as a chip.
+fn kicked_scene(each: impl Fn(&mut Vision, &base::msg::raw::CameraFrame)) -> Vec<WorldFrame> {
+    let mut scene = kick_scene(5, Angle::from_deg(10.0));
+    let receiver = Vec2::new(500.0, 650.0);
+    scene.add_robot(BLUE, 2, receiver, Vec2::ZERO);
+    scene.robots[1].angle = Angle::from_deg(-170.0);
+    let mut vision = Vision::new(&scene);
+    let mut worlds = vec![];
+    let mut run = |scene: &mut Scene, until: Timestamp| {
+        while scene.now < until {
+            let frame = scene.next_frame();
+            each(&mut vision, &frame);
+            worlds.push(vision.world);
+        }
+    };
+    run(&mut scene, START + ms(300));
+    let from = scene.ball_at(scene.now).unwrap().position.truncate();
+    scene.set_ball(kicked(from, (Angle::from_deg(10.0).to_vec() * 4000.0).extend(0.0)));
+    run(&mut scene, START + ms(700));
+    let back = Angle::from_deg(-170.0).to_vec();
+    scene.set_ball(kicked(receiver + back * 95.0, (back * 2500.0).extend(3000.0)));
+    run(&mut scene, START + ms(1500));
+    worlds
+}
+
 #[test]
 fn repeated_and_late_packets_change_nothing() {
-    let reference = busy_scene(|_| {}, |vision, frame| vision.see(frame));
-    let previous = std::cell::Cell::new(None);
-    let repeated = busy_scene(
-        |_| {},
-        |vision, frame| {
-            // Every packet comes twice, and the one before it once more after it.
+    // Every packet comes twice, and the one before it once more after it.
+    let repeat = || {
+        let previous = std::cell::Cell::new(None);
+        move |vision: &mut Vision, frame: &base::msg::raw::CameraFrame| {
             vision.see(frame);
             vision.see(frame);
             if let Some(late) = previous.replace(Some(*frame)) {
                 vision.see(&late);
             }
-        },
-    );
+        }
+    };
+    let see = |vision: &mut Vision, frame: &base::msg::raw::CameraFrame| vision.see(frame);
+    let (reference, repeated) = (busy_scene(|_| {}, see), busy_scene(|_| {}, repeat()));
+    for (a, b) in reference.iter().zip(&repeated) {
+        assert_eq!((a.time, a.ball, a.robots), (b.time, b.ball, b.robots), "at {}", a.time - START);
+    }
+
+    // With kicks too: no detection is counted twice, and no tracker is told twice how the
+    // kicked ball moves.
+    let (reference, repeated) = (kicked_scene(see), kicked_scene(repeat()));
+    let fast = |world: &&WorldFrame| world.ball.is_some_and(|ball| ball.velocity.length() > 2000.0);
+    assert!(reference.iter().filter(fast).count() > 50);
+    assert!(reference.iter().any(|world| world.ball.is_some_and(|ball| ball.position.z > 200.0)));
     for (a, b) in reference.iter().zip(&repeated) {
         assert_eq!((a.time, a.ball, a.robots), (b.time, b.ball, b.robots), "at {}", a.time - START);
     }
