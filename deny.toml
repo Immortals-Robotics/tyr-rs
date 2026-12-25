@@ -28,14 +28,35 @@ deny = [
   # third-party crate that may depend on one.
   { crate = "rand", reason = "base::rng" },
   { crate = "rand_core", reason = "base::rng" },
-  { crate = "serde", reason = "the config and record derives" },
+  # The wrappers of serde, tracing and thiserror other than protox are egui, winit and what
+  # they stand on, which only `tyr-gui` links.
+  { crate = "serde", reason = "the config and record derives", wrappers = [
+    "accesskit",
+    "ahash",
+    "ecolor",
+    "eframe",
+    "egui",
+    "egui-winit",
+    "egui_tiles",
+    "emath",
+    "epaint",
+    "font-types",
+    "ron",
+    "smallvec",
+  ] },
   { crate = "serde_json", reason = "a tool that writes JSON writes it itself" },
   { crate = "toml", reason = "the config crate, on toml_edit" },
   { crate = "clap", reason = "a binary parses its own command line" },
-  { crate = "tracing", reason = "no global logger" },
+  { crate = "tracing", reason = "no global logger", wrappers = ["winit"] },
   { crate = "tracing-subscriber", reason = "no global logger" },
   { crate = "crossbeam-channel", reason = "std::sync::mpsc" },
-  { crate = "thiserror", wrappers = ["protox", "protox-parse"] },
+  { crate = "thiserror", wrappers = [
+    "protox",
+    "protox-parse",
+    "calloop",
+    "smithay-client-toolkit",
+    "vello_common",
+  ] },
   { crate = "anyhow", wrappers = ["prost-derive"] },
 ]
 
