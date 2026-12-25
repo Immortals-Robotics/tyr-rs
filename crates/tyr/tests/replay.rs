@@ -891,7 +891,7 @@ fn the_command_reports_and_checks() {
     assert_ne!(hash(&tyr(&dir, &both).1), with_70ms);
     fs::write(&user, "shell.safety.manual_timeout = '70ms'").unwrap();
     assert_eq!(hash(&tyr(&dir, &both).1), with_70ms);
-    // A stack plays on with the file that is left; here it would answer another question.
+    // As for a stack that starts.
     fs::write(&user, "shell.safety. = ").unwrap();
     let (code, text) = tyr(&dir, &both);
     assert!(code == Some(1) && text.contains("cannot be used"), "{text}");

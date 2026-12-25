@@ -5,6 +5,7 @@
 //! begins at the last snapshot of the state before the cursor, which are 2 s apart. Both sessions stay
 //! open, so switching is a matter of a frame.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -198,6 +199,29 @@ impl State {
     }
 }
 
+impl Order {
+    /// Where the new session goes.
+    fn record(&self) -> PathBuf {
+        self.dir.join("sessions")
+    }
+
+    /// What the program is asked.
+    fn arguments(&self) -> Vec<OsString> {
+        let mut all = vec!["replay".into(), self.session.clone().into()];
+        let mut add = |option: &str, value: OsString| all.extend([option.into(), value]);
+        add("--from", seconds(self.from).into());
+        if let Some(to) = self.to {
+            add("--to", seconds(to).into());
+        }
+        if let Some(config) = &self.config {
+            add("--config", config.into());
+            add("--user", USER.into());
+        }
+        add("--record", self.record().into());
+        all
+    }
+}
+
 impl Pair {
     fn switch(&mut self, shown: &mut Source, transport: &mut Transport) {
         std::mem::swap(&mut self.other, shown);
@@ -224,22 +248,15 @@ fn seconds(time: Duration) -> String {
 }
 
 fn run(order: Order, stop: &AtomicBool) -> Result<Done, String> {
-    let Order { session, from, to, config, dir, old } = order;
-    tyr::remove(old);
-    let record = dir.join("sessions");
-    let said = tyr::run(&dir, stop, |command| {
-        command.arg("replay").arg(&session).arg("--from").arg(seconds(from));
-        if let Some(to) = to {
-            command.arg("--to").arg(seconds(to));
-        }
-        if let Some(config) = &config {
-            command.arg("--config").arg(config).arg("--user").arg(USER);
-        }
-        command.arg("--record").arg(&record);
+    let (record, arguments) = (order.record(), order.arguments());
+    tyr::remove(order.old);
+    let said = tyr::run(&order.dir, stop, |command| {
+        command.args(arguments);
     })?;
     let mut report = report(&said);
-    if let Some(config) = config {
-        report.text = format!("with the configuration in {}\n{}", config.display(), report.text);
+    if let Some(config) = &order.config {
+        let text = format!("with the configuration in {} and {USER}\n{}", config.display(), report.text);
+        report.text = text;
     }
     Ok(Done { session: tyr::session_in(&record)?, report })
 }
@@ -300,7 +317,8 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, config: &Path) {
              does. After a change build it first: cargo build -p tyr, with --release if this window was \
              built so.\n\
              It begins at the last snapshot before the cursor, up to 2 s earlier, so at the cursor the AI \
-             is in a state that it made itself. The world does not answer: robots and ball go on as they did in the recording.",
+             is in a state that it made itself. The world does not answer: robots \
+             and ball go on as they did in the recording.",
         );
         let why_not = "Nothing was recorded after the cursor. Go back to the moment first.";
         if button.on_disabled_hover_text(why_not).clicked() {
@@ -458,6 +476,28 @@ mod tests {
         state.forget();
         state.switch(&mut shown, &mut transport);
         assert!(!state.is_shown() && shown.is_some());
+    }
+
+    #[test]
+    fn the_program_is_asked_for_what_was_chosen() {
+        let mut order = Order {
+            session: "sessions/a".into(),
+            from: Duration::from_millis(2500),
+            to: None,
+            config: None,
+            dir: "tmp".into(),
+            old: vec![],
+        };
+        let record = order.record().display().to_string();
+        let line = |order: &Order| {
+            order.arguments().iter().map(|word| word.to_string_lossy()).collect::<Vec<_>>().join(" ")
+        };
+        let start = "replay sessions/a --from 2.500000000";
+        assert_eq!(line(&order), format!("{start} --record {record}"));
+        order.to = Some(Duration::from_secs(5));
+        order.config = Some("my.toml".into());
+        let rest = "--to 5.000000000 --config my.toml --user user.toml";
+        assert_eq!(line(&order), format!("{start} {rest} --record {record}"));
     }
 
     #[test]
