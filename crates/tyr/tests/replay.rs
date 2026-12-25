@@ -256,9 +256,14 @@ fn a_session_with_gaps_replays_the_rest() {
     let first = report.first_missing.unwrap();
     assert_eq!((report.missing, first.what, first.tick), (3, "tick", 210));
     assert_eq!((report.perception_ticks, report.team_ticks), (STEPS - 1, [TICKS; 2]));
-    assert_eq!((report.compared, report.mismatches), (OUTPUTS - 1, 0));
+    // The robots seem faster in the next step, since replay does not know where they were in between.
+    assert_eq!((report.compared, report.mismatches), (OUTPUTS - 1, 1));
+    assert_eq!(
+        (report.first_mismatch.unwrap().what, report.first_mismatch.unwrap().tick),
+        ("WorldFrame", 211)
+    );
 
-    // A tick of a team.
+    // A tick of a team. The next one takes its number and its step from its own record.
     let report = gap("tick", &|entry| {
         matches!(entry.body, Body::Tick(_)) && entry.team == Some(YELLOW) && entry.key == 130
     });
@@ -279,6 +284,8 @@ fn a_session_with_gaps_replays_the_rest() {
         (10, "Feedback"),
         "used by 5 ticks each"
     );
+    // A robot of each team had the ball then and not before.
+    assert_eq!(report.mismatches, 2 * 10);
 
     // The second configuration. The first is used instead.
     let report = gap("config", &|entry| matches!(entry.body, Body::Config(..)) && entry.key == 2);

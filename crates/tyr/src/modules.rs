@@ -7,13 +7,14 @@
 //! file changes then. (With hot reload, `think` becomes the call through the function table.)
 //!
 //! Like the real ones they are pure: the same calls give the same results, on any number of
-//! workers.
+//! workers. And what a driver hands them shows in what they make, the step, the index and the
+//! feedback too, so that a replay that gets one of them wrong gives other outputs.
 
 use base::ids::{Module, RobotId, TeamColor};
 use base::msg::raw::{self, Command};
 use base::msg::{
-    BallState, Commands, Facing, Feedback, GameState, Manual, ManualOrder, RefereeState, RobotCommand,
-    RobotState, TickInfo, WorldFrame,
+    BallState, Commands, Dribbler, Facing, Feedback, GameState, Manual, ManualOrder, RefereeState,
+    RobotCommand, RobotState, TickInfo, WorldFrame,
 };
 use base::time::{Duration, Timestamp};
 use base::{Angle, RobotArray, Vec2};
@@ -81,8 +82,12 @@ pub fn perceive(
     *world = state.world;
 }
 
-/// Every robot and the ball are where they were last detected.
+/// Every robot and the ball are where they were last detected, and a robot moves as fast as that
+/// changed over the step.
 fn see(world: &mut WorldFrame, input: &PerceptionInput<'_>) {
+    let before = world.robots;
+    // Half of it on odd ticks, for the index to show.
+    let quality = if input.tick.index.is_multiple_of(2) { 1.0 } else { 0.5 };
     if let Some(geometry) = input.geometry {
         world.field = geometry.field;
     }
@@ -106,10 +111,20 @@ fn see(world: &mut WorldFrame, input: &PerceptionInput<'_>) {
                     position: seen.position,
                     angle: angle.unwrap_or_default(),
                     last_seen: captured,
-                    quality: 1.0,
+                    quality,
                     ..RobotState::default()
                 };
                 robots.insert(seen.id, robot);
+            }
+        }
+    }
+    let dt = input.tick.dt.as_secs_f32();
+    for (robots, before) in world.robots.iter_mut().zip(&before) {
+        for (id, robot) in robots.iter_mut() {
+            if let Some(before) = before.get(id)
+                && dt > 0.0
+            {
+                robot.velocity = (robot.position - before.position) / dt;
             }
         }
     }
@@ -164,7 +179,8 @@ pub struct AiInput<'a> {
 /// One tick. `commands` comes in empty. `arena` was reset and is only for this tick.
 ///
 /// Robots with a `GoTo` drive straight there and all others halt. Without `play` the robots that
-/// nobody holds get no command.
+/// nobody holds get no command. The dribbler, also that of a robot that halts, tells what the tick
+/// was given; it is far too slow and weak to move anything.
 ///
 /// # Panics
 /// On a `GoTo` to a place that is not finite, so that tests can see what a panic does. The real
@@ -193,6 +209,12 @@ pub fn think(
             assert!(target.is_finite(), "robot {} was sent to {target}", plan.id);
             plan.command = go_to(&plan.robot, *target, *facing);
         }
+        let contact = input.feedback.robots.get(plan.id).is_some_and(|robot| robot.ball_contact);
+        let odd = !input.tick.index.is_multiple_of(2);
+        plan.command.dribbler = Some(Dribbler {
+            speed: input.tick.dt.as_millis_f32(),
+            force: f32::from(u8::from(contact)) + 0.5 * f32::from(u8::from(odd)),
+        });
     });
     for plan in &plans {
         commands.robots.insert(plan.id, plan.command);

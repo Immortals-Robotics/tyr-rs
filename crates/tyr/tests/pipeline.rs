@@ -83,6 +83,13 @@ fn perception_makes_a_world_of_packets() {
         assert_eq!(world.frame.team(team).get(robot).unwrap().position, position);
     }
 
+    // What the stand-ins make of the step, on which replay depends to notice a wrong one.
+    let moved: Vec<_> =
+        detections(0).into_iter().map(|(team, id, at, angle)| (team, id, at + Vec2::X, angle)).collect();
+    h.feed(Source::Vision, at(16), &vision_packet(0, 2, at(16), &[], &moved).encode_to_vec());
+    let robot = *h.perceive(at(16)).unwrap().frame.team(BLUE).get(id(1)).unwrap();
+    assert!(robot.velocity.distance(Vec2::new(250.0, 0.0)) < 0.1, "1 mm in 4 ms: {}", robot.velocity);
+
     // Garbage reaches nobody. To the referee module it is silence, and that is a halt.
     for ms in (0..1200).step_by(100) {
         h.feed(Source::Referee, at(20 + ms), &[1, 2, 3]);
@@ -90,7 +97,7 @@ fn perception_makes_a_world_of_packets() {
         h.perceive(at(20 + ms)).unwrap();
     }
     assert_eq!(h.world.frame.referee.game, GameState::Lost);
-    assert_eq!(h.world.packet_arrival, Some(at(10)));
+    assert_eq!(h.world.packet_arrival, Some(at(16)));
     assert_eq!(h.perception.counts.undecodable, [12, 12]);
 }
 
@@ -242,7 +249,8 @@ fn an_order_is_carried_out_while_the_ai_is_off() {
         assert_eq!(out.commands.unwrap().robots.len(), 1, "nothing for the robots that nobody holds");
         for (robot, command) in out.arbitrated.commands.robots.iter() {
             let (expected, cause) = if robot == id(2) {
-                (playing, None)
+                // The dribbler tells the number of the tick.
+                (RobotCommand { dribbler: command.dribbler, ..playing }, None)
             } else {
                 (RobotCommand::HALT_DISCHARGE, Some(HaltCause::Off))
             };
