@@ -6,6 +6,9 @@ use base::{Duration, RobotArray, RobotId, TeamColor, Timestamp, Vec2};
 use jobs::Jobs;
 use nav::traj::Profile;
 use nav::{Config, Input, Motion, Move, Output, Request, State, tick};
+use record::buffer::Buffer;
+use record::item::{Body, decode};
+use record::sink::{Context, install};
 
 #[global_allocator]
 static ALLOC: testkit::CountingAlloc = testkit::CountingAlloc;
@@ -63,6 +66,22 @@ impl Sim {
             TickInfo { index: self.ticks, time: Timestamp::ZERO + DT * self.ticks as i64, dt: DT };
         let input = Input { tick: tick_info, world: &self.world, team: US, requests };
         tick(&mut self.state, &input, &self.cfg, jobs, out);
+    }
+
+    /// One tick that leaves the world as it is, with drawing and logging on as when a game
+    /// is recorded. Gives the lines it logged.
+    fn run_recorded(&mut self, requests: &RobotArray<Request>, out: &mut Output) -> Vec<String> {
+        let mut buffer = Buffer::new(1 << 18);
+        {
+            let ctx = Context { module: 0, team: Some(US), tick: 0, time: Timestamp::ZERO, mirror: false };
+            let _sink = install(&mut buffer, ctx);
+            self.run(requests, &mut Jobs::inline(), out);
+        }
+        let text = |item: record::item::Item<'_>| match item.body {
+            Body::Log { text, .. } => Some(text.to_owned()),
+            _ => None,
+        };
+        decode(buffer.as_bytes()).filter_map(text).collect()
     }
 }
 
@@ -245,9 +264,17 @@ fn a_robot_about_to_hit_another_brakes_hard() {
     testkit::assert_close!(motion.velocity.x, 2920.0, 0.01);
     assert_eq!(motion.velocity.y, 0.0);
 
-    assert!(!towards_a_robot(3000.0, |cfg, _| cfg.brake.enabled = false).braking);
-    assert!(!towards_a_robot(3000.0, |cfg, order| (on(cfg), order.no_brake = true).1).braking);
-    assert!(!towards_a_robot(3000.0, |cfg, order| (on(cfg), order.no_obstacles = true).1).braking);
+    // Not unless it is switched on.
+    assert!(!towards_a_robot(3000.0, |_, _| {}).braking);
+    let unless = |change: fn(&mut Move)| {
+        let motion = towards_a_robot(3000.0, |cfg, order| {
+            on(cfg);
+            change(order);
+        });
+        !motion.braking
+    };
+    assert!(unless(|order| order.no_brake = true));
+    assert!(unless(|order| order.no_obstacles = true));
     // Slow enough to bump into it.
     assert!(!towards_a_robot(450.0, |cfg, _| on(cfg)).braking);
 }
@@ -402,12 +429,20 @@ fn nonsense_in_gives_numbers_out() {
 
         let mut jobs = Jobs::inline();
         let mut out = Output::default();
-        for _ in 0..3 {
-            sim.run(&requests, &mut jobs, &mut out);
+        for round in 0..3 {
+            // Drawing walks along what was planned, which must end too.
+            if round == 0 {
+                sim.run_recorded(&requests, &mut out);
+            } else {
+                sim.run(&requests, &mut jobs, &mut out);
+            }
             for (_, motion) in out.robots.iter() {
                 assert!(motion.velocity.is_finite() && motion.waypoint.is_finite(), "{motion:?}");
             }
-            assert!(sim.state.robots.iter().all(|robot| robot.motion.is_finite()));
+            for robot in &sim.state.robots {
+                let kept = [robot.memory.waypoint, robot.memory.nearest_free];
+                assert!(robot.motion.is_finite() && kept.iter().flatten().all(|point| point.is_finite()));
+            }
         }
     });
 }
@@ -417,16 +452,20 @@ fn only_robots_with_a_request_that_are_in_the_world_move() {
     let mut sim = Sim::new();
     sim.add(US, 1, at(0.0, 0.0));
     sim.add(US, 2, at(0.0, 1000.0));
-    sim.state.robots[2].motion = Vec2::new(500.0, 0.0);
-    sim.state.robots[4].motion = Vec2::new(500.0, 0.0);
+    for robot in [2, 4] {
+        sim.state.robots[robot].motion = Vec2::new(500.0, 0.0);
+        sim.state.robots[robot].memory.waypoint = Some(Vec2::new(300.0, 300.0));
+    }
     let mut requests = one(1, go_to(1000.0, 0.0));
     requests.insert(id(4), go_to(1000.0, 0.0));
 
     let out = sim.step(&requests, &mut Jobs::inline());
     assert_eq!(out.robots.ids().collect::<Vec<_>>(), [id(1)]);
-    // What is not driven does not keep a velocity to start from next time.
-    assert_eq!(sim.state.motion(id(2)), Vec2::ZERO);
-    assert_eq!(sim.state.motion(id(4)), Vec2::ZERO);
+    // What is not driven keeps neither a velocity to start from next time nor a detour.
+    for robot in [2, 4] {
+        assert_eq!(sim.state.motion(id(robot)), Vec2::ZERO);
+        assert_eq!(sim.state.robots[robot].memory.waypoint, None);
+    }
     assert!(sim.state.motion(id(1)).x > 0.0);
 }
 

@@ -47,8 +47,7 @@ pub struct Config {
 /// Braking hard when the robot is about to run into something.
 #[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct BrakeCfg {
-    /// Brake when the planned trajectory hits a robot, the ball or a goal wall. Off, as in
-    /// the last matches TyrSharp played
+    /// Brake when the planned trajectory hits a robot, the ball or a goal wall
     #[config(default = false)]
     pub enabled: bool,
     /// A collision below this speed is accepted: the robot brakes only above it and only
@@ -147,7 +146,8 @@ pub struct Input<'a> {
     pub world: &'a WorldFrame,
     /// The team the requests are for.
     pub team: TeamColor,
-    /// A robot without a request, or one that is not in the world, gets no motion.
+    /// A robot without a request gets no motion, and neither does one that is not in the
+    /// world or whose position is not a number.
     pub requests: &'a RobotArray<Request>,
 }
 
@@ -260,9 +260,12 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
         }
         slot.nav.motion = slot.done.map_or(Vec2::ZERO, |done| done.motion.velocity);
         // The detour of a move that is over says nothing about the next one.
+        let memory = &mut slot.nav.memory;
         if !matches!((slot.request, &slot.done), (Some(Request::Move(_)), Some(_))) {
-            slot.nav.memory.waypoint = None;
+            memory.waypoint = None;
         }
+        memory.waypoint = memory.waypoint.filter(|point| point.is_finite());
+        memory.nearest_free = memory.nearest_free.filter(|point| point.is_finite());
     });
 
     out.robots.clear();
@@ -353,10 +356,14 @@ fn drive(
     }
 }
 
+/// The longest stretch of a path that is drawn. A path can last any time at all, with a
+/// profile or a brake that makes no sense, and drawing walks every point of it.
+const DRAWN: f32 = 20.0;
+
 /// Points along the first `until` seconds of a path, close enough to draw it.
 fn sampled(path: &impl Path, until: f32) -> impl Iterator<Item = Vec2> {
     const STEP: f32 = 0.05;
-    let end = path.duration().min(until);
+    let end = path.duration().min(until).min(DRAWN);
     let steps = (end / STEP).ceil() as usize;
     (0..=steps).map(move |step| path.pos((step as f32 * STEP).min(end)))
 }
@@ -378,7 +385,7 @@ fn show(robot: usize, position: Vec2, done: &Done, robot_radius: f32) {
         draw::polyline(sampled(detour, 3.0), Color::BLUE);
         draw::circle(done.motion.waypoint, 40.0, Style::filled(Color::RED));
     }
-    draw::polyline(sampled(&done.trajectory, f32::MAX), Color::BLACK);
+    draw::polyline(sampled(&done.trajectory, DRAWN), Color::BLACK);
     if done.motion.braking {
         draw::circle(position, robot_radius * 1.5, Style::outline(Color::RED, 50.0));
     }
@@ -402,5 +409,41 @@ fn show_obstacles(map: &Map) {
                 draw::segment(from, to, Style::outline(color.with_alpha(0.5), 2.0 * radius));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base::msg::RobotState;
+    use base::rng::Rng;
+
+    use super::*;
+
+    /// What a robot of ours at `position` does on its way to `target`, opponents at `others`.
+    fn driven(position: Vec2, others: &[Vec2], target: Vec2) -> Done {
+        let me = RobotId::from_index(0);
+        let mut world = WorldFrame::default();
+        let at = |position| RobotState { position, ..Default::default() };
+        world.robots[TeamColor::Blue.index()].insert(me, at(position));
+        for (other, position) in others.iter().enumerate() {
+            world.robots[TeamColor::Yellow.index()].insert(RobotId::from_index(other), at(*position));
+        }
+        let requests = RobotArray::new();
+        let input =
+            Input { tick: TickInfo::default(), world: &world, team: TeamColor::Blue, requests: &requests };
+        let mut nav = RobotNav { motion: Vec2::ZERO, memory: Memory::new(Rng::new(1)) };
+        let order = Move::to(target, Profile { speed: 3300.0, accel: 4000.0 });
+        drive(me, position, Request::Move(order), &mut nav, &input, &Config::default(), 0.01)
+    }
+
+    #[test]
+    fn a_robot_is_stuck_when_no_way_gets_it_out_of_where_it_is() {
+        let target = Vec2::new(3000.0, 0.0);
+        // A clear way, and one with a robot on it.
+        assert!(!driven(Vec2::ZERO, &[], target).stuck);
+        let round = driven(Vec2::ZERO, &[Vec2::new(1500.0, 0.0)], target);
+        assert!(round.detour.is_some() && !round.stuck);
+        // Further outside the field than it gets in the time the planner looks ahead.
+        assert!(driven(Vec2::new(30_000.0, 0.0), &[], target).stuck);
     }
 }

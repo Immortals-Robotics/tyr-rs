@@ -5,9 +5,10 @@
 //! how they are laid out and how to make them again.
 //!
 //! The data was made on x86-64 Linux, where both sides take their sine and cosine from the
-//! same C library, and there the comparison is exact: every number the same but for what
-//! each test names. On another platform a sine can differ in the last bit, which moves a
-//! result that hangs on a tie, so there the tests allow a little.
+//! same C library. There the trajectories and the yes-or-no answers of the map are the same
+//! to the last bit, and times along a path and the points of a plan are within the small
+//! tolerances below. On another platform a sine can differ in the last bit, which moves a
+//! result that hangs on a tie, so there the tests allow more.
 
 use base::Duration;
 use base::geom::{Circle, Rect};
@@ -24,6 +25,14 @@ const ROBOT_RADIUS: f32 = 90.0;
 
 /// Whether this is the platform the data was made on.
 const EXACT: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+
+/// How far a point of a plan may be from TyrSharp's, in mm. On the reference platform about
+/// half of the plans have a point that is a few last bits off, 0.002 mm at most.
+const POINT_TOLERANCE: f32 = if EXACT { 0.01 } else { 1.0 };
+
+/// How far the time of a collision along a path may be from TyrSharp's, in seconds. On the
+/// reference platform one of the 4800 is not the same number: it is 0.00003 s later.
+const TIME_TOLERANCE: f32 = if EXACT { 1e-4 } else { 1e-3 };
 
 /// TyrSharp's config when the data was made, whatever our defaults become.
 fn trace_cfg() -> TraceCfg {
@@ -101,8 +110,8 @@ fn add_obstacle(map: &mut Map, line: &str) {
     map.add(shape, kind);
 }
 
-fn close(a: Vec2, b: Vec2, tolerance: f32) -> bool {
-    a.distance(b) <= tolerance
+fn close(a: Vec2, b: Vec2) -> bool {
+    a.distance(b) <= POINT_TOLERANCE
 }
 
 #[test]
@@ -184,7 +193,7 @@ fn the_map_matches_tyrsharp() {
                     }
                 };
                 let same = |a: Option<f32>, b: Option<f32>| match (a, b) {
-                    (Some(a), Some(b)) => (a - b).abs() < 1e-3,
+                    (Some(a), Some(b)) => (a - b).abs() < TIME_TOLERANCE,
                     (None, None) => true,
                     _ => false,
                 };
@@ -201,16 +210,45 @@ fn the_map_matches_tyrsharp() {
     assert!(paths[1] <= allowed, "{} path checks differ", paths[1]);
 }
 
+/// The plans that come out otherwise than in TyrSharp, and the waypoint we give for each.
+#[rustfmt::skip]
+const DIFFERING: [(u64, f32, f32); 30] = [
+    (30, -4745.5815, 732.60455),
+    (100, -1533.8875, -5453.659),
+    (103, -4033.5942, 1935.178),
+    (144, -317.10443, 2206.1978),
+    (151, 3038.1326, -3917.125),
+    (208, 2571.918, 1331.0553),
+    (221, -3912.9446, 619.3674),
+    (227, 6079.079, 258.0006),
+    (235, -2835.0361, 6331.2803),
+    (276, -2877.8726, 429.15485),
+    (277, 156.47668, 2364.4443),
+    (299, 4427.372, 1292.8651),
+    (310, -4565.185, -1535.6067),
+    (338, -4397.764, 419.92554),
+    (360, 5100.698, 5133.8057),
+    (366, 4246.461, -1070.4012),
+    (408, -1654.162, 4113.5234),
+    (423, -3417.2847, 3439.1362),
+    (436, -5697.321, 2345.4622),
+    (444, 13.214523, 503.5337),
+    (466, 7329.003, 4978.9854),
+    (467, 4190.0723, -4594.558),
+    (533, -2859.1477, 1265.8553),
+    (588, -5128.834, -143.47086),
+    (637, -7002.1685, 887.95056),
+    (641, 4339.5894, 390.16492),
+    (659, -1854.8397, -2844.748),
+    (753, 2896.5203, 232.5791),
+    (765, -319.2351, 67.684814),
+    (775, 4551.378, 1300.8258),
+];
+
 /// TyrSharp takes a trajectory to end when the first of its two axes arrives, and we when the
 /// last one does (docs/divergences/nav.md). That changes what a detour costs, so some plans
 /// come out otherwise: 30 of these 800. With TyrSharp's end put back in `Traj2::duration`,
 /// every one of them is the same, to the last random number drawn.
-/// The plans that the longer trajectories change.
-const DIFFERING: [u64; 30] = [
-    30, 100, 103, 144, 151, 208, 221, 227, 235, 276, 277, 299, 310, 338, 360, 366, 408, 423, 436, 444, 466,
-    467, 533, 588, 637, 641, 659, 753, 765, 775,
-];
-
 #[test]
 fn plans_match_tyrsharp() {
     let cfg = planner_cfg();
@@ -248,11 +286,11 @@ fn plans_match_tyrsharp() {
         let mut our_state = [0_u8; Rng::SIZE];
         memory.rng.write(&mut our_state);
         let same_point = |a: Option<Vec2>, b: Option<Vec2>| match (a, b) {
-            (Some(a), Some(b)) => close(a, b, 1.0),
+            (Some(a), Some(b)) => close(a, b),
             (None, None) => true,
             _ => false,
         };
-        let same = close(ours.waypoint, waypoint, 1.0)
+        let same = close(ours.waypoint, waypoint)
             && same_point(memory.waypoint, remembered)
             && same_point(memory.nearest_free, nearest_free);
         count += 1;
@@ -260,15 +298,22 @@ fn plans_match_tyrsharp() {
         // A plan that needs no detour does not depend on how long a trajectory lasts.
         wrong_direct += u32::from(!same && line.word() == "direct");
         if !same {
-            differing.push(index);
+            differing.push((index, ours.waypoint));
         }
     }
+    let indices: Vec<u64> = differing.iter().map(|(index, _)| *index).collect();
     println!(
-        "{count} plans: {wrong_direct} direct ones differ, {wrong_draws} drew otherwise, differing: {differing:?}"
+        "{count} plans: {wrong_direct} direct ones differ, {wrong_draws} drew otherwise, differing: {indices:?}"
     );
     assert_eq!(count, 800);
     if EXACT {
-        assert_eq!((differing.as_slice(), wrong_direct, wrong_draws), (&DIFFERING[..], 0, 0));
+        assert_eq!((wrong_direct, wrong_draws), (0, 0));
+        assert_eq!(indices, DIFFERING.map(|(index, ..)| index));
+        // What we plan instead is not checked against anything but itself: this notices a
+        // change, and whoever makes one decides whether it is meant.
+        for ((index, ours), (_, x, y)) in differing.iter().zip(DIFFERING) {
+            assert!(close(*ours, Vec2::new(x, y)), "plan {index}: {ours}");
+        }
     }
     assert!(differing.len() <= 40 && wrong_direct <= 2 && wrong_draws <= 2);
 }

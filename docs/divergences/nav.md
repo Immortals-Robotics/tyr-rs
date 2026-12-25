@@ -4,9 +4,12 @@ Trajectories, the obstacle map, the obstacles a robot sees and the path planner.
 paths are at commit 568d84c.
 
 `crates/nav/tests/parity.rs` compares the three parts with reference data from TyrSharp's own
-code. On x86-64 Linux, where the data was made, it asserts that trajectories and map queries
-are the same to the last bit, and that plans are the same but for the 30 that the first
-entry below changes. With that one bug put back, all of them are.
+code. On x86-64 Linux, where the data was made, it asserts that trajectories and the
+yes-or-no answers of the map are the same to the last bit, that collision times along a path
+are within 0.1 ms (one of 4800 is not the same number), and that plans are within 0.01 mm
+(about half have a point that is a few last bits off) but for the 30 that the first entry
+below changes. With that one bug put back, all of them are. What we plan for those 30 is
+written down in the test, so a change to them is noticed.
 
 ## Bugs
 
@@ -80,12 +83,13 @@ entry below changes. With that one bug put back, all of them are.
 
 ### The goal walls at +y and at the back stand inside the goal
 - Kind: bug
-- TyrSharp: `Soccer/Robot/Robot.Obstacles.cs:107-109`, `:113`, `:128-131` and `:136-139` at
-  568d84c
+- TyrSharp: `Soccer/Robot/Robot.Obstacles.cs:107-109`, `:113`, `:128-131` and `:136-139`
+  for the side walls, `:146-155` for the back walls, at 568d84c
 - What C# does: `goal_width` is measured between the inner edges of the posts. The 20 mm wall
   at -y is outside that, at `[-w/2 - 20, -w/2]`, but the one at +y is at `[w/2 - 20, w/2]`,
   inside the mouth. Its extension behind the goal is shifted the same way. C++ Tyr has the
-  same goal walls.
+  same side walls (`source/soccer/robot/set_obstacles.cpp:110-156`) and neither extensions
+  nor back walls.
   The back wall is the last 20 mm of the goal's depth, which is also measured on the
   inside.
 - What Rust does: `[w/2, w/2 + 20]` at +y, the mirror image of -y, and the back wall behind
@@ -183,19 +187,22 @@ entry below changes. With that one bug put back, all of them are.
 
 ### A robot that is not moved starts from rest and forgets its detour
 - Kind: design
-- TyrSharp: `Soccer/Robot/Robot.Navigation.cs:23-28` and
-  `Soccer/Navigation/Planner/Planner.cs:20` at 568d84c
-- What C# does: a robot keeps its last trajectory and its last detour point until the next
-  `Navigate`, however much later that is and whatever its target then is. The old detour
-  point gets the bonus that keeps a robot on its side of an obstacle.
+- TyrSharp: `Soccer/Robot/Robot.Navigation.cs:23-28`, `Soccer/Robot/Robot.cs:104`,
+  `Soccer/Ai.cs:215` and `Soccer/Navigation/Planner/Planner.cs:20` at 568d84c
+- What C# does: the planner keeps its last detour point until the next `Navigate`, however
+  much later that is and whatever its target then is, and the old point gets the bonus that
+  keeps a robot on its side of an obstacle. A robot without a skill is halted, which empties
+  its trajectory, so it starts from rest as in Rust. A robot that is not seen, or whose
+  skill does not navigate, keeps its last trajectory and starts the next plan from it.
 - What Rust does: a robot without a move request in a tick has no commanded velocity and no
   remembered detour afterwards. The next plan starts from rest.
 - Test: `nav::tick::only_robots_with_a_request_that_are_in_the_world_move`
-- Parity: the first plans after a tick without a request.
+- Parity: the detour of the first plan after a tick without a move, and its start velocity
+  for a robot that was not seen or whose skill did not navigate.
 
 ### Small differences in the planner
 - Kind: design
-- TyrSharp: `Soccer/Navigation/Planner/Planner.cs:66-70` and `:92-97`,
+- TyrSharp: `Soccer/Navigation/Planner/Planner.cs:66-70`, `:84-88` and `:92-97`,
   `Soccer/Navigation/Planner/Planner.NearestFree.cs:61`, `Soccer/Robot/Robot.Obstacles.cs:77-83`
   at 568d84c
 - What C# does and what Rust does:
@@ -204,8 +211,9 @@ entry below changes. With that one bug put back, all of them are.
   - C# logs a warning on every tick on which no detour reaches free space. Rust logs it at
     debug level.
   - The rings of the search for a free point go as far as the longer half of the field plus
-    its boundary in C#. Rust stops at 64 rings as well, so that a field of a size that makes
-    no sense cannot make a tick long. The same on any real field.
+    its boundary in C#. Rust stops at 128 rings as well, so that a field of a size that
+    makes no sense cannot make a tick long. Rings are at least a robot radius apart, so on
+    a field of the league the limit is never the nearer one.
   - `BallKeepOut::AtLeast` keeps the larger of its radius and the distance of the rules.
     The C# flags gave the distance of the rules even when the radius asked for was larger;
     its fixed radii, 230 and 60 mm, never are.
@@ -218,8 +226,8 @@ entry below changes. With that one bug put back, all of them are.
 - TyrSharp: `Soccer/Robot/Robot.Navigation.cs:89` at 568d84c
 - What C# does: plans to it, and commands whatever comes out.
 - What Rust does: brakes with the acceleration of the request and logs a warning. A robot
-  whose own position is not a number is not planned. Nothing that is not a number leaves
-  `nav::tick` or is kept for the next tick.
+  whose own position is not a number is not planned. No velocity or point that is not a
+  number leaves `nav::tick` or is kept for the next tick.
 - Test: `nav::tick::a_target_that_is_not_a_number_stops_the_robot`,
   `nav::tick::nonsense_in_gives_numbers_out`
 - Parity: none.
