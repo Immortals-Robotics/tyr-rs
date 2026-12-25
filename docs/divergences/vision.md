@@ -135,6 +135,25 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
 - Test: `vision::world::the_ball_model_comes_from_the_config_or_from_vision`
 - Parity: none with `use_vision` off
 
+### A region of interest in place of an ignored half
+- Kind: design
+- TyrSharp: `Vision/Vision.cs:17`, `Vision/DetectionFrameFilter.cs:7`; the C++ Tyr could switch
+  off single cameras instead (`source/vision/raw/communication.cpp:16`)
+- What C# does: ignores the detections with x above or below zero. What is already tracked
+  there stays until its tracker has seen nothing for long enough, two seconds for a robot.
+- What Rust does: `vision.roi` is a rectangle in the field, on or off. Detections outside it
+  are ignored, and a tracker further outside than the radius of a robot is dropped at once.
+  Within that margin it lives on as one out of sight does, so that what stands on the edge does
+  not come and go with the noise. The ball is where the camera sees it on the ground, so one
+  that flies can be outside before it is above the edge. A ball that left is published
+  where it was last seen, as any lost ball. The clocks and calibrations of the cameras do not
+  depend on the region.
+- There is no switch for a single camera. One that looks elsewhere is shut out by the region;
+  one that sends nonsense about the region has to be switched off at the vision software.
+- Test: `vision::camera::tests::what_is_outside_the_region_of_interest_is_not_seen`,
+  `vision::camera::tests::what_was_tracked_outside_a_new_region_of_interest_is_dropped_at_once`,
+  `vision::world::a_shared_field_shows_only_the_half_in_the_region_of_interest`
+
 ## Robots
 
 ### A new tracker is sure that the robot stands still

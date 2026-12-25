@@ -4,6 +4,7 @@
 //! - `world` reads the recorded world frame.
 //! - `scene` turns it and the ticks into one list of shapes, when one of them changed.
 //! - `render` draws the shapes with a shader of its own; `camera` says where.
+//! - `grab` drags things on the field, and `roi` is the region that vision looks at.
 //! - This file is the pane: input, texts, hover, the menu and the toolbar.
 
 use base::field::FieldGeometry;
@@ -20,7 +21,9 @@ use crate::widgets::copy_item;
 use crate::{ops, settings, sites, timefmt};
 
 pub mod camera;
+pub mod grab;
 pub mod render;
+pub mod roi;
 pub mod scene;
 pub mod world;
 
@@ -51,6 +54,7 @@ pub struct State {
     /// The ends of the measured distance.
     ruler: Option<[Vec2; 2]>,
     menu: MenuAt,
+    roi: roi::State,
     shown: Option<Shown>,
     scene: Scene,
     /// The scene as the GPU gets it, kept for its allocation.
@@ -70,6 +74,7 @@ impl Default for State {
             min_text: DEFAULT_MIN_TEXT,
             ruler: None,
             menu: MenuAt::default(),
+            roi: roi::State::default(),
             shown: None,
             scene: Scene::default(),
             instances: Vec::new(),
@@ -133,7 +138,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
 
     let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
     let view = response.rect;
-    let (shown, notices) = gather(&session, cx, state);
+    let (shown, mut notices) = gather(&session, cx, state);
     if state.shown.as_ref() != Some(&shown) {
         rebuild(&session, cx, state, shown);
         if let Gpu::Ready(renderer) = &mut state.gpu {
@@ -141,6 +146,9 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
             renderer.upload(gl, &state.instances);
         }
     }
+    let walls = state.field.walled_area(0.0);
+    let region = roi::update(&response, cx.config, cx.stack.live, &mut state.roi, &state.camera, walls);
+    notices.extend(region.filter(|region| region.enabled).map(roi_notice));
     move_camera(ui, &response, state);
 
     let Gpu::Ready(renderer) = &state.gpu else { return };
@@ -150,6 +158,9 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     painter.rect_filled(view, 0.0, Color32::from_rgb(0x0d, 0x12, 0x10));
     painter.add(egui::PaintCallback { rect: view, callback: std::sync::Arc::new(callback) });
     paint_texts(&painter, view, state);
+    if let Some(region) = region {
+        roi::paint(&painter, view, &state.camera, region, &state.roi, cx.stack.live);
+    }
 
     let menu_open = response.context_menu_opened();
     if let Some(pos) = response.hover_pos().filter(|_| !menu_open) {
@@ -169,7 +180,8 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
             ui.set_cursor_icon(egui::CursorIcon::Crosshair);
             let text = format!("Click the {} (Esc cancels)", want.label());
             label(&painter, pos + egui::vec2(14.0, -8.0), egui::Align2::LEFT_BOTTOM, &text);
-        } else if !response.dragged() && !ui.input(|input| input.modifiers.shift) {
+        } else if !response.dragged() && !roi::is_hot(&state.roi) && !ui.input(|input| input.modifiers.shift)
+        {
             hover(ui, &response, &session, state, point);
         }
         if ui.input(|input| input.modifiers.shift) {
@@ -195,7 +207,8 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     if !used {
         response.context_menu(|ui| menu(ui, &session, cx, state));
     }
-    toolbar(ui, view, state, &notices);
+    toolbar(ui, cx, view, state, region, &notices);
+    roi::send(ui, cx, &mut state.roi);
 }
 
 pub fn save(state: &State, out: &mut Table) {
@@ -365,6 +378,13 @@ fn on_field(state: &State, point: Vec2) -> Vec2 {
     point.clamp(walls.min, walls.max).round()
 }
 
+fn roi_notice(region: roi::Roi) -> Notice {
+    match region.area {
+        Some(_) => Notice { text: "Vision ignores what is outside the ROI".to_string(), severe: false },
+        None => Notice { text: "The ROI is not on the field: vision sees nothing".to_string(), severe: true },
+    }
+}
+
 /// Wheel, drag, double-click and `F`, and the ruler, which is a drag with Shift.
 fn move_camera(ui: &Ui, response: &egui::Response, state: &mut State) {
     let view = response.rect;
@@ -388,13 +408,14 @@ fn move_camera(ui: &Ui, response: &egui::Response, state: &mut State) {
         state.fitted = true;
     }
 
+    let held = roi::is_held(&state.roi);
     let shift = ui.input(|input| input.modifiers.shift);
-    if response.drag_started_by(PointerButton::Primary) {
+    if !held && response.drag_started_by(PointerButton::Primary) {
         // Where the button went down, not where the pointer was once it counted as a drag.
         let from = ui.input(|input| input.pointer.press_origin()).filter(|_| shift);
         state.ruler = from.map(|pos| [state.camera.to_field(view, pos); 2]);
     }
-    if response.dragged_by(PointerButton::Primary) || response.dragged_by(PointerButton::Middle) {
+    if !held && (response.dragged_by(PointerButton::Primary) || response.dragged_by(PointerButton::Middle)) {
         match (&mut state.ruler, response.interact_pointer_pos()) {
             (Some([_, to]), Some(pos)) if response.dragged_by(PointerButton::Primary) => {
                 *to = state.camera.to_field(view, pos);
@@ -532,13 +553,19 @@ fn draw_sites<'a>(session: &Session<'a>) -> impl Iterator<Item = u32> + use<'a> 
 }
 
 /// Over the top left of the field, with what is stale or missing under it.
-fn toolbar(ui: &mut Ui, view: Rect, state: &mut State, notices: &[Notice]) {
+fn toolbar(
+    ui: &mut Ui,
+    cx: &Cx<'_>,
+    view: Rect,
+    state: &mut State,
+    region: Option<roi::Roi>,
+    notices: &[Notice],
+) {
     let builder =
         egui::UiBuilder::new().max_rect(view.shrink(6.0)).layout(egui::Layout::top_down(egui::Align::Min));
     ui.scope_builder(builder, |ui| {
         ui.set_clip_rect(view.intersect(ui.clip_rect()));
-        let frame = egui::Frame::new().fill(PANEL).corner_radius(4.0).inner_margin(4.0);
-        frame.show(ui, |ui| {
+        panel(ui, |ui| {
             ui.horizontal(|ui| {
                 let fit = ui.selectable_label(state.fitted, "Fit");
                 if fit.on_hover_text("Show the whole field (F, or double-click)").clicked() {
@@ -548,12 +575,26 @@ fn toolbar(ui: &mut Ui, view: Rect, state: &mut State, notices: &[Notice]) {
                     .on_hover_text("Turn the view half a turn, as seen from the other side");
                 ui.toggle_value(&mut state.world_layer, "World")
                     .on_hover_text("The robots and the ball as vision sees them");
+                roi::button(ui, region, &mut state.roi);
             });
         });
+        if let Some(region) = region.filter(|_| state.roi.open) {
+            panel(ui, |ui| {
+                roi::controls(ui, cx, region, &mut state.roi, &state.camera, &state.field);
+            });
+        }
         for notice in notices {
             let color = if notice.severe { ui.visuals().error_fg_color } else { ui.visuals().warn_fg_color };
-            frame.show(ui, |ui| ui.colored_label(color, &notice.text));
+            panel(ui, |ui| _ = ui.colored_label(color, &notice.text));
         }
+    });
+}
+
+/// A box over the field. A drag or a click on it is not one on the field below. It never has the
+/// focus, which would take the first Esc.
+fn panel(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    ui.scope_builder(egui::UiBuilder::new().sense(Sense::CLICK | Sense::DRAG), |ui| {
+        egui::Frame::new().fill(PANEL).corner_radius(4.0).inner_margin(4.0).show(ui, content);
     });
 }
 
