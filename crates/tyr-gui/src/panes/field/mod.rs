@@ -128,6 +128,9 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
         };
         state.shown = None;
     }
+    if let Gpu::Failed(error) = &state.gpu {
+        return failed(ui, error);
+    }
 
     let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
     let view = response.rect;
@@ -142,11 +145,8 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     }
     move_camera(ui, &response, state);
 
-    let pass = match &state.gpu {
-        Gpu::Ready(renderer) => renderer.pass(),
-        Gpu::Failed(error) => return failed(ui, error),
-        Gpu::Missing => return,
-    };
+    let Gpu::Ready(renderer) = &state.gpu else { return };
+    let pass = renderer.pass();
     let camera = state.camera;
     let callback = egui_glow::CallbackFn::new(move |info, painter| pass.draw(painter.gl(), &camera, &info));
     painter.rect_filled(view, 0.0, Color32::from_rgb(0x0d, 0x12, 0x10));
@@ -290,8 +290,14 @@ fn gather(session: &Session<'_>, cx: &Cx<'_>, state: &State) -> (Shown, Vec<Noti
 /// another size.
 fn rebuild(session: &Session<'_>, cx: &Cx<'_>, state: &mut State, shown: Shown) {
     let frame = shown.geometry.and_then(|record| world::read(session.reader, record));
-    state.field = frame.as_ref().map_or(FieldGeometry::DIVISION_A, |frame| frame.field);
-    if frame.is_some() || state.fitted_to.is_none() {
+    match &frame {
+        Some(frame) => state.field = frame.field,
+        None if shown.geometry.is_none() => state.field = FieldGeometry::DIVISION_A,
+        // A damaged frame among good ones: the field stays as it was.
+        None => {}
+    }
+    // A default field is no reason to give up the camera that was saved for the real one.
+    if frame.is_some() || state.fitted {
         let half = state.field.walled_area(0.0).max;
         if state.fitted_to != Some(half) {
             (state.fitted, state.fitted_to) = (true, Some(half));
