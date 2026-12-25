@@ -5,6 +5,7 @@
 
 use proc_macro::TokenStream;
 
+mod config;
 mod record;
 
 /// Implements `base::schema::Record`: a fixed-size little-endian encoding and its
@@ -12,4 +13,11 @@ mod record;
 #[proc_macro_derive(Record, attributes(record))]
 pub fn derive_record(input: TokenStream) -> TokenStream {
     record::expand(input.into()).into()
+}
+
+/// Implements `config::Config` for a struct of tagged fields, or for a fieldless enum used as
+/// a value. See the `config` crate for the attributes.
+#[proc_macro_derive(Config, attributes(config))]
+pub fn derive_config(input: TokenStream) -> TokenStream {
+    config::expand(input.into()).into()
 }

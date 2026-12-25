@@ -11,8 +11,14 @@ extern crate self as base;
 
 pub mod angle;
 pub mod containers;
+pub mod field;
+pub mod geom;
+pub mod hash;
 pub mod ids;
 pub mod math;
+pub mod msg;
+pub mod numeric;
+pub mod rng;
 pub mod schema;
 pub mod time;
 
