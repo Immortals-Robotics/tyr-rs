@@ -3,8 +3,6 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
-
 use crate::ball::Ball;
 use crate::field::{Division, FieldGeometry, WallSegment, default_formation};
 use crate::params::{Realism, RobotSpecs, SimConfig};
@@ -22,7 +20,7 @@ use crate::vision::{VisionModel, VisionOutput};
 const MAX_PENDING_COMMANDS: usize = 64;
 
 /// Ground truth of the whole world at one instant.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WorldSnapshot {
     /// Sim time.
     pub time: SimTime,

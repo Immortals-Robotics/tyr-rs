@@ -2,7 +2,7 @@
 //! the stack's types and units.
 //!
 //! The rest of this crate is SI and `f64` (m, s, rad, kg). The stack is millimetres and `f32`.
-//! This module is the only place where the two meet, and the only one that names `base`.
+//! This module is the only place where the two meet.
 //!
 //! ```no_run
 //! use base::{Duration, Timestamp};

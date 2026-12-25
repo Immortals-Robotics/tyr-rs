@@ -3,7 +3,7 @@
 //! Everything here is streaming and allocation-free in the hot path except the
 //! reservoir sampler, which owns one fixed-capacity vector.
 
-use serde::Serialize;
+use crate::json::{Object, json_fields, object};
 
 /// Running mean/variance (Welford), mergeable.
 #[derive(Debug, Default, Clone)]
@@ -92,7 +92,7 @@ impl Welford {
 }
 
 /// Serialisable mean/std/min/max.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct StatSummary {
     /// Sample count.
     pub(crate) n: u64,
@@ -105,6 +105,8 @@ pub(crate) struct StatSummary {
     /// Maximum.
     pub(crate) max: f64,
 }
+
+json_fields!(StatSummary { n, mean, std, min, max });
 
 /// Reservoir sampler for quantiles. Deterministic (fixed-seed xorshift).
 #[derive(Debug, Clone)]
@@ -181,7 +183,7 @@ impl Quantiles {
 }
 
 /// Serialisable quantiles.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct QuantileSummary {
     pub(crate) n: u64,
     pub(crate) min: f64,
@@ -192,6 +194,8 @@ pub(crate) struct QuantileSummary {
     pub(crate) p999: f64,
     pub(crate) max: f64,
 }
+
+json_fields!(QuantileSummary { n, min, p1, p50, p90, p99, p999, max });
 
 /// Fixed-width histogram over `[lo, lo + step * bins)`, with under/overflow.
 #[derive(Debug, Clone)]
@@ -239,15 +243,15 @@ impl Hist {
     }
 
     /// `(bin_centre, count)` pairs for non-empty bins, plus under/overflow.
-    pub(crate) fn summary(&self) -> serde_json::Value {
-        let pairs: Vec<serde_json::Value> = self
+    pub(crate) fn summary(&self) -> Object {
+        let pairs: Vec<(f64, u64)> = self
             .bins
             .iter()
             .enumerate()
             .filter(|(_, c)| **c > 0)
-            .map(|(i, c)| serde_json::json!([r(self.lo + (i as f64 + 0.5) * self.step), c]))
+            .map(|(i, c)| (r(self.lo + (i as f64 + 0.5) * self.step), *c))
             .collect();
-        serde_json::json!({ "bins": pairs, "under": self.under, "over": self.over })
+        object! { "bins": pairs, "under": self.under, "over": self.over }
     }
 }
 
@@ -282,19 +286,19 @@ impl Binned {
     }
 
     /// `{x, n, mean, std}` rows for non-empty bins.
-    pub(crate) fn summary(&self) -> Vec<serde_json::Value> {
+    pub(crate) fn summary(&self) -> Vec<Object> {
         self.bins
             .iter()
             .enumerate()
             .filter(|(_, w)| w.n > 0)
             .map(|(i, w)| {
-                serde_json::json!({
+                object! {
                     "x": r(self.lo + (i as f64 + 0.5) * self.step),
                     "n": w.n,
                     "mean": r(w.mean()),
                     "std": r(w.std()),
                     "rms": r(w.rms()),
-                })
+                }
             })
             .collect()
     }
@@ -328,8 +332,8 @@ impl Rate {
     }
 
     /// `{hits, trials, ratio}`.
-    pub(crate) fn summary(&self) -> serde_json::Value {
-        serde_json::json!({ "hits": self.hits, "trials": self.trials, "ratio": r(self.ratio()) })
+    pub(crate) fn summary(&self) -> Object {
+        object! { "hits": self.hits, "trials": self.trials, "ratio": r(self.ratio()) }
     }
 }
 
@@ -364,18 +368,18 @@ impl BinnedRate {
     }
 
     /// `{x, hits, trials, ratio}` rows for non-empty bins.
-    pub(crate) fn summary(&self) -> Vec<serde_json::Value> {
+    pub(crate) fn summary(&self) -> Vec<Object> {
         self.bins
             .iter()
             .enumerate()
             .filter(|(_, w)| w.trials > 0)
             .map(|(i, w)| {
-                serde_json::json!({
+                object! {
                     "x": r(self.lo + (i as f64 + 0.5) * self.step),
                     "trials": w.trials,
                     "hits": w.hits,
                     "ratio": r(w.ratio()),
-                })
+                }
             })
             .collect()
     }

@@ -21,8 +21,9 @@ its own process and inside `cargo test`.
 | `sim-cli` | The `sim` binary: the simulator as a program on the network, a drop-in for grSim. |
 | `sim-logtool` | Reads recorded league game logs and fits the vision and dynamics models to them. |
 
-`sim` depends on `base` only. `sim-net` adds `proto`, and `sim-cli` is `sim-net` with a command
-line. None of the stack's modules depends on any of them: the driver in `tyr` does.
+`sim` depends on `base` and `config` only. `sim-net` adds `proto`, and `sim-cli` is `sim-net`
+with a command line. None of the stack's modules depends on any of them: the driver in `tyr`
+does.
 
 ## In the stack's process
 
@@ -72,7 +73,7 @@ That starts Division A with 11 robots per team, 1 ms physics substeps, the
 vision on the multicast group and the legacy grSim listener enabled.
 
 ```sh
-# Everything on loopback, no noise, as fast as the machine allows.
+# Vision to loopback, no noise, as fast as the machine allows.
 cargo run -p sim-cli --release -- run --localhost --realism none --mode fast
 
 # Lock-step: the world only advances on SimulationSyncRequest.
@@ -100,7 +101,7 @@ sim presets
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--config` | — | TOML file deserialised into `SimConfig`; every key optional. |
+| `--config` | — | TOML file with the keys of `SimConfig`, all of them optional. |
 | `--division` | `a` | `a` = 12 × 9 m, `b` = 9 × 6 m. |
 | `--robots` | `11` | Robots per team at start, 0..=16. |
 | `--mode` | `realtime` | See [Modes](#modes). |
@@ -116,7 +117,7 @@ sim presets
 | `--truth` | off | Also publish the ground-truth tracker stream on port 10010. |
 | `--no-legacy-grsim` | off | Do not bind the legacy grSim port 20011. |
 | `--duration` | — | Stop after N seconds (handy for benchmarks and CI). |
-| `--log-level` | `info` | `error`/`warn`/`info`/`debug`/`trace` or an `RUST_LOG`-style filter. `RUST_LOG` wins if set. |
+| `--log-level` | `info` | The least severe lines to print on stderr: `error`, `warn`, `info` or `debug` (`trace` is the same as `debug`). |
 
 `sim presets` writes the full default `SimConfig` as TOML on stdout, with
 every preset name and a one-line description of it in the header comment.
@@ -222,10 +223,15 @@ The config file is a `SimConfig`; see `crates/sim-cli/config/example.toml` for a
 commented copy of the defaults. Flags override the file
 (`--robots`, `--step-ms`, `--seed`, `--realism`).
 
+A mistake in the file stops the program with the file, the line and the key: a syntax error, a
+key that does not exist, a value of the wrong type, `nan` or `inf`, more than 16 robots per
+team, or a camera or an outage that lacks one of its keys. A file holds at most 16 cameras, 16
+`phase_offsets` and 64 outages. `inertia_z = "none"` is the same as leaving the key out.
+
 **Config files from before the 2026-12 physics rework:**
 
-* `velocity_gain`, `spin_retention` and `roller_radius` are gone; they are
-  ignored if present.
+* `velocity_gain`, `spin_retention` and `roller_radius` are gone; a file that
+  still has them is refused, so delete those lines.
 * The defaults of `mu_drive` and `max_wheel_force` changed to 1.2 and 8.0. A
   file copied from the old example still sets the old values and so keeps the
   old traction; delete those lines to get the new one.
@@ -409,11 +415,12 @@ cargo bench -p sim                 # the cost of a step
   (units, wheel-angle negation, spec merging, realism unpacking, the vision packet and the
   advertised ball model), the legacy grSim mapping, end-to-end UDP against a running
   simulator (`live.rs`), and the in-process step against the wire (`stack.rs`).
-- `sim-logtool` has no tests of its own. Its check is that it gives the same output as before
-  on the same well-formed log. On a damaged one it differs, because it now reads through the
-  stack's log reader and validating decoders: a message that fails validation (a referee
-  packet with a command the protocol does not have, for one) is counted as a decode error
-  and left out, and a log that ends inside a message is read up to there.
+- `sim-logtool` has tests for its command line and its JSON writer only. The check of the
+  analysis is that it gives the same output as before on the same well-formed log. On a
+  damaged one it differs, because it now reads through the stack's log reader and validating
+  decoders: a message that fails validation (a referee packet with a command the protocol does
+  not have, for one) is counted as a decode error and left out, and a log that ends inside a
+  message is read up to there.
 
 ## What is still as it came
 
@@ -422,19 +429,17 @@ handling: on the same inputs the `sim` binary sends the same replies and the sam
 packets, byte for byte, as the old `ssl-sim` did. The geometry packet is the one exception.
 It now carries five fields the old bindings did not have (centre circle radius, line
 thickness, goal height, ball radius, boundary width at the goal line), so it is 17 bytes
-longer. Left for the follow-up:
+longer.
 
-- **Third-party crates the rest of the workspace does not use.** `serde`, `toml`, `rand`,
-  `rand_xoshiro`, `thiserror`, `anyhow`, `tracing`, `clap`, `crossbeam-channel` and
-  `serde_json` are in `[workspace.dependencies]` for the simulator crates only. They go as the
-  code moves to what the stack already has: `#[derive(Config)]`, `base::rng`, plain error
-  enums, `std::sync::mpsc`, the shell's logging and command line. `sim` links into `tyr`
-  through the in-process driver, so its four come first.
+The simulator uses what the stack has for settings (`#[derive(Config)]`), random numbers
+(`base::rng`) and errors (plain enums); the runner logs through a function it is handed, and
+the two binaries parse their own command lines. Not yet as the rest of the workspace:
+
 - **Its own ids and field.** `sim::Team`, `sim::RobotId` and `sim::FieldGeometry` exist beside
   those of `base`; the adapter converts.
 - **Allocation.** A step allocates: robots live in a map and camera frames in vectors.
 - **Doc comments.** The core writes units in square brackets (`[m]`, `[s]`), which rustdoc
-  reads as links and warns about, some 180 times in `sim` and `sim-logtool`.
+  reads as links and warns about, some 130 times in `sim` and `sim-logtool`.
 - **Maths functions.** The simulator calls `f64::sin` and friends directly, so its results
   are the same on one platform and not bit for bit across platforms.
 

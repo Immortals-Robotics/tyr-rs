@@ -5,15 +5,13 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
-
 /// 2D vector in metres (f64 for closed-form ball math precision).
 pub type Vec2 = glam::DVec2;
 /// 3D vector in metres, z up.
 pub type Vec3 = glam::DVec3;
 
 /// Team colour.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Team {
     /// Blue team (defends -x by default).
     Blue,
@@ -32,7 +30,7 @@ impl Team {
 }
 
 /// Identifies one robot. Ordered so `BTreeMap<RobotId, _>` iterates blue 0..15 then yellow 0..15.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RobotId {
     /// Team colour.
     pub team: Team,
@@ -58,7 +56,7 @@ impl fmt::Display for RobotId {
 }
 
 /// Simulation time in nanoseconds since the simulation started.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct SimTime(pub u64);
 
 impl SimTime {
@@ -97,7 +95,7 @@ impl SimTime {
 }
 
 /// Velocity command for one robot.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MoveCommand {
     /// Robot-frame velocity: forward (+x), left (+y), angular (CCW).
     LocalVelocity {
@@ -133,7 +131,7 @@ pub enum MoveCommand {
 /// One robot control message. Replacement semantics: every message fully
 /// replaces the previous command (kick and dribbler included), matching grSim
 /// and ER-Force behaviour.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RobotCommand {
     /// Desired motion. `None` = motors off (coast to stop).
     pub movement: Option<MoveCommand>,
@@ -164,7 +162,7 @@ impl RobotCommand {
 }
 
 /// Ball teleport request (protocol `TeleportBall`). All positions are metres.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TeleportBall {
     /// Target position; `z` defaults to the ball radius when only x/y are set.
     pub position: Option<Vec3>,
@@ -180,7 +178,7 @@ pub struct TeleportBall {
 }
 
 /// Robot teleport request (protocol `TeleportRobot`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TeleportRobot {
     /// Which robot.
     pub id: RobotId,
@@ -199,7 +197,7 @@ pub struct TeleportRobot {
 }
 
 /// Full kinematic state of the ball.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct BallState {
     /// Centre position [m]; `z` is the height of the centre above the floor.
     pub pos: Vec3,
@@ -223,7 +221,7 @@ impl BallState {
 }
 
 /// Ground-truth state of one robot.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RobotState {
     /// Robot id.
     pub id: RobotId,
@@ -245,7 +243,7 @@ pub struct RobotState {
 
 /// Something notable that happened during a substep. Consumed by the network
 /// layer (legacy `Robots_Status`) and by tools.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Event {
     /// A robot kicked the ball.
     Kick {
@@ -278,36 +276,47 @@ pub enum Event {
 }
 
 /// Stable error codes reported over the wire.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SimError {
     /// A teleport specified some but not all required coordinates.
-    #[error("PARTIAL_COORD: {0}")]
     PartialCoord(String),
     /// `by_force` combined with a non-zero velocity.
-    #[error("VELOCITY_FORCE: {0}")]
     VelocityForce(String),
     /// `teleport_safely` requires both x and y.
-    #[error("TELEPORT_SAFELY_PARTIAL: {0}")]
     TeleportSafelyPartial(String),
     /// Creating a robot requires a position.
-    #[error("CREATE_NOPOS_ROBOT: {0}")]
     CreateNoPosRobot(String),
     /// Robot specs failed validation.
-    #[error("INVALID_SPEC: {0}")]
     InvalidSpec(String),
     /// A robot command holds a NaN or infinite number.
-    #[error("INVALID_COMMAND: {0}")]
     InvalidCommand(String),
     /// Feature not supported by this simulator.
-    #[error("UNSUPPORTED: {0}")]
     Unsupported(String),
     /// Unknown robot.
-    #[error("UNKNOWN_ROBOT: {0}")]
     UnknownRobot(RobotId),
     /// Requested step is not a whole number of substeps.
-    #[error("INVALID_STEP: {0}")]
     InvalidStep(String),
 }
+
+/// `CODE: detail`.
+impl core::fmt::Display for SimError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let code = self.code();
+        match self {
+            SimError::PartialCoord(detail)
+            | SimError::VelocityForce(detail)
+            | SimError::TeleportSafelyPartial(detail)
+            | SimError::CreateNoPosRobot(detail)
+            | SimError::InvalidSpec(detail)
+            | SimError::InvalidCommand(detail)
+            | SimError::Unsupported(detail)
+            | SimError::InvalidStep(detail) => write!(f, "{code}: {detail}"),
+            SimError::UnknownRobot(robot) => write!(f, "{code}: {robot}"),
+        }
+    }
+}
+
+impl core::error::Error for SimError {}
 
 impl SimError {
     /// The stable wire code (text before the colon).
@@ -341,4 +350,21 @@ pub fn wrap_angle(a: f64) -> f64 {
 pub fn rotate(v: Vec2, angle: f64) -> Vec2 {
     let (s, c) = angle.sin_cos();
     Vec2::new(c * v.x - s * v.y, s * v.x + c * v.y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The text goes to clients as the message of a `SimulatorError`.
+    #[test]
+    fn an_error_reads_code_then_detail() {
+        let error = SimError::PartialCoord("x without y".into());
+        assert_eq!(
+            (error.code(), error.to_string().as_str()),
+            ("PARTIAL_COORD", "PARTIAL_COORD: x without y")
+        );
+        let error = SimError::UnknownRobot(RobotId::new(Team::Yellow, 7));
+        assert_eq!(error.to_string(), "UNKNOWN_ROBOT: Y7");
+    }
 }

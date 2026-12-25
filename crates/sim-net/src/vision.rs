@@ -66,7 +66,6 @@ impl VisionPublisher {
     /// Change the vision port (`SimulatorConfig.vision_port`).
     pub fn set_port(&mut self, port: u16) {
         self.addr.set_port(port);
-        tracing::info!(addr = %self.addr, "vision port changed");
     }
 
     /// Whether the ground-truth stream is enabled.

@@ -4,57 +4,41 @@
 
 #![forbid(unsafe_code)]
 
+mod args;
 mod dynamics;
+mod error;
+mod json;
 mod output;
 mod reader;
 mod vision;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::process::ExitCode;
 
-use anyhow::Result;
-use clap::{Parser, Subcommand};
-
-use output::report;
+use args::Command;
+use error::Error;
+use output::{progress, report};
 use reader::{LogReader, Record};
 
-#[derive(Debug, Parser)]
-#[command(name = "sim-logtool", about = "SSL game log analysis for simulator calibration")]
-struct Args {
-    #[command(subcommand)]
-    command: Command,
+fn main() -> ExitCode {
+    let Err(error) = run() else { return ExitCode::SUCCESS };
+    progress(format_args!("Error: {error}"));
+    if matches!(error, Error::Usage(_)) { ExitCode::from(2) } else { ExitCode::FAILURE }
 }
 
-#[derive(Debug, Subcommand)]
-enum Command {
-    /// Print record counts, duration, cameras and frame rates.
-    Inventory {
-        /// Log files (`.log` or `.log.gz`).
-        files: Vec<PathBuf>,
-        /// Stop after this many records (0 = whole file).
-        #[arg(long, default_value_t = 0)]
-        limit: u64,
-    },
-    /// Vision imperfection statistics (noise, dropouts, latency, cameras, spurious balls).
-    Vision(vision::Args),
-    /// Ball and robot dynamics fitting (rolling, chips, kicks, collisions, robot accelerations).
-    Dynamics(dynamics::Args),
-}
-
-fn main() -> Result<()> {
-    match Args::parse().command {
-        Command::Inventory { files, limit } => {
-            for f in files {
-                inventory(&f, limit)?;
-            }
+fn run() -> Result<(), Error> {
+    match args::parse(std::env::args_os().skip(1)).map_err(Error::Usage)? {
+        Command::Inventory { files, limit } => files.iter().try_for_each(|file| inventory(file, limit)),
+        Command::Vision(args) => vision::run(args),
+        Command::Dynamics(args) => dynamics::run(args),
+        Command::Help(usage) => {
+            report(format_args!("{}", usage.trim_end()));
+            Ok(())
         }
-        Command::Vision(args) => vision::run(args)?,
-        Command::Dynamics(args) => dynamics::run(args)?,
     }
-    Ok(())
 }
 
-fn inventory(path: &std::path::Path, limit: u64) -> Result<()> {
+fn inventory(path: &std::path::Path, limit: u64) -> Result<(), Error> {
     let mut reader = LogReader::open(path)?;
     let mut kinds: BTreeMap<&'static str, u64> = BTreeMap::new();
     let mut per_camera: BTreeMap<u32, (u64, f64, f64)> = BTreeMap::new(); // frames, first, last t_capture

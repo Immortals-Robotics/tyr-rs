@@ -19,11 +19,11 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use serde::{Deserialize, Serialize};
-
 use crate::ball::Ball;
 use crate::field::FieldGeometry;
 use crate::params::{BallParams, CameraConfig, CameraPhase, Realism, VisionConfig};
+use base::rng::Rng;
+
 use crate::rng::{Rngs, chance, normal, normal_vec2, uniform, unit_vec2};
 use crate::robot::Robot;
 use crate::types::{RobotId, SimTime, Team, Vec2, Vec3};
@@ -51,7 +51,7 @@ pub const WARP_HARMONICS: usize = 3;
 const CAMERA_ERROR_DIRECTION: Vec3 = Vec3::new(0.3, 0.7, 0.05);
 
 /// A detected ball.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DetectedBall {
     /// Reported horizontal position [m] (floor-projected, warped, noisy).
     pub pos: Vec2,
@@ -65,7 +65,7 @@ pub struct DetectedBall {
 }
 
 /// A detected robot.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DetectedRobot {
     /// Robot number.
     pub number: u8,
@@ -80,7 +80,7 @@ pub struct DetectedRobot {
 }
 
 /// One camera's detection frame.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DetectionFrame {
     /// Camera id.
     pub camera_id: u32,
@@ -99,7 +99,7 @@ pub struct DetectionFrame {
 }
 
 /// Camera calibration as advertised in the geometry packet.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraCalibration {
     /// Camera id.
     pub camera_id: u32,
@@ -126,7 +126,7 @@ impl CameraCalibration {
 }
 
 /// Geometry data for the geometry packet (field + cameras + ball models).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GeometryData {
     /// Field dimensions and lines.
     pub field: FieldGeometry,
@@ -142,7 +142,7 @@ pub struct GeometryData {
 ///
 /// Cameras have independent capture instants (see the module docs), so an
 /// output is per camera, not per rig.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VisionOutput {
     /// Sim time of capture.
     pub capture_time: SimTime,
@@ -180,7 +180,7 @@ struct WarpBasis {
 impl WarpBasis {
     /// Draw a basis and normalise it over the `extent` (half length, half
     /// width) of the playing area.
-    fn draw(rng: &mut impl rand::Rng, extent: Vec2, length: f64) -> Self {
+    fn draw(rng: &mut Rng, extent: Vec2, length: f64) -> Self {
         let mut terms = [(Vec2::X, 0.0); WARP_HARMONICS];
         for term in terms.iter_mut() {
             let dir = unit_vec2(rng);
@@ -248,13 +248,7 @@ struct CameraState {
 }
 
 impl CameraState {
-    fn draw(
-        rng: &mut impl rand::Rng,
-        phase: CameraPhase,
-        locked_fraction: f64,
-        extent: Vec2,
-        warp_length: f64,
-    ) -> Self {
+    fn draw(rng: &mut Rng, phase: CameraPhase, locked_fraction: f64, extent: Vec2, warp_length: f64) -> Self {
         // Draw in a fixed order so a camera's state depends only on the seed
         // and its index, not on the phase mode.
         let free_fraction = uniform(rng, 0.0, 1.0);
@@ -306,7 +300,7 @@ impl VisionModel {
                 config.default_camera_x_fraction,
             )
         } else {
-            config.cameras.clone()
+            config.cameras.to_vec()
         };
         let n = cameras.len();
         Self {
@@ -934,7 +928,7 @@ mod tests {
     }
 
     fn model(cameras: Vec<CameraConfig>, realism: Realism) -> VisionModel {
-        let config = VisionConfig { cameras, ..VisionConfig::default() };
+        let config = VisionConfig { cameras: cameras.into_iter().collect(), ..VisionConfig::default() };
         VisionModel::new(config, realism, &field())
     }
 
@@ -1030,8 +1024,11 @@ mod tests {
     #[test]
     fn vision_field_of_view_clips_the_manhattan_region() {
         // One camera, huge overlap: only the FOV disc can clip anything.
-        let config =
-            VisionConfig { cameras: vec![cam(0, 0.0, 0.0)], fov_radius: 2.0, ..VisionConfig::default() };
+        let config = VisionConfig {
+            cameras: [cam(0, 0.0, 0.0)].into_iter().collect(),
+            fov_radius: 2.0,
+            ..VisionConfig::default()
+        };
         let m = VisionModel::new(config, Realism { camera_overlap: 100.0, ..Realism::none() }, &field());
         assert!(m.visible_in_camera(0, Vec2::new(1.9, 0.0)));
         assert!(m.visible_in_camera(0, Vec2::new(0.0, -1.99)));
@@ -1040,14 +1037,20 @@ mod tests {
         assert!(!m.visible_in_camera(9, Vec2::ZERO), "unknown camera");
 
         // fov_radius = 0 disables the disc entirely.
-        let config =
-            VisionConfig { cameras: vec![cam(0, 0.0, 0.0)], fov_radius: 0.0, ..VisionConfig::default() };
+        let config = VisionConfig {
+            cameras: [cam(0, 0.0, 0.0)].into_iter().collect(),
+            fov_radius: 0.0,
+            ..VisionConfig::default()
+        };
         let m = VisionModel::new(config, Realism { camera_overlap: 100.0, ..Realism::none() }, &field());
         assert!(m.visible_in_camera(0, Vec2::new(5.9, 4.4)));
 
         // And a robot beyond the edge is simply not in the frame.
-        let config =
-            VisionConfig { cameras: vec![cam(0, 0.0, 0.0)], fov_radius: 1.0, ..VisionConfig::default() };
+        let config = VisionConfig {
+            cameras: [cam(0, 0.0, 0.0)].into_iter().collect(),
+            fov_radius: 1.0,
+            ..VisionConfig::default()
+        };
         let mut m = VisionModel::new(config, Realism::none(), &field());
         let mut rngs = Rngs::from_seed(0);
         let bp = BallParams::default();
@@ -1157,7 +1160,7 @@ mod tests {
     #[test]
     fn vision_geometry_cadence_counts_camera_zero_frames() {
         let config = VisionConfig {
-            cameras: auto_cameras(&field(), 2, 6.4, 0.2),
+            cameras: auto_cameras(&field(), 2, 6.4, 0.2).into_iter().collect(),
             geometry_every_n_frames: 10,
             ..VisionConfig::default()
         };
@@ -1177,9 +1180,9 @@ mod tests {
     fn vision_locked_phase_offsets_stagger_the_cameras() {
         let period = 1.0 / VisionConfig::default().frame_rate;
         let config = VisionConfig {
-            cameras: auto_cameras(&field(), 2, 6.4, 0.2),
+            cameras: auto_cameras(&field(), 2, 6.4, 0.2).into_iter().collect(),
             camera_phase: CameraPhase::Locked,
-            phase_offsets: vec![0.0, period * 0.5],
+            phase_offsets: [0.0, period * 0.5].into_iter().collect(),
             ..VisionConfig::default()
         };
         let mut m = VisionModel::new(config, Realism::none(), &field());
@@ -1209,7 +1212,7 @@ mod tests {
     fn vision_free_running_phase_is_random_but_seeded() {
         let make = |seed: u64| {
             let config = VisionConfig {
-                cameras: auto_cameras(&field(), 2, 6.4, 0.2),
+                cameras: auto_cameras(&field(), 2, 6.4, 0.2).into_iter().collect(),
                 camera_phase: CameraPhase::FreeRunning,
                 ..VisionConfig::default()
             };
@@ -1230,7 +1233,7 @@ mod tests {
 
         // The staggered schedule is visible in the capture times.
         let config = VisionConfig {
-            cameras: auto_cameras(&field(), 2, 6.4, 0.2),
+            cameras: auto_cameras(&field(), 2, 6.4, 0.2).into_iter().collect(),
             camera_phase: CameraPhase::FreeRunning,
             ..VisionConfig::default()
         };
@@ -1244,9 +1247,9 @@ mod tests {
     #[test]
     fn vision_outage_suppresses_packets_but_not_frame_numbers() {
         let config = VisionConfig {
-            cameras: auto_cameras(&field(), 2, 6.4, 0.2),
+            cameras: auto_cameras(&field(), 2, 6.4, 0.2).into_iter().collect(),
             geometry_every_n_frames: 10,
-            outages: vec![VisionOutage { start: 0.2, duration: 0.3 }],
+            outages: [VisionOutage { start: 0.2, duration: 0.3 }].into_iter().collect(),
             ..VisionConfig::default()
         };
         let mut m = VisionModel::new(config, Realism::none(), &field());
@@ -1345,7 +1348,7 @@ mod tests {
     #[test]
     fn vision_confidence_is_drawn_and_bounded() {
         let config = VisionConfig {
-            cameras: vec![cam(0, 0.0, 0.0)],
+            cameras: [cam(0, 0.0, 0.0)].into_iter().collect(),
             // A wild spread to exercise the clamp.
             confidence_stddev: 5.0,
             ..VisionConfig::default()
@@ -1380,7 +1383,7 @@ mod tests {
 
         // The mean sits where it is configured.
         let config = VisionConfig {
-            cameras: vec![cam(0, 0.0, 0.0)],
+            cameras: [cam(0, 0.0, 0.0)].into_iter().collect(),
             robot_confidence_mean: 0.9,
             confidence_stddev: 0.05,
             ..VisionConfig::default()
@@ -1402,7 +1405,7 @@ mod tests {
     #[test]
     fn vision_duplicate_robot_ids_are_emitted() {
         let config = VisionConfig {
-            cameras: vec![cam(0, 0.0, 0.0)],
+            cameras: [cam(0, 0.0, 0.0)].into_iter().collect(),
             duplicate_robot_rate: 1.0,
             ..VisionConfig::default()
         };
@@ -1421,7 +1424,7 @@ mod tests {
 
         // Off by default-ish rates: 0 never duplicates.
         let config = VisionConfig {
-            cameras: vec![cam(0, 0.0, 0.0)],
+            cameras: [cam(0, 0.0, 0.0)].into_iter().collect(),
             duplicate_robot_rate: 0.0,
             ..VisionConfig::default()
         };
@@ -1514,7 +1517,7 @@ mod tests {
     #[test]
     fn vision_reports_ball_z_when_configured() {
         let config = VisionConfig {
-            cameras: auto_cameras(&field(), 1, 6.4, 0.2),
+            cameras: auto_cameras(&field(), 1, 6.4, 0.2).into_iter().collect(),
             report_ball_z: true,
             ..VisionConfig::default()
         };
@@ -1592,7 +1595,7 @@ mod tests {
     #[test]
     fn vision_spurious_balls_sit_on_the_robot_centreline() {
         let config = VisionConfig {
-            cameras: auto_cameras(&field(), 1, 6.4, 0.2),
+            cameras: auto_cameras(&field(), 1, 6.4, 0.2).into_iter().collect(),
             spurious_ball_forward: 0.13,
             spurious_ball_lateral_stddev: 0.0,
             spurious_ball_area_px: 32.0,
@@ -1623,7 +1626,7 @@ mod tests {
 
         // With a lateral spread the phantom stays forward but wanders sideways.
         let config = VisionConfig {
-            cameras: auto_cameras(&field(), 1, 6.4, 0.2),
+            cameras: auto_cameras(&field(), 1, 6.4, 0.2).into_iter().collect(),
             spurious_ball_forward: 0.13,
             spurious_ball_lateral_stddev: 0.07,
             ..VisionConfig::default()
@@ -1683,7 +1686,7 @@ mod tests {
     #[test]
     fn vision_area_can_be_omitted_entirely() {
         let config = VisionConfig {
-            cameras: auto_cameras(&field(), 1, 6.4, 0.2),
+            cameras: auto_cameras(&field(), 1, 6.4, 0.2).into_iter().collect(),
             report_area: false,
             ..VisionConfig::default()
         };

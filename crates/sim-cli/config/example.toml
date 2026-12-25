@@ -2,9 +2,9 @@
 #
 #   sim run --config crates/sim-cli/config/example.toml
 #
-# The file deserialises into `sim::params::SimConfig`. Every table and
-# every key is optional (`#[serde(default)]` throughout), so a config that only
-# overrides `[realism]` is perfectly valid. Command-line flags win over the
+# The keys are the fields of `sim::params::SimConfig`. Every table and
+# every key is optional, so a config that only overrides `[realism]` is
+# perfectly valid. A key that does not exist is an error. Command-line flags win over the
 # file: --robots, --step-ms, --seed, --realism, --ball-preset, --robot-limits
 # and --cameras all override what is here.
 #
@@ -108,7 +108,7 @@ dribbler_width = 0.07
 # Ball centre distance from the robot centre when seated on the dribbler [m];
 # measured 0.097-0.099 m in 2026 games (dynamics.md).
 shoot_radius = 0.0965
-# inertia_z is optional; omitted means 0.5 * mass * radius^2.
+# inertia_z is optional; omitted, or "none", means 0.5 * mass * radius^2.
 
 # Firmware movement limits, fitted from 2026 game logs (dynamics.md).
 [blue_specs.limits]

@@ -2,147 +2,115 @@
 //!
 //! See `docs/sim/design.md` §7.
 
+use std::fmt::{self, Write as _};
+use std::io::Write as _;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand};
+use config::{Config, Problem};
 
 use sim::field::Division;
 use sim::params::{BallParams, Realism, RobotLimits, SimConfig};
 use sim_net::endpoints::{BLUE_PORT, CONTROL_PORT, EndpointPorts, YELLOW_PORT};
 use sim_net::legacy::LEGACY_COMMAND_PORT;
-use sim_net::runner::{Mode, RunOptions, Runner};
+use sim_net::log::{Level, Log};
+use sim_net::runner::{RunOptions, Runner};
 
-/// Headless RoboCup SSL simulator speaking the standard simulation protocol.
-#[derive(Debug, Parser)]
-#[command(name = "sim", version, about, long_about = None)]
-struct Cli {
-    #[command(subcommand)]
-    command: Command,
+use crate::args::{Command, RunArgs};
+
+mod args;
+
+/// Why the program stops.
+#[derive(Debug)]
+enum Error {
+    Usage(args::Error),
+    Read {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+    /// A settings file with mistakes in it: all of them.
+    Settings {
+        path: PathBuf,
+        problems: Vec<Problem>,
+    },
+    Run(sim_net::Error),
 }
 
-#[derive(Debug, Subcommand)]
-enum Command {
-    /// Run the simulator.
-    // Boxed: `RunArgs` dwarfs the other variants.
-    Run(Box<RunArgs>),
-    /// Print the built-in defaults (field, robot specs, realism) as TOML.
-    Presets(PresetArgs),
-}
-
-#[derive(Debug, Args)]
-struct RunArgs {
-    /// TOML file with a `SimConfig`; missing keys fall back to the defaults.
-    #[arg(long, value_name = "FILE")]
-    config: Option<PathBuf>,
-
-    /// Field size preset.
-    #[arg(long, value_name = "a|b")]
-    division: Option<String>,
-
-    /// Robots per team at start (0..=16).
-    #[arg(long, value_name = "N")]
-    robots: Option<u8>,
-
-    /// Stepping mode.
-    #[arg(long, value_name = "realtime|fast|sync")]
-    mode: Option<Mode>,
-
-    /// Real-time scaling; 0 pauses the simulation.
-    #[arg(long, value_name = "X")]
-    speed: Option<f64>,
-
-    /// Physics substep in milliseconds.
-    #[arg(long = "step-ms", value_name = "MS")]
-    step_ms: Option<f64>,
-
-    /// Realism preset name or a TOML file with a `Realism` table. `realistic`
-    /// (the default) is the pooled 2026 measurement; `go26` / `rc26` are the
-    /// two venues it pools; the `erforce_*` presets are ER-Force's own values.
-    #[arg(
-        long,
-        value_name = "none|realistic|go26|rc26|erforce_friendly|erforce_realistic|erforce_rc2021|FILE"
-    )]
-    realism: Option<String>,
-
-    /// Ball physics preset (`sim presets` lists them).
-    #[arg(long = "ball-preset", value_name = "default|go26|rc26|erforce|tigers|grsim")]
-    ball_preset: Option<String>,
-
-    /// Firmware movement limits applied to both teams' default robot specs.
-    #[arg(long = "robot-limits", value_name = "default|tigers|erforce|kiks|immortals|fast|grsim")]
-    robot_limits: Option<String>,
-
-    /// Cameras to auto-place (1, 2 or 4). Overrides any `[[vision.cameras]]`
-    /// in the config file. Real division-A rigs used 2 (`docs/sim/calibration/vision.md` §2).
-    #[arg(long, value_name = "N")]
-    cameras: Option<u32>,
-
-    /// RNG seed, or `random` for a wall-clock derived seed.
-    #[arg(long, value_name = "N|random")]
-    seed: Option<String>,
-
-    /// Vision multicast destination.
-    #[arg(long = "vision-addr", value_name = "HOST:PORT")]
-    vision_addr: Option<String>,
-
-    /// Publish vision to 127.0.0.1 instead of the multicast group.
-    #[arg(long)]
-    localhost: bool,
-
-    /// Also publish the ground-truth tracker stream on port 10010.
-    #[arg(long)]
-    truth: bool,
-
-    /// Do not listen for legacy grSim packets on 20011.
-    #[arg(long = "no-legacy-grsim")]
-    no_legacy_grsim: bool,
-
-    /// Stop after this many seconds (default: run forever).
-    #[arg(long, value_name = "SECS")]
-    duration: Option<f64>,
-
-    /// Log level (`error`, `warn`, `info`, `debug`, `trace`, or an
-    /// `RUST_LOG`-style filter).
-    #[arg(long = "log-level", default_value = "info")]
-    log_level: String,
-}
-
-#[derive(Debug, Args)]
-struct PresetArgs {
-    /// Log level for the presets command.
-    #[arg(long = "log-level", default_value = "warn")]
-    log_level: String,
-}
-
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-    match cli.command {
-        Command::Run(args) => run(*args),
-        Command::Presets(args) => presets(args),
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Usage(error) => error.fmt(f),
+            Error::Read { path, error } => write!(f, "cannot read {}: {error}", path.display()),
+            Error::Settings { path, problems } => {
+                write!(f, "{} has mistakes:", path.display())?;
+                problems.iter().try_for_each(|problem| {
+                    // Not through its `Display`, which names the stack's project file.
+                    f.write_str("\n  ")?;
+                    if problem.line > 0 {
+                        write!(f, "line {} column {}, ", problem.line, problem.column)?;
+                    }
+                    if !problem.path.is_empty() {
+                        write!(f, "`{}`: ", problem.path)?;
+                    }
+                    f.write_str(&problem.message)
+                })
+            }
+            Error::Run(error) => error.fmt(f),
+        }
     }
 }
 
-fn init_logging(filter: &str) {
-    use tracing_subscriber::EnvFilter;
-    let env = EnvFilter::try_from_default_env()
-        .or_else(|_| EnvFilter::try_new(filter))
-        .unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(env).with_target(false).try_init();
+/// A value that the command line could hold and that names or means nothing.
+fn bad_value<T>(option: &'static str, value: impl ToString, takes: impl Into<String>) -> Result<T, Error> {
+    Err(Error::Usage(args::Error::BadValue { option, value: value.to_string(), takes: takes.into() }))
 }
 
-fn run(args: RunArgs) -> Result<()> {
-    init_logging(&args.log_level);
+fn main() -> ExitCode {
+    let done =
+        args::parse(std::env::args_os().skip(1)).map_err(Error::Usage).and_then(|command| match command {
+            Command::Run(args) => run(&args),
+            Command::Presets => {
+                answer(&presets());
+                Ok(())
+            }
+            Command::Help(text) => {
+                answer(text);
+                Ok(())
+            }
+            Command::Version => {
+                answer(concat!("sim ", env!("CARGO_PKG_VERSION"), "\n"));
+                Ok(())
+            }
+        });
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            // When stderr is gone, the exit code still says it.
+            let _ = writeln!(std::io::stderr().lock(), "Error: {error}");
+            ExitCode::from(if matches!(error, Error::Usage(_)) { 2 } else { 1 })
+        }
+    }
+}
+
+/// Prints what the user asked for. Into a pipe that has closed, nobody is left to read it.
+fn answer(text: &str) {
+    let _ = std::io::stdout().lock().write_all(text.as_bytes());
+}
+
+fn write_log(level: Level, text: std::fmt::Arguments<'_>) {
+    // Formatted first, because stderr is not buffered and would get the line in pieces.
+    let line = format!("{level} {text}\n");
+    // When stderr is gone there is nowhere left to say so, and the simulation goes on.
+    let _ = std::io::stderr().lock().write_all(line.as_bytes());
+}
+
+fn run(args: &RunArgs) -> Result<(), Error> {
+    let log = Log { least: args.log_level.unwrap_or(Level::Info), write: write_log };
 
     let mut config = match &args.config {
-        Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("reading config {}", path.display()))?;
-            toml::from_str::<SimConfig>(&text)
-                .with_context(|| format!("parsing config {}", path.display()))?
-        }
+        Some(path) => load_settings::<SimConfig>(path)?,
         None => SimConfig::default(),
     };
 
@@ -153,13 +121,13 @@ fn run(args: RunArgs) -> Result<()> {
     };
     if let Some(n) = args.robots {
         if n > 16 {
-            bail!("--robots must be 0..=16");
+            return bad_value("--robots", n, "a whole number from 0 to 16");
         }
         config.initial_robots_per_team = n;
     }
     if let Some(ms) = args.step_ms {
         if !(ms.is_finite() && ms > 0.0) {
-            bail!("--step-ms must be a positive number of milliseconds");
+            return bad_value("--step-ms", ms, "a number of milliseconds above 0");
         }
         config.substep = ms / 1000.0;
     }
@@ -167,18 +135,21 @@ fn run(args: RunArgs) -> Result<()> {
         config.realism = load_realism(spec)?;
     }
     if let Some(name) = &args.ball_preset {
-        config.ball = BallParams::preset(name)
-            .with_context(|| format!("unknown --ball-preset `{name}` ({})", preset_names(BALL)))?;
+        let Some(ball) = BallParams::preset(name) else {
+            return bad_value("--ball-preset", name, preset_names(BALL));
+        };
+        config.ball = ball;
     }
     if let Some(name) = &args.robot_limits {
-        let limits = RobotLimits::preset(name)
-            .with_context(|| format!("unknown --robot-limits `{name}` ({})", preset_names(LIMITS)))?;
+        let Some(limits) = RobotLimits::preset(name) else {
+            return bad_value("--robot-limits", name, preset_names(LIMITS));
+        };
         config.blue_specs.limits = limits;
         config.yellow_specs.limits = limits;
     }
     if let Some(n) = args.cameras {
         if ![1, 2, 4].contains(&n) {
-            bail!("--cameras must be 1, 2 or 4");
+            return bad_value("--cameras", n, "1, 2 or 4");
         }
         // An explicit rig in the config file would win over the count, so drop
         // it and let the auto-placement run.
@@ -192,14 +163,18 @@ fn run(args: RunArgs) -> Result<()> {
     let mode = args.mode.unwrap_or_default();
     let speed = args.speed.unwrap_or(1.0);
     if !(speed.is_finite() && speed >= 0.0) {
-        bail!("--speed must be >= 0");
+        return bad_value("--speed", speed, "a number, 0 or more");
     }
+    // `Duration` has no negative lengths.
+    let Ok(max_duration) = args.duration.map(Duration::try_from_secs_f64).transpose() else {
+        return bad_value("--duration", args.duration.unwrap_or_default(), "a number of seconds, 0 or more");
+    };
 
     let mut vision_addr = match &args.vision_addr {
         Some(a) => parse_addr(a)?,
         None => sim_net::default_vision_addr(),
     };
-    if args.localhost {
+    if args.localhost.is_some() {
         vision_addr.set_ip(std::net::IpAddr::from([127, 0, 0, 1]));
     }
 
@@ -207,7 +182,7 @@ fn run(args: RunArgs) -> Result<()> {
         control: CONTROL_PORT,
         blue: BLUE_PORT,
         yellow: YELLOW_PORT,
-        legacy: (!args.no_legacy_grsim).then_some(LEGACY_COMMAND_PORT),
+        legacy: args.no_legacy_grsim.is_none().then_some(LEGACY_COMMAND_PORT),
         localhost: false,
     };
 
@@ -217,19 +192,19 @@ fn run(args: RunArgs) -> Result<()> {
         division,
         ports,
         vision_addr,
-        truth: args.truth,
-        max_duration: args.duration.map(Duration::from_secs_f64),
+        truth: args.truth.is_some(),
+        max_duration,
+        log,
     };
 
-    tracing::info!(
-        division = ?division,
-        robots = config.initial_robots_per_team,
-        substep_ms = config.substep * 1000.0,
-        seed = config.seed,
-        "starting sim"
-    );
+    log.info(format_args!(
+        "starting sim: division {division:?}, robots {}, substep {} ms, seed {}",
+        config.initial_robots_per_team,
+        config.substep * 1000.0,
+        config.seed,
+    ));
 
-    Runner::run(config, options)
+    Runner::run(config, options).map_err(Error::Run)
 }
 
 /// `(name, one-line description)` for every `--realism` preset.
@@ -264,53 +239,55 @@ const LIMITS: &[(&str, &str)] = &[
     ("grsim", "grSim's unconstrained defaults"),
 ];
 
+/// The names in `list`, as in "it takes a, b or c".
 fn preset_names(list: &[(&str, &str)]) -> String {
     let names: Vec<&str> = list.iter().map(|(n, _)| *n).collect();
-    format!("known: {}", names.join(", "))
+    let (last, rest) = names.split_last().expect("no list of presets is empty");
+    format!("{} or {last}", rest.join(", "))
 }
 
-#[allow(clippy::print_stdout)] // part of what `presets` prints
-fn print_preset_table(title: &str, flag: &str, list: &[(&str, &str)]) {
-    println!("# {title} (`{flag}`):");
+fn preset_table(out: &mut String, title: &str, flag: &str, list: &[(&str, &str)]) {
     let width = list.iter().map(|(n, _)| n.len()).max().unwrap_or(0);
+    // Writing to a `String` cannot fail.
+    let _ = writeln!(out, "# {title} (`{flag}`):");
     for (name, description) in list {
-        println!("#   {name:<width$}  {description}");
+        let _ = writeln!(out, "#   {name:<width$}  {description}");
     }
-    println!("#");
+    out.push_str("#\n");
 }
 
-#[allow(clippy::print_stdout)] // the TOML on stdout is the result of the command
-fn presets(args: PresetArgs) -> Result<()> {
-    init_logging(&args.log_level);
-    let config = SimConfig::default();
-    let text = toml::to_string_pretty(&config).context("serialising the default SimConfig")?;
-    println!("# sim default configuration (`sim presets`)");
-    println!("# Save this to a file and pass it with `sim run --config <file>`.");
-    println!("#");
-    print_preset_table("Realism presets", "--realism", REALISM);
-    print_preset_table("Ball presets", "--ball-preset", BALL);
-    print_preset_table("Robot limit presets", "--robot-limits", LIMITS);
-    println!("# Field presets (`--division`):");
-    println!("#   a  12 x 9 m, division A");
-    println!("#   b  9 x 6 m, division B");
-    println!("#");
-    println!("# Camera rigs (`--cameras`): 1 (centre), 2 (measured default), 4 (quadrants).");
-    println!("# Every preset is also expressible in this file; the flags only swap");
-    println!("# whole tables. Measurements and their evidence: docs/sim/calibration/.");
-    println!();
-    print!("{text}");
-    Ok(())
+/// The default settings as a file, under a comment that lists the presets.
+fn presets() -> String {
+    let mut out = String::from(
+        "# sim default configuration (`sim presets`)\n\
+         # Save this to a file and pass it with `sim run --config <file>`.\n\
+         #\n",
+    );
+    preset_table(&mut out, "Realism presets", "--realism", REALISM);
+    preset_table(&mut out, "Ball presets", "--ball-preset", BALL);
+    preset_table(&mut out, "Robot limit presets", "--robot-limits", LIMITS);
+    out.push_str(
+        "# Field presets (`--division`):\n\
+         #   a  12 x 9 m, division A\n\
+         #   b  9 x 6 m, division B\n\
+         #\n\
+         # Camera rigs (`--cameras`): 1 (centre), 2 (measured default), 4 (quadrants).\n\
+         # Every preset is also expressible in this file; the flags only swap\n\
+         # whole tables. Measurements and their evidence: docs/sim/calibration/.\n\
+         \n",
+    );
+    out + &config::to_text(&SimConfig::default())
 }
 
-fn parse_division(s: &str) -> Result<Division> {
+fn parse_division(s: &str) -> Result<Division, Error> {
     match s.to_ascii_lowercase().as_str() {
         "a" | "diva" | "div_a" => Ok(Division::A),
         "b" | "divb" | "div_b" => Ok(Division::B),
-        other => bail!("unknown division `{other}` (expected `a` or `b`)"),
+        _ => bad_value("--division", s, "a or b"),
     }
 }
 
-fn parse_seed(s: &str) -> Result<u64> {
+fn parse_seed(s: &str) -> Result<u64, Error> {
     if s.eq_ignore_ascii_case("random") {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -325,41 +302,46 @@ fn parse_seed(s: &str) -> Result<u64> {
         x ^= x >> 31;
         return Ok(x);
     }
-    s.parse::<u64>().with_context(|| format!("`{s}` is not a seed (expected a number or `random`)"))
+    s.parse().or_else(|_| bad_value("--seed", s, "a whole number or `random`"))
 }
 
-fn load_realism(spec: &str) -> Result<Realism> {
+fn load_realism(spec: &str) -> Result<Realism, Error> {
     if let Some(preset) = Realism::preset(spec) {
         return Ok(preset);
     }
-    let path = PathBuf::from(spec);
+    let path = Path::new(spec);
     if !path.exists() {
-        bail!("`{spec}` is neither a realism preset ({}) nor an existing file", preset_names(REALISM));
+        return bad_value("--realism", spec, format!("{}, or a file that exists", preset_names(REALISM)));
     }
-    let text =
-        std::fs::read_to_string(&path).with_context(|| format!("reading realism file {}", path.display()))?;
-    toml::from_str::<Realism>(&text).with_context(|| format!("parsing realism file {}", path.display()))
+    load_settings(path)
 }
 
-fn parse_addr(s: &str) -> Result<SocketAddr> {
+fn load_settings<T: Config + Default>(path: &Path) -> Result<T, Error> {
+    let text = std::fs::read_to_string(path).map_err(|error| Error::Read { path: path.into(), error })?;
+    parse_toml(path, &text)
+}
+
+/// The settings in `text`, or every problem in it. `path` is for the messages.
+fn parse_toml<T: Config + Default>(path: &Path, text: &str) -> Result<T, Error> {
+    let (settings, problems) = config::from_text::<T>(text);
+    if problems.is_empty() { Ok(settings) } else { Err(Error::Settings { path: path.into(), problems }) }
+}
+
+fn parse_addr(s: &str) -> Result<SocketAddr, Error> {
     if let Ok(addr) = s.parse::<SocketAddr>() {
         return Ok(addr);
     }
-    s.to_socket_addrs()
-        .with_context(|| format!("resolving `{s}`"))?
-        .next()
-        .with_context(|| format!("`{s}` did not resolve to an address"))
+    // A host name: the first address it has.
+    match s.to_socket_addrs().map(|mut addrs| addrs.next()) {
+        Ok(Some(addr)) => Ok(addr),
+        Ok(None) | Err(_) => bad_value("--vision-addr", s, "an address and a port, as in 224.5.23.2:10020"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory as _;
-
-    #[test]
-    fn cli_definition_is_valid() {
-        Cli::command().debug_assert();
-    }
+    use sim::params::{CameraPhase, DriveModel};
 
     /// Every name the `presets` command advertises must actually resolve, and
     /// every preset the core knows must be advertised.
@@ -401,14 +383,6 @@ mod tests {
     }
 
     #[test]
-    fn camera_flag_overrides_an_explicit_rig() {
-        let cli = Cli::try_parse_from(["sim", "run", "--cameras", "4"]).expect("parse");
-        let Command::Run(args) = cli.command else { panic!("expected run") };
-        assert_eq!(args.cameras, Some(4));
-        assert!(Cli::try_parse_from(["sim", "run", "--cameras", "x"]).is_err());
-    }
-
-    #[test]
     fn division_and_seed_parsing() {
         assert!(matches!(parse_division("A").unwrap(), Division::A));
         assert!(matches!(parse_division("div_b").unwrap(), Division::B));
@@ -424,10 +398,60 @@ mod tests {
     fn example_config_matches_the_defaults() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/example.toml");
         let text = std::fs::read_to_string(&path).expect("read config/example.toml");
-        let config: SimConfig = toml::from_str(&text).expect("parse config/example.toml");
-        let default = SimConfig::default();
-        assert_eq!(config.vision, default.vision, "[vision] drifted from the defaults");
-        assert_eq!(config.realism, default.realism, "[realism] drifted from the defaults");
-        assert_eq!(config.ball, default.ball, "[ball] drifted from the defaults");
+        let config: SimConfig = parse_toml(&path, &text).expect("parse config/example.toml");
+        assert_eq!(config, SimConfig::default(), "drifted from the defaults");
+    }
+
+    #[test]
+    fn printed_defaults_load_back() {
+        let text = config::to_text(&SimConfig::default());
+        let config: SimConfig =
+            parse_toml(Path::new("sim.toml"), &text).expect("parse what `presets` prints");
+        assert_eq!(config, SimConfig::default());
+    }
+
+    /// Every mistake is reported with the file, the line and the key.
+    #[test]
+    fn mistakes_in_a_config_file_are_reported() {
+        let cases = [
+            ("seed = 1\nwall_height = \"high\"", "line 2 column 15, `wall_height`: expected a finite number"),
+            ("[ball]\nvelocity_gain = 1.0", "line 2 column 1, `ball.velocity_gain`: there is no such"),
+            ("initial_robots_per_team = 17", "`initial_robots_per_team`: 17 is not within 0 to 16"),
+            (
+                "[blue_specs.drive]\nmodel = \"Wheels\"",
+                "`blue_specs.drive.model`: expected one of \"wheels\"",
+            ),
+            ("[[vision.cameras]]\nid = 1", "line 1 column 1, `vision.cameras[0]`: `position` is missing"),
+            ("vision.outages = [{ start = 1.0 }]", "`vision.outages[0]`: `duration` is missing"),
+            ("seed = = 1", "line 1 column 8"),
+        ];
+        for (text, expected) in cases {
+            let error = parse_toml::<SimConfig>(Path::new("my.toml"), text).expect_err(text).to_string();
+            assert!(error.contains("my.toml") && error.contains(expected), "{text}: {error}");
+        }
+        let error = parse_toml::<Realism>(Path::new("r.toml"), "seed = 1\nvision_delay = true")
+            .expect_err("two mistakes")
+            .to_string();
+        assert!(error.contains("`seed`") && error.contains("`vision_delay`"), "{error}");
+    }
+
+    /// The names and layouts in the file that the Rust types do not show.
+    #[test]
+    fn enums_cameras_and_outages_keep_their_toml_form() {
+        let text = "[yellow_specs]\ninertia_z = 0.01\n[yellow_specs.drive]\nmodel = \"ideal\"\n\
+            [vision]\ncamera_phase = \"free_running\"\nphase_offsets = [0, 0.001]\n\
+            [[vision.cameras]]\nid = 3\nposition = [2.4, 0, 6.4]\n\
+            [[vision.outages]]\nstart = 1.5\nduration = 3";
+        let config: SimConfig = parse_toml(Path::new("sim.toml"), text).expect("valid");
+        assert_eq!(config.yellow_specs.inertia_z, Some(0.01));
+        assert_eq!(config.yellow_specs.drive.model, DriveModel::Ideal);
+        assert_eq!(config.vision.camera_phase, CameraPhase::FreeRunning);
+        assert_eq!(config.vision.phase_offsets.as_slice(), [0.0, 0.001]);
+        let camera = config.vision.cameras[0];
+        assert_eq!((camera.id, camera.position.to_array()), (3, [2.4, 0.0, 6.4]));
+        assert_eq!((config.vision.outages[0].start, config.vision.outages[0].duration), (1.5, 3.0));
+
+        let printed = config::to_text(&config);
+        assert_eq!(parse_toml::<SimConfig>(Path::new("sim.toml"), &printed).expect("valid"), config);
     }
 }

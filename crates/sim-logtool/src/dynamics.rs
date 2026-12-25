@@ -18,33 +18,28 @@ mod track;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use anyhow::Result;
-use clap::Parser;
-
+use crate::error::Error;
+use crate::json::{Json, json_fields, object};
 use crate::output::{progress, report};
 use load::Team;
 
 /// Command-line arguments.
-#[derive(Debug, Parser)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct Args {
     /// Log files (`.log` or `.log.gz`).
     pub(crate) files: Vec<PathBuf>,
     /// Write the JSON report here (default: stdout summary only).
-    #[arg(long)]
     pub(crate) out: Option<PathBuf>,
     /// Prefer the tracker source whose name contains this string (default: the one with kick events).
-    #[arg(long)]
     pub(crate) source: Option<String>,
     /// Only print data-inventory information about each log.
-    #[arg(long)]
     pub(crate) probe: bool,
     /// Print verbose per-episode diagnostics.
-    #[arg(long)]
     pub(crate) verbose: bool,
 }
 
 /// Per-game inventory written to the JSON.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug)]
 struct GameInfo {
     name: String,
     competition: String,
@@ -64,6 +59,26 @@ struct GameInfo {
     contacts: usize,
     dribble_episodes: usize,
 }
+
+json_fields!(GameInfo {
+    name,
+    competition,
+    teams,
+    tracker_source,
+    tracker_offset_s,
+    cameras,
+    field,
+    advertised_models,
+    raw_frames,
+    tracker_frames,
+    ball_samples,
+    rolling_episodes,
+    tracker_kicks,
+    flights,
+    bounces,
+    contacts,
+    dribble_episodes
+});
 
 /// Everything accumulated across games.
 #[derive(Default)]
@@ -85,7 +100,7 @@ struct Accum {
 }
 
 /// Entry point.
-pub(crate) fn run(args: Args) -> Result<()> {
+pub(crate) fn run(args: Args) -> Result<(), Error> {
     let mut acc = Accum::default();
     for f in &args.files {
         let game = load::load(f, args.source.as_deref())?;
@@ -116,7 +131,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
     report(format_args!("=== ROBOTS ===\n{}", robots.text));
     report(format_args!("=== DRIBBLING ===\n{}", dribble.text));
     if let Some(out) = &args.out {
-        let document = serde_json::json!({
+        let document = Json::from(object! {
             "generated_by": "sim-logtool dynamics",
             "games": acc.games,
             "rolling": rolling,
@@ -127,9 +142,9 @@ pub(crate) fn run(args: Args) -> Result<()> {
             "dribbling": dribble,
         });
         if let Some(dir) = out.parent() {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(dir).map_err(|error| Error::CreateDir(dir.to_path_buf(), error))?;
         }
-        std::fs::write(out, serde_json::to_string(&document)?)?;
+        std::fs::write(out, document.to_string()).map_err(|error| Error::Write(out.clone(), error))?;
         report(format_args!("wrote {}", out.display()));
     }
     Ok(())

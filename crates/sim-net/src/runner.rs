@@ -15,9 +15,9 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError};
 use prost::Message as _;
 
 use proto::{grsim, sim as wire};
@@ -28,7 +28,9 @@ use sim::types::{RobotId, Team};
 use sim::vision::VisionOutput;
 
 use crate::endpoints::{Datagram, EndpointKind, EndpointPorts, Endpoints};
+use crate::error::Error;
 use crate::legacy::{self, StatusTracker};
+use crate::log::Log;
 use crate::sync::{self, SyncSource};
 use crate::vision::VisionPublisher;
 use crate::{control, convert, robot_control};
@@ -99,6 +101,8 @@ pub struct RunOptions {
     pub truth: bool,
     /// Stop after this long (used by tests and bounded runs).
     pub max_duration: Option<Duration>,
+    /// Where the log lines go.
+    pub log: Log,
 }
 
 impl Default for RunOptions {
@@ -111,6 +115,7 @@ impl Default for RunOptions {
             vision_addr: crate::vision::default_vision_addr(),
             truth: false,
             max_duration: None,
+            log: Log::none(),
         }
     }
 }
@@ -125,6 +130,7 @@ pub struct Runner {
     substep: f64,
     speed: f64,
     last_sync: Option<Instant>,
+    log: Log,
     // status-line accounting
     steps_since_report: u64,
     substep_nanos: u64,
@@ -133,24 +139,26 @@ pub struct Runner {
 impl Runner {
     /// Build the world, bind the sockets and run until `max_duration` elapses
     /// (or forever when it is `None`).
-    pub fn run(config: SimConfig, options: RunOptions) -> anyhow::Result<()> {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let endpoints = Endpoints::bind(options.ports, tx)?;
-        let publisher = VisionPublisher::new(options.vision_addr, options.truth)?;
+    pub fn run(config: SimConfig, options: RunOptions) -> Result<(), Error> {
+        let (tx, rx) = mpsc::channel();
+        let endpoints = Endpoints::bind(options.ports, tx, options.log)?;
+        let publisher = VisionPublisher::new(options.vision_addr, options.truth)
+            .map_err(|error| Error::Vision { addr: options.vision_addr, error })?;
         let substep = config.substep;
         let world = World::new(config, options.division);
 
-        tracing::info!(
-            mode = %options.mode,
-            speed = options.speed,
-            control = options.ports.control,
-            blue = options.ports.blue,
-            yellow = options.ports.yellow,
-            legacy = ?options.ports.legacy,
-            vision = %options.vision_addr,
-            truth = options.truth,
-            "simulator listening"
-        );
+        let legacy = options.ports.legacy.map_or("off".to_owned(), |port| port.to_string());
+        options.log.info(format_args!(
+            "simulator listening: mode {}, speed {}, control {}, blue {}, yellow {}, legacy {legacy}, \
+             vision {}, truth {}",
+            options.mode,
+            options.speed,
+            options.ports.control,
+            options.ports.blue,
+            options.ports.yellow,
+            options.vision_addr,
+            options.truth,
+        ));
 
         let mut runner = Runner {
             world,
@@ -161,13 +169,15 @@ impl Runner {
             substep,
             speed: options.speed,
             last_sync: None,
+            log: options.log,
             steps_since_report: 0,
             substep_nanos: 0,
         };
-        runner.main_loop(&rx, &options)
+        runner.main_loop(&rx, &options);
+        Ok(())
     }
 
-    fn main_loop(&mut self, rx: &Receiver<Datagram>, options: &RunOptions) -> anyhow::Result<()> {
+    fn main_loop(&mut self, rx: &Receiver<Datagram>, options: &RunOptions) {
         let start = Instant::now();
         let mut last_wall = start;
         let mut last_report = start;
@@ -178,8 +188,8 @@ impl Runner {
             if let Some(limit) = options.max_duration
                 && start.elapsed() >= limit
             {
-                tracing::info!("run duration reached, stopping");
-                return Ok(());
+                self.log.info(format_args!("run duration reached, stopping"));
+                return;
             }
 
             match options.mode {
@@ -191,7 +201,7 @@ impl Runner {
                             self.drain(rx);
                         }
                         Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                        Err(RecvTimeoutError::Disconnected) => return,
                     }
                 }
                 Mode::Fast | Mode::Realtime => {
@@ -240,14 +250,11 @@ impl Runner {
                 } else {
                     0.0
                 };
-                tracing::info!(
-                    "sim {:.2}s | rtf {:.2}x | substep {:.1}us | robots {} | mode {}",
-                    sim_now,
-                    rtf,
-                    mean_us,
+                self.log.info(format_args!(
+                    "sim {sim_now:.2}s | rtf {rtf:.2}x | substep {mean_us:.1}us | robots {} | mode {}",
                     self.world.robots().len(),
                     options.mode
-                );
+                ));
                 last_report = now;
                 last_report_sim = sim_now;
                 self.steps_since_report = 0;
@@ -294,7 +301,7 @@ impl Runner {
     fn publish_vision(&mut self, outputs: &[VisionOutput]) {
         for out in outputs {
             if let Err(e) = self.publisher.publish(out) {
-                tracing::warn!(error = %e, "vision publish failed");
+                self.log.warn(format_args!("vision publish failed: {e}"));
             }
             // One output per camera capture; the legacy 10-frame kick window is
             // counted in *vision* frames, so only the first camera ticks it.
@@ -305,7 +312,7 @@ impl Runner {
         if self.publisher.truth_enabled() {
             let snapshot = self.world.snapshot();
             if let Err(e) = self.publisher.publish_truth(&snapshot) {
-                tracing::warn!(error = %e, "truth publish failed");
+                self.log.warn(format_args!("truth publish failed: {e}"));
             }
         }
         self.send_legacy_status();
@@ -325,7 +332,7 @@ impl Runner {
             };
             let to = legacy::status_address(peer, team);
             if let Err(e) = self.endpoints.reply(EndpointKind::Legacy, to, &msg.encode_to_vec()) {
-                tracing::warn!(error = %e, %to, "legacy status send failed");
+                self.log.warn(format_args!("legacy status send to {to} failed: {e}"));
             }
         }
     }
@@ -359,7 +366,7 @@ impl Runner {
             Err(_) => match wire::SimulationSyncRequest::decode(d.bytes.as_slice()) {
                 Ok(req) => self.handle_sync(d, &req, SyncSource::Control),
                 Err(e) => {
-                    tracing::debug!(error = %e, from = %d.from, "unreadable control datagram");
+                    self.log.debug(format_args!("unreadable control datagram from {}: {e}", d.from));
                     self.send(
                         EndpointKind::Control,
                         d.from,
@@ -384,25 +391,32 @@ impl Runner {
         if looks_like_sync(&d.bytes, /* primary_is_robot_control */ true)
             && let Ok(req) = wire::SimulationSyncRequest::decode(d.bytes.as_slice())
         {
-            tracing::debug!(
-                from = %d.from,
-                ?team,
-                len = d.bytes.len(),
-                hex = %hex_prefix(&d.bytes, 48),
-                "team datagram classified as SimulationSyncRequest"
-            );
+            self.log.debug(format_args!(
+                "{team:?} datagram from {} classified as SimulationSyncRequest: {} bytes, {}",
+                d.from,
+                d.bytes.len(),
+                HexPrefix(&d.bytes),
+            ));
             self.handle_sync(d, &req, SyncSource::Team(team));
             return;
         }
         match wire::RobotControl::decode(d.bytes.as_slice()) {
             Ok(rc) => {
                 let outcome = robot_control::apply_robot_control(&mut self.world, team, &rc);
-                if let Some(response) = outcome.response {
-                    self.send(kind, d.from, &response);
+                match outcome.response {
+                    Some(response) => self.send(kind, d.from, &response),
+                    None => {
+                        let (what, why) = if outcome.command_lost {
+                            ("datagram", "robot_command_loss")
+                        } else {
+                            ("response", "robot_response_loss")
+                        };
+                        self.log.debug(format_args!("dropping {team:?} robot control {what} ({why})"));
+                    }
                 }
             }
             Err(e) => {
-                tracing::debug!(error = %e, from = %d.from, ?team, "unreadable robot control");
+                self.log.debug(format_args!("unreadable {team:?} robot control from {}: {e}", d.from));
                 self.send(
                     kind,
                     d.from,
@@ -433,7 +447,7 @@ impl Runner {
         let packet = match grsim::GrSimPacket::decode(d.bytes.as_slice()) {
             Ok(p) => p,
             Err(e) => {
-                tracing::debug!(error = %e, from = %d.from, "unreadable grSim packet");
+                self.log.debug(format_args!("unreadable grSim packet from {}: {e}", d.from));
                 return;
             }
         };
@@ -446,7 +460,7 @@ impl Runner {
                 let specs = self.world.robots().get(&id).map(|r| r.specs);
                 let core_cmd = legacy::robot_command_from_grsim(cmd, specs.as_ref());
                 if let Err(e) = self.world.set_robot_command(id, core_cmd) {
-                    tracing::debug!(error = %e, "legacy command refused");
+                    self.log.debug(format_args!("legacy command refused: {e}"));
                 }
             }
         }
@@ -455,11 +469,11 @@ impl Runner {
             if let Some(ball) = &replacement.ball
                 && let Err(e) = self.world.teleport_ball(legacy::teleport_ball_from_grsim(ball))
             {
-                tracing::debug!(error = %e, "legacy ball replacement failed");
+                self.log.debug(format_args!("legacy ball replacement failed: {e}"));
             }
             for r in &replacement.robots {
                 if let Err(e) = self.world.teleport_robot(legacy::teleport_robot_from_grsim(r)) {
-                    tracing::debug!(error = %e, "legacy robot replacement failed");
+                    self.log.debug(format_args!("legacy robot replacement failed: {e}"));
                 }
             }
         }
@@ -468,18 +482,19 @@ impl Runner {
     fn apply_side_effects(&mut self, outcome: &control::ControlOutcome) {
         if let Some(speed) = outcome.simulation_speed {
             if speed != self.speed {
-                tracing::info!(speed, "simulation speed changed");
+                self.log.info(format_args!("simulation speed changed to {speed}"));
             }
             self.speed = speed;
         }
         if let Some(port) = outcome.vision_port {
             self.publisher.set_port(port);
+            self.log.info(format_args!("vision port changed, now sending to {}", self.publisher.addr()));
         }
     }
 
     fn send<M: prost::Message>(&self, kind: EndpointKind, to: SocketAddr, msg: &M) {
         if let Err(e) = self.endpoints.reply(kind, to, &msg.encode_to_vec()) {
-            tracing::warn!(error = %e, %to, endpoint = kind.name(), "reply failed");
+            self.log.warn(format_args!("reply to {to} from the {} port failed: {e}", kind.name()));
         }
     }
 }
@@ -526,17 +541,21 @@ pub fn looks_like_sync(bytes: &[u8], primary_is_robot_control: bool) -> bool {
     decisive
 }
 
-/// Hex dump of the first `n` bytes (for debug logging).
-fn hex_prefix(bytes: &[u8], n: usize) -> String {
-    let mut s = String::with_capacity(n * 2 + 3);
-    for b in bytes.iter().take(n) {
-        use std::fmt::Write as _;
-        let _ = write!(s, "{b:02x}");
+/// Displays the first 48 bytes in hex. A type and not a function that returns a
+/// string, so that a log line that is not written does not format it.
+struct HexPrefix<'a>(&'a [u8]);
+
+impl std::fmt::Display for HexPrefix<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const SHOWN: usize = 48;
+        for b in self.0.iter().take(SHOWN) {
+            write!(f, "{b:02x}")?;
+        }
+        if self.0.len() > SHOWN {
+            f.write_str("...")?;
+        }
+        Ok(())
     }
-    if bytes.len() > n {
-        s.push_str("...");
-    }
-    s
 }
 
 /// Iterator over the `(field_number, wire_type)` pairs of a protobuf message's

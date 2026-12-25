@@ -14,12 +14,11 @@
 //!   fitted with `(x0, y0, vx, vy, vz, dt0)` plus a per-camera offset by
 //!   Levenberg–Marquardt with outlier rejection.
 
-use serde::Serialize;
-
 use super::kicks::TrackerKick;
 use super::load::Game;
 use super::stats::{self, Histogram, Summary, hypot, lm_fit};
 use super::track::BallSample;
+use crate::json::{Object, json_fields, object};
 use crate::output::report;
 
 /// Tracker height above which the ball is airborne [m].
@@ -52,7 +51,7 @@ const MAX_BOUNCE_T_GAP: f64 = 0.06;
 const MIN_TRACKER_APEX: f64 = 0.04;
 
 /// One hop as seen by both methods.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct Hop {
     pub(crate) idx: usize,
     /// Method T.
@@ -67,7 +66,9 @@ pub(crate) struct Hop {
     pub(crate) r: Option<HopFit>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+json_fields!(Hop { idx, t_takeoff, t_land, tf_t, vz_t, vxy_t, apex_t, tracker_apex, r });
+
+#[derive(Debug, Clone)]
 pub(crate) struct HopFit {
     pub(crate) t0: f64,
     pub(crate) flight_time: f64,
@@ -81,6 +82,8 @@ pub(crate) struct HopFit {
     pub(crate) n: usize,
     pub(crate) cam_offset: Option<(f64, f64)>,
 }
+
+json_fields!(HopFit { t0, flight_time, x0, y0, vx, vy, vz, apex, rms, n, cam_offset });
 
 impl HopFit {
     fn vxy(&self) -> f64 {
@@ -96,7 +99,7 @@ impl HopFit {
 }
 
 /// One bounce between two hops.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct Bounce {
     pub(crate) game: String,
     pub(crate) competition: String,
@@ -115,8 +118,22 @@ pub(crate) struct Bounce {
     pub(crate) tracker_damping_z: Option<f64>,
 }
 
+json_fields!(Bounce {
+    game,
+    competition,
+    idx,
+    vz_in_t,
+    damping_z_t,
+    damping_xy_t,
+    damping_xy_r,
+    damping_z_r,
+    deflection_deg_r,
+    tracker_damping_xy,
+    tracker_damping_z
+});
+
 /// One flight (kick until grounded).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct Flight {
     pub(crate) game: String,
     pub(crate) competition: String,
@@ -133,6 +150,23 @@ pub(crate) struct Flight {
     pub(crate) tracker_kick_vxy: Option<f64>,
     pub(crate) last_apex_tracker: f64,
 }
+
+json_fields!(Flight {
+    game,
+    competition,
+    t_start,
+    n_hops_tracker,
+    hops,
+    launch_angle_deg_t,
+    launch_speed_t,
+    launch_angle_deg_r,
+    launch_speed_r,
+    kicker,
+    kicker_team,
+    tracker_kick_vz,
+    tracker_kick_vxy,
+    last_apex_tracker
+});
 
 /// Airborne flights as (start, end) tracker indices plus bounce indices.
 fn find_flights(game: &Game) -> Vec<(usize, usize, Vec<usize>)> {
@@ -515,9 +549,9 @@ pub(crate) fn analyse(
 }
 
 /// Aggregated chip results.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct ChipResult {
-    pub(crate) thresholds: serde_json::Value,
+    pub(crate) thresholds: Object,
     pub(crate) n_flights: usize,
     pub(crate) n_bounces: usize,
     /// Method T.
@@ -556,6 +590,43 @@ pub(crate) struct ChipResult {
     pub(crate) bounces: Vec<Bounce>,
     pub(crate) text: String,
 }
+
+json_fields!(ChipResult {
+    thresholds,
+    n_flights,
+    n_bounces,
+    t_damping_z_first,
+    t_damping_z_other,
+    t_damping_xy_first,
+    t_damping_xy_other,
+    t_damping_z_all,
+    t_damping_xy_all,
+    r_damping_z_first,
+    r_damping_z_other,
+    r_damping_xy_first,
+    r_damping_xy_other,
+    r_deflection_deg,
+    per_competition_t,
+    tracker_damping_xy_first,
+    tracker_damping_z_first,
+    damping_vs_vz_t,
+    launch_angle_deg_t,
+    launch_speed_t,
+    launch_per_team,
+    launch_angle_deg_r,
+    launch_angle_tracker_deg,
+    hops_per_flight,
+    last_apex_tracker,
+    hop_rms_mm,
+    r_apex_over_t_apex,
+    t_apex_over_tracker_apex,
+    hist_launch_angle_t,
+    hist_damping_xy_t,
+    hist_damping_z_t,
+    flights,
+    bounces,
+    text
+});
 
 pub(crate) fn aggregate(flights: Vec<Flight>, bounces: Vec<Bounce>) -> ChipResult {
     let first: Vec<&Bounce> = bounces.iter().filter(|b| b.idx == 1).collect();
@@ -719,13 +790,13 @@ pub(crate) fn aggregate(flights: Vec<Flight>, bounces: Vec<Bounce>) -> ChipResul
     text += &hist_damping_xy_t.render("damping_xy histogram (T, all bounces)", 40);
     text += &hist_damping_z_t.render("damping_z histogram (T, all bounces)", 40);
     ChipResult {
-        thresholds: serde_json::json!({
+        thresholds: object! {
             "air_z_m": AIR_Z, "flight_gap_s": FLIGHT_GAP, "min_hop_samples": MIN_HOP_SAMPLES,
             "max_hop_rms_m": MAX_HOP_RMS, "min_hop_t_s": MIN_HOP_T, "t_prior_sigma_s": T_PRIOR_SIGMA,
             "outlier_sigma": OUTLIER_SIGMA, "bounce_pos_window_s": BOUNCE_POS_WINDOW,
             "max_bounce_pos_gap_m": MAX_BOUNCE_POS_GAP, "max_bounce_t_gap_s": MAX_BOUNCE_T_GAP,
             "min_tracker_apex_m": MIN_TRACKER_APEX,
-        }),
+        },
         n_flights: flights.len(),
         n_bounces: bounces.len(),
         t_damping_z_first: tz(&first),
