@@ -13,6 +13,8 @@ pub const MAX_BALL_SPEED: f32 = 6500.0;
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Pass {
     pub kick: Kick,
+    /// How the ball leaves.
+    pub velocity: Vec3,
     /// From the kick until the ball is at the target, or as near to it as it gets.
     pub time: Duration,
     /// How near to the target the ball gets, mm. More than a few only for a target that is too far.
@@ -60,6 +62,7 @@ pub fn pass(model: &BallModel, from: Vec2, ball: &Ball) -> Pass {
     let there = arrival(&kicked);
     Pass {
         kick,
+        velocity: kicked.velocity,
         time: there.after,
         miss: there.position.distance(ball.target),
         bounce: ball::next_touchdown(&kicked, model).map(|touchdown| touchdown.position),

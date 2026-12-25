@@ -93,6 +93,22 @@ pub fn faults(play: &Play, field: &FieldGeometry) -> Faults {
     out
 }
 
+/// The nearest place to `at` for a point of a run, or for where a runner lines up, that is no
+/// [`Fault`] by itself.
+pub fn allowed(field: &FieldGeometry, at: Vec2, is_start: bool) -> Vec2 {
+    /// A place right at the edge still counts as inside.
+    const PAST: f32 = 1.0;
+    let radius = field.robot_radius;
+    let margin = if is_start { radius + KEEP_OUT } else { radius };
+    let at = field.playing_area(0.0).nearest_inside(at);
+    // Closed far behind the goal line, so that nothing moves out that way.
+    let areas = [
+        field.own_penalty_area(radius + PAST, field.length),
+        field.opp_penalty_area(margin + PAST, field.length),
+    ];
+    areas.iter().fold(at, |at, area| if area.contains(at) { area.nearest_outside(at) } else { at })
+}
+
 /// The letter that people see for a runner.
 pub fn letter(runner: u8) -> char {
     char::from(b'A' + runner.min(25))
@@ -174,6 +190,22 @@ mod tests {
         play.area = Area { min: Vec2::new(5000.0, 0.0), max: Vec2::new(6000.0, 4500.0) };
         assert!(faults(&play, &FIELD).is_empty());
         assert_eq!(faults(&play, &FieldGeometry::DIVISION_B)[0], Fault::AreaOutside);
+    }
+
+    #[test]
+    fn what_is_allowed_is_no_fault() {
+        testkit::for_seeds(20, |seed| {
+            let mut rng = base::rng::Rng::new(seed);
+            for _ in 0..200 {
+                let at = Vec2::new(rng.range(-8000.0, 8000.0), rng.range(-6000.0, 6000.0));
+                let (start, end) = (allowed(&FIELD, at, true), allowed(&FIELD, at, false));
+                let play = with(&[&[start.to_array(), end.to_array()]]);
+                let faults = faults(&play, &FIELD);
+                assert!(faults.is_empty(), "seed {seed}: {at} gives {start} and {end}: {faults:?}");
+            }
+        });
+        let fine = Vec2::new(1000.0, -500.0);
+        assert_eq!(allowed(&FIELD, fine, true), fine);
     }
 
     #[test]

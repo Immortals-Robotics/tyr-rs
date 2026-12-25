@@ -51,11 +51,12 @@ with `libxkbcommon-x11`.
 | `proto` | league protobuf types (generated code is committed) and the robot link protocol |
 | `jobs` | a small parallel-for over a fixed worker pool |
 | `io` | sockets, wire-to-internal conversion, robot link, league log reader |
+| `playbook` | the plays for our free kicks: what one is, what is wrong with it, when everything in it happens |
 | `testkit` | allocation counter, benchmark harness, float comparison |
 | `tyr` | the stack binary: drivers, thread wiring, command line |
 | `sim` | the simulator: a deterministic match of robots, ball and cameras, stepped in the stack's process or by `sim-cli` |
 | `sim-net`, `sim-cli`, `sim-logtool` | the simulator on the network (the league's simulation protocol and grSim's), its binary `sim`, and the tool that fits it to recorded games |
-| `tyr-gui` | the GUI: a separate program that reads a recording, live or finished, and controls a running stack |
+| `tyr-gui` | the GUI: a separate program that reads a recording, live or finished, controls a running stack, and edits the plays for free kicks |
 
 The module crates (`vision`, `referee`, `nav`, `soccer`) come next. The design is in the
 architecture document linked from `CLAUDE.md`, and every difference from TyrSharp is listed

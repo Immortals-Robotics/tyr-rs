@@ -28,6 +28,7 @@ pub mod field;
 pub mod filter;
 pub mod inspector;
 pub mod logs;
+pub mod plays;
 pub mod plots;
 pub mod robots;
 pub mod sessions;
@@ -42,10 +43,11 @@ pub enum Pane {
     Inspector,
     Sessions,
     Robots,
+    Plays,
 }
 
 impl Pane {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Field,
         Self::Plots,
         Self::Logs,
@@ -54,6 +56,7 @@ impl Pane {
         Self::Inspector,
         Self::Sessions,
         Self::Robots,
+        Self::Plays,
     ];
 
     pub fn title(self) -> &'static str {
@@ -66,6 +69,7 @@ impl Pane {
             Self::Inspector => "Inspector",
             Self::Sessions => "Sessions",
             Self::Robots => "Robots",
+            Self::Plays => "Plays",
         }
     }
 
@@ -80,6 +84,7 @@ impl Pane {
             Self::Inspector => "inspector",
             Self::Sessions => "sessions",
             Self::Robots => "robots",
+            Self::Plays => "plays",
         }
     }
 
@@ -100,6 +105,7 @@ pub struct Panes {
     pub inspector: inspector::State,
     pub sessions: sessions::State,
     pub robots: robots::State,
+    pub plays: plays::State,
 }
 
 /// The open session, as a pane sees it for one frame.

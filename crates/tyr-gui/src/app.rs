@@ -119,6 +119,7 @@ impl App {
                 inspector: panes::inspector::load(&table(Pane::Inspector.key())),
                 sessions: panes::sessions::load(&table(Pane::Sessions.key())),
                 robots: panes::robots::load(&table(Pane::Robots.key())),
+                plays: panes::plays::load(&table(Pane::Plays.key())),
             },
             timeline: timeline::State::default(),
             actions: Vec::new(),
@@ -500,6 +501,7 @@ impl eframe::App for App {
         put(&mut doc, Pane::Inspector.key(), |table| panes::inspector::save(&panes.inspector, table));
         put(&mut doc, Pane::Sessions.key(), |table| panes::sessions::save(&panes.sessions, table));
         put(&mut doc, Pane::Robots.key(), |table| panes::robots::save(&panes.robots, table));
+        put(&mut doc, Pane::Plays.key(), |table| panes::plays::save(&panes.plays, table));
         storage.set_string(settings::KEY, doc.to_string());
     }
 
@@ -747,7 +749,12 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+O", "Open a session"),
     ("Esc", "Emergency stop of the connected stack. First it leaves a text, a menu or a pick on the field"),
     ("Gamepad Start", "Emergency stop too, whatever the window shows. Try it before you count on it"),
-    ("F", "Fit the field to its pane (pointer over the field)"),
+    ("F", "Fit the field to its pane (pointer over the field or the plays)"),
+    ("Ctrl+S", "Save the plays (this and the next ones: pointer over the plays)"),
+    ("Ctrl+Z Ctrl+Shift+Z", "Undo or redo an edit of the plays"),
+    ("Ctrl+D", "Duplicate the play"),
+    ("Delete", "Take the selected point out of the play"),
+    ("P", "Play or pause the playback of the play"),
 ];
 
 fn shortcuts(ctx: &egui::Context, cx: &mut Cx<'_>, menu: &mut Menu) {
@@ -902,6 +909,7 @@ impl egui_tiles::Behavior<Pane> for Dock<'_, '_> {
             Pane::Inspector => panes::inspector::ui(ui, self.cx, &mut self.panes.inspector),
             Pane::Sessions => panes::sessions::ui(ui, self.cx, &mut self.panes.sessions),
             Pane::Robots => panes::robots::ui(ui, self.cx, &mut self.panes.robots),
+            Pane::Plays => panes::plays::ui(ui, self.cx, &mut self.panes.plays),
         });
         UiResponse::None
     }

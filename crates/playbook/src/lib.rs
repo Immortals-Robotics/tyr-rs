@@ -16,9 +16,11 @@
 
 mod check;
 mod pass;
+mod timing;
 
-pub use check::{Fault, Faults, Point, faults, letter};
+pub use check::{Fault, Faults, Point, allowed, faults, letter};
 pub use pass::{MAX_BALL_SPEED, Pass, pass};
+pub use timing::{Pace, Timing, run_time, timing};
 
 use base::field::FieldGeometry;
 use base::geom::Rect;
@@ -201,6 +203,18 @@ impl Play {
     /// Whether the ball is where the play wants it. Both sides of the field count.
     pub fn covers(&self, ball: Vec2) -> bool {
         self.area.rect().contains(Vec2::new(ball.x, ball.y.abs()))
+    }
+
+    /// A free kick that the play is for: near the middle of the part of its area that is on the
+    /// field, or as near to `wish` as the rules and the area allow.
+    pub fn spot(&self, field: &FieldGeometry, wish: Option<Vec2>) -> Vec2 {
+        let lines = field.playing_area(0.0);
+        let area = self.area.rect();
+        let low = area.min.max(Vec2::new(lines.min.x, 0.0));
+        let high = area.max.min(lines.max).max(low);
+        let wish = wish.map(|wish| Vec2::new(wish.x, wish.y.abs()));
+        let wish = wish.map_or((low + high) * 0.5, |wish| wish.clamp(low, high));
+        free_kick_spot(field, wish)
     }
 }
 
