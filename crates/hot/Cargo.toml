@@ -1,0 +1,18 @@
+[package]
+name = "hot"
+description = "The AI behind a table of functions, for a library that is built and loaded while the stack plays"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base.workspace = true
+config.workspace = true
+guard.workspace = true
+jobs.workspace = true
+record.workspace = true
+soccer.workspace = true
+
+[lints]
+workspace = true

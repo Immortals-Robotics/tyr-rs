@@ -988,6 +988,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "guard"
+version = "0.1.0"
+dependencies = [
+ "base",
+ "jobs",
+ "record",
+]
+
+[[package]]
 name = "guillotiere"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1050,6 +1059,18 @@ name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
+
+[[package]]
+name = "hot"
+version = "0.1.0"
+dependencies = [
+ "base",
+ "config",
+ "guard",
+ "jobs",
+ "record",
+ "soccer",
+]
 
 [[package]]
 name = "image"
@@ -2635,6 +2656,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "soccer-hot"
+version = "0.1.0"
+dependencies = [
+ "hot",
+]
+
+[[package]]
 name = "socket2"
 version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2854,6 +2882,8 @@ dependencies = [
  "base",
  "config",
  "flate2",
+ "guard",
+ "hot",
  "io",
  "jobs",
  "libc",

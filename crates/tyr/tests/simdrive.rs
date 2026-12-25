@@ -15,7 +15,6 @@ use record::reader::{Body, Reader, StreamId};
 use record::store::{ConfigPart, TickRecord};
 use sim::Realism;
 use sim::params::VisionOutage;
-use tyr::guard;
 use tyr::modules::Modules;
 use tyr::replay::{self, Options};
 use tyr::shell_cfg::Cfg;

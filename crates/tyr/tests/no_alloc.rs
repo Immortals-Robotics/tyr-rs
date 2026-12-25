@@ -21,7 +21,7 @@ use tyr::shell_cfg::{Cfg, SafetyCfg};
 use tyr::streams::{PERCEPTION_ROOM, Source, TEAM_ROOM};
 use tyr::sync::{Slot, queue};
 use tyr::ticker::Ticker;
-use tyr::{clock::Clock, guard, headless, logging, session};
+use tyr::{clock::Clock, headless, logging, session};
 
 #[global_allocator]
 static ALLOC: testkit::CountingAlloc = testkit::CountingAlloc;
@@ -29,7 +29,7 @@ static ALLOC: testkit::CountingAlloc = testkit::CountingAlloc;
 #[test]
 fn a_tick_of_the_shell_does_not_allocate() {
     // As `main` does. It also takes the hook's lock once: macOS allocates at a mutex's first lock.
-    tyr::guard::install_hook();
+    guard::install_hook();
     let clock = Clock::start();
     let mut ticker = Ticker::new(Duration::from_millis(10), clock.now());
     let slot = Slot::new(WorldFrame::default());

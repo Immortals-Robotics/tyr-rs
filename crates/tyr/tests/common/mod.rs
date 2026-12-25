@@ -14,14 +14,16 @@ use base::{Angle, Vec2};
 use jobs::Jobs;
 use proto::Message as _;
 use proto::referee::{Command, Stage};
+use record::item::decode;
+use record::reader::{Body, Reader};
 use record::recorder::{Recorder, Stats};
 use record::store::SegmentSize;
 use tyr::headless::{Headless, referee_packet, vision_packet};
 use tyr::modules::Modules;
 use tyr::modules::standin::{PANIC_CAMERA, PANIC_COUNTER};
+use tyr::session;
 use tyr::shell_cfg::Cfg;
 use tyr::streams::{HEADLESS_ROOM, Source};
-use tyr::{guard, session};
 
 pub const START: Timestamp = Timestamp::from_nanos(1_735_689_600_000_000_000);
 pub const YELLOW: TeamColor = TeamColor::Yellow;
@@ -176,4 +178,19 @@ fn operator_at(team: TeamColor, ms: i64) -> Operator {
         operator.manual.orders.insert(id(1), ManualOrder::GoTo { target, facing });
     }
     operator
+}
+
+/// Every line that a tick has logged.
+pub fn logs(session: &Path) -> Vec<String> {
+    let reader = Reader::open(session).unwrap();
+    let mut lines = vec![];
+    for number in 0..reader.records() {
+        let Ok(entry) = reader.get(number) else { continue };
+        let Body::Tick(tick) = entry.body else { continue };
+        lines.extend(decode(tick.debug).filter_map(|item| match item.body {
+            record::item::Body::Log { text, .. } => Some(text.to_owned()),
+            _ => None,
+        }));
+    }
+    lines
 }

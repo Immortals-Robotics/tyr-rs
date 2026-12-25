@@ -14,7 +14,6 @@ use common::{BLUE, Dir, SIZE, YELLOW, id};
 use jobs::Jobs;
 use sim::{Realism, SimConfig};
 use soccer::role::Role;
-use tyr::guard;
 use tyr::modules::Modules;
 use tyr::replay::{self, Options};
 use tyr::simdrive::{

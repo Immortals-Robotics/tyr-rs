@@ -185,8 +185,9 @@ const fn mem_around<Container, T: Record>() -> u64 {
 /// Whether a value of `T` in memory can be used by code from another build: [`layout_hash`]
 /// and [`Record::MEM`] together.
 ///
-/// It does not see the order of fields in memory. A `repr(C)` type has the order of its
-/// description. For any other type, `Option` among them, the compiler chooses, and makes the
+/// It does not see the order of fields in memory. A `repr(C)` type that derives [`Record`] has the
+/// order of its description. What implements it by hand, as the containers do, may not: `hot`
+/// compares their source. For any other type, `Option` among them, the compiler chooses, and makes the
 /// same choice for the same source: the host and the library must come from one compiler.
 pub fn state_hash<T: Record>() -> u64 {
     let mut hash = Fnv::new();

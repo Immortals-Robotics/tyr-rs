@@ -34,9 +34,9 @@ use tyr::pipeline::{
     team_record, team_step,
 };
 use tyr::replay::{Error, Options, Place, Report, run};
+use tyr::session;
 use tyr::shell_cfg::{Cfg, Teams};
 use tyr::streams::{HEADLESS_ROOM, Source};
-use tyr::{guard, session};
 
 /// A replay with the stand-in modules, which is what most of these tests are about.
 fn stand_ins() -> Options {

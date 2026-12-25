@@ -17,7 +17,7 @@
 //! lists what it writes.
 //!
 //! A panic in a module comes back as a [`Panic`]. The module has fresh state by then, as
-//! [`crate::guard`] asks. What is left for the driver is to count it with
+//! [`guard`] asks. What is left for the driver is to count it with
 //! [`SharedLatch::tick_panicked`](crate::safety::SharedLatch::tick_panicked). The debug buffer
 //! is kept: the sink hands it back whole, and what a tick logged before it panicked is what one
 //! wants to read.
@@ -36,11 +36,13 @@ use record::recorder::Producer;
 use record::sink::{Context, install};
 use record::store::TickRecord;
 
-use crate::guard::{self, Panic};
 use crate::modules::{self, Modules, PerceptionDebug, Roles, VisionInput};
+#[cfg(feature = "hot-reload")]
+use crate::reload::Code;
 use crate::safety::{AiTick, Sources, arbitrate};
 use crate::shell_cfg::Cfg;
 use crate::streams::{PERCEPTION_DEBUG, Source, TEAM_DEBUG};
+use guard::{self, Panic};
 
 /// The most camera frames one step takes. A step usually has one; this is 100 ms of eight cameras
 /// at 80 Hz, after which the oldest say nothing that matters.
@@ -418,6 +420,31 @@ impl Team {
     pub(crate) fn resume(&mut self, tick: &TickRecord) {
         self.ticks.resume(tick);
     }
+
+    /// Lets the AI go on with `code` from the next tick on. It keeps its state if that has the same
+    /// type as before, and starts afresh otherwise. `None` if it has that code already.
+    #[cfg(feature = "hot-reload")]
+    pub fn play_with(&mut self, code: Code) -> Option<Reloaded> {
+        match &mut self.ai {
+            modules::Ai::Real(ai) if !std::ptr::eq(ai.code(), code.table()) => {
+                if ai.play_with(code.table()) {
+                    return Some(Reloaded::StateKept);
+                }
+                self.fresh = true;
+                Some(Reloaded::Afresh)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What became of the state of an AI that got new code.
+#[cfg(feature = "hot-reload")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reloaded {
+    StateKept,
+    /// The new code has another type for it.
+    Afresh,
 }
 
 pub struct TeamInput<'a> {
@@ -512,12 +539,12 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
         };
         let ctx = context(Module::Soccer, Some(color), &tick, mirror);
         let mut commands = Commands { team: color, time: now, ..Commands::default() };
-        if std::mem::take(&mut team.fresh) {
-            team.ai.reset(modules::ai_seed(cfg.shell.seed, color));
-        }
+        let fresh = std::mem::take(&mut team.fresh);
         let result = guard::run(|| {
-            let _sink = install(&mut team.debug, ctx);
-            modules::think(&mut team.ai, &input, cfg, jobs, &mut commands)
+            if fresh {
+                team.ai.reset(modules::ai_seed(cfg.shell.seed, color));
+            }
+            modules::think(&mut team.ai, &input, cfg, jobs, &mut team.debug, ctx, &mut commands)
         });
         match result {
             Ok(mut roles) => {

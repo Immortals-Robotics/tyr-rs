@@ -15,7 +15,6 @@ use proto::Message as _;
 use proto::referee::{Command, Stage};
 use record::buffer::Buffer;
 use record::item::{Body, Shape, decode};
-use tyr::guard;
 use tyr::headless::{Headless, referee_packet, vision_packet};
 use tyr::modules::Modules;
 use tyr::modules::standin::{PANIC_CAMERA, PANIC_COUNTER};

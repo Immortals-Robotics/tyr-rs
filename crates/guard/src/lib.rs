@@ -1,6 +1,6 @@
 //! Turning a panic in a tick into a value, so that one bad tick does not end the stack.
 //!
-//! [`crate::pipeline`] runs each tick through [`run`]. On an `Err`
+//! The pipeline in `tyr` runs each tick through [`run`]. On an `Err`
 //!
 //! 1. it throws away the tick's output. After a panic of the AI the arbiter goes on with the last good
 //!    commands until they are older than `safety.commands_timeout`, and then halts the robots: one bad
@@ -9,12 +9,16 @@
 //!    since the panic may have left any of them half-written. The buffer that is installed around the
 //!    tick stays: the sink never leaves half an item in it, and a fresh one would lose the
 //!    descriptions of call sites that are not recorded yet,
-//! 3. the driver counts the panic with [`SharedLatch::tick_panicked`](crate::safety::SharedLatch::tick_panicked), which latches the stop when it
-//!    keeps happening.
+//! 3. the driver counts the panic with `tyr::safety::SharedLatch::tick_panicked`, which latches the
+//!    stop when it keeps happening.
 //!
 //! Field geometry and calibration must survive step 2. The AI has them in the world frame,
 //! which it does not own. Perception gets the last packets that had them once more, as input of
 //! its next step.
+//!
+//! A library loaded at run time has its own copy of std, and with it its own panic hook. It must
+//! not let a panic out, so its entry function has a [`run`] of its own, after
+//! [`remember_every_panic`], and the host goes on with [`resume`].
 //!
 //! What this cannot catch: a stack overflow, running out of memory, and a panic while
 //! another one unwinds. Those end the process.
@@ -22,7 +26,7 @@
 use std::any::Any;
 use std::cell::Cell;
 use std::fmt;
-use std::panic::{AssertUnwindSafe, PanicHookInfo, catch_unwind, set_hook, take_hook};
+use std::panic::{AssertUnwindSafe, PanicHookInfo, catch_unwind, resume_unwind, set_hook, take_hook};
 use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 
 #[derive(Clone, PartialEq, Debug)]
@@ -85,6 +89,20 @@ pub fn install_hook() {
     });
 }
 
+/// For a library that only runs inside ticks and planner jobs of a host: every panic is remembered,
+/// on threads that the library cannot mark too.
+pub fn remember_every_panic() {
+    // See `install_hook`.
+    drop(SEEN.lock());
+    set_hook(Box::new(remember));
+}
+
+/// Goes on with a panic that somebody has caught already. [`run`] gives it back as it is, and
+/// nothing prints it.
+pub fn resume(panic: Panic) -> ! {
+    resume_unwind(Box::new(panic))
+}
+
 fn remember(info: &PanicHookInfo<'_>) {
     let message = info.payload_as_str().unwrap_or(NO_MESSAGE).to_string();
     let location = info.location().map(ToString::to_string).unwrap_or_default();
@@ -127,6 +145,9 @@ pub fn run<R>(tick: impl FnOnce() -> R) -> Result<R, Panic> {
 }
 
 fn collect(panics: &mut Vec<Panic>, payload: &(dyn Any + Send)) -> Panic {
+    if let Some(panic) = payload.downcast_ref::<Panic>() {
+        return panic.clone();
+    }
     let text = payload.downcast_ref::<&str>().copied();
     let message = text.or(payload.downcast_ref::<String>().map(String::as_str)).unwrap_or(NO_MESSAGE);
     match panics.iter().rposition(|panic| panic.message == message) {
@@ -163,6 +184,13 @@ mod tests {
         assert_eq!(panic.message, NO_MESSAGE);
 
         assert_eq!(run(|| 5), Ok(5), "the next tick is not affected");
+    }
+
+    /// Prevents: the place of a panic in a library is lost on the way through the host.
+    #[test]
+    fn a_resumed_panic_is_the_same() {
+        let panic = Panic { message: "no plan".into(), location: "nav.rs:5:9".into() };
+        assert_eq!(run(|| resume(panic.clone())), Err::<(), _>(panic));
     }
 
     #[test]

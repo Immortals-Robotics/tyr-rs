@@ -5,6 +5,9 @@
 #![allow(clippy::unwrap_used, clippy::print_stderr)]
 
 mod common;
+#[cfg(feature = "hot-reload")]
+#[path = "common/example.rs"]
+mod example;
 #[path = "common/ports.rs"]
 mod ports;
 #[path = "common/robot.rs"]
@@ -290,6 +293,7 @@ struct Setup {
     modules: Modules,
     /// Whether there are cameras and a game controller from the start.
     peers: bool,
+    library: Option<PathBuf>,
 }
 
 impl Default for Setup {
@@ -301,6 +305,7 @@ impl Default for Setup {
             groups: None,
             modules: Modules::StandIn,
             peers: true,
+            library: None,
         }
     }
 }
@@ -329,6 +334,7 @@ impl Rig {
             record: if setup.record { Record::To(dir.0.join("sessions")) } else { Record::Off },
             control_port: Some(control_port),
             modules: setup.modules,
+            library: setup.library,
         };
         let field = Field::start(vision, referee, setup.peers);
         let (stop, log) = (Arc::new(AtomicBool::new(false)), Page::default());
@@ -1070,6 +1076,45 @@ fn a_run_of_the_real_modules_replays_without_a_difference() {
     replays_with(&dir, Modules::Real);
 }
 
+/// Prevents: the robots stop for a new AI, a library that is of no use ends the run, or nobody can tell
+/// from the recording when the AI changed.
+#[cfg(feature = "hot-reload")]
+#[test]
+fn a_new_ai_takes_over_while_the_robots_move() {
+    let build = Dir::new("live-hot-library");
+    let library = build.0.join("ai.dll");
+    let setup = Setup {
+        record: true,
+        more: "shell.workers = 1\n".into(),
+        modules: Modules::Real,
+        library: Some(library.clone()),
+        ..Setup::default()
+    };
+    let mut rig = Rig::start("live-hot", setup);
+    let sim = &rig.yellow;
+    wait_until("a robot moves", || (0..4).any(|i| sim.newest(i).is_some_and(|v| !is_halt(&v))));
+
+    fs::copy(example::example("hot_interface"), &library).unwrap();
+    wait_until("it is refused", || rig.log.has("needs a restart"));
+
+    fs::copy(example::example("hot_other"), &library).unwrap();
+    // All of them, at the speed that no other AI has them drive.
+    let new = |v: MoveLocalVelocity| (v.forward.hypot(v.left) - 0.1).abs() < 1e-4;
+    wait_until("the new one plays", || (0..4).all(|i| sim.newest(i).is_some_and(new)));
+    // At the start they wait for the cameras.
+    let heard = sim.heard.lock().unwrap().clone();
+    let halts =
+        heard.iter().skip_while(|packet| halts_all(packet)).filter(|packet| halts_all(packet)).count();
+    assert_eq!(halts, 0, "of {} packets", heard.len());
+    let (dir, _) = rig.finish().session.unwrap();
+    let text = rig.log.text();
+    assert!(!text.contains("panicked"), "{text}");
+    let logs = common::logs(&dir);
+    let changes = logs.iter().filter(|line| line.contains("new code from this tick on")).count();
+    assert_eq!(changes, 1);
+    assert!(logs.iter().any(|line| line == "along x"), "its own log lines are recorded too");
+}
+
 /// What proves that the live driver feeds the pipeline in the way that replay assumes.
 #[test]
 fn a_run_replays_without_a_difference() {
@@ -1428,6 +1473,7 @@ fn what_cannot_start_says_so() {
         record: Record::Off,
         control_port: Some(taken.local_addr().unwrap().port()),
         modules: Modules::StandIn,
+        library: None,
     };
     let run = |args: &Args| live::run(args, Clock::start(), Arc::default(), &log);
     assert!(matches!(run(&args), Err(live::Error::Config)), "there is no file");

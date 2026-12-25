@@ -1,8 +1,8 @@
 //! Its own process, because what the hook remembers is shared by all of one: these panics would
 //! push out those of a test that runs at the same time.
 
+use guard::{guard_worker, install_hook, run};
 use jobs::Jobs;
-use tyr::guard::{guard_worker, install_hook, run};
 
 #[test]
 fn a_panic_in_a_planner_job_keeps_its_location_and_leaves_none_behind() {
