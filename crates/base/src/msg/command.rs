@@ -22,7 +22,8 @@ pub struct Commands {
 #[derive(Record, Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct RobotCommand {
-    /// Stop, and discharge the kicker. The other fields are then ignored.
+    /// Stop. The other fields are then ignored. What a halt does to the kicker's charge is
+    /// the link's rule: see `io::convert`.
     pub halt: bool,
     /// mm/s, in the frame that `angle` is measured in (not the robot's own).
     pub velocity: Vec2,

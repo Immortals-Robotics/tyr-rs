@@ -181,6 +181,29 @@ mod tests {
         interfaces().unwrap().into_iter().filter(|i| i.loopback).collect()
     }
 
+    /// Whether this machine does not hand multicast sent on loopback back to a listener, found
+    /// out with plain `std` sockets and none of our code. Linux always does. A macOS machine
+    /// may not (the hosted CI runners do not), and the tests that need it then say so and pass,
+    /// so that they fail only where the plain way works and ours does not.
+    fn no_multicast() -> bool {
+        static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let works = *WORKS.get_or_init(|| {
+            let group = Ipv4Addr::new(239, 83, 1, 250);
+            let listener = UdpSocket::bind(("0.0.0.0", 0)).unwrap();
+            listener.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+            if listener.join_multicast_v4(&group, &Ipv4Addr::LOCALHOST).is_err() {
+                return false;
+            }
+            let to = SocketAddrV4::new(group, addr_of(&listener).port());
+            loopback_sender().send_to(b"probe", to).is_ok() && listener.recv_from(&mut [0; 8]).is_ok()
+        });
+        assert!(works || !cfg!(target_os = "linux"), "Linux lost a multicast datagram on loopback");
+        if !works {
+            eprintln!("skipped: this machine does not deliver multicast on loopback");
+        }
+        !works
+    }
+
     fn receive(socket: &UdpSocket) -> Option<Vec<u8>> {
         let mut buf = vec![0; MAX_DATAGRAM];
         recv(socket, &mut buf).unwrap().map(|(len, _)| buf[..len].to_vec())
@@ -188,6 +211,9 @@ mod tests {
 
     #[test]
     fn two_receivers_share_a_group_and_port() {
+        if no_multicast() {
+            return;
+        }
         let to = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 1), free_port());
         let a = Receiver::open(to, None, LONG).unwrap();
         let b = Receiver::open(to, None, LONG).unwrap();
@@ -207,6 +233,9 @@ mod tests {
 
     #[test]
     fn one_named_interface() {
+        if no_multicast() {
+            return;
+        }
         let to = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 2), free_port());
         let name = &loopback()[0].name;
         let receiver = Receiver::open(to, Some(name), LONG).unwrap();
@@ -221,6 +250,9 @@ mod tests {
 
     #[test]
     fn an_interface_that_appears_later_is_joined() {
+        if no_multicast() {
+            return;
+        }
         let to = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 3), free_port());
         let mut receiver = Receiver::open_unjoined(to, None, LONG).unwrap();
         assert!(receiver.follow(loopback()));
@@ -239,6 +271,9 @@ mod tests {
     /// A simulator on this machine sends through the card with the default route, plugged in or not.
     #[test]
     fn a_card_without_a_cable_is_joined_and_joined_again_when_it_gets_one() {
+        if no_multicast() {
+            return;
+        }
         let to = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 8), free_port());
         let mut receiver = Receiver::open_unjoined(to, None, LONG).unwrap();
         let unplugged: Vec<_> = loopback().into_iter().map(|i| Interface { carrier: false, ..i }).collect();
@@ -263,6 +298,9 @@ mod tests {
 
     #[test]
     fn another_group_on_the_same_port_is_not_heard() {
+        if no_multicast() {
+            return;
+        }
         let port = free_port();
         let ours = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 5), port);
         let theirs = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 6), port);
@@ -277,6 +315,9 @@ mod tests {
 
     #[test]
     fn the_group_on_another_interface_is_not_heard() {
+        if no_multicast() {
+            return;
+        }
         let to = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 7), free_port());
         let elsewhere = Receiver::open(to, Some("no such card"), SHORT).unwrap();
         let here = Receiver::open(to, None, LONG).unwrap();
