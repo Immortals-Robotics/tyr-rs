@@ -122,7 +122,12 @@ pub fn formation(ctx: &Ctx<'_>, know: &Know) -> Formation {
             formation
         }
     };
-    make_room_for_the_ball(&mut formation, robots);
+    // The kicker of a restart may not play the ball yet. As our only field robot it is
+    // better off defending than waiting for a role it cannot take.
+    let nobody_for_the_ball = ctx.game == Game::Running && ctx.restart_kicker.is_some() && robots <= 2;
+    if !nobody_for_the_ball {
+        make_room_for_the_ball(&mut formation, robots);
+    }
     formation
 }
 
@@ -323,39 +328,54 @@ mod tests {
 
     #[test]
     fn with_few_robots_the_ball_is_still_played() {
-        let target = Vec2::new(1000.0, 1000.0);
         let games = [
             GameState::Running,
             GameState::Kickoff { team: US, ready: true },
             GameState::FreeKick { team: US },
-            GameState::BallPlacement { team: US, target },
         ];
+        let defenders =
+            |required: &[Role]| required.iter().filter(|role| matches!(role, Role::Defender { .. })).count();
         for game in games {
             for robots in 2..=3 {
                 let mut scene = full_field();
                 scene.game(game);
                 let formation = formation_of(&scene, robots);
                 let required = &formation.roles[..formation.required];
-                let on_ball = |role: &Role| {
-                    matches!(role, Role::Attacker { .. } | Role::CircleBall { .. } | Role::BallPlacer { .. })
-                };
+                let on_ball = |role: &Role| matches!(role, Role::Attacker { .. } | Role::CircleBall { .. });
                 assert!(required.iter().any(on_ball), "{game:?} with {robots} robots: {required:?}");
                 assert!(required.contains(&Role::Goalie), "{game:?} with {robots} robots: {required:?}");
-                // No defender takes a robot that the ball needs.
-                let defenders = required.iter().filter(|role| matches!(role, Role::Defender { .. })).count();
-                assert!(
-                    defenders == 0 || required.len() <= robots,
-                    "{game:?} with {robots} robots: {required:?}"
-                );
+                // The keeper, the robot on the ball, and a defender only if a robot is left.
+                assert_eq!(required.len(), robots, "{game:?}: {required:?}");
+                assert_eq!(defenders(required), robots - 2, "{game:?}: {required:?}");
             }
             // With enough robots both defenders are there.
             let mut scene = full_field();
             scene.game(game);
             let formation = formation_of(&scene, 6);
-            for slot in [1, 2] {
-                assert!(formation.roles.contains(&Role::Defender { slot }), "{game:?}");
-            }
+            assert_eq!(defenders(&formation.roles), 2, "{game:?}");
         }
+
+        // The ball is placed by two robots; a keeper and two others do that before anything
+        // else.
+        let mut scene = full_field();
+        scene.game(GameState::BallPlacement { team: US, target: Vec2::new(1000.0, 1000.0) });
+        let formation = formation_of(&scene, 3);
+        let expected = [Role::BallPlacer { slot: 1 }, Role::BallPlacer { slot: 2 }, Role::Goalie];
+        assert_eq!(formation.roles[..formation.required], expected);
+    }
+
+    #[test]
+    fn a_lone_field_robot_that_took_the_restart_defends() {
+        let mut scene = full_field();
+        scene.game(GameState::Running);
+        scene.restart_kicker = Some(crate::testing::id(1));
+        let formation = formation_of(&scene, 2);
+        assert!(formation.roles.iter().any(|role| matches!(role, Role::Defender { .. })), "{formation:?}");
+        // With a second field robot that one plays the ball.
+        let formation = formation_of(&scene, 3);
+        let required = &formation.roles[..formation.required];
+        assert!(required.iter().any(|role| matches!(role, Role::Attacker { .. })), "{required:?}");
+        assert_eq!(required.len(), 3);
     }
 
     #[test]

@@ -613,3 +613,30 @@ fn with_three_robots_one_still_goes_for_the_ball() {
         });
     });
 }
+
+#[test]
+fn a_lone_field_robot_defends_after_its_own_free_kick() {
+    // It may not touch the ball again, and there is nobody else to play it.
+    let mut sim = Sim::new(5, 2, 0);
+    sim.put_ball(Vec2::new(-1000.0, 1500.0));
+    sim.game(GameState::Stop);
+    sim.play(3.0, |_, _, _| {});
+    sim.game(GameState::FreeKick { team: US });
+    let start = sim.ball();
+    let mut jobs = Jobs::inline();
+    let mut defended = 0;
+    for _ in 0..2000 {
+        let out = sim.step(&mut jobs);
+        if matches!(sim.world.referee.game, GameState::FreeKick { .. }) {
+            if sim.ball().distance(start) > 50.0 {
+                sim.game(GameState::Running);
+            }
+            continue;
+        }
+        let Some(kicker) = sim.state.restart_kicker else { continue };
+        let role = out.roles[kicker.index()];
+        assert!(matches!(role, Some(Role::Defender { .. })), "the kicker plays {role:?}");
+        defended += 1;
+    }
+    assert!(defended > 0, "the free kick was never taken, so nothing was tested");
+}

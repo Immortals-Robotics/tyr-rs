@@ -70,34 +70,48 @@ pub fn static_position(ctx: &Ctx<'_>, know: &Know, slot: u8) -> Vec2 {
     if slot == 1 { first } else { second }
 }
 
+/// A robot plays defender `slot` in this tick.
+fn is_played(ctx: &Ctx<'_>, slot: u8) -> bool {
+    ctx.robot_with_role(|role| *role == Role::Defender { slot }).is_some()
+}
+
+/// Where defender `slot` stands: its place in the pair, or between the two places when it
+/// is the only defender, since half a goal covered leaves the other half open.
+fn standing_position(ctx: &Ctx<'_>, know: &Know, slot: u8) -> Vec2 {
+    if is_played(ctx, 3 - slot) {
+        return static_position(ctx, know, slot);
+    }
+    let (edge, [first, second]) = edge_places(ctx, know);
+    ctx.field.own_goal() + edge.at((first + second) / 2.0)
+}
+
 pub fn tick(ctx: &Ctx<'_>, know: &Know, me: &Me, slot: u8, state: &State, order: &mut Order) {
     let path = Line::along(ctx.ball_pos(), ctx.ball_vel());
     if let (Some(diver), Some(path)) = (state.diver, path) {
-        block_shot(ctx, know, me, slot, path, diver, order);
+        block_shot(ctx, me, slot, path, diver, order);
         return;
     }
     draw::circle(know.defense.ball_predicted, 100.0, Style::outline(Color::RED, 10.0));
     order.look_at(me, know.defense.ball_predicted);
-    let target = static_position(ctx, know, slot);
+    let target = standing_position(ctx, know, slot);
     let drive = skills::go_to_point(target, ctx.cfg.profiles.normal, order);
     drive.avoid_placement_line = true;
 }
 
-/// Where defender `slot` is, or would stand if nobody plays it.
-fn position(ctx: &Ctx<'_>, know: &Know, slot: u8) -> Vec2 {
-    let robot = ctx.robot_with_role(|role| *role == Role::Defender { slot });
-    let robot = robot.and_then(|id| ctx.own().get(id));
-    robot.map_or_else(|| static_position(ctx, know, slot), |robot| robot.position)
+/// Where the robot that plays defender `slot` is.
+fn position(ctx: &Ctx<'_>, slot: u8) -> Option<Vec2> {
+    let robot = ctx.robot_with_role(|role| *role == Role::Defender { slot })?;
+    Some(ctx.own().get(robot)?.position)
 }
 
-/// Once per tick, before the defenders' own ticks.
+/// Once per tick, when the roles of the tick are known and before the defenders' own ticks.
 pub fn update(ctx: &Ctx<'_>, know: &Know, state: &mut State) {
     state.diver = choose_diver(ctx, know, state);
 }
 
 /// The slot that throws itself into a shot at our goal this tick: the defender closer to the
-/// ball's path, held for a while so that the two do not swap in the middle of a shot. `None`
-/// while nothing is shot at the goal.
+/// ball's path, held for a while so that the two do not swap in the middle of a shot, or the
+/// only defender there is. `None` while nothing is shot at the goal, or nobody defends.
 fn choose_diver(ctx: &Ctx<'_>, know: &Know, state: &mut State) -> Option<u8> {
     let cfg = &ctx.cfg.tactics.defender;
     if ctx.game != Game::Running {
@@ -113,11 +127,23 @@ fn choose_diver(ctx: &Ctx<'_>, know: &Know, state: &mut State) -> Option<u8> {
     let dive = state.dive.as_mut()?;
     let path = Line::along(ctx.ball_pos(), ctx.ball_vel())?;
 
-    let distance = |slot: u8| path.distance(position(ctx, know, slot));
-    let closer = if distance(1) < distance(2) { 1 } else { 2 };
+    let closer = match (position(ctx, 1), position(ctx, 2)) {
+        (Some(first), Some(second)) => {
+            if path.distance(first) < path.distance(second) {
+                1
+            } else {
+                2
+            }
+        }
+        // A defender alone has nobody to leave the ball to.
+        (Some(_), None) => 1,
+        (None, Some(_)) => 2,
+        (None, None) => return None,
+    };
+    let alone = !(is_played(ctx, 1) && is_played(ctx, 2));
     if dive.diver == closer {
         dive.closest = ctx.now;
-    } else if dive.diver == 0 || ctx.now - dive.closest >= cfg.diver_hold {
+    } else if dive.diver == 0 || alone || ctx.now - dive.closest >= cfg.diver_hold {
         dive.diver = closer;
         dive.closest = ctx.now;
     }
@@ -125,10 +151,10 @@ fn choose_diver(ctx: &Ctx<'_>, know: &Know, state: &mut State) -> Option<u8> {
 }
 
 /// The diver throws itself into the ball's path, the other defender closes up to its side.
-fn block_shot(ctx: &Ctx<'_>, know: &Know, me: &Me, slot: u8, path: Line, diver: u8, order: &mut Order) {
+fn block_shot(ctx: &Ctx<'_>, me: &Me, slot: u8, path: Line, diver: u8, order: &mut Order) {
     let cfg = &ctx.cfg.tactics.defender;
     let closed = ctx.field.own_penalty_area(ctx.robot_radius(), ctx.field.boundary_width_goal_line);
-    let touch = meeting_point(path, ctx.ball_pos(), position(ctx, know, diver), closed);
+    let touch = meeting_point(path, ctx.ball_pos(), position(ctx, diver).unwrap_or(me.position), closed);
     let (target, kick) = if slot == diver {
         draw::circle(touch, 180.0, Style::outline(Color::RED, 10.0));
         (touch, Kick::Chip { distance: cfg.clear_distance })
@@ -163,6 +189,12 @@ fn meeting_point(path: Line, ball: Vec2, from: Vec2, closed: Rect) -> Vec2 {
 /// each with its outer side on the way from the ball to its post. Close to the ball, where
 /// these two ways are narrower than two robots, they stand shoulder to shoulder.
 fn static_positions(ctx: &Ctx<'_>, know: &Know) -> [Vec2; 2] {
+    let (edge, places) = edge_places(ctx, know);
+    places.map(|place| ctx.field.own_goal() + edge.at(place))
+}
+
+/// The edge the defenders stand on, and their two places along it.
+fn edge_places(ctx: &Ctx<'_>, know: &Know) -> (Edge, [f32; 2]) {
     let cfg = &ctx.cfg.tactics.defender;
     let field = ctx.field;
     let radius = field.robot_radius;
@@ -206,7 +238,7 @@ fn static_positions(ctx: &Ctx<'_>, know: &Know) -> [Vec2; 2] {
     let end = edge.length() - radius;
     let first = places[0].clamp(-end + 2.0 * radius + PAIR_GAP, end);
     let second = places[1].clamp(-end, end - 2.0 * radius - PAIR_GAP);
-    [first, second].map(|place| field.own_goal() + edge.at(place))
+    (edge, [first, second])
 }
 
 /// Moves two places on the edge apart, around the middle between them, until they are
@@ -445,6 +477,61 @@ mod tests {
         let targets = orders.map(|order| order.target().unwrap());
         assert!(targets[0].is_finite() && targets[1].is_finite());
         assert_close!(targets[0].distance(targets[1]), 180.0, 0.1);
+    }
+
+    /// What a defender that plays `slot` alone does, standing at `at`, about a ball at
+    /// `ball` that moves with `velocity`.
+    fn alone(slot: u8, at: Vec2, ball: Vec2, velocity: Vec2) -> Order {
+        let mut scene = Scene::new();
+        scene.game(GameState::Running);
+        scene.us(1, at.x, at.y);
+        scene.roles[1] = Some(Role::Defender { slot });
+        scene.ball(ball, velocity);
+        let know = know(&scene, velocity != Vec2::ZERO);
+        let mut state = State::default();
+        update(&scene.ctx(), &know, &mut state);
+        let me = scene.me(1);
+        let mut order = Order::new(&me);
+        tick(&scene.ctx(), &know, &me, slot, &state, &mut order);
+        order
+    }
+
+    #[test]
+    fn a_lone_defender_blocks_the_shot_itself() {
+        for slot in [1, 2] {
+            for y in [-400.0, -250.0, -100.0, 0.0, 100.0, 250.0, 400.0] {
+                let at = Vec2::new(-3500.0, 0.0);
+                let order = alone(slot, at, Vec2::new(0.0, y), Vec2::new(-4000.0, 0.0));
+                let target = order.target().unwrap();
+                assert!(target.distance(Vec2::new(-3500.0, y)) < 0.1, "slot {slot}, shot at {y}: {target}");
+                assert!(matches!(order.kick, Kick::Chip { .. }), "slot {slot}, shot at {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_lone_defender_stands_in_the_middle_whichever_slot_it_has() {
+        let seed = 34;
+        let mut rng = Rng::new(seed);
+        let field = FieldGeometry::DIVISION_A;
+        let corner = field.playing_area(200.0).max;
+        for _ in 0..1000 {
+            let ball = rng.in_rect(-corner, corner);
+            let at = Vec2::new(-3500.0, 0.0);
+            let [first, second] = [1, 2].map(|slot| alone(slot, at, ball, Vec2::ZERO).target().unwrap());
+            assert!(first.distance(second) < 0.1, "seed {seed}: {ball}: {first} and {second}");
+            let from_area = field.own_penalty_area(0.0, 1000.0).distance(first);
+            assert!(from_area >= 89.9, "seed {seed}: {ball}: {first}");
+            // Between the places of a pair, so on the way from the ball to the goal.
+            let pair = positions(field, ball);
+            assert!(
+                first.distance(pair[0].midpoint(pair[1])) < 2.0 * field.robot_radius,
+                "seed {seed}: {ball}"
+            );
+        }
+        // A ball in front of the goal has the defender in front of the goal's middle.
+        let central = alone(1, Vec2::new(-3500.0, 500.0), Vec2::ZERO, Vec2::ZERO).target().unwrap();
+        assert!(central.y.abs() < 0.1, "{central}");
     }
 
     #[test]

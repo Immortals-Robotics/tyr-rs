@@ -389,14 +389,17 @@ In the order of the layers: the frame, knowledge, skills, tactics.
 - TyrSharp: `Soccer/Role/Defender.cs:15`, `Soccer/Role/Attacker.cs:22`,
   `Soccer/Role/CircleBall.cs:11`, `Soccer/RoleAssignment/RoleAssignmentSolver.cs:67-68` at
   568d84c
-- What C# does: every play requires the keeper and two defenders, and a required role left
-  empty costs by its importance: defender 10, attacker 5, restart kicker 1. With three
-  robots or fewer the defenders are filled and nobody attacks, takes our kickoff or takes
-  our free kick.
+- What C# does: open play, kickoff and free kick require the keeper and two defenders, and a
+  required role left empty costs by its importance: defender 10, attacker 5, restart kicker
+  1. With three robots or fewer the defenders are filled and nobody attacks, takes our
+  kickoff or takes our free kick.
 - What Rust does: when there are too few robots for the required roles, a play that has the
-  ball to play gives up the second defender, then the first. The keeper stays.
+  ball to play gives up the second defender, then the first. The keeper stays. The one
+  exception: a lone field robot that has just taken a restart may not play the ball, so it
+  defends until it may.
 - Test: `soccer::plays::tests::with_few_robots_the_ball_is_still_played`,
-  `soccer/tests/game.rs::with_three_robots_one_still_goes_for_the_ball`
+  `soccer/tests/game.rs::with_three_robots_one_still_goes_for_the_ball`,
+  `soccer/tests/game.rs::a_lone_field_robot_defends_after_its_own_free_kick`
 - Parity: only with three robots or fewer.
 
 ### At our kickoff the ninth to eleventh robot had no role
@@ -814,6 +817,19 @@ In the order of the layers: the frame, knowledge, skills, tactics.
   into our penalty area.
 - Test: `soccer::tactics::goalie::tests::holds_a_dive_for_a_moment_but_not_past_a_stop`
 - Parity: at most 300 ms after a stop; after a deflection.
+
+### A lone defender left the shot to a partner that was not there
+- Kind: bug
+- TyrSharp: `Soccer/Tactics/Defender.cs:160-169` at 568d84c
+- What C# does: a defender without a partner compares itself with the place where the other
+  one would stand. When that place is closer to the ball's path, the absent defender
+  "dives" and the real one moves beside the path, out of the way. It also stands at its own
+  side's place, which leaves the other half of the goal open.
+- What Rust does: only a defender that a robot plays can dive, and one alone stands between
+  the two places of a pair.
+- Test: `soccer::tactics::defender::tests::a_lone_defender_blocks_the_shot_itself`,
+  `soccer::tactics::defender::tests::a_lone_defender_stands_in_the_middle_whichever_slot_it_has`
+- Parity: only with one defender, which happens with three robots or fewer.
 
 ### Defenders do not cross or overlap in front of a close ball
 - Kind: bug

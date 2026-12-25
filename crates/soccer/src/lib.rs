@@ -178,7 +178,7 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
     };
     // The kicker of a restart is free again once another robot is at the ball. There is no
     // time limit: the rule has none, and the kicker that stays out costs little, because
-    // another robot goes for the ball in its place.
+    // another robot goes for the ball in its place, or nobody can and it defends.
     let our_restart = matches!(ctx.game, Game::Kickoff { ours: true, .. } | Game::FreeKick { ours: true });
     let in_play = ctx.game == Game::Running;
     if !(our_restart || in_play)
@@ -199,7 +199,6 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
 
     let keeper_plays = ctx.our_keeper().is_some_and(|keeper| ai_robots & (1 << keeper.index()) != 0);
     let know = know::update(&mut state.know, &ctx, ai_robots.count_ones() as usize, keeper_plays);
-    tactics::update(&ctx, &know, &mut state.team);
     let formation = plays::formation(&ctx, &know);
     let assignment = assign::solve(&ctx, &know, &formation, ai_robots);
     // Which roles nobody could take, folded into one number.
@@ -226,6 +225,7 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
     out.roles = assignment.roles;
     // From here on "who plays what" is this tick's answer.
     let ctx = Ctx { roles: &assignment.roles, ..ctx };
+    tactics::update(&ctx, &know, &mut state.team);
 
     let mut orders: [Option<(Me, Order)>; MAX_ROBOTS] = [None; MAX_ROBOTS];
     let mut requests: RobotArray<Request> = RobotArray::new();
