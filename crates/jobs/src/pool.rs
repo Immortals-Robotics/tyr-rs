@@ -9,6 +9,9 @@ use std::thread::JoinHandle;
 
 type Payload = Box<dyn Any + Send>;
 
+/// The index of a job that panicked, and what it panicked with.
+type Panic = (usize, Payload);
+
 /// Planner jobs may keep large structs on the stack, and std's default is only 2 MiB. A job
 /// that fits on the main thread (8 MiB on Linux and macOS) must not overflow on a worker.
 const WORKER_STACK: usize = 8 << 20;
@@ -18,6 +21,7 @@ const WORKER_STACK: usize = 8 << 20;
 #[derive(Clone, Copy)]
 struct Batch {
     call: unsafe fn(*const (), worker: usize, index: usize) -> Option<Payload>,
+    drop_payload: fn(Payload),
     data: *const (),
     count: usize,
 }
@@ -38,7 +42,7 @@ struct State {
     /// Workers inside the current batch.
     busy: usize,
     /// The panic with the lowest index in the current batch.
-    panic: Option<(usize, Payload)>,
+    panic: Option<Panic>,
     quit: bool,
 }
 
@@ -163,7 +167,12 @@ impl Jobs {
     {
         assert!(scratch.len() > self.threads.len(), "one scratch element per worker and one for the caller");
         let data = Data { scratch: scratch.as_mut_ptr(), items: items.as_mut_ptr(), f: &f };
-        let batch = Batch { call: call::<S, T, F>, data: (&raw const data).cast(), count: items.len() };
+        let batch = Batch {
+            call: call::<S, T, F>,
+            drop_payload: drop_payload::<F>,
+            data: (&raw const data).cast(),
+            count: items.len(),
+        };
 
         // One item gains nothing from a worker, so it is not worth a wake-up.
         let panic = if self.threads.is_empty() || batch.count <= 1 {
@@ -180,7 +189,7 @@ impl Jobs {
 
     /// Runs `batch` on the workers and the caller. Nothing in here may unwind: `batch.data`
     /// points into the caller's stack, and the workers use it until `busy` is back to 0.
-    fn run_shared(&mut self, batch: Batch) -> Option<(usize, Payload)> {
+    fn run_shared(&mut self, batch: Batch) -> Option<Panic> {
         let shared = &*self.shared;
         // No worker is in a batch here, so nobody else touches `next`. The lock publishes it.
         shared.next.store(0, Ordering::Relaxed);
@@ -198,7 +207,9 @@ impl Jobs {
         while state.busy > 0 {
             state = shared.done.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
-        first_panic(state.panic.take(), panic)
+        let others = state.panic.take();
+        drop(state);
+        first_panic(&batch, others, panic)
     }
 }
 
@@ -233,7 +244,14 @@ fn work(shared: &Shared, worker: usize) {
         state = shared.lock();
         // All indices are handed out. This is still the same batch, because `busy` held it.
         state.batch = None;
-        state.panic = first_panic(state.panic.take(), panic);
+        let other;
+        (state.panic, other) = order(state.panic.take(), panic);
+        if let Some((_, payload)) = other {
+            // Not under the lock, because this runs user code. `busy` still holds the batch.
+            drop(state);
+            (batch.drop_payload)(payload);
+            state = shared.lock();
+        }
         state.busy -= 1;
         if state.busy == 0 {
             shared.done.notify_one();
@@ -246,8 +264,8 @@ fn work(shared: &Shared, worker: usize) {
 /// # Safety
 /// `batch.data` must be alive, every thread in the batch must draw its indices from the same
 /// `next`, which started at 0, and `worker` must be in range of the scratch and different for
-/// each of these threads.
-unsafe fn run(batch: Batch, worker: usize, next: &AtomicUsize) -> Option<(usize, Payload)> {
+/// each of those threads.
+unsafe fn run(batch: Batch, worker: usize, next: &AtomicUsize) -> Option<Panic> {
     let mut panic = None;
     loop {
         // Relaxed is enough: items and results are handed over under the lock.
@@ -255,11 +273,10 @@ unsafe fn run(batch: Batch, worker: usize, next: &AtomicUsize) -> Option<(usize,
         if index >= batch.count {
             return panic;
         }
-        // SAFETY: `data` is alive by this function's contract, `worker` is this
-        // thread's own by the same contract, `index` is in range, and `fetch_add` hands out
-        // each index once.
+        // SAFETY: by this function's contract `data` is alive and `worker` is this thread's
+        // own. `index` is in range, and `fetch_add` hands out each index once.
         if let Some(payload) = unsafe { (batch.call)(batch.data, worker, index) } {
-            panic = first_panic(panic, Some((index, payload)));
+            panic = first_panic(&batch, panic, Some((index, payload)));
         }
     }
 }
@@ -288,16 +305,32 @@ where
     catch_unwind(AssertUnwindSafe(|| (data.f)(scratch, index, item))).err()
 }
 
-/// Keeps the panic with the lowest index, so the reported one does not depend on scheduling.
-fn first_panic(a: Option<(usize, Payload)>, b: Option<(usize, Payload)>) -> Option<(usize, Payload)> {
-    match (a, b) {
-        (Some(a), Some(b)) => {
-            let (first, other) = if a.0 < b.0 { (a, b) } else { (b, a) };
-            // Leaked, because dropping a payload can itself panic, and an unwind here would
-            // leave workers with a dangling batch.
-            forget(other);
-            Some(first)
-        }
-        (a, b) => a.or(b),
+/// Drops the payload of a panic that is not reported. If that panics too, the second payload
+/// is leaked: an unwind here would leave workers with a dangling batch.
+///
+/// Generic for the same reason as `call`: the panic must be caught in the reloaded library.
+#[allow(clippy::extra_unused_type_parameters)]
+fn drop_payload<F>(payload: Payload) {
+    if let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+        forget(second);
     }
+}
+
+/// Puts the panic with the lowest index first. The second is `None` unless both are panics.
+fn order(a: Option<Panic>, b: Option<Panic>) -> (Option<Panic>, Option<Panic>) {
+    match (&a, &b) {
+        (None, _) => (b, a),
+        (Some(x), Some(y)) if y.0 < x.0 => (b, a),
+        _ => (a, b),
+    }
+}
+
+/// Keeps the panic with the lowest index, so the reported one does not depend on scheduling,
+/// and drops the other.
+fn first_panic(batch: &Batch, a: Option<Panic>, b: Option<Panic>) -> Option<Panic> {
+    let (first, other) = order(a, b);
+    if let Some((_, payload)) = other {
+        (batch.drop_payload)(payload);
+    }
+    first
 }

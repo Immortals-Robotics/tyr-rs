@@ -133,7 +133,30 @@ fn workers_survive_when_every_job_panics() {
     });
 }
 
-/// Payloads that lose to a lower index must not be dropped on a thread that holds the batch.
+#[test]
+fn no_panic_payload_is_leaked() {
+    static DROPPED: AtomicUsize = AtomicUsize::new(0);
+    struct Payload;
+    impl Drop for Payload {
+        fn drop(&mut self) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    for workers in 0..=4 {
+        let mut jobs = pool(workers);
+        DROPPED.store(0, Ordering::Relaxed);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            jobs.for_each(&mut [(); 16], |_, ()| resume_unwind(Box::new(Payload)));
+        }));
+        // All but the one that is reported are gone when the call returns.
+        assert_eq!(DROPPED.load(Ordering::Relaxed), 15, "{workers} workers");
+        drop(result);
+        assert_eq!(DROPPED.load(Ordering::Relaxed), 16, "{workers} workers");
+    }
+}
+
+/// Payloads that lose to a lower index are dropped while the batch is still in use, so a
+/// panic in there must not unwind out of the pool.
 #[test]
 fn a_payload_that_panics_on_drop_does_no_harm() {
     struct Bomb(usize);
