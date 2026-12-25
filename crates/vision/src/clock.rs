@@ -156,6 +156,11 @@ impl Beat {
         if self.found { time } else { captured }
     }
 
+    /// The time between two images, if the camera has a beat.
+    pub fn period(&self) -> Option<Duration> {
+        self.found.then_some(self.period)
+    }
+
     /// Forgets the beat. The gaps stay: they are the camera's, beat or not.
     fn start(&mut self, captured: SourceTime) -> SourceTime {
         self.history.clear();

@@ -2,7 +2,7 @@
 //!
 //! ```sh
 //! cargo run --release -p vision --example gamelog -- match.log.gz [a|b] [trace=FROM-TO]... \
-//!     [clip=NAME:FROM-TO]... [clips=DIR] [ref=TRACKER]
+//!     [clip=NAME:FROM-TO]... [clips=DIR] [ref=TRACKER] [beat=off]
 //! ```
 //!
 //! `trace=937.5-938.5` adds every tick between those seconds of the log to the report: the
@@ -12,6 +12,9 @@
 //! `DIR/chip.clip`, in the text format that `tests/common/clip.rs` reads: a piece of a real
 //! match small enough to keep as a test. It holds the ball detections and the robots near
 //! them, and with `ref=1` the ball of the log's second tracker to compare with.
+//!
+//! `beat=off` runs vision with the capture times as the cameras sent them
+//! (`clock.regular_frames`), to see what putting them on the cameras' beat changes.
 //!
 //! There is no ground truth in a log. The report has what can be judged without one (how
 //! often the ball is lost, jumps, flights, speeds no ball has) and, where the log holds the
@@ -33,6 +36,7 @@ use base::{Duration, RobotId, TeamColor, Timestamp, Vec2, Vec3};
 use io::gamelog::{self, MessageType};
 use proto::Message as _;
 use proto::tracker::TrackerWrapperPacket;
+use vision::clock::Beat;
 use vision::{Config, Input, State};
 
 /// A ball or robot further than this from where its own velocity put it has jumped, mm.
@@ -55,7 +59,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(path) = args.first() else {
         fail(
-            "usage: gamelog <file.log[.gz]> [a|b] [trace=FROM-TO]... [clip=NAME:FROM-TO]... [clips=DIR] [ref=N]",
+            "usage: gamelog <file.log[.gz]> [a|b] [trace=FROM-TO]... [clip=NAME:FROM-TO]... [clips=DIR] [ref=N] [beat=off]",
         );
     };
     let division = match args.get(1).map(String::as_str) {
@@ -82,7 +86,8 @@ fn main() {
         .collect();
     let clip_dir = args.iter().find_map(|arg| arg.strip_prefix("clips=")).unwrap_or(".");
     let clip_reference = args.iter().find_map(|arg| arg.strip_prefix("ref=")?.parse().ok());
-    let stats = Stats { traces, clips, clip_reference, ..Stats::default() };
+    let regular_frames = !args.iter().any(|arg| arg == "beat=off");
+    let stats = Stats { traces, clips, clip_reference, regular_frames, ..Stats::default() };
     let (report, clips) = match run(Path::new(path), division, stats) {
         Ok(done) => done,
         Err(error) => fail(&format!("{path}: {error}")),
@@ -193,6 +198,11 @@ struct Camera {
     number: Option<u32>,
     robots: u64,
     balls: u64,
+    /// The camera's beat as vision finds it, to say how late the capture times are.
+    beat: Beat,
+    on_beat: u64,
+    /// By how much each capture time was after its beat, µs.
+    late: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -242,6 +252,8 @@ struct Stats {
     trace: Vec<String>,
     references: Vec<Reference>,
     clips: Vec<Clip>,
+    /// Whether vision puts capture times on the cameras' beat.
+    regular_frames: bool,
     /// The capture times of each camera's newest frames, ns, for the lead of a clip.
     captured: BTreeMap<u32, VecDeque<i64>>,
     /// The tracker whose ball goes into the clips.
@@ -252,7 +264,8 @@ struct Stats {
 fn run(path: &Path, division: Division, mut stats: Stats) -> Result<(String, Vec<Clip>), gamelog::Error> {
     let mut log = gamelog::open(path)?;
     let mut state = Box::<State>::default();
-    let cfg = Config::default();
+    let mut cfg = Config::default();
+    cfg.clock.regular_frames = stats.regular_frames;
     let mut world = WorldFrame::default();
 
     while let Some(message) = log.next()? {
@@ -335,6 +348,11 @@ impl Stats {
             }
         }
         camera.number = Some(frame.number);
+        let on_beat = camera.beat.on_frame(frame.captured);
+        if camera.beat.period().is_some() {
+            camera.on_beat += 1;
+            camera.late.push(((frame.captured - on_beat).as_nanos() / 1000) as u32);
+        }
         let stamps = self.captured.entry(frame.camera).or_default();
         stamps.push_back(frame.captured.as_nanos());
         if stamps.len() > CLIP_LEAD + 1 {
@@ -768,6 +786,21 @@ impl Stats {
                 camera.robots as f64 / frames,
                 camera.balls as f64 / frames,
             ));
+            let mut late = camera.late.clone();
+            late.sort_unstable();
+            let later = |than: u32| {
+                100.0 * late.iter().filter(|late| **late > than).count() as f64 / late.len().max(1) as f64
+            };
+            line(format!(
+                "camera {id}: on a beat in {:.2} % of frames, now of {:.3} ms; capture times after it: median {} us, more than 1 ms in {:.2} %, 3 ms in {:.2} %, 6 ms in {:.2} %, worst {:.1} ms",
+                100.0 * camera.on_beat as f64 / frames,
+                camera.beat.period().map_or(0.0, |period| period.as_secs_f64() * 1e3),
+                late.get(late.len() / 2).copied().unwrap_or(0),
+                later(1000),
+                later(3000),
+                later(6000),
+                late.last().copied().unwrap_or(0) as f64 / 1e3,
+            ));
         }
 
         self.tick_ns.sort_unstable();
@@ -1009,7 +1042,7 @@ impl Stats {
                 .kicks
                 .iter()
                 .filter(|kick| !ours.iter().any(|(from, to)| *from < **kick + 0.6 && *to > **kick - 0.3));
-            let missed: Vec<String> = missed.take(30).map(|kick| format!("{kick:.1}")).collect();
+            let missed: Vec<String> = missed.map(|kick| format!("{kick:.1}")).collect();
             line(format!("    the tracker's kicks we have nothing at: {}", missed.join(" ")));
         }
         if !self.trace.is_empty() {
