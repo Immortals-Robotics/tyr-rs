@@ -1,0 +1,232 @@
+//! Behaviour of the pool: same results for any worker count, panics, drop, no allocation.
+
+use std::cell::RefCell;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Barrier, Mutex};
+use std::thread::ThreadId;
+
+use jobs::Jobs;
+
+#[global_allocator]
+static ALLOC: testkit::CountingAlloc = testkit::CountingAlloc;
+
+fn pool(workers: usize) -> Jobs {
+    Jobs::new(workers, "test-", None)
+}
+
+/// A job whose result depends on its index and on what the item held before.
+fn mix(index: usize, item: &mut u64) {
+    let mut x = *item ^ (index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for _ in 0..50 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+    }
+    *item = x;
+}
+
+/// Runs `f`, which must panic with a `String` or `&str`, and returns the message.
+fn panic_message(f: impl FnOnce()) -> String {
+    let payload = catch_unwind(AssertUnwindSafe(f)).expect_err("the call should panic");
+    match payload.downcast::<String>() {
+        Ok(message) => *message,
+        Err(payload) => payload.downcast_ref::<&str>().expect("a text payload").to_string(),
+    }
+}
+
+#[test]
+fn every_length_and_worker_count_matches_a_plain_loop() {
+    for workers in 0..=4 {
+        let jobs = pool(workers);
+        for len in 0..=40 {
+            let mut expected: Vec<u64> = (0..len).collect();
+            let mut actual = expected.clone();
+            expected.iter_mut().enumerate().for_each(|(i, item)| mix(i, item));
+            jobs.for_each(&mut actual, mix);
+            assert_eq!(actual, expected, "{workers} workers, {len} items");
+        }
+    }
+}
+
+/// Each round feeds on the last, so one lost, repeated or late job shows up at the end.
+#[test]
+fn many_calls_in_a_row() {
+    const ROUNDS: usize = 20_000;
+    let mut expected = [7_u64; 16];
+    for _ in 0..ROUNDS {
+        Jobs::inline().for_each(&mut expected, mix);
+    }
+    for workers in 1..=4 {
+        let jobs = pool(workers);
+        let mut actual = [7_u64; 16];
+        for _ in 0..ROUNDS {
+            jobs.for_each(&mut actual, mix);
+        }
+        assert_eq!(actual, expected, "{workers} workers");
+    }
+}
+
+#[test]
+fn jobs_can_borrow_from_the_caller_and_own_heap_data() {
+    let jobs = pool(3);
+    let names: Vec<String> = (0..16).map(|i| format!("robot {i}")).collect();
+    let mut copies = vec![String::new(); 16];
+    jobs.for_each(&mut copies, |i, copy| copy.push_str(&names[i]));
+    assert_eq!(copies, names);
+}
+
+/// The barrier opens only when all four jobs run at the same time.
+#[test]
+fn the_caller_and_all_workers_take_jobs() {
+    let jobs = pool(3);
+    let barrier = Barrier::new(4);
+    let mut threads: [Option<ThreadId>; 4] = [None; 4];
+    jobs.for_each(&mut threads, |_, thread| {
+        barrier.wait();
+        *thread = Some(std::thread::current().id());
+    });
+    assert!(threads.contains(&Some(std::thread::current().id())), "the caller took no job");
+    for (i, thread) in threads.iter().enumerate() {
+        assert!(!threads[..i].contains(thread), "one thread ran two jobs");
+    }
+}
+
+#[test]
+fn a_panic_reaches_the_caller_after_the_other_jobs_ran() {
+    for workers in 0..=4 {
+        let jobs = pool(workers);
+        for round in 0..50 {
+            let mut items = [0; 16];
+            let message = panic_message(|| {
+                jobs.for_each(&mut items, |i, item| {
+                    if i == 5 || i == 11 {
+                        panic!("job {i} failed");
+                    }
+                    *item = i + 1;
+                });
+            });
+            assert_eq!(message, "job 5 failed", "{workers} workers, round {round}");
+            for (i, &item) in items.iter().enumerate() {
+                let expected = if i == 5 || i == 11 { 0 } else { i + 1 };
+                assert_eq!(item, expected, "{workers} workers, round {round}, item {i}");
+            }
+            jobs.for_each(&mut items, |i, item| *item = i * 2);
+            assert_eq!(items, std::array::from_fn(|i| i * 2), "{workers} workers, round {round}");
+        }
+    }
+}
+
+/// No worker may be lost to a panic: afterwards all of them must still meet at the barrier.
+#[test]
+fn workers_survive_when_every_job_panics() {
+    let jobs = pool(3);
+    let barrier = Barrier::new(4);
+    let message = panic_message(|| {
+        jobs.for_each(&mut [(); 4], |i, ()| {
+            barrier.wait();
+            panic!("job {i}");
+        });
+    });
+    assert_eq!(message, "job 0");
+    jobs.for_each(&mut [(); 4], |_, ()| {
+        barrier.wait();
+    });
+}
+
+/// Payloads that lose to a lower index must not be dropped on a thread that holds the batch.
+#[test]
+fn a_payload_that_panics_on_drop_does_no_harm() {
+    struct Bomb(usize);
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("payload {} dropped", self.0);
+        }
+    }
+    for workers in 0..=4 {
+        let jobs = pool(workers);
+        let mut items = [0; 16];
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            jobs.for_each(&mut items, |i, item| {
+                *item = i;
+                resume_unwind(Box::new(Bomb(i)));
+            });
+        }));
+        let payload = result.expect_err("the call should panic").downcast::<Bomb>().expect("a Bomb");
+        assert_eq!(payload.0, 0);
+        std::mem::forget(payload);
+        assert_eq!(items, std::array::from_fn(|i| i));
+    }
+}
+
+/// The type system stops a job from capturing its pool, but a thread-local gets around it.
+#[test]
+fn a_nested_call_on_the_calling_thread_runs_inline() {
+    thread_local! {
+        static JOBS: RefCell<Option<Jobs>> = const { RefCell::new(None) };
+    }
+    fn on_this_thread<T: Send>(items: &mut [T], f: impl Fn(usize, &mut T) + Sync) {
+        // The workers have no pool of their own, so their nested calls run inline too.
+        JOBS.with_borrow(|jobs| match jobs {
+            Some(jobs) => jobs.for_each(items, f),
+            None => Jobs::inline().for_each(items, f),
+        });
+    }
+    JOBS.set(Some(pool(2)));
+    let mut outer = [0_usize; 8];
+    on_this_thread(&mut outer, |i, sum| {
+        let mut inner = [0; 5];
+        on_this_thread(&mut inner, |j, item| *item = i * j);
+        *sum = inner.iter().sum();
+    });
+    // Not left to the thread-local's destructor: joining threads there deadlocks on Windows.
+    drop(JOBS.take());
+    assert_eq!(outer, std::array::from_fn(|i| i * 10));
+}
+
+#[test]
+fn init_runs_on_each_named_worker_and_drop_joins_them() {
+    static LOG: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+    static EXITED: AtomicUsize = AtomicUsize::new(0);
+
+    struct OnExit;
+    impl Drop for OnExit {
+        fn drop(&mut self) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            EXITED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    thread_local! {
+        static ON_EXIT: OnExit = const { OnExit };
+    }
+
+    let init = |index| {
+        ON_EXIT.with(|_| ());
+        let name = std::thread::current().name().expect("workers are named").to_string();
+        LOG.lock().unwrap().push((index, name));
+    };
+    // Dropped at once, so workers may see `quit` before they have waited for the first time.
+    drop(Jobs::new(4, "planner-", Some(init)));
+
+    assert_eq!(EXITED.load(Ordering::SeqCst), 4, "drop returned before the workers exited");
+    let mut log = LOG.lock().unwrap().clone();
+    log.sort();
+    let expected: Vec<_> = (0..4).map(|i| (i, format!("planner-{i}"))).collect();
+    assert_eq!(log, expected);
+}
+
+/// Counts the calling thread only: the counter cannot see the workers' side of a call.
+#[test]
+fn a_call_does_not_allocate() {
+    for workers in 0..=4 {
+        let jobs = pool(workers);
+        let mut items = [1_u64; 16];
+        // On some platforms std allocates a mutex or condition variable at first use.
+        jobs.for_each(&mut items, mix);
+        testkit::assert_no_alloc(|| {
+            for _ in 0..1_000 {
+                jobs.for_each(&mut items, mix);
+            }
+        });
+    }
+}
