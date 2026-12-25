@@ -555,3 +555,31 @@ fn pruning_takes_the_oldest_and_leaves_live_sessions() {
     drop(live);
     assert_eq!(sessions::prune(&temp.0, 0, 0).unwrap().deleted, 1, "its writer is gone");
 }
+
+/// Run it on a file system of a megabyte or so; without the reservation it ends in SIGBUS:
+///
+/// ```sh
+/// mkdir /tmp/small && sudo mount -t tmpfs -o size=1m,mode=777 tmpfs /tmp/small
+/// TYR_SMALL_DISK=/tmp/small cargo test -p record a_full_disk -- --ignored
+/// sudo umount /tmp/small
+/// ```
+#[test]
+#[ignore = "needs a small file system in TYR_SMALL_DISK"]
+fn a_full_disk_is_an_error() {
+    let dir = PathBuf::from(std::env::var_os("TYR_SMALL_DISK").unwrap()).join("session");
+    let _ = fs::remove_dir_all(&dir);
+    let mut writer = create(&dir, SegmentSize { bytes: 256 << 10, rows: 256 });
+    let mut written = 0;
+    let error = loop {
+        match writer.input(0, written, at(written as i64), &[7; 1000]) {
+            Ok(()) => written += 1,
+            Err(error) => break error,
+        }
+        assert!(written < 1_000_000, "the disk is not small");
+    };
+    assert!(matches!(&error, Error::Io(error) if error.kind() == std::io::ErrorKind::StorageFull), "{error}");
+    drop(writer);
+    let reader = Reader::open(&dir).unwrap();
+    assert_eq!((reader.state(), reader.records()), (State::Crashed, written + 1));
+    fs::remove_dir_all(&dir).unwrap();
+}
