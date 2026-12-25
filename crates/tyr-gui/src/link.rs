@@ -137,7 +137,13 @@ pub struct Link {
     pub port: u16,
     shared: Arc<Mutex<Shared>>,
     orders: Sender<Order>,
+    /// Ends when the thread does.
+    running: Receiver<()>,
 }
+
+/// How long a link that is dropped waits for its thread, which may have a stop to send. It
+/// needs a moment for that; more would be a connection attempt, which nothing waits for.
+const LAST_WORDS: Duration = Duration::from_millis(100);
 
 impl Link {
     /// Starts looking for a stack on `port` of this machine. `changed` is called, from the
@@ -146,12 +152,12 @@ impl Link {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (orders, inbox) = mpsc::channel();
         let for_thread = Arc::clone(&shared);
-        // Not joined: it ends by itself when the link is dropped, and may be in the middle
-        // of a connection attempt then, which nothing should wait for.
-        std::thread::Builder::new()
-            .name("link".into())
-            .spawn(move || run(port, &for_thread, &inbox, changed))?;
-        Ok(Self { port, shared, orders })
+        let (alive, running) = mpsc::channel();
+        std::thread::Builder::new().name("link".into()).spawn(move || {
+            run(port, &for_thread, &inbox, changed);
+            drop(alive);
+        })?;
+        Ok(Self { port, shared, orders, running })
     }
 
     pub fn view(&self) -> View {
@@ -193,6 +199,7 @@ impl Link {
 impl Drop for Link {
     fn drop(&mut self) {
         let _ = self.orders.send(Order::Quit);
+        let _ = self.running.recv_timeout(LAST_WORDS);
     }
 }
 
@@ -306,12 +313,14 @@ impl Waiting {
         let mut state = lock(shared);
         state.view.stop_unanswered = false;
         let kept = STOP_KEPT.as_secs();
-        let why = if written {
-            format!("the stack did not answer it within {kept} s; it finds the stop when it wakes")
+        state.refusals.push(if written {
+            let why = format!(
+                "the stack has not answered for {kept} s; if it only hangs, the stop takes effect when it wakes"
+            );
+            Refusal { what: "confirm the stop".into(), why }
         } else {
-            format!("no stack answered it within {kept} s")
-        };
-        state.refusals.push(Refusal { what: STOP.into(), why });
+            Refusal { what: STOP.into(), why: format!("no stack answered it within {kept} s") }
+        });
         drop(state);
         changed();
     }

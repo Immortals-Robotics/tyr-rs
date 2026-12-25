@@ -142,11 +142,6 @@ pub fn take_over(cx: &mut Cx<'_>, state: &mut State) {
     state.hands.take_over(cx.stack.held, robots);
 }
 
-/// Makes every held robot stand still, after a time in which the window was not drawn.
-pub fn let_go(state: &mut State, held: &mut Manual) {
-    state.hands.let_go(held);
-}
-
 /// Ends the pane's part of a frame, also of one in which it was not drawn: whatever moves only
 /// while somebody works its controls stops when nobody did.
 pub fn settle(cx: &mut Cx<'_>, state: &mut State) {

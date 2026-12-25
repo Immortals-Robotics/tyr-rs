@@ -172,11 +172,11 @@ tool, config edits and call-site switches.
   the halt it takes at most those 100 ms, then the stack's `shell.safety.manual_timeout`
   (200 ms by default, 2 s at most), then one tick: 310 ms by default.
 - Nothing comes back by itself. Robots that were let go stay with the hand and halted; they
-  do not return to the AI. When the window is drawn again it holds them standing still (on
-  the bench: halted) and says so, and what they were doing has to be sent again. The same
+  do not return to the AI. When the window is drawn again it holds nobody and says so: it
+  does not know what became of its robots, nor whom another window has taken since. The same
   holds for a machine that slept, which the clock on the wall shows.
-- A window that was closed, or lost its connection, leaves its robots halted. Any window
-  shows them as held elsewhere, also while their team's AI is off, and offers two things in
+- A window that was closed, was not drawn or lost its connection leaves its robots halted.
+  Any window, itself included, shows them as held elsewhere, also while their team's AI is off, and offers two things in
   the top row: Take over, which holds every one of them from this window as it was (standing
   still, or on the bench and halted), and Give all back to the AI. Until one of the two is
   done no robot can be taken by hand. The stack takes the orders of a new holder as the
@@ -206,15 +206,13 @@ tool, config edits and call-site switches.
 - The stack does not record which config edits wait for a save. The config pane works it
   out from the recorded changes; a reset that waits for a save is not seen.
 - A robot counts as held elsewhere from what the recording shows, so only while the screen
-  follows the running stack, and about half a second late. The stack does not say who is
+  follows the running stack, and as late as the screen is. The stack does not say who is
   held, and it records nothing for a team that nobody plays. So robots that another window
   gave back while their team's AI was off still show as held elsewhere here, until this
-  window gives all back too. And in the half second before the screen shows robots that
-  another window just left, taking a robot here still hands those to the AI. Both end when
+  window gives all back too. And in the moment before the screen shows robots that another
+  window just left, taking a robot here still hands those to the AI. Both end when
   the stack reports the held robots in its status and refuses a new holder that does not
   take all of them; the core has been asked for that.
-- A window that stalled holds its robots standing still when it is drawn again, also when
-  another window gave them back to the AI in between.
 - A machine that sleeps stops the stack with it. Robots that the AI plays go on when it
   wakes; only the ones held by hand are halted for it.
 - The directory a demo writes to stays behind when the viewer is ended by a signal.

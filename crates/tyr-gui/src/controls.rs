@@ -65,9 +65,11 @@ impl Notices {
     /// Drops the ones that were shown for long enough. Returns when the next one is due to
     /// go, so that the window can ask to be drawn then.
     pub fn expire(&mut self) -> Option<Duration> {
-        if !self.pointed_at {
-            self.shown.retain(|(_, since)| since.elapsed() < NOTICE_TIME);
+        if self.pointed_at {
+            // The pointer leaving is a reason to draw by itself.
+            return None;
         }
+        self.shown.retain(|(_, since)| since.elapsed() < NOTICE_TIME);
         self.shown.first().map(|(_, since)| NOTICE_TIME.saturating_sub(since.elapsed()))
     }
 }
@@ -355,7 +357,7 @@ fn held_part(ui: &mut Ui, stack: &mut Stack<'_>) -> (egui::Rect, egui::Rect, boo
         let text = format!("HELD BY HAND  {}", names(stack.held.orders.ids().map(|id| (team, id))));
         ui.label(RichText::new(text).strong().color(HELD)).on_hover_text(
             "These robots do what they were told by hand and not what the AI says. They halt when \
-             this window is closed, hidden or stops answering, and stand still when it comes back.",
+             this window is closed, hidden or stops answering, until they are taken over or given back.",
         );
     }
     if !elsewhere.is_empty() {

@@ -83,12 +83,9 @@ impl Row<'_> {
             return;
         }
         let painter = self.ui.painter().with_clip_rect(rect);
-        let mut galley = painter.layout_no_wrap(text.to_string(), font.clone(), color);
-        if galley.rect.width() > rect.width() {
-            let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
-            job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
-            galley = painter.layout_job(job);
-        }
+        let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
+        let galley = painter.layout_job(job);
         let at = Align2::LEFT_CENTER.anchor_size(rect.left_center(), galley.size()).min;
         painter.galley(at, galley, color);
     }

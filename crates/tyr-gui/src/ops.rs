@@ -131,9 +131,9 @@ pub struct Kicker {
 pub fn halt_reason(cause: &str) -> &str {
     match cause {
         "Stopped" => "emergency stop",
-        "ManualTimeout" => "its person is gone",
+        "ManualTimeout" => "person is gone",
         "Referee" => "referee halt or silent",
-        "StaleWorld" => "vision has nothing new",
+        "StaleWorld" => "no new vision",
         "StaleCommands" => "the AI has not finished a tick",
         "NoCommand" => "nobody commands it",
         "OwnerChanged" => "it changes hands",
@@ -554,7 +554,7 @@ mod tests {
             state_text(&ops.robots[robot])
         };
         assert_eq!(halted(3, 1.0), "halted: referee halt or silent");
-        assert_eq!(halted(3, 4.9), "halted: its person is gone");
+        assert_eq!(halted(3, 4.9), "halted: person is gone");
         assert_eq!(halted(2, 6.5), "halted: the team's AI is off");
         assert_eq!(halted(3, 6.5), "obeys");
         assert_eq!(halted(3, 7.9), "halted: emergency stop");

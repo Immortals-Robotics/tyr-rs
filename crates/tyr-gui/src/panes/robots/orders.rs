@@ -403,7 +403,10 @@ impl Hands {
             if on_bench {
                 self.put_on_bench(held, robot);
             } else {
-                self.hold(held, robot, None);
+                put(held, robot, ManualOrder::Hold);
+                // What was being put together for it stays, to be sent again: this window
+                // may have held it before.
+                self.of(robot).synced = Some(ManualOrder::Hold);
             }
         }
     }
@@ -444,25 +447,6 @@ impl Hands {
         let command = self.of(robot).bench.command(input);
         put(held, robot, ManualOrder::Bench { command });
         self.tended = Some(robot);
-    }
-
-    /// What becomes of the held robots when the window was not drawn for so long that the
-    /// stack halted them: each stands still, and those on the bench are halted, until a
-    /// person says again what they do. What was being put together stays, to be sent again.
-    pub fn let_go(&mut self, held: &mut Manual) {
-        let team = held.team;
-        for (id, order) in held.orders.iter_mut() {
-            let hand = &mut self.robots[team.index()][id.index()];
-            if let ManualOrder::Bench { command } = order {
-                hand.bench.stop();
-                *command = hand.bench.command(Input::default());
-            } else {
-                *order = ManualOrder::Hold;
-                // Not taken for an order that was given elsewhere and is to be shown.
-                hand.synced = Some(ManualOrder::Hold);
-            }
-        }
-        self.driving = None;
     }
 
     /// Ends a frame. Every robot on the bench that nobody tended in it is halted, and stays so
@@ -507,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn robots_that_were_let_go_stand_still_until_they_are_told_again() {
+    fn robots_that_were_lost_and_taken_over_stand_still_until_they_are_told_again() {
         let (mut hands, mut held) = driven_ahead();
         hands.hold(&mut held, FOUR, None);
         hands.of(FOUR).draft =
@@ -515,7 +499,9 @@ mod tests {
         hands.send(&mut held, FOUR);
         assert!(matches!(order_of(&held, FOUR), Some(ManualOrder::GoTo { .. })));
 
-        hands.let_go(&mut held);
+        held.orders.clear();
+        hands.settle(&mut held, Some(THREE));
+        hands.take_over(&mut held, [(THREE, true), (FOUR, false)].into_iter());
         assert_eq!(order_of(&held, FOUR), Some(ManualOrder::Hold));
         assert_eq!(command(&held, THREE), RobotCommand::HALT);
         assert_eq!(hands.driving, None);
