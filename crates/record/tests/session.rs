@@ -523,6 +523,21 @@ fn a_disk_failure_stops_the_recording_but_not_the_producers() {
 }
 
 #[test]
+fn a_panic_on_the_recorder_thread_shows_in_the_stats() {
+    let temp = TempDir::new();
+    let writer = create(&temp.join("a"), SMALL);
+    let (recorder, [mut vision]) = recorder::start(writer, [ROOM], || panic!("on purpose")).unwrap();
+    let deadline = Instant::now() + StdDuration::from_secs(10);
+    while !recorder.stats().failed {
+        assert!(Instant::now() < deadline, "the panic went unnoticed");
+        std::thread::yield_now();
+    }
+    vision.input(0, 0, at(0), b"nobody is listening");
+    assert!(matches!(recorder.stop().1, Err(Error::Io(_))));
+    assert_eq!(Reader::open(&temp.join("a")).unwrap().state(), State::Crashed);
+}
+
+#[test]
 fn pruning_takes_the_oldest_and_leaves_live_sessions() {
     let temp = TempDir::new();
     let segment = SMALL.bytes as u64;

@@ -92,7 +92,8 @@ pub struct Stats {
     /// Ticks that were recorded without their debug bytes, and how many bytes that was.
     pub debug_dropped: u64,
     pub debug_bytes_dropped: u64,
-    /// The disk failed. Nothing is written any more; [`Recorder::stop`] returns the reason.
+    /// The disk failed or the recorder thread panicked. Nothing is written any more;
+    /// [`Recorder::stop`] returns the reason.
     pub failed: bool,
 }
 
@@ -158,6 +159,7 @@ pub fn start<const N: usize>(
     let thread = thread::Builder::new().name("recorder".into()).spawn({
         let shared = shared.clone();
         move || {
+            let _guard = FailOnPanic(&shared);
             setup();
             run(writer, &shared, &queue)
         }
@@ -171,6 +173,16 @@ pub fn start<const N: usize>(
         recorder: thread.thread().clone(),
     });
     Ok((Recorder { shared, thread }, producers))
+}
+
+struct FailOnPanic<'a>(&'a Shared);
+
+impl Drop for FailOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.failed.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 fn run(mut writer: Writer, shared: &Shared, queue: &Receiver<Ticket>) -> Result<(), Error> {
