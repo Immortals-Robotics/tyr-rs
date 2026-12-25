@@ -69,7 +69,7 @@ pub struct SafetyCfg {
     #[config(default = Duration::from_millis(200), range = Duration::from_millis(50)..=Duration::from_secs(2))]
     pub manual_timeout: Duration,
     /// Robots driven by the AI halt when vision has shown nothing new for this long
-    #[config(default = Duration::from_millis(300), range = Duration::from_millis(50)..=Duration::from_secs(2))]
+    #[config(default = Duration::from_millis(150), range = Duration::from_millis(50)..=Duration::from_secs(2))]
     pub world_timeout: Duration,
     /// Robots halt when the AI has not produced commands for this long. Keep it at several
     /// tick periods

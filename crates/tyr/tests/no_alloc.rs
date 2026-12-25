@@ -4,7 +4,7 @@ use base::RobotId;
 use base::ids::TeamColor;
 use base::msg::{Commands, Manual, ManualOrder, WorldFrame};
 use base::time::{Duration, Timestamp};
-use tyr::safety::{SharedLatch, Sources, arbitrate, check_at_link};
+use tyr::safety::{AiTick, SharedLatch, Sources, arbitrate, check_at_link};
 use tyr::shell_cfg::SafetyCfg;
 use tyr::sync::{Slot, queue};
 use tyr::ticker::Ticker;
@@ -37,7 +37,7 @@ fn a_tick_of_the_shell_does_not_allocate() {
                 team: TeamColor::Yellow,
                 now,
                 latch,
-                ai: ai.as_ref(),
+                ai: ai.as_ref().map(|commands| AiTick { commands, manual: &manual }),
                 manual: &manual,
                 world: Some(&world),
             };
