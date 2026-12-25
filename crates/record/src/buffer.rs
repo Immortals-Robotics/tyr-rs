@@ -2,6 +2,9 @@
 
 use std::sync::Arc;
 
+/// Its `site` is an [`Item::site`](crate::item::Item::site).
+pub use base::msg::shell::Override;
+
 use crate::item::{HEADER, KIND_LOG, KIND_PLOT, KIND_SITE, raw_items};
 
 /// Items that did not fit, by kind.
@@ -22,15 +25,6 @@ impl Dropped {
         };
         *counter = counter.saturating_add(1);
     }
-}
-
-/// One call site switched on or off against the default its code declares.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(C)]
-pub struct Override {
-    /// [`crate::item::Item::site`].
-    pub site: u32,
-    pub enabled: bool,
 }
 
 /// The switched call sites. Cloning shares the list, so one edit reaches every buffer

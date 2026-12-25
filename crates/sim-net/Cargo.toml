@@ -1,0 +1,21 @@
+[package]
+name = "sim-net"
+description = "The simulator on the network: protocol adapters, UDP endpoints and the run loop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+proto.workspace = true
+sim.workspace = true
+
+[dev-dependencies]
+io.workspace = true
+testkit.workspace = true
+
+[lints]
+workspace = true

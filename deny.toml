@@ -18,6 +18,19 @@ deny = [
   { crate = "bindgen", reason = "needs libclang" },
   { crate = "openssl-sys", reason = "needs OpenSSL" },
   { crate = "tokio", reason = "no async runtime" },
+  # Not used by our code, by decision (CLAUDE.md, "Dependencies"). A wrapper is a
+  # third-party crate that may depend on one.
+  { crate = "rand", reason = "base::rng" },
+  { crate = "rand_core", reason = "base::rng" },
+  { crate = "serde", reason = "the config and record derives" },
+  { crate = "serde_json", reason = "a tool that writes JSON writes it itself" },
+  { crate = "toml", reason = "the config crate, on toml_edit" },
+  { crate = "clap", reason = "a binary parses its own command line" },
+  { crate = "tracing", reason = "no global logger" },
+  { crate = "tracing-subscriber", reason = "no global logger" },
+  { crate = "crossbeam-channel", reason = "std::sync::mpsc" },
+  { crate = "thiserror", wrappers = ["protox", "protox-parse"] },
+  { crate = "anyhow", wrappers = ["prost-derive"] },
 ]
 
 [advisories]

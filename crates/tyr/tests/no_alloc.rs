@@ -2,6 +2,7 @@
 
 use base::RobotId;
 use base::ids::{Module, TeamColor};
+use base::msg::shell::Operator;
 use base::msg::{Commands, Facing, Feedback, Manual, ManualOrder, WorldFrame};
 use base::time::{Duration, Timestamp};
 use proto::Message as _;
@@ -16,7 +17,7 @@ use tyr::pipeline::{
 };
 use tyr::safety::{AiTick, SharedLatch, Sources, arbitrate, check_at_link};
 use tyr::shell_cfg::{Cfg, SafetyCfg};
-use tyr::streams::{Operator, PERCEPTION_ROOM, Source, TEAM_ROOM};
+use tyr::streams::{PERCEPTION_ROOM, Source, TEAM_ROOM};
 use tyr::sync::{Slot, queue};
 use tyr::ticker::Ticker;
 use tyr::{clock::Clock, guard, headless, logging, session};

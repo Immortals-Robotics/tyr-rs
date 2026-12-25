@@ -22,6 +22,7 @@ use std::time::Instant;
 use base::containers::FixedStr;
 use base::ids::{Module, TeamColor};
 use base::msg::control::{Reply, Request, Status};
+use base::msg::shell::{Arbitrated, HaltCause, Override, Sites};
 use base::msg::{Facing, Feedback, Kick, Manual, ManualOrder, RobotCommand};
 use base::time::{Duration, Timestamp};
 use base::{Angle, Vec2};
@@ -38,7 +39,6 @@ use tyr::cli::{Args, Record};
 use tyr::clock::Clock;
 use tyr::headless::{referee_packet, vision_packet};
 use tyr::live::{self, Outcome};
-use tyr::safety::{Arbitrated, HaltCause};
 use tyr::shell_cfg::{Cfg, Teams};
 use tyr::{logging, replay};
 
@@ -678,6 +678,44 @@ fn orders_that_waited_while_the_driver_hung_move_nothing() {
     rig.finish();
 }
 
+/// Prevents: a person stops the robots while the stack hangs, their GUI gives up on the silent stack
+/// and closes its connection, and the stack comes back without the stop and lets the robots drive.
+#[cfg(unix)]
+#[test]
+fn a_stop_sent_while_the_driver_hung_holds_when_it_is_back() {
+    let mut rig = Rig::start("live-lost-stop", Setup::default());
+    let mut client = rig.client();
+    let go = |client: &mut Client| {
+        client.send(&Request::Manual { manual: holding(YELLOW, 0, go_ahead(YELLOW, 0)) }).unwrap();
+        client.replies(|_| {}).unwrap();
+    };
+    wait_until("it moves", || {
+        go(&mut client);
+        sleep(15);
+        rig.yellow.newest(0).is_some_and(|velocity| !is_halt(&velocity))
+    });
+    // Connected before the stack hangs: one that hangs shakes no hands.
+    let mut person = rig.client();
+    let stall = Stall::begin(&rig);
+    rig.yellow.wait_halted();
+    person.send(&Request::Stop).unwrap();
+    drop(person);
+    sleep(50);
+    let halted = rig.yellow.count();
+    drop(stall);
+    wait_until("the stop is set", || rig.log.has("EMERGENCY STOP by the operator"));
+    assert!(status(&mut rig.client()).stop.is_some());
+    // Somebody else still holds the stick down.
+    let back = rig.yellow.count();
+    wait_until("30 more ticks", || {
+        go(&mut client);
+        sleep(5);
+        rig.yellow.count() > back + 30
+    });
+    assert!(rig.yellow.heard.lock().unwrap()[halted..].iter().all(halts_all), "it never moved again");
+    rig.finish();
+}
+
 #[test]
 fn a_team_that_is_switched_off_halts_and_goes_quiet() {
     let mut rig = Rig::start("live-team", Setup { teams: Teams::None, ..Setup::default() });
@@ -838,6 +876,49 @@ fn a_debug_site_can_be_switched() {
     wait_until("it talks again", || newest(&mut reader).is_some_and(|(len, _)| len >= full / 2));
     drop(reader);
     rig.finish();
+}
+
+/// Prevents: a viewer takes a site that was switched off for one that had nothing to say.
+#[test]
+fn the_recording_says_which_sites_were_switched_and_when() {
+    let mut rig = Rig::start("live-sites-recorded", Setup { record: true, ..Setup::default() });
+    let mut client = rig.client();
+    // A status is answered in a later turn than the order before it, so these times lie between.
+    let mut switch = |site: u32, on| {
+        order(&mut client, Request::Site { id: site, on });
+        status(&mut client).time
+    };
+    let switched = |site, enabled| Override { site, enabled };
+    let steps = [
+        (switch(7, Some(false)), vec![switched(7, false)]),
+        (switch(9, Some(true)), vec![switched(7, false), switched(9, true)]),
+        // Changes nothing, so it is not recorded.
+        (switch(9, Some(true)), vec![switched(7, false), switched(9, true)]),
+        (switch(7, None), vec![switched(9, true)]),
+        (switch(9, None), vec![]),
+    ];
+    let ticks = rig.yellow.count();
+    wait_until("some ticks", || rig.yellow.count() > ticks + 3);
+
+    let (dir, stats) = rig.finish().session.unwrap();
+    assert_eq!((stats.records_dropped, stats.records_too_large), (0, 0));
+    let reader = Reader::open(&dir).unwrap();
+    let stream = StreamId::message(Module::Shell as u8, None, reader.type_of::<Sites>().unwrap().number);
+    let read = |number| match reader.get(number).unwrap().body {
+        Body::Message(message) => message.read::<Sites>().unwrap(),
+        _ => panic!(),
+    };
+    for (time, expected) in &steps {
+        let mut sites = read(reader.at(stream, *time).unwrap()).switched.to_vec();
+        sites.sort_unstable_by_key(|entry| entry.site);
+        assert_eq!(sites, *expected, "at {time}");
+    }
+    let keys: Vec<_> = reader.stream(stream).iter().map(|&number| reader.get(number).unwrap().key).collect();
+    assert_eq!(keys, [0, 1, 2, 3], "one for each change");
+    let first = reader.get(reader.stream(stream)[0]).unwrap().time;
+    assert_eq!(reader.at(stream, first - Duration::from_nanos(1)), None, "as declared until then");
+    drop(reader);
+    replays(&dir);
 }
 
 #[test]

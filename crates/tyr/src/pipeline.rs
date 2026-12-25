@@ -26,6 +26,7 @@ use base::Record;
 use base::field::Division;
 use base::ids::{Module, TeamColor};
 use base::msg::raw::{CameraFrame, Geometry, Referee};
+use base::msg::shell::{Arbitrated, Operator};
 use base::msg::{CommandOwner, Commands, Feedback, Manual, TickInfo, WorldFrame};
 use base::time::{Duration, Timestamp};
 use bumpalo::Bump;
@@ -38,9 +39,9 @@ use record::store::TickRecord;
 
 use crate::guard::{self, Panic};
 use crate::modules::{self, AiInput, PerceptionDebug, RefereeInput, VisionInput};
-use crate::safety::{AiTick, Arbitrated, Sources, arbitrate};
+use crate::safety::{AiTick, Sources, arbitrate};
 use crate::shell_cfg::Cfg;
-use crate::streams::{Operator, PERCEPTION_DEBUG, Source, TEAM_DEBUG};
+use crate::streams::{PERCEPTION_DEBUG, Source, TEAM_DEBUG};
 
 /// The most camera frames one step takes. A step usually has one; this is 100 ms of eight cameras
 /// at 80 Hz, after which the oldest say nothing that matters.

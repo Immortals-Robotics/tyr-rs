@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 
 use base::Record;
 use base::ids::{Module, TeamColor};
+use base::msg::shell::{Arbitrated, Operator};
 use base::msg::{Commands, Feedback, WorldFrame};
 use base::schema::to_bytes;
 use base::time::{Duration, Timestamp};
@@ -36,10 +37,9 @@ use record::store::{self, ConfigPart, SegmentSize, TickRecord};
 
 use crate::headless::{Headless, Moments};
 use crate::pipeline::{PacketCounts, World};
-use crate::safety::Arbitrated;
 use crate::session;
 use crate::shell_cfg::{Cfg, Teams};
-use crate::streams::{HEADLESS_ROOM, Operator, Source};
+use crate::streams::{HEADLESS_ROOM, Source};
 
 #[derive(Clone, Debug)]
 pub struct Options {

@@ -9,6 +9,7 @@
 //! | message `(Shell, team, Feedback)` | counts up | tick time | what the robots reported, as one team's tick saw it |
 //! | message `(Soccer, team, Commands)` | tick index | tick time | what the AI said, in the world frame |
 //! | message `(Shell, team, Arbitrated)` | tick index | tick time | what goes to the link, in the world frame |
+//! | message `(Shell, no team, Sites)` | counts up | when the threads were told | every debug site that is switched |
 //! | tick `(Vision, no team)` | tick index | start | perception, with vision's debug items |
 //! | tick `(Referee, no team)` | tick index | start | the same tick, with the referee's debug items |
 //! | tick `(Soccer, team)` | tick index | start | one team's tick |
@@ -26,15 +27,17 @@
 //! - **A tick that panicked** says so in its record, for vision and the referee each in its own.
 //! - **`Commands`** are missing for a tick in which the AI had no world, panicked, or was switched
 //!   off with no order of a person to carry out. `Arbitrated` is there for every tick.
+//! - **[`Sites`]** is recorded whenever the set changes, each time in full. So the newest record at a
+//!   time says all, and none means that nothing is switched. A thread goes by it from its next tick
+//!   on. Outputs do not depend on it, so replay neither reads nor copies it: in a session that replay
+//!   records, every site is as declared.
 //! - **The configuration values** are recorded in full under every version, so replay needs no
 //!   list of changes to know what a tick ran with. The changes are there for people.
 
 use base::Record;
-use base::ids::TeamColor;
-use base::msg::{Commands, Feedback, Manual, WorldFrame};
+use base::msg::shell::{Arbitrated, Operator, Sites};
+use base::msg::{Commands, Feedback, WorldFrame};
 use record::recorder::Room;
-
-use crate::safety::{Arbitrated, StopLatch};
 
 /// Which socket a packet came from. The numbers are in the recording.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,23 +49,6 @@ pub enum Source {
 
 impl Source {
     pub const ALL: [Self; 2] = [Self::Vision, Self::Referee];
-}
-
-/// What people have told the stack, as one tick of one team sees it.
-#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
-pub struct Operator {
-    pub manual: Manual,
-    pub latch: StopLatch,
-    /// The AI of this team is switched on. When it is not, it still carries out manual orders.
-    pub run: bool,
-}
-
-impl Operator {
-    /// Nobody interferes and the AI plays.
-    pub fn playing(team: TeamColor) -> Self {
-        Self { manual: Manual { team, ..Manual::default() }, latch: StopLatch::default(), run: true }
-    }
 }
 
 /// The most debug bytes of one tick of vision, and of the referee.
@@ -90,6 +76,11 @@ pub const TEAM_ROOM: Room =
 
 /// For the thread that owns the configuration. It must hold all values as text.
 pub const CONFIG_ROOM: Room = Room { records: 8, record_bytes: 512 << 10, debug: 0, debug_bytes: 0 };
+
+/// For the thread that owns the switched debug sites, 330 kB. It records them at most once per turn of
+/// 5 ms, so the recorder may stall for 80 ms while somebody switches sites as fast as they can. After
+/// that the newest set waits for the recorder.
+pub const SITES_ROOM: Room = Room { records: 16, record_bytes: Sites::SIZE, debug: 0, debug_bytes: 0 };
 
 /// For a driver that does everything on one thread and waits for the recorder, 25 MB. Half of it
 /// has room for the packet, the steps and the configuration between two waits.

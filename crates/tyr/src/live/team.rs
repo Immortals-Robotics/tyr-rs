@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 
 use ::io::convert::expire;
 use base::ids::{MAX_ROBOTS, Module, TeamColor};
+use base::msg::shell::Operator;
 use base::msg::{Feedback, Manual};
 use base::time::{Duration, Timestamp};
 use config::Snapshot;
@@ -17,7 +18,6 @@ use super::{Count, Shared};
 use crate::pipeline::{Team, TeamInput, TeamOutput, World, team_record, team_step};
 use crate::safety::{PanicCount, check_at_link, hold_still, is_stale};
 use crate::shell_cfg::Cfg;
-use crate::streams::Operator;
 use crate::ticker::{self, Ticker};
 
 /// A robot that has not reported for this long is left out of the feedback, so that an old ball

@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use base::ids::{RobotId, TeamColor};
+use base::msg::shell::{Operator, Stop, StopLatch, StopReason};
 use base::msg::{Facing, Feedback, Manual, ManualOrder, RobotFeedback};
 use base::time::{Duration, Timestamp};
 use base::{Angle, Vec2};
@@ -17,9 +18,8 @@ use record::recorder::{Recorder, Stats};
 use record::store::SegmentSize;
 use tyr::headless::{Headless, referee_packet, vision_packet};
 use tyr::modules::{PANIC_CAMERA, PANIC_COUNTER};
-use tyr::safety::{Stop, StopLatch, StopReason};
 use tyr::shell_cfg::Cfg;
-use tyr::streams::{HEADLESS_ROOM, Operator, Source};
+use tyr::streams::{HEADLESS_ROOM, Source};
 use tyr::{guard, session};
 
 pub const START: Timestamp = Timestamp::from_nanos(1_735_689_600_000_000_000);

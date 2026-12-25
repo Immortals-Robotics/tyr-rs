@@ -17,56 +17,25 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use base::Vec2;
 use base::containers::FixedVec;
-use base::ids::{MAX_ROBOTS, RobotId, TeamColor};
+use base::ids::{RobotId, TeamColor};
+use base::msg::shell::{Arbitrated, HaltCause, Stop, StopLatch, StopReason};
 use base::msg::{
     Aim, CommandOwner, Commands, Facing, GameState, Kick, Manual, ManualOrder, RobotCommand, WorldFrame,
 };
 use base::time::{Duration, Timestamp};
-use base::{Record, Vec2};
 
 use crate::shell_cfg::SafetyCfg;
 
-/// What the emergency stop is at one moment, for a tick and for the recording. While it is set
-/// every robot halts, whoever commands it. Only [`SharedLatch`] can change it.
-#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
-pub struct StopLatch {
-    pub stop: Option<Stop>,
-}
-
-#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
-pub struct Stop {
-    /// The first one, since that says what went wrong.
-    pub reason: StopReason,
-    /// When it was set, or when a person last asked for it again. A re-arm names this time.
-    pub time: Timestamp,
-}
-
-#[derive(Record, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum StopReason {
-    /// A person pressed the button.
-    #[default]
-    Operator,
-    /// Ticks kept panicking.
-    Panics,
-}
-
-impl StopLatch {
-    pub fn is_set(&self) -> bool {
-        self.stop.is_some()
-    }
-
-    fn trip(&mut self, reason: StopReason, now: Timestamp) {
-        let before = self.stop;
-        let stop = self.stop.get_or_insert(Stop { reason, time: now });
-        // A person who presses stop once more has seen something new. A re-arm that somebody decided
-        // on before must not undo it. Panics go on and on, and would keep everybody from re-arming.
-        if before.is_some() && reason == StopReason::Operator {
-            stop.time = now;
-        }
+/// Sets the stop, or says once more that it is set.
+fn trip(latch: &mut StopLatch, reason: StopReason, now: Timestamp) {
+    let before = latch.stop;
+    let stop = latch.stop.get_or_insert(Stop { reason, time: now });
+    // A person who presses stop once more has seen something new. A re-arm that somebody decided
+    // on before must not undo it. Panics go on and on, and would keep everybody from re-arming.
+    if before.is_some() && reason == StopReason::Operator {
+        stop.time = now;
     }
 }
 
@@ -116,7 +85,7 @@ impl SharedLatch {
     pub fn trip(&self, reason: StopReason, now: Timestamp) {
         let tripped = |bits| {
             let mut latch = unpack(bits);
-            latch.trip(reason, now);
+            trip(&mut latch, reason, now);
             pack(latch)
         };
         self.0.update(Ordering::AcqRel, Ordering::Acquire, tripped);
@@ -182,51 +151,6 @@ pub struct AiTick<'a> {
     pub commands: &'a Commands,
     /// What the tick had as its input.
     pub manual: &'a Manual,
-}
-
-/// The commands for the link, and why they are what they are.
-///
-/// This is what the arbiter decided and what is recorded. The check just before the commands are sent
-/// ([`check_at_link`] and [`hold_still`]) can still turn them into halts, and that is not in here:
-/// replay has to get the same result from the recorded inputs. The recording shows such a halt by its
-/// reason: a stop in the operator's input of the next tick, or a line in the debug log of the tick when
-/// the housekeeping thread hangs.
-#[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
-pub struct Arbitrated {
-    /// Has every robot id, so that a robot nobody thought of is told to halt. When a command
-    /// of the AI is among them, the time is that of the AI's tick, so that the link counts
-    /// their age from there.
-    pub commands: Commands,
-    /// By robot id.
-    pub owners: [CommandOwner; MAX_ROBOTS],
-    /// By robot id: why the robot halts although its owner did not ask for that.
-    pub overruled: [Option<HaltCause>; MAX_ROBOTS],
-}
-
-#[derive(Record, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum HaltCause {
-    /// The emergency stop is set.
-    #[default]
-    Stopped,
-    /// The person who holds the robot has not been heard from.
-    ManualTimeout,
-    /// The referee says halt or went silent, or the AI has no referee. A robot on the bench
-    /// also gets this when the world is stale, since the referee's state in it is too.
-    Referee,
-    /// Vision has nothing new.
-    StaleWorld,
-    /// The AI has not finished a tick.
-    StaleCommands,
-    /// The AI said nothing about this robot.
-    NoCommand,
-    /// The robot changed hands since the AI's tick, whose command was for the other owner.
-    OwnerChanged,
-    /// The person's order has a number that is not finite or far beyond what a robot can do.
-    InvalidOrder,
-    /// The team's AI is switched off and nobody holds the robot.
-    Off,
 }
 
 /// Gives each robot the command of its one owner, or a halt.
@@ -435,6 +359,7 @@ pub(crate) fn is_stale(time: Timestamp, now: Timestamp, limit: Duration) -> bool
 mod tests {
     use super::*;
     use base::Angle;
+    use base::ids::MAX_ROBOTS;
     use base::msg::{Dribbler, PenaltyPhase, RefereeState};
     use base::rng::Rng;
 
@@ -570,7 +495,7 @@ mod tests {
     fn a_stop_outlasts_every_input() {
         let mut scene = scene(GameState::Running);
         scene.cfg.manual_ignores_halt = true;
-        scene.latch.trip(StopReason::Operator, NOW);
+        trip(&mut scene.latch, StopReason::Operator, NOW);
         for _ in 0..3 {
             assert_eq!(scene.causes(), [Some(HaltCause::Stopped); 3]);
             // Fresh input keeps coming, and says "move".
@@ -748,7 +673,7 @@ mod tests {
         let nothing = Sources { ai: None, world: None, ..scene.sources() };
         let stale = Some(HaltCause::StaleWorld);
         assert_eq!(checked(&nothing, &scene.cfg).overruled[..3], [off, stale, None]);
-        scene.latch.trip(StopReason::Operator, NOW);
+        trip(&mut scene.latch, StopReason::Operator, NOW);
         assert_eq!(scene.causes(), [Some(HaltCause::Stopped); 3]);
     }
 
@@ -956,7 +881,7 @@ mod tests {
             scene.run = !coin();
             scene.cfg.manual_ignores_halt = override_halt;
             if stopped {
-                scene.latch.trip(StopReason::Operator, NOW);
+                trip(&mut scene.latch, StopReason::Operator, NOW);
             }
             if old_manual {
                 scene.manual.time = after(scene.cfg.manual_timeout);
@@ -997,7 +922,7 @@ mod tests {
         // Silence may be a thread that hangs for a moment: the charge is kept.
         assert_eq!(check_at_link(&commands, latch, late, cfg), halt_all(TEAM, late, false));
         let mut stopped = latch;
-        stopped.trip(StopReason::Operator, NOW);
+        trip(&mut stopped, StopReason::Operator, NOW);
         assert_eq!(check_at_link(&commands, stopped, NOW, cfg), halt_all(TEAM, NOW, true));
     }
 
@@ -1040,7 +965,7 @@ mod tests {
         }
         // The emergency stop: every robot, whoever owns it.
         let mut stopped = scene(GameState::Running);
-        stopped.latch.trip(StopReason::Operator, NOW);
+        trip(&mut stopped.latch, StopReason::Operator, NOW);
         let out = stopped.run();
         assert!(RobotId::all().all(|id| robot(&out, id) == RobotCommand::HALT_DISCHARGE));
         // Vision lost: the robots halt and keep their charge.

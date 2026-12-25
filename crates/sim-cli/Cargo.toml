@@ -1,0 +1,21 @@
+[package]
+name = "sim-cli"
+description = "Headless RoboCup SSL simulator speaking the standard simulation protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sim"
+path = "src/main.rs"
+# The library crate `sim` documents under the same name.
+doc = false
+
+[dependencies]
+config.workspace = true
+sim.workspace = true
+sim-net.workspace = true
+
+[lints]
+workspace = true

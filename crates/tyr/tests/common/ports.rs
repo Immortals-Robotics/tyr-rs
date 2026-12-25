@@ -15,8 +15,9 @@ pub fn free_port() -> u16 {
     const FIRST: u32 = 20_000;
     const COUNT: u32 = 12_000;
     static GIVEN: AtomicU32 = AtomicU32::new(0);
-    // Another test binary that runs at the same time starts elsewhere.
-    let start = std::process::id().wrapping_mul(61);
+    // Another test binary that runs at the same time starts elsewhere, further away than one binary
+    // takes ports even when their process numbers are neighbours.
+    let start = std::process::id().wrapping_mul(997);
     loop {
         let n = GIVEN.fetch_add(1, Ordering::Relaxed);
         assert!(n < COUNT, "no port is free");
