@@ -35,6 +35,7 @@ impl<T: Copy + Default, const N: usize> FixedVec<T, N> {
     }
 
     /// Appends `value`. Returns `false`, leaving the vector unchanged, when it is full.
+    #[must_use = "false means the value was dropped"]
     pub fn push(&mut self, value: T) -> bool {
         if self.is_full() {
             return false;
@@ -65,6 +66,7 @@ impl<T: Copy + Default, const N: usize> FixedVec<T, N> {
 
     /// Inserts at `index`, shifting later items up. Returns `false` when full.
     /// Panics when `index > len`.
+    #[must_use = "false means the value was dropped"]
     pub fn insert(&mut self, index: usize, value: T) -> bool {
         assert!(index <= self.len());
         if self.is_full() {
@@ -114,6 +116,7 @@ impl<T: Copy + Default, const N: usize> FixedVec<T, N> {
     }
 
     /// Appends as many of `values` as fit and returns how many that was.
+    #[must_use = "values that do not fit are dropped"]
     pub fn extend_from_slice(&mut self, values: &[T]) -> usize {
         let count = values.len().min(N - self.len());
         let len = self.len();
@@ -187,7 +190,7 @@ impl<T: Copy + Default, const N: usize> FromIterator<T> for FixedVec<T, N> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let mut out = Self::new();
         for value in iter.into_iter().take(N) {
-            out.push(value);
+            let _ = out.push(value);
         }
         out
     }
@@ -205,18 +208,19 @@ impl<const N: usize> FixedStr<N> {
     pub const CAPACITY: usize = N;
 
     pub const fn new() -> Self {
-        assert!(N <= u16::MAX as usize);
+        const { assert!(N <= u16::MAX as usize, "the length is a u16") };
         Self { len: 0, bytes: [0; N] }
     }
 
     /// Copies `text`, cut to fit.
     pub fn from_str_truncated(text: &str) -> Self {
         let mut out = Self::new();
-        out.push_str(text);
+        let _ = out.push_str(text);
         out
     }
 
     /// Appends as much of `text` as fits. Returns `false` when it was cut.
+    #[must_use = "false means the text was cut"]
     pub fn push_str(&mut self, text: &str) -> bool {
         let room = N - self.len as usize;
         let mut take = text.len().min(room);
@@ -281,7 +285,7 @@ impl<const N: usize> fmt::Debug for FixedStr<N> {
 /// `write!` into a `FixedStr` never fails; text that does not fit is cut.
 impl<const N: usize> fmt::Write for FixedStr<N> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        self.push_str(text);
+        let _ = self.push_str(text);
         Ok(())
     }
 }
@@ -392,7 +396,7 @@ impl<T: Copy + Default, const N: usize> Ring<T, N> {
     pub const CAPACITY: usize = N;
 
     pub fn new() -> Self {
-        assert!(N > 0);
+        const { assert!(N > 0, "a ring needs a slot") };
         Self { head: 0, len: 0, items: [T::default(); N] }
     }
 

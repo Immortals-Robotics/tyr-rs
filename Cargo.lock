@@ -177,7 +177,6 @@ dependencies = [
  "flate2",
  "libc",
  "proto",
- "record",
  "socket2",
  "testkit",
  "windows-sys 0.61.2",
@@ -482,6 +481,7 @@ name = "record"
 version = "0.1.0"
 dependencies = [
  "base",
+ "libc",
  "memmap2",
 ]
 

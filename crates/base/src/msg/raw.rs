@@ -229,7 +229,9 @@ pub enum Command {
     Timeout {
         team: TeamColor,
     },
-    /// Only in old game logs. It does not change the state of play.
+    /// Deprecated, but the game controller still sends one packet of it per goal, with a new
+    /// command counter, and then repeats the running command under that counter. It does
+    /// not change the state of play.
     Goal {
         team: TeamColor,
     },
@@ -279,13 +281,13 @@ mod tests {
     #[test]
     fn messages_are_recordable_and_cheap_to_copy() {
         let mut frame = CameraFrame { camera: 3, number: 9, ..Default::default() };
-        frame.balls.push(BallDetection { position: Vec2::new(1.0, 2.0), confidence: 0.5 });
-        frame.robots[1].push(RobotDetection {
+        assert!(frame.balls.push(BallDetection { position: Vec2::new(1.0, 2.0), confidence: 0.5 }));
+        assert!(frame.robots[1].push(RobotDetection {
             id: RobotId::from_index(15),
             position: Vec2::new(-1.0, 4.0),
             angle: Some(Angle::QUARTER_TURN),
             confidence: 1.0,
-        });
+        }));
         assert_eq!(CameraFrame::read(&to_bytes(&frame)), Some(frame));
 
         let referee = Referee {
@@ -299,7 +301,9 @@ mod tests {
         assert_eq!(Referee::read(&to_bytes(&referee)), Some(referee));
 
         let mut geometry = Geometry::default();
-        geometry.cameras.push(CameraCalibration { camera: 1, position: Vec3::new(1.0, 2.0, 4000.0) });
+        assert!(
+            geometry.cameras.push(CameraCalibration { camera: 1, position: Vec3::new(1.0, 2.0, 4000.0) })
+        );
         geometry.ball.chip = Some(ChipModel { damping_z: 0.5, ..Default::default() });
         assert_eq!(Geometry::read(&to_bytes(&geometry)), Some(geometry));
 

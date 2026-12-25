@@ -3,7 +3,12 @@
 //! A [`Record`] type has one encoding: little-endian, fixed size, no padding, every byte
 //! defined. The recording stores these bytes with the type's [`TypeDesc`], so a viewer
 //! decodes them without the Rust type and an old recording stays readable. The same bytes
-//! feed golden hashes, and [`layout_hash`] tells hot reload whether state can be kept.
+//! feed golden hashes.
+//!
+//! There are two hashes of a type. [`layout_hash`] covers the encoding and nothing else, so
+//! it is the same on every platform: recordings compare it. [`state_hash`] adds the size and
+//! alignment in memory: hot reload compares it, because it keeps the state where it is and
+//! hands it to code from another build.
 //!
 //! Derive it: `#[derive(Record)]` works on structs with named fields and on enums, and
 //! needs every field to be a `Record`.
@@ -16,10 +21,28 @@ use crate::hash::Fnv;
 use crate::ids::{MAX_ROBOTS, RobotId, TeamColor};
 use crate::time::{Duration, Timestamp};
 
+/// There is no impl for references, `&'static str`, function pointers or trait objects. That
+/// is what keeps pointers into a library out of the state that survives its reload:
+///
+/// ```compile_fail,E0277
+/// #[derive(base::Record)]
+/// struct State {
+///     name: &'static str,
+/// }
+/// ```
+/// ```compile_fail,E0277
+/// #[derive(base::Record)]
+/// struct State {
+///     skill: fn(u32) -> u32,
+/// }
+/// ```
 pub trait Record: Sized {
     /// Encoded size in bytes, the same for every value.
     const SIZE: usize;
     const DESC: &'static TypeDesc;
+    /// A hash of the size and alignment in memory. The derive folds in the `MEM` of every
+    /// field, and the containers here that of their element.
+    const MEM: u64 = mem_of::<Self>();
 
     /// Writes the value into `out`, which must be exactly [`Self::SIZE`] bytes.
     fn write(&self, out: &mut [u8]);
@@ -36,6 +59,8 @@ pub struct TypeDesc {
     pub kind: Kind,
 }
 
+/// The bytes of a type as written. Where a variant says that the rest is zero, writers write
+/// zeros and readers do not check.
 #[derive(Debug, PartialEq)]
 pub enum Kind {
     /// One byte, 0 or 1.
@@ -88,7 +113,8 @@ pub struct VariantDesc {
 }
 
 /// A hash of everything that decides how bytes map to fields: names, kinds, sizes, offsets.
-/// Equal hashes mean bytes written by one build are read correctly by the other.
+/// Equal hashes mean bytes written by one build are read correctly by the other. It says
+/// nothing about the layout in memory; see [`state_hash`].
 pub fn layout_hash(desc: &TypeDesc) -> u64 {
     fn fields(hash: &mut Fnv, list: &[FieldDesc]) {
         hash.write(&(list.len() as u64).to_le_bytes());
@@ -140,6 +166,35 @@ pub fn layout_hash(desc: &TypeDesc) -> u64 {
     hash.finish()
 }
 
+/// The size and alignment of `T` in memory, hashed.
+pub const fn mem_of<T>() -> u64 {
+    let mut hash = Fnv::new();
+    hash.write(&(size_of::<T>() as u64).to_le_bytes());
+    hash.write(&(align_of::<T>() as u64).to_le_bytes());
+    hash.finish()
+}
+
+/// The `MEM` of a container of `T`. A change inside `T` can leave every size around it alone.
+const fn mem_around<Container, T: Record>() -> u64 {
+    let mut hash = Fnv::new();
+    hash.write(&mem_of::<Container>().to_le_bytes());
+    hash.write(&T::MEM.to_le_bytes());
+    hash.finish()
+}
+
+/// Whether a value of `T` in memory can be used by code from another build: [`layout_hash`]
+/// and [`Record::MEM`] together.
+///
+/// It does not see the order of fields in memory. A `repr(C)` type has the order of its
+/// description. For any other type, `Option` among them, the compiler chooses, and makes the
+/// same choice for the same source: the host and the library must come from one compiler.
+pub fn state_hash<T: Record>() -> u64 {
+    let mut hash = Fnv::new();
+    hash.write(&layout_hash(T::DESC).to_le_bytes());
+    hash.write(&T::MEM.to_le_bytes());
+    hash.finish()
+}
+
 macro_rules! number {
     ($($ty:ident => $kind:ident),* $(,)?) => {$(
         impl Record for $ty {
@@ -185,6 +240,7 @@ fn slot<T: Record>(index: usize) -> core::ops::Range<usize> {
 
 impl<T: Record, const N: usize> Record for [T; N] {
     const SIZE: usize = T::SIZE * N;
+    const MEM: u64 = mem_around::<Self, T>();
     const DESC: &'static TypeDesc =
         &TypeDesc { name: "array", size: T::SIZE * N, kind: Kind::Array { elem: T::DESC, len: N } };
     fn write(&self, out: &mut [u8]) {
@@ -210,6 +266,7 @@ impl<T: Record, const N: usize> Record for [T; N] {
 
 impl<T: Record> Record for Option<T> {
     const SIZE: usize = 1 + T::SIZE;
+    const MEM: u64 = mem_around::<Self, T>();
     const DESC: &'static TypeDesc =
         &TypeDesc { name: "Option", size: 1 + T::SIZE, kind: Kind::Option(T::DESC) };
     fn write(&self, out: &mut [u8]) {
@@ -224,73 +281,55 @@ impl<T: Record> Record for Option<T> {
     }
     fn read(bytes: &[u8]) -> Option<Self> {
         match bytes.split_first()? {
-            (0, _) => Some(None),
+            (0, rest) if rest.len() == T::SIZE => Some(None),
             (1, rest) => T::read(rest).map(Some),
             _ => None,
         }
     }
 }
 
-impl<T: Record + Copy + Default, const N: usize> Record for FixedVec<T, N> {
-    const SIZE: usize = 4 + T::SIZE * N;
-    const DESC: &'static TypeDesc =
-        &TypeDesc { name: "FixedVec", size: 4 + T::SIZE * N, kind: Kind::Vec { elem: T::DESC, cap: N } };
-    fn write(&self, out: &mut [u8]) {
-        assert_eq!(out.len(), Self::SIZE);
-        let (count, slots) = out.split_at_mut(4);
-        count.copy_from_slice(&(self.len() as u32).to_le_bytes());
-        for (index, item) in self.iter().enumerate() {
-            item.write(&mut slots[slot::<T>(index)]);
+/// A count, then the items in order. A ring is written oldest first, so equal contents give
+/// equal bytes whatever the history.
+macro_rules! counted {
+    ($ty:ident) => {
+        impl<T: Record + Copy + Default, const N: usize> Record for $ty<T, N> {
+            const SIZE: usize = 4 + T::SIZE * N;
+            const MEM: u64 = mem_around::<Self, T>();
+            const DESC: &'static TypeDesc = &TypeDesc {
+                name: stringify!($ty),
+                size: 4 + T::SIZE * N,
+                kind: Kind::Vec { elem: T::DESC, cap: N },
+            };
+            fn write(&self, out: &mut [u8]) {
+                assert_eq!(out.len(), Self::SIZE);
+                let (count, slots) = out.split_at_mut(4);
+                count.copy_from_slice(&(self.len() as u32).to_le_bytes());
+                for (index, item) in self.iter().enumerate() {
+                    item.write(&mut slots[slot::<T>(index)]);
+                }
+                slots[self.len() * T::SIZE..].fill(0);
+            }
+            fn read(bytes: &[u8]) -> Option<Self> {
+                if bytes.len() != Self::SIZE {
+                    return None;
+                }
+                let (count, slots) = bytes.split_at(4);
+                let count = u32::read(count)? as usize;
+                if count > N {
+                    return None;
+                }
+                let mut out = Self::new();
+                for index in 0..count {
+                    // Cannot be full: `count` was checked.
+                    let _ = out.push(T::read(&slots[slot::<T>(index)])?);
+                }
+                Some(out)
+            }
         }
-        slots[self.len() * T::SIZE..].fill(0);
-    }
-    fn read(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != Self::SIZE {
-            return None;
-        }
-        let (count, slots) = bytes.split_at(4);
-        let count = u32::read(count)? as usize;
-        if count > N {
-            return None;
-        }
-        let mut out = Self::new();
-        for index in 0..count {
-            out.push(T::read(&slots[slot::<T>(index)])?);
-        }
-        Some(out)
-    }
+    };
 }
-
-/// Written oldest first, so equal contents give equal bytes whatever the history.
-impl<T: Record + Copy + Default, const N: usize> Record for Ring<T, N> {
-    const SIZE: usize = 4 + T::SIZE * N;
-    const DESC: &'static TypeDesc =
-        &TypeDesc { name: "Ring", size: 4 + T::SIZE * N, kind: Kind::Vec { elem: T::DESC, cap: N } };
-    fn write(&self, out: &mut [u8]) {
-        assert_eq!(out.len(), Self::SIZE);
-        let (count, slots) = out.split_at_mut(4);
-        count.copy_from_slice(&(self.len() as u32).to_le_bytes());
-        for (index, item) in self.iter().enumerate() {
-            item.write(&mut slots[slot::<T>(index)]);
-        }
-        slots[self.len() * T::SIZE..].fill(0);
-    }
-    fn read(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != Self::SIZE {
-            return None;
-        }
-        let (count, slots) = bytes.split_at(4);
-        let count = u32::read(count)? as usize;
-        if count > N {
-            return None;
-        }
-        let mut out = Self::new();
-        for index in 0..count {
-            out.push(T::read(&slots[slot::<T>(index)])?);
-        }
-        Some(out)
-    }
-}
+counted!(FixedVec);
+counted!(Ring);
 
 impl<const N: usize> Record for FixedStr<N> {
     const SIZE: usize = 2 + N;
@@ -315,6 +354,7 @@ impl<const N: usize> Record for FixedStr<N> {
 
 impl<T: Record + Copy + Default> Record for RobotArray<T> {
     const SIZE: usize = 2 + T::SIZE * MAX_ROBOTS;
+    const MEM: u64 = mem_around::<Self, T>();
     const DESC: &'static TypeDesc = &TypeDesc {
         name: "RobotArray",
         size: 2 + T::SIZE * MAX_ROBOTS,
@@ -522,6 +562,9 @@ mod tests {
         assert_eq!(round_trip(Some(0x0102_u16)), [1, 2, 1]);
         assert_eq!(round_trip(None::<u16>), [0, 0, 0]);
         assert_eq!(Option::<u16>::read(&[2, 0, 0]), None);
+        assert_eq!(Option::<u16>::read(&[0]), None, "too short");
+        assert_eq!(Option::<u16>::read(&[0, 0, 0, 0]), None, "too long");
+        assert_eq!(Option::<u16>::read(&[0, 9, 9]), Some(None), "unused bytes are not checked");
         round_trip([[1_u8, 2], [3, 4], [5, 6]]);
         assert_eq!(<[bool; 2]>::read(&[1, 2]), None);
     }
@@ -529,7 +572,8 @@ mod tests {
     #[test]
     fn layout_hash_sees_every_change() {
         let hash = layout_hash(Vec2::DESC);
-        assert_eq!(hash, layout_hash(Vec2::DESC));
+        // Pinned: old recordings carry this value, and every platform must agree on it.
+        assert_eq!(hash, 0x5665_9c32_8b16_6a1b);
         assert_ne!(hash, layout_hash(Vec3::DESC));
         assert_ne!(hash, layout_hash(DVec2::DESC));
         assert_ne!(layout_hash(<[u8; 4]>::DESC), layout_hash(<[u8; 5]>::DESC));

@@ -12,12 +12,12 @@ use config::{Change, Config, Shared, Store};
 /// The whole configuration: the shell and, in time, every module.
 ///
 /// It is plain data without heap memory, so a real-time thread can copy it.
-#[derive(Config, Clone, Debug, PartialEq)]
+#[derive(Config, Clone, Copy, Debug, PartialEq)]
 pub struct Cfg {
     pub shell: ShellCfg,
 }
 
-#[derive(Config, Clone, Debug, PartialEq)]
+#[derive(Config, Clone, Copy, Debug, PartialEq)]
 pub struct ShellCfg {
     /// Which teams this process plays. Each gets its own AI thread. The command line can
     /// override it
@@ -60,7 +60,7 @@ impl Teams {
 }
 
 /// The limits behind the rules in [`crate::safety`].
-#[derive(Config, Clone, Debug, PartialEq)]
+#[derive(Config, Clone, Copy, Debug, PartialEq)]
 pub struct SafetyCfg {
     /// A robot under manual or bench control halts when nothing was heard from the person for
     /// this long
@@ -88,7 +88,7 @@ pub struct SafetyCfg {
     pub final_halt: Duration,
 }
 
-#[derive(Config, Clone, Debug, PartialEq)]
+#[derive(Config, Clone, Copy, Debug, PartialEq)]
 pub struct RecordingCfg {
     /// Record every run. The command line can override it
     #[config(default = true, user, restart = "process")]
@@ -107,7 +107,7 @@ pub struct RecordingCfg {
 }
 
 /// The league's groups and ports, and TyrSharp's for our own robots.
-#[derive(Config, Clone, Debug, PartialEq)]
+#[derive(Config, Clone, Copy, Debug, PartialEq)]
 pub struct NetworkCfg {
     /// Multicast group and port of SSL-Vision
     #[config(default = SocketAddrV4::new(Ipv4Addr::new(224, 5, 23, 2), 10006), user, restart = "process")]
@@ -131,7 +131,7 @@ pub enum Link {
 }
 
 /// A simulator that speaks the league's protocol.
-#[derive(Config, Clone, Debug, PartialEq)]
+#[derive(Config, Clone, Copy, Debug, PartialEq)]
 pub struct SimulatorCfg {
     /// Takes commands to place the ball and the robots
     #[config(default = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 10300), user, restart = "process")]
@@ -144,7 +144,7 @@ pub struct SimulatorCfg {
     pub yellow: SocketAddrV4,
 }
 
-#[derive(Config, Clone, Debug, PartialEq)]
+#[derive(Config, Clone, Copy, Debug, PartialEq)]
 pub struct RobotsCfg {
     /// The one team our robots play for. Commands of the other team never reach them
     #[config(default = TeamColor::Yellow, user, restart = "process")]
@@ -187,7 +187,7 @@ pub struct Update {
 impl Live {
     pub fn open(project: impl Into<PathBuf>, user: impl Into<PathBuf>) -> Self {
         let store = Store::<Cfg>::open(project, user);
-        let shared = Arc::new(Shared::new(store.value().clone()));
+        let shared = Arc::new(Shared::new(store.running()));
         let version = shared.snapshot().version;
         Self { store, shared, version }
     }
@@ -209,7 +209,7 @@ impl Live {
     pub fn poll(&mut self) -> Option<Update> {
         let changes = self.store.poll()?;
         if !changes.is_empty() {
-            self.version = self.shared.publish(self.store.value().clone());
+            self.version = self.shared.publish(self.store.running());
         }
         Some(Update { version: self.version, changes })
     }

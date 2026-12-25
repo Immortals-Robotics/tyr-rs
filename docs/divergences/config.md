@@ -13,10 +13,20 @@ the C# was not run for them.
 
 ### Applying and saving are separate
 - Kind: design
-- TyrSharp: `Common/Config/Storage.cs:162`
+- TyrSharp: `Common/Config/Storage.cs:180`, with the delay at `:18`
 - What C# does: every change is written to the file 0.2 s later.
 - What Rust does: an edit is live at once and is written only by an explicit save.
 - Test: `config::tests/store.rs::save_changes_one_value_and_nothing_else`
+- Parity: none
+
+### Some values wait for a restart
+- Kind: design
+- TyrSharp: `Common/Config/Configurable.cs:179`
+- What C# does: every value changes while the stack runs, also one that is read only at startup,
+  which then differs from what the stack does.
+- What Rust does: a value tagged `restart` is changed in the store and the file, and the modules
+  keep the one from startup until the process restarts.
+- Test: `config::tests/store.rs::modules_keep_the_startup_value_of_a_restart_field`
 - Parity: none
 
 ### Values are checked and written differently
@@ -76,6 +86,6 @@ the C# was not run for them.
 - TyrSharp: `Common/Config/Storage.cs:74`
 - What C# does: a changed file is ignored when its modification time is not later than the
   last read, as after restoring a backup that keeps its time (`cp -p`).
-- What Rust does: any difference in time or length counts as a change.
+- What Rust does: the text is compared, so any difference counts as a change.
 - Test: `config::tests/store.rs::a_restored_older_file_is_reloaded`
 - Parity: none

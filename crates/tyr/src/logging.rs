@@ -13,6 +13,7 @@ use std::thread::{self, JoinHandle};
 
 use base::ids::Module;
 use base::time::Duration;
+use record::item::Sites;
 use record::log::{Level, write_lines};
 use record::sink::Context;
 
@@ -48,11 +49,13 @@ impl Log {
         }
     }
 
-    /// Copies the log lines among the debug bytes of one tick. Allocates only if there are any.
-    pub fn mirror(&self, debug: &[u8], module: Module, ctx: &Context) {
+    /// Copies the log lines among the debug bytes of one tick. `sites` is the table of the
+    /// thread that emitted them, with the tick's new sites already added. Allocates only if
+    /// there are any lines.
+    pub fn mirror(&self, debug: &[u8], sites: &Sites, module: Module, ctx: &Context) {
         let mut lines = Vec::new();
         // Writing to a vector cannot fail.
-        let _ = write_lines(&mut lines, debug, module.name(), ctx, self.least);
+        let _ = write_lines(&mut lines, debug, sites, module.name(), ctx, self.least);
         if !lines.is_empty() {
             self.lines.push(lines);
         }
@@ -176,12 +179,14 @@ mod tests {
         let time = Timestamp::from_nanos(12_500_000_000);
         let ctx = Context { module: 4, team: Some(TeamColor::Blue), tick: 7, time, mirror: false };
         let mut buffer = Buffer::new(4096);
-        log.mirror(buffer.as_bytes(), Module::Soccer, &ctx);
+        let mut sites = Sites::default();
+        log.mirror(buffer.as_bytes(), &sites, Module::Soccer, &ctx);
         {
             let _sink = record::sink::install(&mut buffer, ctx);
             record::log::info!("role {} unfilled", 3);
         }
-        log.mirror(buffer.as_bytes(), Module::Soccer, &ctx);
+        sites.add(buffer.sites());
+        log.mirror(buffer.as_bytes(), &sites, Module::Soccer, &ctx);
         printer.finish();
         let text = page.text();
         assert!(

@@ -49,7 +49,8 @@ static STRAIGHT: Shape = flat("vision.BallModelStraightTwoPhase", &[1, 2, 3]);
 static CHIP: Shape = flat("vision.BallModelChipFixedLoss", &[1, 2, 3]);
 
 /// Game events (fields 16 and 17) are not checked: they explain a command and do not carry one, so
-/// a bad event must not cost the packet.
+/// an incomplete event must not cost the packet. One that is not valid protobuf still does, because
+/// prost decodes the whole packet first.
 pub(crate) static REFEREE: Shape = Shape {
     name: "referee.Referee",
     required: &[1, 2, 4, 5, 6, 7, 8],
@@ -62,6 +63,8 @@ pub(crate) static SIM_FEEDBACK: Shape =
     Shape { name: "sim.RobotControlResponse", required: &[], nested: &[(2, &FEEDBACK)] };
 static FEEDBACK: Shape = flat("sim.RobotFeedback", &[1]);
 
+/// Slightly stricter than protobuf: it rejects groups, and a nested message that is sent in
+/// several incomplete parts to be merged. No known sender does either.
 fn scan(mut buf: &[u8], shape: &'static Shape) -> Result<(), Error> {
     let mut seen = 0u32;
     while let Some((number, value)) = wire::field(&mut buf)? {

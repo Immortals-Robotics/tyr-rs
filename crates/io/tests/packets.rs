@@ -127,7 +127,7 @@ fn converting_a_packet_does_not_allocate() {
 /// so that a better prost does not fail the test.
 #[test]
 fn decoding_a_packet_allocates_little() {
-    let count = |bytes: Vec<u8>| count_allocs(|| drop(proto::vision::decode(&bytes).unwrap()));
+    let count = |bytes: Vec<u8>| count_allocs(|| drop(proto::vision::decode(&bytes).unwrap())).allocs;
     // The balls once; each team at 4, 8 and 16 robots.
     let detection = count(detection().encode_to_vec());
     assert!(detection <= 7, "{detection}");
@@ -135,7 +135,7 @@ fn decoding_a_packet_allocates_little() {
     assert!(geometry <= 1, "{geometry}");
     // No team name, card or game event in it, which are what would allocate.
     let bytes = referee().encode_to_vec();
-    let referee = count_allocs(|| drop(proto::referee::decode(&bytes).unwrap()));
+    let referee = count_allocs(|| drop(proto::referee::decode(&bytes).unwrap())).allocs;
     assert_eq!(referee, 0);
 }
 
@@ -264,7 +264,7 @@ fn damaged_packets_never_panic() {
 #[ignore = "a benchmark"]
 fn bench_vision_packet() {
     let bytes = detection().encode_to_vec();
-    let allocs = count_allocs(|| drop(proto::vision::decode(&bytes).unwrap()));
+    let allocs = count_allocs(|| drop(proto::vision::decode(&bytes).unwrap())).allocs;
     println!("{} byte packet, {allocs} allocations, {} byte frame", bytes.len(), size_of::<CameraFrame>());
     testkit::bench("decode", || proto::vision::decode(&bytes).unwrap());
     let packet = proto::vision::decode(&bytes).unwrap().detection.unwrap();

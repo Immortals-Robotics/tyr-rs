@@ -31,7 +31,7 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-#[derive(Config, Clone, Debug)]
+#[derive(Config, Clone, Copy, Debug)]
 struct Cfg {
     /// Many copies of one number, so that a torn read shows
     #[config(default = [0; 256])]
