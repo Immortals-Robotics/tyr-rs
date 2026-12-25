@@ -25,6 +25,8 @@ pub(crate) struct Sim {
     pub(crate) cfg: Config,
     pub(crate) manual: Manual,
     pub(crate) feedback: Feedback,
+    /// When the newest camera frame arrived, for a tick that is told.
+    pub(crate) arrival: Option<Timestamp>,
     /// Whether the team is switched on.
     pub(crate) on: bool,
     ticks: u64,
@@ -71,6 +73,7 @@ impl Sim {
             cfg,
             manual: Manual { team: US, ..Default::default() },
             feedback: Feedback { team: US, ..Default::default() },
+            arrival: None,
             on: true,
             ticks: 0,
         }
@@ -110,7 +113,7 @@ impl Sim {
         let input = Input {
             tick: info,
             world: &self.world,
-            world_arrival: None,
+            world_arrival: self.arrival,
             team: US,
             feedback: &self.feedback,
             manual: &self.manual,
