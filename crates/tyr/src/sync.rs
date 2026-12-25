@@ -30,7 +30,12 @@ pub struct Slot<T> {
 impl<T: Copy> Slot<T> {
     /// No reader ever sees `initial`; it only fills the room until the first publish.
     pub fn new(initial: T) -> Self {
-        Self { value: Mutex::new(initial), version: AtomicU64::new(0), published: Condvar::new() }
+        let slot = Self { value: Mutex::new(initial), version: AtomicU64::new(0), published: Condvar::new() };
+        // On macOS a std mutex or condition variable allocates at its first use. Do that
+        // here, not on a real-time thread.
+        drop(slot.value.lock());
+        slot.published.notify_all();
+        slot
     }
 
     fn lock(&self) -> MutexGuard<'_, T> {

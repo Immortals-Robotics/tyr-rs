@@ -68,6 +68,8 @@ const MAX_SEEN: usize = 32;
 pub fn install_hook() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
+        // On macOS a std mutex allocates when it is first locked. Do that here, not in a tick.
+        drop(SEEN.lock());
         let previous = take_hook();
         set_hook(Box::new(move |info| {
             // The thread may be past the end of its thread-locals.

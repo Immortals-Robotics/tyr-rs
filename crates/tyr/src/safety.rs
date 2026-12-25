@@ -70,8 +70,18 @@ impl StopLatch {
 /// It is only in memory: a process that is started again starts with the stop clear, also
 /// after a crash. The driver decides what to do about that, for example set it again when the
 /// previous recording ended with it set.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SharedLatch(Mutex<StopLatch>);
+
+impl Default for SharedLatch {
+    fn default() -> Self {
+        let latch = Self(Mutex::new(StopLatch::default()));
+        // On macOS a std mutex allocates when it is first locked. Do that here, not on a
+        // real-time thread.
+        drop(latch.lock());
+        latch
+    }
+}
 
 impl SharedLatch {
     fn lock(&self) -> MutexGuard<'_, StopLatch> {
