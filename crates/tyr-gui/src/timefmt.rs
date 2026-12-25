@@ -87,7 +87,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn session_time() {
+    fn session_time_counts_from_the_start() {
         let start = Timestamp::from_nanos(5_000_000_000);
         let at = |ms: i64| start + Duration::from_millis(ms);
         assert_eq!(session(at(0), start), "0:00.000");
@@ -97,7 +97,7 @@ mod tests {
     }
 
     #[test]
-    fn clock_and_date() {
+    fn the_clock_and_the_date_are_in_utc() {
         // Checked with `date -u -d @1798187042`.
         let time = Timestamp::from_nanos(1_798_187_042_250_000_000);
         assert_eq!(clock(time), "08:24:02.250");
@@ -107,13 +107,17 @@ mod tests {
     }
 
     #[test]
-    fn spans_and_sizes() {
+    fn a_span_has_the_unit_that_fits_it() {
         assert_eq!(span(Duration::from_micros(850)), "850 us");
         assert_eq!(span(Duration::from_micros(16_667)), "16.7 ms");
         assert_eq!(span(Duration::from_millis(120)), "120 ms");
         assert_eq!(span(Duration::from_millis(3400)), "3.4 s");
         assert_eq!(span(Duration::from_secs(125)), "2 min 05 s");
         assert_eq!(span(-Duration::from_millis(12)), "-12.0 ms");
+    }
+
+    #[test]
+    fn a_size_is_in_powers_of_1000() {
         assert_eq!(bytes(999), "999 B");
         assert_eq!(bytes(1_200_000_000), "1.2 GB");
     }

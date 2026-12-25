@@ -14,6 +14,8 @@ use record::reader::{Body, Reader, StreamId};
 use record::store::ConfigPart;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Value};
 
+use crate::settings;
+
 /// More steps than any real path has, and few enough to build a tree by recursion.
 const MAX_STEPS: usize = 32;
 /// Change records parsed per call of [`Recorded::update`], so that a long session does not
@@ -188,7 +190,6 @@ fn value_text(value: &Value) -> String {
 /// `[1, 2]`.
 pub fn same_value(a: &str, b: &str) -> bool {
     fn same(a: &Value, b: &Value) -> bool {
-        let number = |value: &Value| value.as_float().or(value.as_integer().map(|int| int as f64));
         match (a, b) {
             (Value::Integer(a), Value::Integer(b)) => a.value() == b.value(),
             (Value::String(a), Value::String(b)) => a.value() == b.value(),
@@ -199,7 +200,7 @@ pub fn same_value(a: &str, b: &str) -> bool {
                 let found = |key, value| b.get(key).is_some_and(|other| same(value, other));
                 a.len() == b.len() && a.iter().all(|(key, value)| found(key, value))
             }
-            _ => match (number(a), number(b)) {
+            _ => match (settings::number(a), settings::number(b)) {
                 (Some(a), Some(b)) => a == b,
                 _ => value_text(a) == value_text(b),
             },

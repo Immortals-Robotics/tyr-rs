@@ -16,11 +16,11 @@ use toml_edit::{Array, Table, value};
 use super::{Cx, Session};
 use crate::index::Index;
 use crate::settings;
-use crate::sites::{SiteFilter, split_file};
+use crate::sites::{self, SiteFilter, split_file};
 use crate::timefmt;
 use crate::widgets::search::{self, Query};
 use crate::widgets::table::{self, Column, Row, Spec, TableState};
-use crate::widgets::{icons, level_color, level_name};
+use crate::widgets::{centred_note, level_color, level_name, tree_indent};
 
 /// The least time between two rebuilds of the tree, in seconds. A live session has new
 /// counts every frame, and nobody reads them that fast.
@@ -354,8 +354,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     );
     if lines.is_empty() {
         let text = if total == 0 { "No call site is described yet." } else { "No call site matches." };
-        let color = ui.visuals().weak_text_color();
-        ui.painter().text(area.center(), Align2::CENTER_CENTER, text, FontId::proportional(13.0), color);
+        centred_note(ui, area, text);
         return;
     }
 
@@ -489,19 +488,19 @@ fn tree_row(row: &mut Row<'_>, line: &Line<'_>, filter: &SiteFilter, session: &S
         match line.what {
             What::Crate(krate) => {
                 let name = if krate.name.is_empty() { "(no crate)" } else { &krate.name };
-                click = branch(ui, line, 0.0, RichText::new(name).strong(), filter);
+                click = branch(ui, line, 0, RichText::new(name).strong(), filter);
                 if response.clicked() {
                     click = Some(Click::ToggleCrate(krate.name.clone()));
                 }
             }
             What::File(file) => {
-                click = branch(ui, line, 14.0, RichText::new(&file.name), filter);
+                click = branch(ui, line, 1, RichText::new(&file.name), filter);
                 if response.clicked() {
                     click = Some(Click::ToggleFile(file.path.clone()));
                 }
             }
             What::Site(_, leaf) => {
-                ui.add_space(42.0);
+                indent(ui, 2, None);
                 let layer = leaf.kind == SiteKind::Layer;
                 let mut visible = filter.is_visible(leaf.id);
                 let checkbox = ui.add_enabled(!layer, {
@@ -544,12 +543,17 @@ fn tree_row(row: &mut Row<'_>, line: &Line<'_>, filter: &SiteFilter, session: &S
     click
 }
 
+/// Leaves the room of [`tree_indent`] before the widgets of a row.
+fn indent(ui: &mut Ui, depth: usize, open: Option<bool>) {
+    let rect = ui.max_rect();
+    let start = tree_indent(ui, rect, depth, open, ui.visuals().weak_text_color());
+    ui.add_space(start - rect.left());
+}
+
 /// The part of a branch's row that crates and files share: the triangle, the checkbox and
 /// the name.
-fn branch(ui: &mut Ui, line: &Line<'_>, indent: f32, name: RichText, filter: &SiteFilter) -> Option<Click> {
-    ui.add_space(indent);
-    let (rect, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover());
-    icons::disclosure(ui.painter(), rect.center(), line.open, ui.visuals().weak_text_color());
+fn branch(ui: &mut Ui, line: &Line<'_>, depth: usize, name: RichText, filter: &SiteFilter) -> Option<Click> {
+    indent(ui, depth, Some(line.open));
     let tri = Tri::of(line.leaves.iter().copied(), filter);
     let hover = match tri {
         Tri::Empty => IN_THE_STACK,
@@ -583,7 +587,7 @@ fn badge(ui: &mut Ui, kind: SiteKind, unused: bool) {
 fn about(ui: &mut Ui, file: &File, leaf: &Leaf, session: &Session<'_>) {
     ui.set_max_width(480.0);
     ui.label(RichText::new(&leaf.name).text_style(TextStyle::Monospace));
-    ui.weak(format!("{}:{}", file.path, leaf.line));
+    ui.weak(sites::place(&file.path, leaf.line));
     if leaf.kind == SiteKind::Layer {
         ui.label(IN_THE_STACK);
     } else if leaf.count == 0 {

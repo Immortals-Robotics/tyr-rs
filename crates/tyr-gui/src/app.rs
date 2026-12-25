@@ -14,7 +14,7 @@ use toml_edit::{DocumentMut, Item, Table};
 
 use crate::demo;
 use crate::panes::{self, Action, Cx, Pane, Panes, STALE, Session};
-use crate::sites::{self, SiteFilter};
+use crate::sites::SiteFilter;
 use crate::source::Source;
 use crate::transport::{Mode, Transport};
 use crate::widgets::icons;
@@ -401,8 +401,7 @@ fn status(ui: &mut Ui, cx: &Cx<'_>, problem: Option<&str>) {
     let cursor = cx.transport.cursor;
     for stream in &session.index.streams {
         let upto = stream.starts.partition_point(|start| *start <= cursor);
-        let second_ago = stream.starts.partition_point(|start| *start <= cursor - Duration::from_secs(1));
-        let name = sites::stream_name(stream.module, stream.team);
+        let name = &stream.name;
         let Some(last) = upto.checked_sub(1).map(|last| stream.starts[last]) else {
             ui.weak(format!("{name} –"));
             continue;
@@ -412,7 +411,7 @@ fn status(ui: &mut Ui, cx: &Cx<'_>, problem: Option<&str>) {
             RichText::new(format!("{name} silent for {}", timefmt::span(age)))
                 .color(ui.visuals().error_fg_color)
         } else {
-            RichText::new(format!("{name} {} Hz", upto - second_ago))
+            RichText::new(format!("{name} {} Hz", stream.ticks_in_last_second(cursor)))
         };
         let dropped = match (stream.lost, stream.cut) {
             (0, 0) => String::new(),
@@ -426,9 +425,8 @@ fn status(ui: &mut Ui, cx: &Cx<'_>, problem: Option<&str>) {
     }
     let index = session.index;
     if !index.complete && index.records_done < index.records_seen && !session.is_live() {
-        let percent = 100 * index.records_done / index.records_seen.max(1);
         ui.separator();
-        ui.weak(format!("indexing {percent}%"))
+        ui.weak(format!("indexing {}%", index.percent_done()))
             .on_hover_text("Logs, plots and markers fill in as the session is read.");
     }
 }

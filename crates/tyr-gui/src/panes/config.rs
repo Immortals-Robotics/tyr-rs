@@ -13,7 +13,7 @@ use super::{Cx, Session};
 use crate::cfg::{Change, Recorded, ValueChange};
 use crate::widgets::search::{self, Query};
 use crate::widgets::table::{self, Column, Row as TableRow, Spec, TableState};
-use crate::widgets::tree_cell;
+use crate::widgets::{copy_item, tree_cell};
 use crate::{settings, timefmt};
 
 #[derive(Default)]
@@ -342,7 +342,7 @@ fn values_table(ui: &mut Ui, session: &Session<'_>, state: &mut State) {
                     }
                     ui.weak(count(*values, "value"));
                 });
-                row.response.context_menu(|ui| copy_button(ui, "Copy path", path));
+                row.response.context_menu(|ui| copy_item(ui, "Copy path", || path.to_string()));
             }
             Row::Entry { index, depth } => entry_row(row, session, recorded, *index, *depth, &font),
         }
@@ -394,14 +394,12 @@ fn entry_row(
     row.response.clone().on_hover_ui_at_pointer(|ui| entry_tooltip(ui, session, recorded, index));
     row.response.context_menu(|ui| {
         if let Some(raw) = raw {
-            copy_button(ui, "Copy value", raw);
+            copy_item(ui, "Copy value", || raw.to_string());
         }
-        copy_button(ui, "Copy path", &entry.path);
-        copy_button(
-            ui,
-            "Copy as a line of a config file",
-            &format!("{} = {}", entry.path, raw.unwrap_or("")),
-        );
+        copy_item(ui, "Copy path", || entry.path.to_string());
+        copy_item(ui, "Copy as a line of a config file", || {
+            format!("{} = {}", entry.path, raw.unwrap_or(""))
+        });
     });
 }
 
@@ -563,22 +561,15 @@ fn changes_table(ui: &mut Ui, cx: &mut Cx<'_>, session: &Session<'_>, state: &mu
             ui.weak(format!("Led to version {version}. Click to go there."));
         });
         row.response.context_menu(|ui| {
-            copy_button(ui, "Copy new value", &value.new);
-            copy_button(ui, "Copy old value", &value.old);
-            copy_button(ui, "Copy path", &value.path);
+            copy_item(ui, "Copy new value", || value.new.to_string());
+            copy_item(ui, "Copy old value", || value.old.to_string());
+            copy_item(ui, "Copy path", || value.path.to_string());
         });
     });
     state.stale |= shown.sort_changed;
     if let Some(time) = seek {
         cx.transport.seek(time);
         ui.ctx().request_repaint();
-    }
-}
-
-fn copy_button(ui: &mut Ui, label: &str, text: &str) {
-    if ui.button(label).clicked() {
-        ui.ctx().copy_text(text.to_string());
-        ui.close();
     }
 }
 

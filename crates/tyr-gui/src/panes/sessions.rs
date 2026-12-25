@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Button, RichText, TextStyle, Ui};
+use egui::{Button, RichText, TextStyle, Ui};
 use record::sessions::Session;
 use toml_edit::Table;
 
 use super::{Action, Cx};
+use crate::widgets::centred_note;
 use crate::widgets::search::{self, Query};
 use crate::widgets::table::{self, Column, Spec, TableState};
 use crate::{settings, timefmt};
@@ -159,9 +160,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
         state.selected = select;
     }
     if shown.is_empty() {
-        let rect = ui.min_rect();
-        let text = "No session matches the search.";
-        ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, font, weak);
+        centred_note(ui, ui.min_rect(), "No session matches the search.");
     }
 }
 

@@ -25,6 +25,7 @@ use self::line::{Line, View};
 use self::window::Window;
 use super::{Cx, Session};
 use crate::index::{Index, PlotKind, Samples, Series};
+use crate::widgets::centred_note;
 use crate::{settings, timefmt};
 
 /// What tells a series apart from all others, in this session and in any other. A site id
@@ -222,8 +223,8 @@ fn match_session(state: &mut State, cx: &Cx<'_>, session: &Session<'_>) {
     if grown || named {
         for series in state.plots.iter_mut().flat_map(|plot| &mut plot.series) {
             series.at = find(index, &series.id);
-            if let Some((name, _)) = browser::site_name(sites, series.id.site) {
-                series.name = browser::label(&name, series.id.index);
+            if let Some(site) = sites.get(series.id.site) {
+                series.name = browser::label(site.name, series.id.index);
             }
             if !same_session {
                 series.lines.iter_mut().for_each(Line::reset);
@@ -293,8 +294,8 @@ fn toolbar(ui: &mut Ui, state: &mut State, session: &Session<'_>) {
 
 fn plots(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, session: &Session<'_>) {
     if state.plots.is_empty() {
-        ui.centered_and_justified(|ui| ui.weak("Click a series in the list to plot it."));
-        return;
+        let rect = ui.available_rect_before_wrap();
+        return centred_note(ui, rect, "Click a series in the list to plot it.");
     }
     let (start, end) = session.range;
     let cursor = cx.transport.cursor;
@@ -414,7 +415,7 @@ pub fn load(table: &Table) -> State {
     let entries = entries.into_iter().flatten().filter_map(Value::as_inline_table);
     let plots: Vec<Plot> = entries.enumerate().map(|(key, entry)| load_plot(key as u64, entry)).collect();
     let selected = settings::get_i64(table, "selected").and_then(|at| usize::try_from(at).ok()).unwrap_or(0);
-    let width = table.get("window").and_then(|width| number(width.as_value()?));
+    let width = settings::get_f64(table, "window");
     State {
         browser_shown: settings::get_bool(table, "browser").unwrap_or(true),
         browser_width: settings::get_f32(table, "browser_width")
@@ -429,14 +430,10 @@ pub fn load(table: &Table) -> State {
     }
 }
 
-fn number(value: &Value) -> Option<f64> {
-    value.as_float().or_else(|| value.as_integer().map(|integer| integer as f64))
-}
-
 fn load_plot(key: u64, entry: &InlineTable) -> Plot {
     let mut plot = Plot::new(key);
     let range = entry.get("range").and_then(Value::as_array);
-    let range: Vec<f64> = range.into_iter().flatten().filter_map(number).collect();
+    let range: Vec<f64> = range.into_iter().flatten().filter_map(settings::number).collect();
     if let [low, high] = range[..]
         && low < high
         && high - low < 1e32

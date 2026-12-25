@@ -191,7 +191,14 @@ fn hostile_values_and_times_are_drawn_without_a_panic() {
         vec![Timestamp::from_nanos(i64::MIN); 20_000],
     ] {
         let mut index = Index {
-            streams: vec![TickStream { module: 77, team: None, starts, lost: 0, cut: 0 }],
+            streams: vec![TickStream {
+                module: 77,
+                team: None,
+                name: "module 77".into(),
+                starts,
+                lost: 0,
+                cut: 0,
+            }],
             ..Default::default()
         };
         for (site, values) in values.iter().enumerate() {

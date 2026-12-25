@@ -14,19 +14,18 @@ use std::hash::{Hash as _, Hasher as _};
 use std::time::{Duration, Instant};
 
 use base::Timestamp;
-use egui::{Align2, Color32, ComboBox, FontId, Popup, PopupAnchor, PopupKind, Pos2, TextStyle, Ui, vec2};
+use egui::{Color32, ComboBox, FontId, Popup, PopupAnchor, PopupKind, Pos2, TextStyle, Ui, vec2};
 use record::item::{Body as ItemBody, Level, SiteKind};
 use record::reader::{Body, Reader};
 use toml_edit::{Item, Table, value};
 
 use super::{Action, Cx, GONE, Pane, Session, filter};
 use crate::index::{Index, LogRef, items, log_text};
-use crate::settings;
-use crate::sites::{SiteFilter, split_file, stream_name};
-use crate::timefmt;
+use crate::sites::SiteFilter;
 use crate::widgets::search::{self, Query};
 use crate::widgets::table::{self, Column, Row, Spec, TableState};
-use crate::widgets::{LEVELS, level_color, level_name};
+use crate::widgets::{LEVELS, centred_note, copy_item, level_color, level_name};
+use crate::{settings, sites, timefmt};
 
 /// Time per frame for filtering lines that were not looked at yet.
 const BUDGET: Duration = Duration::from_millis(3);
@@ -115,26 +114,17 @@ struct Data<'a> {
     reader: &'a Reader,
     index: &'a Index,
     sites: &'a SiteFilter,
-    /// The name of each of [`Index::streams`].
-    streams: Vec<String>,
     /// More records can come: a line that cannot be read yet is waited for.
     live: bool,
 }
 
 impl<'a> Data<'a> {
     fn new(session: &Session<'a>, sites: &'a SiteFilter) -> Self {
-        let streams = session.index.streams.iter().map(|stream| stream_name(stream.module, stream.team));
-        Self {
-            reader: session.reader,
-            index: session.index,
-            sites,
-            streams: streams.collect(),
-            live: session.is_live(),
-        }
+        Self { reader: session.reader, index: session.index, sites, live: session.is_live() }
     }
 
-    fn stream(&self, log: &LogRef) -> &str {
-        self.streams.get(usize::from(log.stream)).map_or("", String::as_str)
+    fn stream(&self, log: &LogRef) -> &'a str {
+        self.index.streams.get(usize::from(log.stream)).map_or("", |stream| &stream.name)
     }
 }
 
@@ -355,13 +345,9 @@ fn lines_at(session: &Session<'_>, data: &Data<'_>, filter: &Filter, cursor: Tim
     lines
 }
 
-/// `soccer/plays/kickoff.rs:41`, or nothing while the call site is not described yet.
+/// Where a call site is, or nothing while it is not described yet.
 fn place(reader: &Reader, site: u32) -> String {
-    let Some(site) = reader.sites().get(site) else { return String::new() };
-    match split_file(site.file) {
-        ("", file) => format!("{file}:{}", site.line),
-        (name, file) => format!("{name}/{file}:{}", site.line),
-    }
+    reader.sites().get(site).map_or_else(String::new, |site| sites::place(site.file, site.line))
 }
 
 const HISTORY: [Column; 5] = [
@@ -391,7 +377,7 @@ fn sort_groups(rows: &mut [GroupRow], sort: Option<(usize, bool)>, data: &Data<'
         2 => rows.sort_by_key(|row| std::cmp::Reverse(row.last.level)),
         3 => rows.sort_by_key(|row| data.stream(&row.last)),
         4 => rows.sort_by_cached_key(|row| place(data.reader, row.last.site)),
-        5 => rows.sort_by_key(|row| log_text(data.reader, &row.last).unwrap_or_default()),
+        5 => rows.sort_by_cached_key(|row| log_text(data.reader, &row.last).unwrap_or_default()),
         _ => {}
     }
     if descending {
@@ -533,9 +519,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
         } else {
             "No line passes."
         };
-        ui.painter().text(area.center(), Align2::CENTER_CENTER, text, FontId::proportional(13.0), {
-            ui.visuals().weak_text_color()
-        });
+        centred_note(ui, area, text);
     }
     if let Some(log) = clicked {
         state.picked = Some(log);
@@ -737,19 +721,16 @@ fn menu(ui: &Ui, cx: &mut Cx<'_>, state: &mut State, session: &Session<'_>) {
     popup.show(|ui| {
         ui.set_min_size(vec2(170.0, 0.0));
         let text = log_text(session.reader, &log).unwrap_or_default();
-        if ui.button("Copy the line").clicked() {
-            let data = Data::new(session, cx.sites);
-            ui.copy_text(format!(
+        copy_item(ui, "Copy the line", || {
+            format!(
                 "{} {} {} {} {text}",
                 timefmt::session(log.time, session.range.0),
                 level_name(log.level),
-                data.stream(&log),
+                Data::new(session, cx.sites).stream(&log),
                 place(session.reader, log.site),
-            ));
-        }
-        if ui.button("Copy the text").clicked() {
-            ui.copy_text(text.to_string());
-        }
+            )
+        });
+        copy_item(ui, "Copy the text", || text.to_string());
         ui.separator();
         if ui.button("Hide this call site").clicked() {
             cx.sites.set_visible(log.site, false);
@@ -786,14 +767,12 @@ mod tests {
         level: Level,
         passes: impl Fn(&str, &str) -> bool,
     ) -> Vec<u32> {
-        let stream = |log: &LogRef| {
-            let stream = &index.streams[log.stream as usize];
-            stream_name(stream.module, stream.team)
-        };
         let numbered = index.logs.iter().enumerate();
         let passing = numbered.filter(|(_, log)| {
             let text = log_text(&demo.reader, log).unwrap();
-            log.level <= level && sites.is_visible(log.site) && passes(text, &stream(log))
+            log.level <= level
+                && sites.is_visible(log.site)
+                && passes(text, &index.streams[log.stream as usize].name)
         });
         passing.map(|(at, _)| at as u32).collect()
     }

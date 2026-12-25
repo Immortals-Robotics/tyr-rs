@@ -2,7 +2,7 @@
 //! plain state.
 
 use base::TeamColor;
-use egui::{Align2, Color32, FontId, Ui, pos2, vec2};
+use egui::{Align2, Color32, FontId, Label, Rect, RichText, Ui, UiBuilder, pos2};
 use record::item::Level;
 
 pub mod icons;
@@ -41,14 +41,38 @@ pub fn team_color(team: TeamColor) -> Color32 {
     }
 }
 
-/// A name in a tree, painted into the cell `ui`: indented by `depth`, with a triangle for a
-/// branch that is open or closed. The row it is in handles the clicks.
-pub fn tree_cell(ui: &Ui, depth: usize, open: Option<bool>, name: &str, font: &FontId, color: Color32) {
-    const INDENT: f32 = 14.0;
-    let rect = ui.max_rect();
-    let at = pos2(rect.left() + INDENT * depth as f32, rect.center().y);
-    if let Some(open) = open {
-        icons::disclosure(ui.painter(), at + vec2(4.0, 0.0), open, color);
+/// What a pane says in the middle of `rect` when it has nothing else to show there.
+pub fn centred_note(ui: &mut Ui, rect: Rect, text: &str) {
+    let mut middle = ui.new_child(UiBuilder::new().max_rect(rect));
+    let label = Label::new(RichText::new(text).weak()).selectable(false);
+    middle.centered_and_justified(|ui| ui.add(label));
+}
+
+/// An item of a context menu that copies a text. The text is made when it is clicked, since
+/// the menu is laid out every frame that it is open.
+pub fn copy_item(ui: &mut Ui, label: &str, text: impl FnOnce() -> String) {
+    if ui.button(label).clicked() {
+        ui.copy_text(text());
+        ui.close();
     }
-    ui.painter().text(at + vec2(INDENT, 0.0), Align2::LEFT_CENTER, name, font.clone(), color);
+}
+
+/// How far each level of a tree is indented. The triangle of a branch has this much room.
+const INDENT: f32 = 14.0;
+
+/// Begins a row of a tree in `rect`: paints the triangle of a branch that is open or closed,
+/// and returns where the content of a row at `depth` starts, with or without a triangle.
+pub fn tree_indent(ui: &Ui, rect: Rect, depth: usize, open: Option<bool>, color: Color32) -> f32 {
+    let left = rect.left() + INDENT * depth as f32;
+    if let Some(open) = open {
+        icons::disclosure(ui.painter(), pos2(left + 4.0, rect.center().y), open, color);
+    }
+    left + INDENT
+}
+
+/// A name in a tree, painted into the cell `ui`. The row it is in handles the clicks.
+pub fn tree_cell(ui: &Ui, depth: usize, open: Option<bool>, name: &str, font: &FontId, color: Color32) {
+    let rect = ui.max_rect();
+    let at = pos2(tree_indent(ui, rect, depth, open, color), rect.center().y);
+    ui.painter().text(at, Align2::LEFT_CENTER, name, font.clone(), color);
 }

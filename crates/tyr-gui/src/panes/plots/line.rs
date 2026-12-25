@@ -318,7 +318,14 @@ mod tests {
             .collect();
         let value = |i: usize| if i.is_multiple_of(997) { 100.0 } else { (i as f64 * 0.37).sin() };
         Index {
-            streams: vec![TickStream { module: 1, team: None, starts, lost: 0, cut: 0 }],
+            streams: vec![TickStream {
+                module: 1,
+                team: None,
+                name: "vision".into(),
+                starts,
+                lost: 0,
+                cut: 0,
+            }],
             series: vec![Series {
                 stream: 0,
                 site: 1,

@@ -60,8 +60,7 @@ pub fn module_name(module: u8) -> String {
 /// `soccer blue`, `vision`: a module and the team it ticks for.
 pub fn stream_name(module: u8, team: Option<TeamColor>) -> String {
     match team {
-        Some(TeamColor::Yellow) => format!("{} yellow", module_name(module)),
-        Some(TeamColor::Blue) => format!("{} blue", module_name(module)),
+        Some(team) => format!("{} {team}", module_name(module)),
         None => module_name(module),
     }
 }
@@ -76,17 +75,32 @@ pub fn split_file(file: &str) -> (&str, &str) {
     }
 }
 
+/// `soccer/plays/kickoff.rs:41`: where a call site is, by crate and path within it.
+pub fn place(file: &str, line: u32) -> String {
+    match split_file(file) {
+        ("", file) => format!("{file}:{line}"),
+        (name, file) => format!("{name}/{file}:{line}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn hiding_and_solo() {
+    fn only_a_change_of_the_filter_counts_as_one() {
         let mut filter = SiteFilter::default();
         assert!(filter.is_visible(7));
         filter.set_visible(7, false);
         filter.set_visible(7, false);
-        assert_eq!(filter.generation, 1, "only a change counts");
+        assert!(!filter.is_visible(7));
+        assert_eq!(filter.generation, 1);
+    }
+
+    #[test]
+    fn solo_shows_the_chosen_sites_and_no_other_of_those_given() {
+        let mut filter = SiteFilter::default();
+        filter.set_visible(7, false);
         filter.solo(&[2], [1, 2, 3].into_iter());
         assert_eq!([1, 2, 3, 7].map(|site| filter.is_visible(site)), [false, true, false, false]);
     }
@@ -103,10 +117,16 @@ mod tests {
     }
 
     #[test]
-    fn names() {
+    fn a_file_is_named_by_its_crate_and_the_path_within() {
         assert_eq!(split_file("crates/soccer/src/plays/kickoff.rs"), ("soccer", "plays/kickoff.rs"));
         assert_eq!(split_file("crates/record/tests/emit.rs"), ("record", "tests/emit.rs"));
         assert_eq!(split_file("build.rs"), ("", "build.rs"));
+        assert_eq!(place("crates/soccer/src/plays/kickoff.rs", 41), "soccer/plays/kickoff.rs:41");
+        assert_eq!(place("build.rs", 7), "build.rs:7");
+    }
+
+    #[test]
+    fn a_stream_is_named_by_its_module_and_team() {
         assert_eq!(stream_name(4, Some(TeamColor::Blue)), "soccer blue");
         assert_eq!(stream_name(9, None), "module 9");
     }

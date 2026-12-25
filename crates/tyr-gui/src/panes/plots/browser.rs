@@ -10,8 +10,8 @@ use super::{SeriesId, series_id};
 use crate::index::{Index, PlotKind};
 use crate::panes::{Action, Cx};
 use crate::sites::{self, SiteFilter};
-use crate::widgets::icons;
 use crate::widgets::search::{self, Query};
+use crate::widgets::tree_indent;
 
 /// The plots of one stream.
 pub(super) struct Group {
@@ -55,15 +55,6 @@ pub(super) fn label(name: &str, index: Option<u16>) -> String {
     index.map_or_else(|| name.to_string(), |index| format!("{name}[{index}]"))
 }
 
-/// The name of a site and where it is in the code. The description of a site can arrive
-/// after its first items.
-pub(super) fn site_name(sites: &Sites, site: u32) -> Option<(String, String)> {
-    let site = sites.get(site)?;
-    let (name, file) = sites::split_file(site.file);
-    let slash = if name.is_empty() { "" } else { "/" };
-    Some((site.name.to_string(), format!("{name}{slash}{file}:{}", site.line)))
-}
-
 impl Model {
     pub(super) fn build(index: &Index, sites: &Sites, filter: &SiteFilter) -> Self {
         let mut model = Self::default();
@@ -76,10 +67,13 @@ impl Model {
             let family = series.index.is_some();
             let entry =
                 entries.entry((series.stream, series.site, id.kind as u8, family)).or_insert_with(|| {
-                    let described = site_name(sites, series.site);
-                    model.unnamed |= described.is_none();
-                    let (name, source) =
-                        described.unwrap_or_else(|| (format!("site {:08x}", series.site), String::new()));
+                    // The description of a site can arrive after its first items.
+                    let site = sites.get(series.site);
+                    model.unnamed |= site.is_none();
+                    let (name, source) = match site {
+                        Some(site) => (site.name.to_string(), sites::place(site.file, site.line)),
+                        None => (format!("site {:08x}", series.site), String::new()),
+                    };
                     let key = (series.stream, series.site, id.kind, family);
                     PlotEntry { key, name, source, family, members: Vec::new() }
                 });
@@ -91,8 +85,7 @@ impl Model {
         for ((stream, ..), mut entry) in entries {
             entry.members.sort_by_key(|member| member.id.index);
             if streams.last().is_none_or(|(last, _)| *last != stream) {
-                let from = &index.streams[stream as usize];
-                let name = sites::stream_name(from.module, from.team);
+                let name = index.streams[stream as usize].name.clone();
                 streams.push((stream, Group { stream: name, plots: Vec::new() }));
             }
             if let Some((_, group)) = streams.last_mut() {
@@ -174,7 +167,6 @@ pub(super) struct Picked {
 }
 
 const ROW: f32 = 18.0;
-const INDENT: f32 = 14.0;
 
 /// Shows the browser. `is_plotted` says whether the selected plot has a series.
 pub(super) fn ui(
@@ -214,20 +206,16 @@ fn show_row(
     is_plotted: &impl Fn(&SeriesId) -> bool,
 ) -> Option<Picked> {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+    let inside = rect.with_min_x(rect.left() + 2.0);
     let font = TextStyle::Body.resolve(ui.style());
     let (Row::Group(g) | Row::Plot(g, _) | Row::Member(g, ..)) = row;
     let group = &state.model.groups[g];
     let (plot, members) = match row {
         Row::Group(_) => {
             hover(ui, rect, &response, false);
-            let closed = state.closed.contains(&group.stream);
-            icons::disclosure(
-                ui.painter(),
-                pos2(rect.left() + 7.0, rect.center().y),
-                !closed,
-                ui.visuals().text_color(),
-            );
-            let at = rect.left_center() + vec2(INDENT + 2.0, 0.0);
+            let open = !state.closed.contains(&group.stream);
+            let left = tree_indent(ui, inside, 0, Some(open), ui.visuals().text_color());
+            let at = pos2(left, rect.center().y);
             let color = ui.visuals().strong_text_color();
             ui.painter().with_clip_rect(rect).text(at, Align2::LEFT_CENTER, &group.stream, font, color);
             if response.clicked() {
@@ -244,10 +232,10 @@ fn show_row(
 
     hover(ui, rect, &response, members.iter().all(|member| is_plotted(&member.id)));
     let is_family = plot.family && matches!(row, Row::Plot(..));
-    let mut left = rect.left() + if matches!(row, Row::Member(..)) { 3.0 } else { 2.0 } * INDENT;
+    let depth = if matches!(row, Row::Member(..)) { 2 } else { 1 };
+    let open = is_family.then(|| state.open.contains(&plot.key));
+    let left = tree_indent(ui, inside, depth, open, ui.visuals().text_color());
     if is_family {
-        let open = state.open.contains(&plot.key);
-        icons::disclosure(ui.painter(), pos2(left - 7.0, rect.center().y), open, ui.visuals().text_color());
         let button = Rect::from_x_y_ranges(rect.left()..=left, rect.y_range());
         let id = response.id.with("fold");
         if ui.interact(button, id, Sense::click()).on_hover_text("Show the members").clicked() {
@@ -257,7 +245,6 @@ fn show_row(
             state.stale = true;
         }
     }
-    left += 2.0;
     let text = match (is_family, members) {
         (true, [first, .., last]) => match (first.id.index, last.id.index) {
             (Some(first), Some(last)) => format!("{}[{first}..={last}]", plot.name),

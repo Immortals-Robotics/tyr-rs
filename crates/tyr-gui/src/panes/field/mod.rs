@@ -15,9 +15,8 @@ use record::reader::Body;
 use toml_edit::{Array, Table, value};
 
 use super::{Action, Cx, Session};
-use crate::settings;
-use crate::sites::stream_name;
-use crate::timefmt;
+use crate::widgets::copy_item;
+use crate::{settings, sites, timefmt};
 
 pub mod camera;
 pub mod render;
@@ -230,7 +229,7 @@ fn failed(ui: &mut Ui, error: &str) {
 fn gather(session: &Session<'_>, cx: &Cx<'_>, state: &State) -> (Shown, Vec<Notice>) {
     let cursor = cx.transport.cursor;
     let mut notices = Vec::new();
-    let mut silent = |name: String, what: &str, start: Timestamp| {
+    let mut silent = |name: &str, what: &str, start: Timestamp| {
         let age = world::age(start, cursor);
         let freshness = Freshness::of(age);
         let effect = match freshness {
@@ -247,7 +246,7 @@ fn gather(session: &Session<'_>, cx: &Cx<'_>, state: &State) -> (Shown, Vec<Noti
     let at_cursor = stream.and_then(|stream| session.reader.at(stream, cursor));
     let world = at_cursor.and_then(|record| {
         let start = session.reader.get(record).ok()?.time;
-        Some((record, silent("world frames".to_string(), "robots and ball", start)))
+        Some((record, silent("world frames", "robots and ball", start)))
     });
     // Before the first frame the field is already the one that will be played on.
     let first = || session.reader.stream(stream?).first().copied();
@@ -257,8 +256,8 @@ fn gather(session: &Session<'_>, cx: &Cx<'_>, state: &State) -> (Shown, Vec<Noti
     let mut incomplete = Vec::new();
     for (position, stream) in session.index.streams.iter().enumerate() {
         let Some(tick) = session.tick_at(stream.module, stream.team, cursor) else { continue };
-        let name = stream_name(stream.module, stream.team);
-        let freshness = silent(name.clone(), "its drawings", tick.start);
+        let name = &stream.name;
+        let freshness = silent(name, "its drawings", tick.start);
         ticks.push((position as u16, tick.record, freshness));
         let Ok(entry) = session.reader.get(tick.record) else { continue };
         if let (Body::Tick(tick), true) = (entry.body, freshness != Freshness::Gone) {
@@ -423,7 +422,7 @@ fn hover(ui: &Ui, response: &egui::Response, session: &Session<'_>, state: &Stat
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         if let Some(robot) = robot {
             let color = crate::widgets::team_color(robot.team);
-            ui.label(RichText::new(format!("{} {}", team_name(robot.team), robot.id)).color(color).strong());
+            ui.label(RichText::new(format!("{} {}", robot.team, robot.id)).color(color).strong());
             let heading =
                 robot.angle.map_or(String::new(), |angle| format!(", facing {:.0} deg", angle.deg()));
             ui.label(format!("{} mm{heading}", coordinates(robot.position)));
@@ -434,12 +433,12 @@ fn hover(ui: &Ui, response: &egui::Response, session: &Session<'_>, state: &Stat
         }
         if let Some((site, stream)) = drawing {
             let stream = session.index.streams.get(stream as usize);
-            let stream = stream.map_or(String::new(), |stream| stream_name(stream.module, stream.team));
+            let stream = stream.map_or("", |stream| &stream.name);
             match session.reader.sites().get(site) {
                 Some(site) => {
                     ui.label(RichText::new(site.name).strong());
                     ui.label(stream);
-                    ui.weak(format!("{}:{}", site.file, site.line));
+                    ui.weak(sites::place(site.file, site.line));
                 }
                 None => _ = ui.label(format!("{stream}, a call site not described yet")),
             }
@@ -449,9 +448,7 @@ fn hover(ui: &Ui, response: &egui::Response, session: &Session<'_>, state: &Stat
 
 fn menu(ui: &mut Ui, session: &Session<'_>, cx: &mut Cx<'_>, state: &mut State) {
     let MenuAt { point, site } = state.menu;
-    if ui.button(format!("Copy {}", coordinates(point))).clicked() {
-        ui.copy_text(coordinates(point));
-    }
+    copy_item(ui, &format!("Copy {}", coordinates(point)), || coordinates(point));
     ui.separator();
     if let Some(site) = site {
         let described = session.reader.sites().get(site);
@@ -548,13 +545,6 @@ fn paint_ruler(painter: &egui::Painter, view: Rect, camera: &Camera, [from, to]:
 fn coordinates(point: Vec2) -> String {
     // Adding zero turns -0 into 0.
     format!("{:.0}, {:.0}", point.x.round() + 0.0, point.y.round() + 0.0)
-}
-
-fn team_name(team: TeamColor) -> &'static str {
-    match team {
-        TeamColor::Yellow => "Yellow",
-        TeamColor::Blue => "Blue",
-    }
 }
 
 #[cfg(test)]

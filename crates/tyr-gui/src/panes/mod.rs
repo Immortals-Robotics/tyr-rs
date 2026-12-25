@@ -14,6 +14,7 @@ use record::reader::{Reader, State as SessionState, StreamId};
 use crate::index::Index;
 use crate::sites::SiteFilter;
 use crate::transport::Transport;
+use crate::widgets::centred_note;
 
 pub mod config;
 pub mod field;
@@ -156,5 +157,6 @@ pub const GONE: base::Duration = base::Duration::from_millis(2000);
 
 /// What every pane shows while there is nothing to show.
 pub fn no_session(ui: &mut egui::Ui) {
-    ui.centered_and_justified(|ui| ui.weak("No session open. Pick one in Sessions, or File > Open."));
+    let rect = ui.available_rect_before_wrap();
+    centred_note(ui, rect, "No session open. Pick one in Sessions, or File > Open.");
 }

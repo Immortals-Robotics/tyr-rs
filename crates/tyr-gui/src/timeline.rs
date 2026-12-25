@@ -16,10 +16,9 @@ use record::item::Level;
 use crate::app::step_stream;
 use crate::index::{Index, MarkerKind, TickStream, log_text};
 use crate::panes::{Cx, STALE, Session};
-use crate::sites::stream_name;
 use crate::timefmt;
 use crate::transport::{Mode, SPEEDS, Transport};
-use crate::widgets::{level_color, team_color};
+use crate::widgets::{centred_note, level_color, team_color};
 
 /// Heights of the two rows. The panel keeps them without a session too.
 const CONTROLS: f32 = 28.0;
@@ -63,10 +62,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     let Some(session) = cx.session else {
         let size = vec2(ui.available_width(), CONTROLS + GAP + STRIP);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        let font = egui::TextStyle::Body.resolve(ui.style());
-        let color = ui.visuals().weak_text_color();
-        ui.painter().text(rect.center(), Align2::CENTER_CENTER, "No session open", font, color);
-        return;
+        return centred_note(ui, rect, "No session open");
     };
     if state.session != session.serial {
         *state = State { session: session.serial, ..State::default() };
@@ -120,8 +116,7 @@ fn controls(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, session: &Session<'
     let range = session.range;
     let stream = step_stream(session, *cx.step_by);
     let starts = stream.map_or(&[][..], |stream| &stream.starts);
-    let stepped =
-        stream.map_or_else(|| "module".to_string(), |stream| stream_name(stream.module, stream.team));
+    let stepped = stream.map_or("module", |stream| &stream.name);
 
     if icon_button(ui, Icon::StepBack, &format!("One {stepped} tick back (left arrow)")).clicked() {
         cx.transport.step(starts, false);
@@ -136,7 +131,7 @@ fn controls(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, session: &Session<'
     if icon_button(ui, Icon::StepForward, &format!("One {stepped} tick forwards (right arrow)")).clicked() {
         cx.transport.step(starts, true);
     }
-    step_by(ui, cx, session, stream, &stepped);
+    step_by(ui, cx, session, stream, stepped);
     ui.separator();
 
     let live = Button::selectable(cx.transport.mode == Mode::Follow, "Live").frame_when_inactive(true);
@@ -191,7 +186,7 @@ fn step_by(ui: &mut Ui, cx: &mut Cx<'_>, session: &Session<'_>, stream: Option<&
         .show_ui(ui, |ui| {
             for choice in &session.index.streams {
                 let chosen = stream.is_some_and(|s| (s.module, s.team) == (choice.module, choice.team));
-                if ui.selectable_label(chosen, stream_name(choice.module, choice.team)).clicked() {
+                if ui.selectable_label(chosen, &choice.name).clicked() {
                     *cx.step_by = Some((choice.module, choice.team));
                 }
             }
@@ -712,7 +707,7 @@ fn hit(
         let count = index.streams.len();
         let lane = (pointer.y - rows.lanes.top()) / rows.lanes.height() * count as f32;
         let stream = &index.streams[(lane as usize).min(count - 1)];
-        let name = stream_name(stream.module, stream.team);
+        let name = &stream.name;
         if time > known_until {
             return nothing;
         }
@@ -727,8 +722,7 @@ fn hit(
                 timefmt::session(next, start)
             )
         } else {
-            let second_ago = stream.starts.partition_point(|start| *start <= time - Duration::from_secs(1));
-            format!("{name}: {} ticks in the last second", at - second_ago)
+            format!("{name}: {} ticks in the last second", stream.ticks_in_last_second(time))
         };
         return Hit { text, snap: None };
     }
@@ -889,8 +883,7 @@ fn paint_backlog(ui: &Ui, painter: &Painter, view: View, rect: Rect, index: &Ind
     let left = view.x(rect, known_until).clamp(rect.left(), rect.right());
     let rest = rect.with_min_x(left).with_min_y(rect.top() + AXIS);
     painter.rect_filled(rest, 0.0, ui.visuals().widgets.noninteractive.weak_bg_fill);
-    let percent = 100 * index.records_done / index.records_seen.max(1);
-    let text = format!("indexing {percent}%");
+    let text = format!("indexing {}%", index.percent_done());
     let color = ui.visuals().strong_text_color();
     let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), color);
     // Beside the boundary while there is room, and never off the strip.

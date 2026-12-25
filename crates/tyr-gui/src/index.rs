@@ -9,21 +9,33 @@
 
 use std::collections::HashMap;
 
-use base::{TeamColor, Timestamp};
+use base::{Duration, TeamColor, Timestamp};
 use record::item::{Body as ItemBody, Item, Level, PlotValue, decode};
 use record::reader::{Body, Reader};
 use record::schema::{Schema, SchemaKind, Value};
 use record::store::ConfigPart;
 
+use crate::sites::stream_name;
+
 /// The ticks of one module for one team.
 pub struct TickStream {
     pub module: u8,
     pub team: Option<TeamColor>,
+    /// `soccer blue`, see [`stream_name`].
+    pub name: String,
     /// When each tick started, oldest first.
     pub starts: Vec<Timestamp>,
     /// Ticks whose debug items the recorder dropped, and ticks that emitted more than fit.
     pub lost: u64,
     pub cut: u64,
+}
+
+impl TickStream {
+    /// How many ticks started in the second up to and including `time`.
+    pub fn ticks_in_last_second(&self, time: Timestamp) -> usize {
+        let until = |time| self.starts.partition_point(|start| *start <= time);
+        until(time) - until(time - Duration::from_secs(1))
+    }
 }
 
 /// Where one log line is. Its text stays in the recording; see [`log_text`].
@@ -149,6 +161,11 @@ impl Index {
         self.streams.iter().find(|stream| stream.module == module && stream.team == team)
     }
 
+    /// How much of the recording is indexed, of what the worker's reader has seen.
+    pub fn percent_done(&self) -> u64 {
+        100 * self.records_done / self.records_seen.max(1)
+    }
+
     /// When sample `i` of `series` was emitted.
     pub fn sample_time(&self, series: &Series, i: usize) -> Timestamp {
         self.streams[series.stream as usize].starts[series.ticks[i] as usize]
@@ -169,7 +186,8 @@ impl Index {
 
     pub fn apply(&mut self, batch: Batch) {
         for (module, team) in batch.new_streams {
-            self.streams.push(TickStream { module, team, starts: Vec::new(), lost: 0, cut: 0 });
+            let name = stream_name(module, team);
+            self.streams.push(TickStream { module, team, name, starts: Vec::new(), lost: 0, cut: 0 });
         }
         for tick in batch.ticks {
             let stream = &mut self.streams[tick.stream as usize];
@@ -516,6 +534,11 @@ mod tests {
         for stream in &index.streams {
             assert!(stream.starts.is_sorted());
         }
+        let blue = index.stream(4, Some(TeamColor::Blue)).unwrap();
+        assert_eq!(blue.name, "soccer blue");
+        let at = |seconds: i64| blue.starts[0] + Duration::from_secs(seconds);
+        assert_eq!([-1, 0, 5].map(|seconds| blue.ticks_in_last_second(at(seconds))), [0, 1, 100]);
+        assert_eq!((index.percent_done(), Index::default().percent_done()), (100, 0));
 
         // Logs are in time order although four streams wrote them, and each can be read.
         assert!(index.logs.len() > 1000, "{}", index.logs.len());

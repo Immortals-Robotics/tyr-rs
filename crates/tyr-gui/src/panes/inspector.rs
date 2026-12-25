@@ -13,9 +13,10 @@ use record::store::Kind;
 use toml_edit::{Array, Item, Table, value};
 
 use super::{Cx, STALE};
+use crate::numfmt::number;
 use crate::widgets::search::{self, Query};
 use crate::widgets::table::{self, Column, Spec, TableState};
-use crate::widgets::{team_color, tree_cell};
+use crate::widgets::{copy_item, team_color, tree_cell};
 use crate::{settings, sites, timefmt};
 
 #[derive(Default)]
@@ -346,10 +347,9 @@ fn children<'a>(schema: &'a Schema, value: &'a Value<'a>) -> Option<Vec<Child<'a
         (SchemaKind::Array { elem, .. } | SchemaKind::Vec { elem, .. }, Value::List(items)) => {
             // Everything in `base` that holds something for each team is an array by team.
             let teams = elem.name == "RobotArray" && items.len() == TeamColor::BOTH.len();
-            let name = |index: usize| match index {
-                0 if teams => "[0] yellow".into(),
-                1 if teams => "[1] blue".into(),
-                _ => format!("[{index}]"),
+            let name = |index: usize| match TeamColor::BOTH.get(index).filter(|_| teams) {
+                Some(team) => format!("[{index}] {team}"),
+                None => format!("[{index}]"),
             };
             let child = |(index, value)| Child {
                 path: format!("[{index}]"),
@@ -465,27 +465,6 @@ fn when(time: Timestamp, start: Timestamp) -> String {
     if away < NEAR && -away < NEAR { timefmt::session(time, start) } else { timefmt::date(time) }
 }
 
-/// Few digits, enough to compare: `1234.5`, `12.346`, `0.0123`, `1.2e-7`.
-fn number(value: f64) -> String {
-    let size = value.abs();
-    if value == 0.0 {
-        // Also for a negative zero, whose sign says nothing here.
-        return "0".into();
-    }
-    if !size.is_finite() || !(1e-4..1e9).contains(&size) {
-        return if size.is_finite() { format!("{value:.2e}") } else { value.to_string() };
-    }
-    let digits = if size >= 100.0 {
-        1
-    } else if size >= 1.0 {
-        3
-    } else {
-        4
-    };
-    let text = format!("{value:.digits$}");
-    text.trim_end_matches('0').trim_end_matches('.').to_string()
-}
-
 /// The type in words of Rust: `Option<Vec2>`.
 fn type_name(schema: &Schema) -> String {
     match &schema.kind {
@@ -561,14 +540,8 @@ fn fields_table(
                 });
                 let record = shown.records[field.stream].1;
                 row.response.context_menu(|ui| {
-                    if ui.button("Copy value").clicked() {
-                        ui.ctx().copy_text(copy_of(reader, record, field, start));
-                        ui.close();
-                    }
-                    if ui.button("Copy path").clicked() {
-                        ui.ctx().copy_text(field.path.clone());
-                        ui.close();
-                    }
+                    copy_item(ui, "Copy value", || copy_of(reader, record, field, start));
+                    copy_item(ui, "Copy path", || field.path.clone());
                 });
             }
         }
@@ -762,25 +735,6 @@ mod tests {
             format!("robots[0][1].position = ({}, {})", position.x, position.y)
         );
         assert!(text.lines().all(|line| line.starts_with("robots[0][1].")), "not robot 11: {text}");
-    }
-
-    #[test]
-    fn numbers_are_short() {
-        for (value, text) in [
-            (0.0, "0"),
-            (-0.0, "0"),
-            (1234.56, "1234.6"),
-            (-100.0, "-100"),
-            (12.3456, "12.346"),
-            (1.5, "1.5"),
-            (0.01234, "0.0123"),
-            (0.00000012, "1.20e-7"),
-            (3e12, "3.00e12"),
-            (f64::NAN, "NaN"),
-            (f64::NEG_INFINITY, "-inf"),
-        ] {
-            assert_eq!(number(value), text);
-        }
     }
 
     #[test]

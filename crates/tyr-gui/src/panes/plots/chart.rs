@@ -2,17 +2,19 @@
 
 use base::{Duration, TeamColor, Timestamp};
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, ScrollArea, Sense, Stroke, TextStyle, Ui,
-    UiBuilder, Vec2, pos2, vec2,
+    Align2, Color32, CornerRadius, FontId, Rect, Response, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2,
+    pos2, vec2,
 };
 use egui_plot::{HoverPosition, LineStyle, PlotBounds, VLine};
 
 use super::window::{self, Window};
 use super::{Plot, PlotSeries, TEAM_SLOT};
 use crate::index::{Index, Samples};
+use crate::numfmt::number;
 use crate::panes::{STALE, Session};
-use crate::sites::SiteFilter;
-use crate::{timefmt, widgets};
+use crate::sites::{self, SiteFilter};
+use crate::timefmt;
+use crate::widgets::{self, icons};
 
 /// Colours of the lines, for the dark theme. Blue and yellow are missing: they stand for the
 /// teams. The order keeps neighbours apart for colour-blind eyes too. There are no more
@@ -181,9 +183,7 @@ fn chart(ui: &mut Ui, frame: &Frame<'_>, plot: &mut Plot, last: bool, outcome: &
     });
     if plot.series.is_empty() {
         let text = "Empty. Click a series in the list to add it.";
-        let center = shown.transform.frame().center();
-        let font = TextStyle::Body.resolve(ui.style());
-        ui.painter().text(center, Align2::CENTER_CENTER, text, font, ui.visuals().weak_text_color());
+        widgets::centred_note(ui, *shown.transform.frame(), text);
     }
     interact(ui, plot, &shown.response, shown.transform.bounds(), values, outcome);
 }
@@ -266,10 +266,9 @@ fn legend(ui: &mut Ui, frame: &Frame<'_>, plot: &mut Plot, outcome: &mut Outcome
             plot.values = if fits { None } else { Some(plot.shown) };
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(4.0);
-            let (rect, response) = ui.allocate_exact_size(vec2(14.0, ROW), Sense::click());
-            cross(ui, rect.center(), response.hovered());
-            outcome.close = response.on_hover_text("Close the plot").clicked();
+            // Puts it above the buttons of the rows.
+            ui.add_space(3.0);
+            outcome.close = icons::cross_button(ui, "Close the plot").clicked();
         });
     });
 
@@ -353,9 +352,9 @@ fn legend(ui: &mut Ui, frame: &Frame<'_>, plot: &mut Plot, outcome: &mut Outcome
 
 fn describe(ui: &mut Ui, frame: &Frame<'_>, series: &PlotSeries, missing: Option<&str>) {
     let id = &series.id;
-    ui.label(format!("{} of {}", series.name, crate::sites::stream_name(id.module, id.team)));
-    if let Some((_, source)) = super::browser::site_name(frame.session.reader.sites(), id.site) {
-        ui.weak(source);
+    ui.label(format!("{} of {}", series.name, sites::stream_name(id.module, id.team)));
+    if let Some(site) = frame.session.reader.sites().get(id.site) {
+        ui.weak(sites::place(site.file, site.line));
     }
     match missing {
         Some("hidden") => ui.label("Its call site is hidden in the filter."),
@@ -413,9 +412,8 @@ impl Row<'_> {
         let mut remove = false;
         if self.remove {
             let button = Rect::from_x_y_ranges(right - 14.0..=right, rect.y_range());
-            let button_response = ui.interact(button, response.id.with("remove"), Sense::click());
-            cross(ui, button.center(), button_response.hovered());
-            remove = button_response.on_hover_text("Take it out of the plot").clicked();
+            let id = response.id.with("remove");
+            remove = icons::cross_button_at(ui, button, id, "Take it out of the plot").clicked();
         }
         right -= 18.0;
         if let Some((value, old)) = &self.value {
@@ -451,30 +449,6 @@ impl Row<'_> {
         painter.galley(pos2(left, top), name, color);
         painter.galley(pos2(end, top), index, color);
         ShownRow { response, remove }
-    }
-}
-
-/// The sign for taking something away; the default font has none.
-fn cross(ui: &Ui, center: Pos2, hovered: bool) {
-    let visuals = ui.visuals();
-    let color = if hovered { visuals.strong_text_color() } else { visuals.weak_text_color() };
-    widgets::icons::cross(ui.painter(), center, color);
-}
-
-/// A value in five or so digits: `1234.5`, `0.0312`, `3`, `1.20e7`.
-pub(super) fn number(value: f64) -> String {
-    let size = value.abs();
-    if !value.is_finite() || value == 0.0 {
-        return value.to_string();
-    }
-    match size {
-        1e6.. => format!("{value:.3e}"),
-        _ if value.fract() == 0.0 => format!("{value:.0}"),
-        100.0.. => format!("{value:.1}"),
-        10.0.. => format!("{value:.2}"),
-        1.0.. => format!("{value:.3}"),
-        1e-3.. => format!("{value:.4}"),
-        _ => format!("{value:.2e}"),
     }
 }
 
@@ -530,10 +504,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn numbers_are_short() {
-        let texts = [0.0, 3.0, -1234.56, 0.03125, 1.5, 12_345_678.0, 1e-7, 1e6].map(number);
-        assert_eq!(texts, ["0", "3", "-1234.6", "0.0312", "1.500", "1.235e7", "1.00e-7", "1.000e6"]);
-        assert_eq!(number(f64::NAN), "NaN");
+    fn a_number_of_the_axis_has_the_decimals_that_its_step_needs() {
         assert_eq!(axis_number(0.30000000000000004, 0.1), "0.3");
         assert_eq!(axis_number(-1e-17, 0.1), "0.0");
         assert_eq!(axis_number(2500.0, 500.0), "2500");

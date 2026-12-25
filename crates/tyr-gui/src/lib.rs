@@ -18,6 +18,7 @@ pub mod cfg;
 pub mod demo;
 pub mod index;
 pub mod layout;
+pub mod numfmt;
 pub mod panes;
 pub mod settings;
 pub mod sites;
