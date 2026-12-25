@@ -10,7 +10,9 @@ use std::fmt;
 use base::{Angle, RobotId, TeamColor, Timestamp, Vec2, Vec3};
 use record::buffer::{Buffer, Dropped, Filter, Override};
 use record::draw::{self, Align};
-use record::item::{Body, Item, Level, PlotValue, Shape, Site, SiteKind, Sites, decode};
+use record::item::{
+    Body, Item, Level, PlotValue, Shape, Site, SiteKind, Sites, decode, decode_at, decode_with_offsets,
+};
 use record::sink::{Context, install};
 use record::{Color, Style, layer, log, plot};
 
@@ -651,7 +653,8 @@ fn bad_bytes_never_panic() {
                 Body::Draw { shape: Shape::Polyline(points), .. } => points.iter().count(),
                 _ => 1,
             })
-            .sum()
+            .sum::<usize>()
+            + (0..=bytes.len()).filter(|&offset| decode_at(bytes, offset).is_some()).count()
     }
     let good = emitted(|| {
         draw_all();
@@ -691,6 +694,42 @@ fn unknown_kinds_are_skipped() {
     let mut bytes = vec![200, 0, 3, 0, 9, 9, 9, 9, 1, 2, 3];
     bytes.extend_from_slice(buffer.as_bytes());
     assert_eq!(decode(&bytes).count(), 1);
+}
+
+#[test]
+fn an_item_can_be_found_again_by_its_offset() {
+    let inner = emitted(|| log::info!("inner"));
+    // The text of a log can hold a whole item, once its site is valid UTF-8.
+    let mut like_an_item = inner.as_bytes().to_vec();
+    like_an_item[4..8].copy_from_slice(b"site");
+    let like_an_item = str::from_utf8(&like_an_item).unwrap();
+    assert_eq!(decode(like_an_item.as_bytes()).count(), 1);
+
+    let buffer = emitted(|| {
+        draw_all();
+        draw::polyline([Vec2::ONE; 5], Color::RED);
+        plot!("p"[1], Vec3::ONE);
+        log::warn!("{like_an_item}");
+        log::error!("last");
+    });
+    // One that `decode` skips goes in front.
+    let mut bytes = vec![200, 0, 3, 0, 9, 9, 9, 9, 1, 2, 3];
+    bytes.extend_from_slice(buffer.as_bytes());
+
+    let walk: Vec<_> = decode_with_offsets(&bytes).collect();
+    assert_eq!(walk.iter().map(|(_, item)| *item).collect::<Vec<_>>(), decode(&bytes).collect::<Vec<_>>());
+    assert_eq!(walk.len(), decode(buffer.as_bytes()).count());
+    assert_eq!(walk[0].0, 11);
+    // Every offset there is, so also the skipped item, the inside of each item and the end.
+    let found = (0..bytes.len() + 20).filter_map(|offset| Some((offset, decode_at(&bytes, offset)?)));
+    assert_eq!(found.collect::<Vec<_>>(), walk);
+    assert_eq!(decode_at(&bytes, usize::MAX), None);
+    assert_eq!(decode_at(&[], 0), None);
+
+    let &(last, _) = walk.last().unwrap();
+    assert_eq!(decode_at(&bytes[..bytes.len() - 1], last), None, "cut short");
+    let inside = bytes.windows(like_an_item.len()).position(|w| w == like_an_item.as_bytes()).unwrap();
+    assert!(decode(&bytes[inside..]).next().is_some(), "the trap is there");
 }
 
 #[test]
