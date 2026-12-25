@@ -1,0 +1,18 @@
+[package]
+name = "vision"
+description = "Turns camera detections into the filtered world: trackers, merging, kick detection and estimation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base.workspace = true
+config.workspace = true
+record.workspace = true
+
+[dev-dependencies]
+testkit.workspace = true
+
+[lints]
+workspace = true
