@@ -1,0 +1,3 @@
+# The drift test compares generated code with these byte for byte, also on Windows.
+proto/**/*.proto -text
+src/gen/*.rs -text
