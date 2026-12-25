@@ -92,7 +92,7 @@ fn every_kind_reads_back() {
     writer.message(1, Some(TeamColor::Blue), 7, at(2), &robots).unwrap();
     writer.message(1, Some(TeamColor::Blue), 8, at(3), &robots).unwrap();
     writer.config(ConfigPart::Change, 2, at(3), b"a = 2").unwrap();
-    let written = tick(4, Some(TeamColor::Blue), 9, at(4));
+    let written = TickRecord { panicked: true, ..tick(4, Some(TeamColor::Blue), 9, at(4)) };
     writer.tick(&written, b"debug bytes").unwrap();
     writer.input(2, 11, at(5), b"").unwrap();
     writer.sites(&written, b"no description").unwrap();

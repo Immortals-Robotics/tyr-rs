@@ -119,8 +119,15 @@ pub struct Report {
     pub first_missing: Option<Place>,
     /// Rows of the session that make no sense.
     pub corrupt: u64,
-    /// Replayed ticks that panicked. When the original did too, that is no mismatch.
+    /// Replayed ticks that panicked.
     pub panics: u64,
+    /// Ticks of a module that panicked in the original and not here, as after the bug was fixed.
+    /// What they made has nothing to be compared with, and is neither a mismatch nor missing.
+    pub panics_gone: u64,
+    pub first_panic_gone: Option<Place>,
+    /// The other way round.
+    pub panics_new: u64,
+    pub first_panic_new: Option<Place>,
     pub packets: PacketCounts,
     /// Messages of a league log in a protocol that the stack does not use.
     pub skipped: u64,
@@ -143,6 +150,8 @@ impl Report {
         self.compared > 0
             && self.mismatches == 0
             && self.missing == 0
+            && self.panics_gone == 0
+            && self.panics_new == 0
             && self.corrupt == 0
             && self.damage.is_none()
     }
@@ -159,7 +168,18 @@ impl Report {
         self.first_mismatch.get_or_insert(place);
     }
 
-    /// Compares an output with the recorded one. `None` is no output, as from a panic.
+    /// Compares whether a tick panicked. When it did only once, what it made is there only once.
+    fn compare_panic(&mut self, recorded: bool, replayed: bool, place: Place) {
+        let (count, first) = match (recorded, replayed) {
+            (true, false) => (&mut self.panics_gone, &mut self.first_panic_gone),
+            (false, true) => (&mut self.panics_new, &mut self.first_panic_new),
+            _ => return,
+        };
+        *count += 1;
+        first.get_or_insert(place);
+    }
+
+    /// Compares an output with the recorded one. `None` is no output.
     fn compare<T: Record>(&mut self, recorded: Option<Message<'_>>, replayed: Option<&T>, place: Place) {
         match (recorded, replayed) {
             (None, None) => {}
@@ -209,6 +229,20 @@ impl fmt::Display for Report {
         }
         if let Some(place) = &self.first_missing {
             writeln!(f, "{} records are missing, the first is the {place}", self.missing)?;
+        }
+        if let Some(place) = &self.first_panic_gone {
+            let count = self.panics_gone;
+            writeln!(
+                f,
+                "{count} ticks panicked in the original and not in the replay, the first is the {place}"
+            )?;
+        }
+        if let Some(place) = &self.first_panic_new {
+            let count = self.panics_new;
+            writeln!(
+                f,
+                "{count} ticks panicked in the replay and not in the original, the first is the {place}"
+            )?;
         }
         if let Some((dir, stats)) = &self.recorded {
             writeln!(f, "recorded to {}", dir.display())?;
@@ -309,6 +343,14 @@ impl<'r> Ticks<'r> {
 
     fn place(&self, what: &'static str, tick: &TickRecord) -> Place {
         Place { what, module: self.module, team: self.team, tick: tick.index, time: tick.time }
+    }
+}
+
+/// The record of one tick.
+fn tick_of(reader: &Reader, id: StreamId, index: u64) -> Option<TickRecord> {
+    match reader.get(reader.with_key(id, index)?).ok()?.body {
+        Body::Tick(tick) => Some(tick.record),
+        _ => None,
     }
 }
 
@@ -539,14 +581,19 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
             report.perception_ticks += 1;
             let world = headless.perceive(tick.time).ok().copied();
             report.panics += u64::from(world.is_none());
-            let frame = world.as_ref().map(|world| &world.frame);
-            match tick.world {
-                Some(id) => match recorded_worlds.get(id) {
+            let [vision, referee] = headless.perception.panicked;
+            report.compare_panic(tick.panicked, vision, place("tick"));
+            let of_referee = Place { module: Module::Referee, ..place("tick") };
+            match tick_of(reader, StreamId::tick(Module::Referee as u8, None), tick.index) {
+                Some(tick) => report.compare_panic(tick.panicked, referee, of_referee),
+                None => report.miss(1, of_referee),
+            }
+            // Without a world in one of the two, a panic says why.
+            if let (Some(id), Some(world)) = (tick.world, &world) {
+                match recorded_worlds.get(id) {
                     None => report.miss(1, place("WorldFrame")),
-                    recorded => report.compare(recorded, frame, place("WorldFrame")),
-                },
-                None if frame.is_some() => report.mismatch(place("WorldFrame")),
-                None => {}
+                    recorded => report.compare(recorded, Some(&world.frame), place("WorldFrame")),
+                }
             }
             made = tick.world.or(made);
         } else {
@@ -590,7 +637,10 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
             report.team_ticks[color.index()] += 1;
             let out = headless.tick_team_on(color, tick.time, world.as_ref(), &team.operator, &team.feedback);
             report.panics += u64::from(out.panic.is_some());
-            report.compare(team.commands.get(tick.index), out.commands.as_ref(), place("Commands"));
+            report.compare_panic(tick.panicked, out.panic.is_some(), place("tick"));
+            if tick.panicked == out.panic.is_some() {
+                report.compare(team.commands.get(tick.index), out.commands.as_ref(), place("Commands"));
+            }
             report.compare(team.arbitrated.get(tick.index), Some(&out.arbitrated), place("Arbitrated"));
         }
     }

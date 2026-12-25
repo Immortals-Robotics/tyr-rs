@@ -125,6 +125,8 @@ pub struct Perception {
     packet_arrival: Option<Timestamp>,
     /// Of the last step.
     record: TickRecord,
+    /// Whether vision and the referee panicked in the last step.
+    pub(crate) panicked: [bool; 2],
 }
 
 impl Perception {
@@ -148,6 +150,7 @@ impl Perception {
             first_input: 0,
             packet_arrival: None,
             record: TickRecord::default(),
+            panicked: [false; 2],
         }
     }
 
@@ -300,6 +303,7 @@ pub fn perception_step(
         ..TickRecord::default()
     };
     p.first_input = p.next_input;
+    p.panicked = [seen.is_err(), obeyed.is_err()];
     let result = seen.and(obeyed);
     if result.is_ok() {
         p.frame.id = p.next_world;
@@ -320,10 +324,12 @@ pub fn perception_record(p: &mut Perception, end: Timestamp, rec: Option<&mut Pr
         if p.record.world.is_some() {
             rec.message(Module::Vision as u8, None, p.frame.id, p.record.time, &p.frame);
         }
-        p.record.module = Module::Vision as u8;
-        rec.tick(&p.record, &mut p.debug.vision);
-        p.record.module = Module::Referee as u8;
-        rec.tick(&p.record, &mut p.debug.referee);
+        let modules = [(Module::Vision, &mut p.debug.vision), (Module::Referee, &mut p.debug.referee)];
+        for ((module, debug), panicked) in modules.into_iter().zip(p.panicked) {
+            p.record.module = module as u8;
+            p.record.panicked = panicked;
+            rec.tick(&p.record, debug);
+        }
     } else {
         p.debug.vision.forget_sites();
         p.debug.referee.forget_sites();
@@ -507,6 +513,7 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
             Err(panic) => {
                 team.restart_ai();
                 team.arena = Bump::with_capacity(ARENA_BYTES);
+                team.record.panicked = true;
                 log_panic(&mut team.debug, &ctx, &panic);
                 out.panic = Some(panic);
             }

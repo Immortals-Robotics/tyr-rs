@@ -23,13 +23,13 @@ use proto::referee::{Command, Stage};
 use record::item::decode;
 use record::reader::{Body, Entry, Reader, State, StreamId};
 use record::recorder::Producer;
-use record::store::{ConfigPart, Writer};
+use record::store::{ConfigPart, TickRecord, Writer};
 use tyr::headless::{referee_packet, vision_packet};
 use tyr::pipeline::{
     Perception, Team, TeamInput, TeamOutput, World, perception_packet, perception_record, perception_step,
     team_record, team_step,
 };
-use tyr::replay::{Error, Options, Report, run};
+use tyr::replay::{Error, Options, Place, Report, run};
 use tyr::safety::{Arbitrated, HaltCause};
 use tyr::shell_cfg::{Cfg, Teams};
 use tyr::streams::{HEADLESS_ROOM, Operator, Source};
@@ -123,6 +123,12 @@ fn the_recorded_game_has_everything_in_it() {
             let Body::Tick(tick) = entry.body else { panic!() };
             assert_eq!(tick.record.index, index);
             assert!(!tick.debug_lost && !tick.debug_cut);
+            let panics = match (module, team) {
+                (Module::Vision, _) => index == 1140,
+                (Module::Referee, _) => index == 1120,
+                (_, team) => team == Some(YELLOW) && index == 610,
+            };
+            assert_eq!(tick.record.panicked, panics, "{module} {index}");
             for item in decode(tick.debug) {
                 let site = reader.sites().get(item.site);
                 assert!(site.is_some_and(|site| site.file.contains("tyr/src/")), "{module} {index}");
@@ -185,6 +191,11 @@ fn another_configuration_gives_other_results() {
 
 /// Copies a session record by record, leaving out some, and does not close it.
 fn copy_some(from: &Path, to: &Path, keep: impl Fn(&Entry<'_>) -> bool) {
+    copy_edited(from, to, keep, |_| {});
+}
+
+/// The same, with a chance to change the ticks.
+fn copy_edited(from: &Path, to: &Path, keep: impl Fn(&Entry<'_>) -> bool, edit: impl Fn(&mut TickRecord)) {
     let reader = Reader::open(from).unwrap();
     let mut writer = Writer::create(to, START, START, "tyr test", SIZE).unwrap();
     for number in 1..reader.records() {
@@ -197,7 +208,10 @@ fn copy_some(from: &Path, to: &Path, keep: impl Fn(&Entry<'_>) -> bool) {
             Body::Session(_) | Body::Type(_) => {}
             Body::Config(part, bytes) => writer.config(part, key, time, bytes).unwrap(),
             Body::Input(bytes) => writer.input(source, key, time, bytes).unwrap(),
-            Body::Tick(tick) => writer.tick(&tick.record, tick.debug).unwrap(),
+            Body::Tick(mut tick) => {
+                edit(&mut tick.record);
+                writer.tick(&tick.record, tick.debug).unwrap();
+            }
             Body::Sites(_) => {}
             Body::Message(message) => {
                 if let Ok(value) = message.read::<WorldFrame>() {
@@ -216,6 +230,74 @@ fn copy_some(from: &Path, to: &Path, keep: impl Fn(&Entry<'_>) -> bool) {
     }
 }
 
+fn is_message(entry: &Entry<'_>, name: &str) -> bool {
+    matches!(&entry.body, Body::Message(m) if m.ty.schema.name == name)
+}
+
+/// A main use of replay: a panic of the original does not come again after its cause was fixed.
+/// Here the recording is edited instead, since the code is the same.
+#[test]
+fn a_panic_on_one_side_only_is_no_gap() {
+    let root = Dir::new("replay-panics");
+    let (dir, ..) = record_scenario(&root.0);
+    let replay_edited =
+        |name: &str, lost: &dyn Fn(&Entry<'_>) -> bool, edit: &dyn Fn(&mut TickRecord)| -> Report {
+            let copy = root.0.join(name);
+            copy_edited(&dir, &copy, |entry| !lost(entry), edit);
+            let report = replay(&copy, &OPTIONS);
+            assert!(!report.passed(), "{name}");
+            assert_eq!((report.missing, report.mismatches), (0, 0), "{name}: {report}");
+            report
+        };
+    let is = |tick: &TickRecord, module: Module, index| tick.module == module as u8 && tick.index == index;
+    let place = |module, team, tick, ms| Some(Place { what: "tick", module, team, tick, time: at(ms) });
+
+    let yellow = Some(YELLOW);
+    let report = replay_edited(
+        "ai-gone",
+        &|entry| is_message(entry, "Commands") && entry.team == yellow && entry.key == 130,
+        &|tick| tick.panicked |= is(tick, Module::Soccer, 130) && tick.team == yellow,
+    );
+    assert_eq!((report.panics_gone, report.panics_new, report.compared), (1, 0, OUTPUTS - 1));
+    assert_eq!(report.first_panic_gone, place(Module::Soccer, yellow, 130, 1300));
+    let text =
+        "1 ticks panicked in the original and not in the replay, the first is the tick of soccer yellow";
+    assert!(report.to_string().contains(text), "{report}");
+
+    let report = replay_edited("ai-new", &|_| false, &|tick| {
+        tick.panicked &= !is(tick, Module::Soccer, 610);
+    });
+    assert_eq!((report.panics_gone, report.panics_new, report.compared), (0, 1, OUTPUTS));
+    assert_eq!(report.first_panic_new, place(Module::Soccer, yellow, 610, 6100));
+    assert!(
+        report.to_string().contains("1 ticks panicked in the replay and not in the original"),
+        "{report}"
+    );
+
+    // No team ever sees the world of an odd step, because the next one is there by then.
+    let of_perception = |tick: &TickRecord, index| tick.team.is_none() && tick.index == index;
+    let report = replay_edited(
+        "vision-gone",
+        &|entry| is_message(entry, "WorldFrame") && entry.time == at(705),
+        &|tick| {
+            if of_perception(tick, 141) {
+                tick.world = None;
+                tick.panicked = is(tick, Module::Vision, 141);
+            }
+        },
+    );
+    assert_eq!((report.panics_gone, report.panics_new, report.compared), (1, 0, OUTPUTS - 1));
+    assert_eq!(report.first_panic_gone, place(Module::Vision, None, 141, 705));
+
+    for (module, index, ms) in [(Module::Vision, 1140, 5700), (Module::Referee, 1120, 5600)] {
+        let report = replay_edited(&format!("{module}-new"), &|_| false, &|tick| {
+            tick.panicked &= !is(tick, module, index);
+        });
+        assert_eq!((report.panics_gone, report.panics_new, report.compared), (0, 1, OUTPUTS));
+        assert_eq!(report.first_panic_new, place(module, None, index, ms));
+    }
+}
+
 #[test]
 fn a_session_with_gaps_replays_the_rest() {
     let root = Dir::new("replay-gaps");
@@ -230,9 +312,6 @@ fn a_session_with_gaps_replays_the_rest() {
     };
     let report = gap("none", &|_| false);
     assert_eq!((report.hash, report.compared), (hash, OUTPUTS));
-
-    let is_message =
-        |entry: &Entry<'_>, name: &str| matches!(&entry.body, Body::Message(m) if m.ty.schema.name == name);
 
     // The packets of steps 140 and 141. The robots stay for these where they were, and after
     // that everything is as it was, because the stand-ins have no memory of it.
@@ -261,6 +340,14 @@ fn a_session_with_gaps_replays_the_rest() {
         (report.first_mismatch.unwrap().what, report.first_mismatch.unwrap().tick),
         ("WorldFrame", 211)
     );
+
+    // Half a step of perception: the referee's, which has no output of its own.
+    let report = gap("referee", &|entry| {
+        matches!(entry.body, Body::Tick(_)) && entry.source == Module::Referee as u8 && entry.key == 210
+    });
+    let first = report.first_missing.unwrap();
+    assert_eq!((report.missing, first.what, first.module, first.tick), (1, "tick", Module::Referee, 210));
+    assert_eq!((report.compared, report.mismatches), (OUTPUTS, 0));
 
     // A tick of a team. The next one takes its number and its step from its own record.
     let report = gap("tick", &|entry| {
