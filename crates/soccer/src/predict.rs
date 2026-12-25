@@ -42,8 +42,9 @@ impl FrameAge {
     /// How long before `tick` a frame taken at `frame_time` arrived. `arrival` is when the
     /// newest frame did; without it, a frame counts from the first tick that uses it.
     ///
-    /// The arrival that came with `frame_time` first is the one that counts: a later one is of a
-    /// frame that is older and arrived late.
+    /// The arrival that came with `frame_time` first is the one that counts: a later one is of an
+    /// older frame of another camera. When such a frame arrives before the first tick, the wait
+    /// comes out too short by the time between the two.
     pub fn waited(&mut self, frame_time: Timestamp, arrival: Option<Timestamp>, tick: Timestamp) -> Duration {
         if !self.seen || self.frame_time != frame_time {
             *self = Self { frame_time, since: arrival.unwrap_or(tick), seen: true };

@@ -1130,6 +1130,10 @@ Kept as in TyrSharp, for the team to decide. None blocks the port.
   allows 6.5 m/s, so the shell's limit shortens it.
 - **Our kickoff with few robots.** The kick goes to the first receiver's place on the
   wing, also when there are too few robots for anyone to wait there.
+- **Prediction with several cameras.** `Input::world_arrival` is when the last frame of any
+  camera arrived. If that is an older frame than the one the world's time is from, the
+  prediction is short by the time between the two arrivals, less than a tick. The arrival of
+  the frame that gave the world its time would remove it.
 - **A restart with an opponent at the ball.** The kicker circles at 244 mm and waits for
   room. An opponent that stands there (against the rules) blocks it until the referee acts.
 - **Two margins to our penalty area.** `know.receive.penalty_area_margin` is 110 mm and
