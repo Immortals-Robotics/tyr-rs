@@ -34,7 +34,11 @@ pub struct Snapshot<T> {
 
 impl<T: Copy> Shared<T> {
     pub fn new(value: T) -> Self {
-        Self { version: AtomicU64::new(1), value: Mutex::new(value) }
+        let shared = Self { version: AtomicU64::new(1), value: Mutex::new(value) };
+        // On macOS a std mutex allocates when it is first locked. Do that here, not in a
+        // reader's first `refresh`.
+        drop(shared.value.lock());
+        shared
     }
 
     /// Replaces the value and returns its version.
