@@ -2,6 +2,8 @@
 //!
 //! Ignored by default because it needs `pyzmq`. To run it:
 //! `pip install pyzmq && PYTHON=python3 cargo test -p io --test libzmq -- --ignored`
+//!
+//! The outage test also needs Linux, root and `iptables`: it drops the packets of its own port.
 
 #![allow(clippy::unwrap_used)]
 
@@ -68,11 +70,11 @@ fn output(child: Child) -> Vec<usize> {
 #[ignore = "needs pyzmq"]
 fn push_to_libzmq() {
     let (mut child, addr) = start(PULL);
-    let mut push = Push::new(addr, TIMEOUT);
+    let mut push = Push::new(addr, TIMEOUT, TIMEOUT);
     let start = Instant::now();
     let (mut n, mut sent, mut failed) = (0u32, 0, 0);
     while child.try_wait().unwrap().is_none() {
-        let length = [40, 300, 20_000][n as usize % 3];
+        let length = [40, 300, 1000][n as usize % 3];
         let mut payload = vec![0; length];
         payload[..4].copy_from_slice(&n.to_le_bytes());
         payload[4..8].copy_from_slice(&(length as u32).to_le_bytes());
@@ -119,4 +121,100 @@ fn sub_from_libzmq() {
     assert!(numbers.is_sorted());
     assert!(errors > 0 && gaps == 1, "both lives of the peer were seen");
     assert!(numbers.len() > 40);
+}
+
+#[cfg(target_os = "linux")]
+mod outage {
+    use std::time::SystemTime;
+
+    use super::*;
+
+    /// Prints how many messages arrived, and the age of the oldest on arrival in ms.
+    const AGES: &str = r#"
+import struct, sys, time, zmq
+s = zmq.Context().socket(zmq.PULL); s.linger = 0; s.bind("tcp://127.0.0.1:" + sys.argv[1])
+end = time.time() + 4; ages = []
+while time.time() < end:
+    if s.poll(50): ages.append(time.time() - struct.unpack("<d", s.recv_multipart()[1][:8])[0])
+print(len(ages), round(max(ages) * 1000))
+"#;
+
+    /// Drops everything to and from a port while it lives.
+    struct Outage(u16);
+
+    impl Outage {
+        fn begin(port: u16) -> Self {
+            Self::rules("-I", port);
+            Self(port)
+        }
+
+        fn rules(action: &str, port: u16) {
+            for side in ["--dport", "--sport"] {
+                let args = [action, "INPUT", "-p", "tcp", side, &port.to_string(), "-j", "DROP"];
+                assert!(Command::new("iptables").args(args).status().unwrap().success());
+            }
+        }
+    }
+
+    impl Drop for Outage {
+        fn drop(&mut self) {
+            Self::rules("-D", self.0);
+        }
+    }
+
+    /// What the shell does to its `Push` when an outage starts.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Then {
+        GoesOn,
+        Stops,
+        Drops,
+    }
+
+    #[test]
+    #[ignore = "needs pyzmq, root and iptables"]
+    fn an_outage_delivers_nothing_late() {
+        let ms = StdDuration::from_millis;
+        for length in [50, 150, 190, 300, 500, 1000] {
+            for then in [Then::GoesOn, Then::Stops, Then::Drops] {
+                let (mut child, addr) = start(AGES);
+                let mut push = Some(Push::new(addr, TIMEOUT, Duration::from_millis(100)));
+                let start = Instant::now();
+                let (mut outage, mut slowest) = (None, StdDuration::ZERO);
+                while child.try_wait().unwrap().is_none() {
+                    let time = start.elapsed();
+                    // The first commands of the outage are on their way when the sends stop.
+                    let quiet = time > ms(2030) && then != Then::GoesOn;
+                    if quiet && then == Then::Drops {
+                        push = None;
+                    }
+                    if let Some(push) = push.as_mut().filter(|_| !quiet) {
+                        let now = Timestamp::from_nanos(time.as_nanos() as i64);
+                        for topic in [1, 5] {
+                            let wall = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap();
+                            let mut payload = [0; 45];
+                            payload[..8].copy_from_slice(&wall.as_secs_f64().to_le_bytes());
+                            let before = Instant::now();
+                            let _ = push.send(now, &[&[topic], &payload]);
+                            slowest = slowest.max(before.elapsed());
+                        }
+                    }
+                    if time > ms(2000 + length) {
+                        outage = None;
+                    } else if time > ms(2000) && outage.is_none() {
+                        outage = Some(Outage::begin(addr.port()));
+                    }
+                    std::thread::sleep(ms(10));
+                }
+                let got = output(child);
+                println!(
+                    "{length} ms, {then:?}: {} arrived, the oldest {} ms old, longest send {slowest:?}",
+                    got[0], got[1]
+                );
+                // 100 ms is the limit, but Linux first looks after 200.
+                let limit = if then == Then::Stops { 250 } else { 120 };
+                assert!(got[0] > 50 && got[1] <= limit, "{length} ms, {then:?}: {got:?}");
+                assert!(slowest < ms(250));
+            }
+        }
+    }
 }

@@ -55,18 +55,21 @@ pub fn start<const N: usize>(
     Ok(Session { dir, recorder, producers, pruned })
 }
 
+/// The most sessions that can begin in one second.
+const MAX_IN_ONE_SECOND: u32 = 100;
+
 /// The name says when the session began; a second one in the same second gets a number.
 fn create(root: &Path, now: Timestamp, size: SegmentSize) -> Result<Writer, Error> {
     let name = dir_name(now);
-    let mut result = Writer::create(&root.join(&name), now, now, BUILD, size);
-    for number in 2..10 {
-        match &result {
+    for number in 1..=MAX_IN_ONE_SECOND {
+        let dir = if number == 1 { root.join(&name) } else { root.join(format!("{name}-{number}")) };
+        match Writer::create(&dir, now, now, BUILD, size) {
             Err(Error::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            _ => break,
+            result => return result,
         }
-        result = Writer::create(&root.join(format!("{name}-{number}")), now, now, BUILD, size);
     }
-    result
+    let error = format!("{MAX_IN_ONE_SECOND} sessions named {name} exist already in {}", root.display());
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, error).into())
 }
 
 /// `2026-12-25_08-24-02`, in UTC. The names sort by time, and Windows accepts them.

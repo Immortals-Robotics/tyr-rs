@@ -2,7 +2,7 @@
 
 use std::io;
 
-use super::{Priority, request_stop};
+use super::{Priority, stop_signal};
 
 /// Above the 0 to 9 that some desktops give to audio helpers, and below the kernel's own
 /// interrupt threads at 50, which deliver our packets.
@@ -17,14 +17,19 @@ pub(super) fn set_priority(priority: Priority) -> io::Result<()> {
         Priority::Low => (libc::SCHED_OTHER, 0, 10),
     };
     let param = libc::sched_param { sched_priority: level };
-    // SAFETY: `param` is a valid pointer for the call, and 0 means the calling thread. On
-    // Linux both calls act on a thread and not on the process, unlike what POSIX says.
-    let ok = unsafe {
-        libc::sched_setscheduler(0, policy, &param) == 0
-            // Going back up from a nice level needs a privilege, so 0 is left alone.
-            && (nice == 0 || libc::setpriority(libc::PRIO_PROCESS, 0, nice) == 0)
-    };
-    if ok { Ok(()) } else { Err(io::Error::last_os_error()) }
+    // Not `sched_setscheduler`, which musl does not implement.
+    // SAFETY: `param` is a valid pointer for the call, and `pthread_self` is always valid.
+    match unsafe { libc::pthread_setschedparam(libc::pthread_self(), policy, &param) } {
+        0 => {}
+        error => return Err(io::Error::from_raw_os_error(error)),
+    }
+    // Going back up from a nice level needs a privilege, so 0 is left alone.
+    // SAFETY: takes numbers. On Linux 0 is the calling thread and not the process, unlike what
+    // POSIX says.
+    if nice != 0 && unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -45,9 +50,11 @@ pub(super) fn prepare_process() -> io::Result<()> {
     Ok(())
 }
 
-extern "C" fn on_signal(_: libc::c_int) {
-    // One atomic store, which is allowed in a signal handler.
-    request_stop();
+extern "C" fn on_signal(signal: libc::c_int) {
+    if stop_signal() {
+        // SAFETY: takes a number, and is allowed in a signal handler, unlike `exit`.
+        unsafe { libc::_exit(128 + signal) }
+    }
 }
 
 pub(super) fn catch_stop_signals() -> io::Result<()> {
@@ -58,6 +65,14 @@ pub(super) fn catch_stop_signals() -> io::Result<()> {
         // is async-signal-safe.
         let result = unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
+            // `nohup` ignores it so that the process outlives the terminal.
+            if signal == libc::SIGHUP
+                && libc::sigaction(signal, std::ptr::null(), &mut action) == 0
+                && action.sa_sigaction == libc::SIG_IGN
+            {
+                continue;
+            }
+            action = std::mem::zeroed();
             action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
             // Interrupted system calls go on; threads notice the flag at their next timeout.
             action.sa_flags = libc::SA_RESTART;

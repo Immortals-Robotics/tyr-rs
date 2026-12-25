@@ -15,12 +15,13 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
 
 ### A robot has one owner
 - Kind: bug
-- TyrSharp: `Gui/Views/RobotDebugView.cs:360`, `Sender/ZmqRobotSender.cs:93`
+- TyrSharp: `Gui/Views/RobotDebugView.cs:360`, `Sender/ZmqRobotSender.cs:44`
 - What C# does: the bench window and the AI's sender each have their own connection to the
   robot, so both command it and the last one wins.
 - What Rust does: the arbiter takes each robot's command from its one owner and records who
-  that is.
-- Test: `tyr::safety::tests::the_bench_and_the_ai_never_mix`
+  that is. A robot that changes hands during a tick of the AI halts for that tick.
+- Test: `tyr::safety::tests::the_bench_and_the_ai_never_mix`,
+  `tyr::safety::tests::a_robot_that_changes_hands_halts_for_that_tick`
 - Parity: none.
 
 ### Manual control obeys a referee halt
@@ -29,8 +30,10 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
 - What C# does: manual mode returns before the plays run. Halting for the referee is a play, so
   a manually controlled robot keeps moving. The bench window ignores the referee as well.
 - What Rust does: manual and bench robots halt, unless `shell.safety.manual_ignores_halt` is
-  set. Without any referee they can move, for the lab.
-- Test: `tyr::safety::tests::manual_and_bench_obey_a_referee_halt`
+  set. A referee that went silent, or whose state is in a stale world, counts as its halt.
+  When none was heard since the start they can move, for the lab.
+- Test: `tyr::safety::tests::manual_and_bench_obey_a_referee_halt`,
+  `tyr::safety::tests::the_referee_of_a_stale_world_moves_nothing`
 - Parity: none.
 
 ### Manual control has a dead-man timeout
@@ -79,9 +82,19 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
 - What C# does: nothing catches an exception of a tick. On a thread of its own that ends the
   whole process, and no halt is sent.
 - What Rust does: the panic is caught and counted, that tick halts, the module starts from fresh
-  state, and repeated panics set the emergency stop.
+  state, and several panics within `shell.safety.panic_window` set the emergency stop.
 - Test: `tyr::guard::tests::a_panic_becomes_a_value`,
   `tyr::safety::tests::repeated_panics_trip_the_latch`
+- Parity: none.
+
+### An impossible bench or manual order is a halt
+- Kind: bug
+- TyrSharp: `Gui/Views/RobotDebugView.cs:350`
+- What C# does: sends the numbers of the bench window as they are. (A slider takes any number
+  that is typed into it.)
+- What Rust does: an order with a number that is not finite or far beyond what a robot can do
+  is a halt, and the recording says so.
+- Test: `tyr::safety::tests::an_impossible_order_is_a_halt`
 - Parity: none.
 
 ### The last command is a halt
@@ -91,7 +104,7 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
   are left with whatever they were last told.
 - What Rust does: Ctrl+C, a termination request and a closed terminal only set a flag, and
   `halt_all` builds the commands that the driver sends before it exits. (The driver comes with
-  the next change.)
+  the next change.) The third such signal ends the process without a halt, for when it hangs.
 - Test: `tyr::safety::tests::the_final_halt_reaches_every_robot`,
   `tyr/tests/signals.rs`
 - Parity: none.
