@@ -71,7 +71,8 @@ impl Commands {
     /// within 2⁻²² rad.
     pub fn mirror(&mut self) {
         for (_, command) in self.robots.iter_mut() {
-            let RobotCommand { halt: _, velocity, angle, target_angle, kick: _, dribbler: _ } = command;
+            let RobotCommand { halt: _, discharge: _, velocity, angle, target_angle, kick: _, dribbler: _ } =
+                command;
             half_turn_point(velocity);
             *angle = angle.opposite();
             *target_angle = target_angle.opposite();
@@ -286,6 +287,7 @@ mod tests {
             for index in 0..16 {
                 let command = RobotCommand {
                     halt: false,
+                    discharge: false,
                     velocity: rng.vec(3000.0),
                     angle: rng.angle(),
                     target_angle: rng.angle(),

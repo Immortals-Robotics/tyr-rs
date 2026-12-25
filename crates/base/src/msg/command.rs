@@ -22,9 +22,13 @@ pub struct Commands {
 #[derive(Record, Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct RobotCommand {
-    /// Stop. The other fields are then ignored. What a halt does to the kicker's charge is
-    /// the link's rule: see `io::convert`.
+    /// Stop. The other fields but `discharge` are then ignored.
     pub halt: bool,
+    /// With `halt`: also empty the kicker's capacitors, because people may now handle the
+    /// robot. The shell sets it when it halts a robot for the referee, the emergency stop or
+    /// the end of the run. A module that tells a robot to stand still leaves it false, so the
+    /// robot keeps its charge and can kick as soon as it plays on.
+    pub discharge: bool,
     /// mm/s, in the frame that `angle` is measured in (not the robot's own).
     pub velocity: Vec2,
     /// Where the robot faces now, by the AI's estimate. The link needs it to turn `velocity`
@@ -59,8 +63,13 @@ pub struct Dribbler {
 }
 
 impl RobotCommand {
+    /// Stops and empties the kicker's capacitors.
+    pub const HALT_DISCHARGE: Self = Self { discharge: true, ..Self::HALT };
+
+    /// Stops and keeps the kicker's charge.
     pub const HALT: Self = Self {
         halt: true,
+        discharge: false,
         velocity: Vec2::ZERO,
         angle: Angle::ZERO,
         target_angle: Angle::ZERO,
@@ -83,7 +92,8 @@ mod tests {
     #[test]
     fn default_is_safe() {
         assert_eq!(RobotCommand::default(), RobotCommand::HALT);
-        const { assert!(RobotCommand::HALT.halt) };
+        const { assert!(RobotCommand::HALT.halt && !RobotCommand::HALT.discharge) };
+        const { assert!(RobotCommand::HALT_DISCHARGE.halt && RobotCommand::HALT_DISCHARGE.discharge) };
         assert_eq!(Kick::default(), Kick::None);
         assert!(Commands::default().robots.is_empty());
         assert!(size_of::<Commands>() <= 768, "{}", size_of::<Commands>());
