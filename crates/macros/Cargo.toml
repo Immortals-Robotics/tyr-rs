@@ -1,0 +1,18 @@
+[package]
+name = "macros"
+description = "Proc macros: #[derive(Config)] and #[derive(Record)]"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn.workspace = true
+quote.workspace = true
+proc-macro2.workspace = true
+
+[lints]
+workspace = true

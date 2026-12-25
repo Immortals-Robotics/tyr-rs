@@ -1,0 +1,15 @@
+[package]
+name = "config"
+description = "Config trait, TOML storage, live reload and schema"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base.workspace = true
+macros.workspace = true
+toml_edit.workspace = true
+
+[lints]
+workspace = true

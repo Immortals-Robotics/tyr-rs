@@ -1,0 +1,90 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# Every third-party crate is named here once. A new one needs: no C in its tree, no
+# process-global state if a module crate links it, and a passing `cargo deny check`.
+[workspace.dependencies]
+# ours
+base = { path = "crates/base" }
+macros = { path = "crates/macros" }
+config = { path = "crates/config" }
+record = { path = "crates/record" }
+proto = { path = "crates/proto" }
+jobs = { path = "crates/jobs" }
+testkit = { path = "crates/testkit" }
+io = { path = "crates/io" }
+
+# stack
+glam = { version = "0.34.4", default-features = false, features = ["std", "f64"] }
+prost = "0.14.6"
+prost-types = "0.14.6"
+toml_edit = { version = "0.25.22", default-features = false, features = ["parse", "display"] }
+memmap2 = "0.9.12"
+socket2 = "0.6.7"
+bumpalo = { version = "3.20.4", features = ["collections"] }
+flate2 = "1.1.11"
+libloading = "0.9.1"
+libc = "0.2.192"
+windows-sys = "0.61.2"
+syn = { version = "3.0.10", default-features = false, features = ["derive", "parsing", "printing", "proc-macro"] }
+quote = "1.0.47"
+proc-macro2 = "1.0.107"
+
+# tests only
+prost-build = "=0.14.6"
+protox = "=0.10.0"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+static_mut_refs = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+# The lists live in each crate's clippy.toml: module crates ban clocks, sockets,
+# threads and shared state there. See CLAUDE.md, "Module crates".
+disallowed_methods = "deny"
+disallowed_types = "deny"
+disallowed_macros = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+todo = "deny"
+unwrap_used = "warn"
+undocumented_unsafe_blocks = "deny"
+
+# Our crates are lightly optimised and dependencies fully, so a dev build runs in real time.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# `package."*"` also catches proc-macro crates; optimising those only slows the build.
+[profile.dev.package.syn]
+opt-level = 0
+[profile.dev.package.quote]
+opt-level = 0
+[profile.dev.package.proc-macro2]
+opt-level = 0
+[profile.dev.package.unicode-ident]
+opt-level = 0
+
+[profile.dev.build-override]
+opt-level = 0
+
+# A panic in a tick is caught at the tick boundary, so panics must unwind.
+[profile.release]
+panic = "unwind"
+debug = "line-tables-only"
+lto = "thin"

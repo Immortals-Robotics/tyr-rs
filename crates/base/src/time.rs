@@ -1,0 +1,262 @@
+//! Time as data. Only the shell reads a clock; everything else sees these two types.
+
+use core::fmt;
+use core::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
+
+/// A point in time: nanoseconds on the stack's clock.
+///
+/// The live shell's clock is monotonic and starts at the Unix time of process start, so a
+/// value reads as a date but never steps backwards. Replay and the simulator supply their own.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct Timestamp(i64);
+
+/// A signed span of time in nanoseconds.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct Duration(i64);
+
+impl Timestamp {
+    pub const ZERO: Self = Self(0);
+    pub const MAX: Self = Self(i64::MAX);
+
+    pub const fn from_nanos(ns: i64) -> Self {
+        Self(ns)
+    }
+    /// For wire formats that carry seconds as a double (SSL vision capture times).
+    pub fn from_secs_f64(s: f64) -> Self {
+        Self(secs_to_nanos(s))
+    }
+    pub const fn as_nanos(self) -> i64 {
+        self.0
+    }
+    pub fn as_secs_f64(self) -> f64 {
+        self.0 as f64 * 1e-9
+    }
+}
+
+/// Converts whole seconds and the fraction separately. A Unix time in nanoseconds needs 61
+/// bits and a double has 53, so `s * 1e9` alone is off by up to 128 ns.
+fn secs_to_nanos(s: f64) -> i64 {
+    let whole = s.floor();
+    whole as i64 * 1_000_000_000 + ((s - whole) * 1e9).round() as i64
+}
+
+impl Duration {
+    pub const ZERO: Self = Self(0);
+    pub const MAX: Self = Self(i64::MAX);
+
+    pub const fn from_nanos(ns: i64) -> Self {
+        Self(ns)
+    }
+    pub const fn from_micros(us: i64) -> Self {
+        Self(us * 1_000)
+    }
+    pub const fn from_millis(ms: i64) -> Self {
+        Self(ms * 1_000_000)
+    }
+    pub const fn from_secs(s: i64) -> Self {
+        Self(s * 1_000_000_000)
+    }
+    pub fn from_secs_f64(s: f64) -> Self {
+        Self(secs_to_nanos(s))
+    }
+    pub fn from_secs_f32(s: f32) -> Self {
+        Self::from_secs_f64(s as f64)
+    }
+    pub const fn as_nanos(self) -> i64 {
+        self.0
+    }
+    pub fn as_secs_f64(self) -> f64 {
+        self.0 as f64 * 1e-9
+    }
+    /// Seconds as `f32`, the form control code multiplies speeds by.
+    pub fn as_secs_f32(self) -> f32 {
+        self.as_secs_f64() as f32
+    }
+    pub fn as_millis_f32(self) -> f32 {
+        (self.0 as f64 * 1e-6) as f32
+    }
+    pub const fn abs(self) -> Self {
+        Self(self.0.abs())
+    }
+    pub const fn is_negative(self) -> bool {
+        self.0 < 0
+    }
+
+    /// Parses `"300ms"`, `"0.3s"`, `"50us"`, `"10ns"`, `"2min"`. A unit is required, so a
+    /// config value can never be read in the wrong one.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let split = text.find(|c: char| c.is_ascii_alphabetic())?;
+        let (number, unit) = text.split_at(split);
+        let number: f64 = number.trim().parse().ok()?;
+        let nanos_per_unit = match unit {
+            "ns" => 1.0,
+            "us" => 1e3,
+            "ms" => 1e6,
+            "s" => 1e9,
+            "min" => 60e9,
+            _ => return None,
+        };
+        let nanos = number * nanos_per_unit;
+        (nanos.is_finite() && nanos.abs() < i64::MAX as f64).then(|| Self(nanos.round() as i64))
+    }
+}
+
+/// Prints the largest unit that keeps the value a whole number, so `parse` reads it back exactly.
+impl fmt::Display for Duration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ns = self.0;
+        match ns {
+            0 => write!(f, "0s"),
+            _ if ns % 1_000_000_000 == 0 => write!(f, "{}s", ns / 1_000_000_000),
+            _ if ns % 1_000_000 == 0 => write!(f, "{}ms", ns / 1_000_000),
+            _ if ns % 1_000 == 0 => write!(f, "{}us", ns / 1_000),
+            _ => write!(f, "{ns}ns"),
+        }
+    }
+}
+
+impl fmt::Debug for Duration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl fmt::Display for Timestamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:.6}s", self.as_secs_f64())
+    }
+}
+
+impl fmt::Debug for Timestamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl Sub for Timestamp {
+    type Output = Duration;
+    fn sub(self, rhs: Self) -> Duration {
+        Duration(self.0 - rhs.0)
+    }
+}
+impl Add<Duration> for Timestamp {
+    type Output = Self;
+    fn add(self, rhs: Duration) -> Self {
+        Self(self.0 + rhs.0)
+    }
+}
+impl Sub<Duration> for Timestamp {
+    type Output = Self;
+    fn sub(self, rhs: Duration) -> Self {
+        Self(self.0 - rhs.0)
+    }
+}
+impl AddAssign<Duration> for Timestamp {
+    fn add_assign(&mut self, rhs: Duration) {
+        self.0 += rhs.0;
+    }
+}
+impl SubAssign<Duration> for Timestamp {
+    fn sub_assign(&mut self, rhs: Duration) {
+        self.0 -= rhs.0;
+    }
+}
+
+impl Add for Duration {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Self(self.0 + rhs.0)
+    }
+}
+impl Sub for Duration {
+    type Output = Self;
+    fn sub(self, rhs: Self) -> Self {
+        Self(self.0 - rhs.0)
+    }
+}
+impl AddAssign for Duration {
+    fn add_assign(&mut self, rhs: Self) {
+        self.0 += rhs.0;
+    }
+}
+impl SubAssign for Duration {
+    fn sub_assign(&mut self, rhs: Self) {
+        self.0 -= rhs.0;
+    }
+}
+impl Neg for Duration {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Self(-self.0)
+    }
+}
+impl Mul<f64> for Duration {
+    type Output = Self;
+    fn mul(self, rhs: f64) -> Self {
+        Self((self.0 as f64 * rhs).round() as i64)
+    }
+}
+impl Mul<i64> for Duration {
+    type Output = Self;
+    fn mul(self, rhs: i64) -> Self {
+        Self(self.0 * rhs)
+    }
+}
+impl Div<f64> for Duration {
+    type Output = Self;
+    fn div(self, rhs: f64) -> Self {
+        Self((self.0 as f64 / rhs).round() as i64)
+    }
+}
+/// The ratio of two spans.
+impl Div for Duration {
+    type Output = f64;
+    fn div(self, rhs: Self) -> f64 {
+        self.0 as f64 / rhs.0 as f64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arithmetic() {
+        let t0 = Timestamp::from_nanos(1_000);
+        let t1 = t0 + Duration::from_micros(2);
+        assert_eq!(t1.as_nanos(), 3_000);
+        assert_eq!(t1 - t0, Duration::from_nanos(2_000));
+        assert_eq!(t0 - t1, -Duration::from_nanos(2_000));
+        assert_eq!(Duration::from_millis(10) / Duration::from_millis(4), 2.5);
+        assert_eq!(Duration::from_millis(10) * 0.5, Duration::from_millis(5));
+        assert_eq!(Duration::from_secs_f64(0.01).as_secs_f32(), 0.01);
+    }
+
+    #[test]
+    fn wire_seconds_round_to_the_nearest_nanosecond() {
+        let t = Timestamp::from_secs_f64(1_700_000_000.25);
+        assert_eq!(t.as_nanos(), 1_700_000_000_250_000_000);
+        assert_eq!(Timestamp::from_secs_f64(t.as_secs_f64()), t);
+    }
+
+    #[test]
+    fn parse_and_display_round_trip() {
+        for (text, ns) in
+            [("0s", 0), ("300ms", 300_000_000), ("2s", 2_000_000_000), ("50us", 50_000), ("7ns", 7)]
+        {
+            let d = Duration::parse(text).unwrap();
+            assert_eq!(d.as_nanos(), ns, "{text}");
+            assert_eq!(d.to_string(), text);
+        }
+        assert_eq!(Duration::parse("0.3s"), Some(Duration::from_millis(300)));
+        assert_eq!(Duration::parse(" 1.5 ms "), Some(Duration::from_micros(1500)));
+        assert_eq!(Duration::parse("2min"), Some(Duration::from_secs(120)));
+        assert_eq!(Duration::parse("-20ms"), Some(-Duration::from_millis(20)));
+        for bad in ["", "12", "ms", "3 parsecs", "1e400s", "nans"] {
+            assert_eq!(Duration::parse(bad), None, "{bad:?}");
+        }
+    }
+}
