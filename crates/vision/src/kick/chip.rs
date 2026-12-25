@@ -79,6 +79,8 @@ pub struct ChipEstimator {
     fit: Option<KickFit>,
     /// Like the error of the fit, over the newest detections.
     latest_error: f64,
+    /// Whether a fit of this kick has been taken for a chip.
+    believed: bool,
     /// Since when every fit has failed.
     failing_since: Option<Timestamp>,
 }
@@ -119,6 +121,11 @@ impl ChipEstimator {
     #[cfg(test)]
     pub(super) fn with_fit(fit: KickFit) -> Self {
         Self { fit: Some(fit), ..Self::default() }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_fit(&mut self, fit: Option<KickFit>) {
+        self.fit = fit;
     }
 
     /// Takes one more detection and fits again.
@@ -163,11 +170,17 @@ impl ChipEstimator {
         self.fit.as_ref()
     }
 
-    /// Whether the fit rises high enough to be told from the hop of a flat kick.
-    pub fn is_high(&self, cfg: &ChipCfg) -> bool {
+    /// Remembers that this kick has been taken for a chip.
+    pub fn believe(&mut self) {
+        self.believed = true;
+    }
+
+    /// Whether the fit can be taken for a chip: it rises high enough to be told from the hop of
+    /// a flat kick, or this kick has been taken for one before.
+    pub fn is_chip(&self, cfg: &ChipCfg) -> bool {
         self.fit.is_some_and(|fit| {
             let climb = fit.kick.velocity.z;
-            climb * climb >= 2.0 * GRAVITY * cfg.min_height
+            self.believed || climb * climb >= 2.0 * GRAVITY * cfg.min_height
         })
     }
 

@@ -281,21 +281,19 @@ impl Kicks {
         if let Some(event) = event {
             self.on_kick(event, ctx);
         }
-        self.judge_chip_alone(settled);
+        self.judge_chip_alone(settled, &ctx.cfg.chip);
         self.choose(ctx)
     }
 
     /// A chip estimator left alone by a flat one that ended early has until the kick settles
-    /// to come up with a fit, and that fit has to be better than the flat one was. What
+    /// to come up with a chip, and its fit has to be better than the flat one was. What
     /// comes off a robot can always be fitted as some chip, but not well.
-    fn judge_chip_alone(&mut self, settled: bool) {
+    fn judge_chip_alone(&mut self, settled: bool, cfg: &chip::ChipCfg) {
         let Some(bar) = self.flat_ended else {
             return;
         };
-        let lost = match self.fit(Kind::Chip) {
-            Some(fit) => fit.error >= bar,
-            None => settled,
-        };
+        let is_chip = self.chip.is_some_and(|chip| chip.is_chip(cfg));
+        let lost = self.fit(Kind::Chip).is_some_and(|fit| fit.error >= bar) || (settled && !is_chip);
         if lost {
             self.chip = None;
         }
@@ -359,9 +357,7 @@ impl Kicks {
         let error = |fit: Option<&KickFit>| fit.map(|fit| fit.error);
         let (flat, chip_fit) = (error(self.fit(Kind::Flat)), error(self.fit(Kind::Chip)));
         // The hop of a flat kick fits a chip better too.
-        let is_chip = self.best == Some(Kind::Chip)
-            || self.chip.as_ref().is_some_and(|chip| chip.is_high(&ctx.cfg.chip));
-        let chip = chip_fit.filter(|_| is_chip);
+        let chip = chip_fit.filter(|_| self.chip.is_some_and(|chip| chip.is_chip(&ctx.cfg.chip)));
         let of = |kind| match kind {
             Kind::Flat => flat,
             Kind::Chip => chip,
@@ -385,6 +381,11 @@ impl Kicks {
             self.best = Some(better);
         }
         let best = self.best?;
+        if best == Kind::Chip
+            && let Some(chip) = &mut self.chip
+        {
+            chip.believe();
+        }
         let fit = *self.fit(best)?;
 
         if ctx.time - self.last_kick > ctx.cfg.settle_time {
@@ -670,7 +671,8 @@ mod tests {
             assert_eq!(chips > 0, believed, "{height} mm");
         }
 
-        // More detections bring the height of a chip down below that. It stays a chip.
+        // More detections bring the height of a chip down below that. It stays a chip, also
+        // after a frame in which nothing fitted.
         let fit = |height, error| KickFit {
             kick: at_height(height),
             time: START,
@@ -678,13 +680,17 @@ mod tests {
             solver: Solver::default(),
         };
         let mut kicks = Kicks { last_kick: START, ..Default::default() };
-        let mut choose = |height| {
-            kicks.flat = Some(FlatEstimator::with_fit(fit(0.0, 10.0)));
-            kicks.chip = Some(ChipEstimator::with_fit(fit(height, 1.0)));
+        kicks.flat = Some(FlatEstimator::with_fit(fit(0.0, 10.0)));
+        kicks.chip = Some(ChipEstimator::default());
+        let mut choose = |height: Option<f32>| {
+            kicks.chip.as_mut().unwrap().set_fit(height.map(|height| fit(height, 1.0)));
             kicks.choose(&world.at(1));
             kicks.best()
         };
-        assert_eq!([70.0, 80.0, 70.0].map(&mut choose), [Kind::Flat, Kind::Chip, Kind::Chip].map(Some));
+        assert_eq!(
+            [Some(70.0), Some(80.0), Some(70.0), None, Some(70.0)].map(&mut choose),
+            [Kind::Flat, Kind::Chip, Kind::Chip, Kind::Flat, Kind::Chip].map(Some)
+        );
     }
 
     #[test]
@@ -705,6 +711,29 @@ mod tests {
             };
             kicks.choose(&world.at(frame));
             assert_eq!((kicks.best(), kicks.chip.is_some()), (Some(Kind::Flat), kept), "{frame} {error}");
+        }
+    }
+
+    #[test]
+    fn a_hop_that_ends_at_a_robot_is_given_up_once_the_kick_has_settled() {
+        let world = World::new();
+        for (climb, kept) in [(500.0, false), (2000.0, true)] {
+            let fit = KickFit {
+                kick: chip(Vec2::ZERO, Vec3::new(3000.0, 0.0, climb)),
+                time: START,
+                error: 1.0,
+                solver: Solver::default(),
+            };
+            let alone = Kicks {
+                chip: Some(ChipEstimator::with_fit(fit)),
+                flat_ended: Some(10.0),
+                ..Default::default()
+            };
+            for settled in [false, true] {
+                let mut kicks = alone;
+                kicks.judge_chip_alone(settled, &world.cfg.chip);
+                assert_eq!(kicks.chip.is_some(), kept || !settled, "{climb} mm/s, settled {settled}");
+            }
         }
     }
 

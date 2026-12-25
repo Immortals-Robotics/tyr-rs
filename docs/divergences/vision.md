@@ -583,8 +583,10 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
   limit, three of them about 90 mm high, and two hops of 55 mm that TIGERs' tracker has off
   the ground too are not published. A chip once believed is followed down whatever its height.
 - Test: `vision::kick::tests::the_hop_of_a_flat_kick_is_not_a_chip`,
-  `vision::kick::tests::a_low_chip_that_fits_worse_is_given_up_once_the_kick_has_settled`
-- Parity: chips under 75 mm are published on the ground, with the velocity of the flat fit.
+  `vision::kick::tests::a_low_chip_that_fits_worse_is_given_up_once_the_kick_has_settled`,
+  `vision::kick::tests::a_hop_that_ends_at_a_robot_is_given_up_once_the_kick_has_settled`
+- Parity: chips under 75 mm are published on the ground, with the velocity of the flat fit, or
+  of the trackers once that fit has ended.
 
 ### Choosing between known and estimated kick position
 - Kind: design
@@ -642,7 +644,7 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
   published on the ground for its whole flight: in about a quarter of simulated chips over a
   defender (Rust with the C# rule).
 - What Rust does: until `settle_time` (0.5 s) after the kick, a flat estimator that is done
-  goes alone. The chip estimator has until then to come up with a fit, and that fit must be
+  goes alone. The chip estimator has until then to come up with a chip, and its fit must be
   better than the flat one was when it ended: what comes off a robot can always be fitted as
   some chip, but not well. Flat kicks into a robot are published as a flight no more often
   than with the C# rule (3 of 148 simulated, both ways).
@@ -741,7 +743,7 @@ Questions for whoever tunes vision on the field. None of them blocks the port.
   at. The game controller's ball placement position would be a hint, but vision does not see
   the referee.
 - **A chip fit with nothing to compare it with.** When no flat fit is followed, any chip fit
-  under `chip.max_error` (100 mm) is believed, and a ball that comes off a robot, a wall or
+  under `chip.max_error` (100 mm) that rises by `chip.min_height` is believed, and a ball that comes off a robot, a wall or
   the goal net gives such fits. The second review counted a flight in about half of simulated
   flat shots across the goal line, as with the C# rule. While a false chip flies, new kicks
   are ignored. A limit on what a chip can be (speed, angle, where it lands) is the next step,
@@ -786,7 +788,9 @@ What they leave open:
 - **Flights shorter than 0.1 s.** 2 in the 2026 division A match and 7 in 2023. Two or three
   are pieces of a real chip whose fit fails for a frame. In the others the first fits, to
   eight or nine detections, are of a chip of 100 to 200 mm, and the next detections take it
-  back. Waiting for those would show every real chip 20 to 30 ms later.
+  back. Waiting for those would show every real chip 20 to 30 ms later. One such fit is enough:
+  with 1 mm of noise 46 of 200 simulated hops of 40 mm are still taken for a chip, and mostly
+  stay one (all 200 without the limit).
 - **The height of a chip in one camera** is a tenth to a fifth short of what two cameras
   give, and the ball lands 50 ms early (`clips::either_camera_alone_sees_the_same_chip`). The
   published ball is within 6 mm of its image in that camera, so it is what the camera's
