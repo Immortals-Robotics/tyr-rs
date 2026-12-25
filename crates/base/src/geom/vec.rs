@@ -47,23 +47,27 @@ impl Vec2Ext for Vec2 {
     }
 }
 
-/// The point closest to `reference`, or `None` when there are no points.
+/// The point closest to `reference`. Points with NaN are passed over, and `None` is the answer
+/// when none are left.
 pub fn nearest_to(reference: Vec2, points: &[Vec2]) -> Option<Vec2> {
     let distance = |p: &Vec2| p.distance_squared(reference);
-    points.iter().copied().min_by(|a, b| distance(a).total_cmp(&distance(b)))
+    let real = points.iter().copied().filter(|p| !distance(p).is_nan());
+    real.min_by(|a, b| distance(a).total_cmp(&distance(b)))
 }
 
-/// The point farthest from `reference`, or `None` when there are no points.
+/// The point farthest from `reference`, otherwise like [`nearest_to`].
 pub fn farthest_from(reference: Vec2, points: &[Vec2]) -> Option<Vec2> {
     let distance = |p: &Vec2| p.distance_squared(reference);
-    points.iter().copied().max_by(|a, b| distance(a).total_cmp(&distance(b)))
+    let real = points.iter().copied().filter(|p| !distance(p).is_nan());
+    real.max_by(|a, b| distance(a).total_cmp(&distance(b)))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::testing::{Rand, assert_near};
+    use super::super::testing::{assert_near, point};
     use super::*;
     use crate::math::PI;
+    use crate::rng::Rng;
 
     #[test]
     fn directions() {
@@ -96,10 +100,10 @@ mod tests {
         assert_near(Vec2::new(2.0, 0.0).rotated(Angle::QUARTER_TURN), Vec2::new(0.0, 2.0), 1e-6);
         assert_eq!(Vec2::ZERO.rotated(Angle::from_deg(30.0)), Vec2::ZERO);
         let seed = 1;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..2000 {
-            let v = rand.point(6000.0);
-            let angle = Angle::from_rad(rand.range(-PI, PI));
+            let v = point(&mut rng, 6000.0);
+            let angle = Angle::from_rad(rng.range(-PI, PI));
             let turned = v.rotated(angle);
             assert!((turned.length() - v.length()).abs() < 0.01, "seed {seed} {v} {angle}");
             assert_near(turned.rotated(-angle), v, 0.01);
@@ -125,5 +129,11 @@ mod tests {
         assert_eq!(farthest_from(Vec2::ZERO, &points), Some(points[2]));
         assert_eq!(nearest_to(Vec2::ZERO, &[]), None);
         assert_eq!(farthest_from(Vec2::ZERO, &[]), None);
+        // A point with NaN is no point, and nothing is near or far from NaN.
+        let with_nan = [Vec2::NAN, points[0], -Vec2::NAN, points[2], Vec2::new(0.0, f32::NAN)];
+        assert_eq!(nearest_to(Vec2::ZERO, &with_nan), Some(points[0]));
+        assert_eq!(farthest_from(Vec2::ZERO, &with_nan), Some(points[2]));
+        assert_eq!(nearest_to(Vec2::NAN, &points), None);
+        assert_eq!(farthest_from(Vec2::NAN, &points), None);
     }
 }

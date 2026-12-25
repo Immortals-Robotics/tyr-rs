@@ -18,7 +18,6 @@
 //! fields: u16 count, then per field: text name, u32 offset, node
 //! ```
 
-use base::ids::MAX_ROBOTS;
 use base::schema::{FieldDesc, Kind, Record, TypeDesc};
 
 /// An owned [`TypeDesc`]. One that came from [`Schema::parse`] is consistent: every part
@@ -201,11 +200,11 @@ impl Schema {
             SchemaKind::F32 => Value::F32(f32::read(bytes)?),
             SchemaKind::F64 => Value::F64(f64::read(bytes)?),
             SchemaKind::Struct(fields) => match robot_array(&self.name, fields) {
-                Some(elem) => {
+                Some((elem, len)) => {
                     let (present, slots) = bytes.split_at_checked(2)?;
                     let present = u16::read(present)?;
                     // An absent slot is zeros, which need not be a value of the type.
-                    let robots = (0..MAX_ROBOTS).filter(|id| present & (1 << id) != 0);
+                    let robots = (0..len).filter(|id| present & (1 << id) != 0);
                     let robots = robots.map(|id| {
                         let slot = slots.get(id * elem.size..(id + 1) * elem.size)?;
                         Some((id, elem.decode(slot)?))
@@ -252,14 +251,15 @@ fn decode_fields<'a>(fields: &'a [Field], bytes: &'a [u8]) -> Option<Vec<(&'a st
         .collect()
 }
 
-/// The element type when this is the description of a `base` `RobotArray`.
-fn robot_array<'a>(name: &str, fields: &'a [Field]) -> Option<&'a Schema> {
+/// The element type and the slots when this is the description of a `base` `RobotArray`. The
+/// build that wrote it may have had room for another number of robots than this one.
+fn robot_array<'a>(name: &str, fields: &'a [Field]) -> Option<(&'a Schema, usize)> {
     match fields {
         [present, items]
             if name == "RobotArray" && present.ty.kind == SchemaKind::U16 && items.offset == 2 =>
         {
             match &items.ty.kind {
-                SchemaKind::Array { elem, len: MAX_ROBOTS } => Some(elem),
+                SchemaKind::Array { elem, len } if *len <= u16::BITS as usize => Some((elem, *len)),
                 _ => None,
             }
         }
@@ -500,6 +500,30 @@ mod tests {
         );
         assert_eq!(value.field("nothing"), None);
         assert_eq!(schema.decode(&bytes[1..]), None);
+    }
+
+    #[test]
+    fn a_robot_array_of_a_build_with_fewer_robots_decodes() {
+        const SLOTS: usize = 12;
+        static ITEMS: TypeDesc = TypeDesc {
+            name: "array",
+            size: SLOTS * Role::SIZE,
+            kind: Kind::Array { elem: Role::DESC, len: SLOTS },
+        };
+        static OLD: TypeDesc = TypeDesc {
+            name: "RobotArray",
+            size: 2 + SLOTS * Role::SIZE,
+            kind: Kind::Struct(&[
+                FieldDesc { name: "present", offset: 0, ty: u16::DESC },
+                FieldDesc { name: "items", offset: 2, ty: &ITEMS },
+            ]),
+        };
+        let mut bytes = [0; 2 + SLOTS * Role::SIZE];
+        bytes[0] = 1 << 2;
+        Role::Idle.write(&mut bytes[2 + 2 * Role::SIZE..][..Role::SIZE]);
+        let schema = Schema::parse(&describe(&OLD)).unwrap();
+        let idle = Value::Enum { variant: "Idle", fields: vec![] };
+        assert_eq!(schema.decode(&bytes), Some(Value::Robots(vec![(2, idle)])));
     }
 
     #[test]

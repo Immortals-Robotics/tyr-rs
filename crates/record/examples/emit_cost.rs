@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use base::{Timestamp, Vec2};
 use record::buffer::{Buffer, Filter, Override};
-use record::item::{Body, decode};
+use record::item::Sites;
 use record::sink::{Context, install};
 use record::{Color, draw, log, plot};
 
@@ -40,11 +40,9 @@ fn main() {
     println!("enabled log      {:5.2} ns", cost(&mut buffer, |i| log::info!("robot {} lost", black_box(i))));
     println!("disabled log     {:5.2} ns", cost(&mut buffer, |i| log::debug!("robot {} lost", black_box(i))));
 
-    cost(&mut buffer, circle);
-    let off: Vec<_> = decode(buffer.as_bytes())
-        .filter(|item| matches!(item.body, Body::Site(_)))
-        .map(|item| Override { site: item.site, enabled: false })
-        .collect();
+    let mut sites = Sites::default();
+    sites.add(buffer.sites());
+    let off: Vec<_> = sites.iter().map(|(site, _)| Override { site, enabled: false }).collect();
     buffer.filter = Filter::new(&off);
     println!("disabled circle  {:5.2} ns", cost(&mut buffer, circle));
 
@@ -58,5 +56,6 @@ fn main() {
         let _guard = install(&mut buffer, CTX);
     }
     println!("clear and install {:4.1} ns", start.elapsed().as_nanos() as f64 / TICKS as f64);
-    println!("item sizes: circle 32 B, plot 18 B, log 8 B + text, site 16 B + name + path");
+    println!("item sizes: circle 32 B, plot 18 B, log 8 B + text");
+    println!("once per thread and site: 16 B + name + path");
 }

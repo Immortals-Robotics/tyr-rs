@@ -57,7 +57,8 @@ pub struct Move {
     /// computes `a * speed + b` with the speed in m/s and drops the fraction.
     pub kick: u8,
     /// Chip strength, 0 to 100, after the per-robot calibration. 0 is no chip. TyrSharp computes
-    /// `a * power + b` with a power from 0 to 150 that is not a speed. Never sent with `kick`.
+    /// `a * power + b` with a power from 0 to 150 that is not a speed. The caller sets at most
+    /// one of `kick` and `chip`; the encoder does not check.
     pub chip: u8,
 }
 
@@ -70,8 +71,10 @@ impl Frame {
         if let Frame::Move(_) = self { MOVE_LEN } else { SHORT_LEN }
     }
 
-    /// Panics when the robot id is above 15: 25 would be the heartbeat address. Kick and chip are
-    /// limited to 100.
+    /// Panics when the robot id is above 15: 25 would be the heartbeat address.
+    ///
+    /// The limits on kick and chip live in `io::convert`, for both links. Here they are only kept
+    /// within the 100 that the format allows. A motion is sent as given if it fits.
     pub fn encode(&self, out: &mut [u8]) -> usize {
         let short = |out: &mut [u8], address, command| {
             out[..SHORT_LEN].fill(0);
