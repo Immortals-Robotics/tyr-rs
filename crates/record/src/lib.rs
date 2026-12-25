@@ -7,11 +7,15 @@
 
 // Emitting.
 pub mod buffer;
+pub mod color;
 pub mod draw;
 pub mod item;
 pub mod log;
 pub mod plot;
 pub mod sink;
+
+pub use color::{Color, Style};
+pub use sink::layer;
 
 // Storing.
 pub mod reader;
