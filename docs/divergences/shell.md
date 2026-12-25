@@ -104,7 +104,7 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
   are left with whatever they were last told.
 - What Rust does: Ctrl+C, a termination request and a closed terminal only set a flag, and
   `halt_all` builds the commands that the driver sends before it exits. (The driver comes with
-  the next change.)
+  the next change.) The third such signal ends the process without a halt, for when it hangs.
 - Test: `tyr::safety::tests::the_final_halt_reaches_every_robot`,
   `tyr/tests/signals.rs`
 - Parity: none.
