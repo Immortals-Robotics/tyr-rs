@@ -8,6 +8,7 @@ use base::ids::TeamColor;
 use base::msg::GameState;
 use base::time::Duration;
 use jobs::Jobs;
+use sim::{Realism, SimConfig};
 use soccer::role::Role;
 use tyr::simdrive::{
     Event, RefereeOrder, Run, START, Scenario, events, hash, line_up, panics, start, step, truth,
@@ -17,9 +18,8 @@ const YELLOW: TeamColor = TeamColor::Yellow;
 
 const NORMAL_START: Duration = Duration::from_secs(6);
 
-fn kickoff(seed: u64) -> Scenario {
+fn kickoff(seed: u32) -> Scenario {
     Scenario {
-        seed,
         division: Division::B,
         robots: line_up(Division::B, 6),
         referee: vec![
@@ -29,7 +29,7 @@ fn kickoff(seed: u64) -> Scenario {
             (NORMAL_START, RefereeOrder::NormalStart),
         ],
         duration: Duration::from_secs(20),
-        ..Scenario::default()
+        ..Scenario::seeded(seed)
     }
 }
 
@@ -146,4 +146,17 @@ fn the_same_game_comes_out_the_same() {
     assert_eq!(first, again);
     let (_, other) = play(&kickoff(3));
     assert_ne!(first.hash, other.hash);
+}
+
+/// Prevents: a test that plays many seeds without noise plays one game many times.
+#[test]
+fn the_planners_have_a_seed_of_their_own() {
+    let game = |scenario: Scenario| {
+        let sim = SimConfig { realism: Realism::none(), ..SimConfig::default() };
+        play(&Scenario { sim, duration: Duration::from_secs(8), ..scenario }).1
+    };
+    let first = game(kickoff(1));
+    // The same simulator, which draws a little also without noise.
+    let other = game(Scenario { seed: 1, ..kickoff(2) });
+    assert_ne!(other.travelled, first.travelled);
 }

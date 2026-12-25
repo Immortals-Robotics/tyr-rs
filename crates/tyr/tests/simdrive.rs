@@ -52,7 +52,6 @@ fn somewhere(rng: &mut Rng, half: Vec2) -> Vec2 {
 /// Six a side with every kind of noise, a referee, and a person who sends all robots about.
 fn a_game(seed: u64) -> Scenario {
     Scenario {
-        seed,
         division: Division::B,
         robots: line_up(Division::B, 6),
         referee: vec![
@@ -64,7 +63,7 @@ fn a_game(seed: u64) -> Scenario {
             (ms(2300), RefereeOrder::ForceStart),
         ],
         duration: Duration::from_secs(3),
-        ..Scenario::default()
+        ..Scenario::seeded(seed as u32)
     }
 }
 
@@ -193,13 +192,12 @@ fn a_robot_that_is_sent_somewhere_gets_there() {
         for positive in TeamColor::BOTH {
             let mut from = [Vec2::ZERO; 2];
             let mut scenario = Scenario {
-                seed,
                 ball: None,
                 referee: vec![
                     (Duration::ZERO, RefereeOrder::PositiveHalf(positive)),
                     (Duration::ZERO, RefereeOrder::ForceStart),
                 ],
-                ..Scenario::default()
+                ..Scenario::seeded(seed as u32)
             };
             for team in TeamColor::BOTH {
                 let i = team.index();
@@ -305,7 +303,7 @@ fn the_game_follows_the_script() {
         }
         let mut referee: Vec<_> = script.iter().map(|&(time, order, _)| (time, order)).collect();
         referee.reverse();
-        let mut run = begin(&Scenario { seed, referee, duration: ms(4000), ..Scenario::default() });
+        let mut run = begin(&Scenario { referee, duration: ms(4000), ..Scenario::seeded(seed as u32) });
         while step(&mut run) {
             let due = script.iter().rev().find(|(time, ..)| START + *time <= run.now);
             let expected = due.map_or(GameState::Unknown, |&(_, _, state)| state);
@@ -444,7 +442,7 @@ fn the_stack_sees_what_is_on_the_field() {
         let mut rng = Rng::new(seed);
         let ball = somewhere(&mut rng, Vec2::new(300.0, 300.0)) + Vec2::new(0.0, 2700.0);
         let robots = line_up(Division::A, 11);
-        let mut run = begin(&Scenario { seed, robots, ball: Some(ball), ..Scenario::default() });
+        let mut run = begin(&Scenario { robots, ball: Some(ball), ..Scenario::seeded(seed as u32) });
         run_to(&mut run, ms(300));
         let world = run.headless.world.frame;
         assert_eq!((world.field.length, world.field.width), (12000.0, 9000.0));
@@ -497,7 +495,7 @@ fn a_field_can_be_without_a_ball() {
 fn feedback_does_not_outlast_the_robot_or_the_radio() {
     testkit::for_seeds(3, |seed| {
         let robots = line_up(Division::A, 4);
-        let mut run = begin(&Scenario { seed, robots, ..Scenario::default() });
+        let mut run = begin(&Scenario { robots, ..Scenario::seeded(seed as u32) });
         let heard = |run: &Run| run.feedback.each_ref().map(|feedback| feedback.robots.mask());
         run_to(&mut run, ms(500));
         assert_eq!(heard(&run), [0b1111; 2]);

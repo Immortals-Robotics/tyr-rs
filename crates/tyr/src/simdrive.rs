@@ -1,8 +1,9 @@
 //! The in-process driver: the simulator and the stack in one loop on virtual time.
 //!
 //! No sockets, no threads and no clock, so a run is as fast as the machine allows and the same
-//! [`Scenario`] gives the same run on the same binary, bit for bit. Everything random comes from
-//! [`Scenario::seed`]; the stack draws no random numbers of its own yet.
+//! [`Scenario`] gives the same run on the same binary, bit for bit. Two seeds decide everything random:
+//! [`Scenario::seed`] what the simulator does, and `cfg.shell.seed` the planners of both teams.
+//! [`Scenario::seeded`] sets both.
 //!
 //! ```no_run
 //! use base::{Duration, TeamColor};
@@ -112,7 +113,7 @@ const FEEDBACK_AGE: Duration = Duration::from_millis(300);
 /// played by the real modules, and 10 s.
 #[derive(Clone, Debug)]
 pub struct Scenario {
-    /// Replaces the seed in `sim`.
+    /// Of the simulator; it replaces the one in `sim`. The stack has its own, `cfg.shell.seed`.
     pub seed: u64,
     /// Which teams our stack plays, by [`TeamColor::index`]. The robots of another team stand still.
     pub play: [bool; 2],
@@ -151,6 +152,15 @@ impl Default for Scenario {
             duration: Duration::from_secs(10),
             modules: Modules::Real,
         }
+    }
+}
+
+impl Scenario {
+    /// The default with `seed` for the simulator and for the stack.
+    pub fn seeded(seed: u32) -> Self {
+        let mut scenario = Self { seed: seed.into(), ..Self::default() };
+        scenario.cfg.shell.seed = seed;
+        scenario
     }
 }
 
