@@ -4,13 +4,26 @@
 
 mod common;
 
-use base::msg::GameState;
 use base::msg::raw::{Command, Referee, SourceTime, Stage};
+use base::msg::{GameState, PenaltyPhase};
 use base::{RobotId, TeamColor, Vec2};
 use common::{BLUE, Match, PACKET_PERIOD, YELLOW, ms};
 
 const KICKOFF: GameState = GameState::Kickoff { team: BLUE, ready: true };
 const FREE_KICK: GameState = GameState::FreeKick { team: YELLOW };
+
+fn penalty(phase: PenaltyPhase) -> GameState {
+    GameState::Penalty { team: YELLOW, phase }
+}
+
+/// A match in which yellow may take a penalty.
+fn penalty_kick() -> Match {
+    let mut game = Match::new();
+    game.command(Command::Stop);
+    assert_eq!(game.command(Command::PreparePenalty { team: YELLOW }), penalty(PenaltyPhase::Prepare));
+    assert_eq!(game.command(Command::NormalStart), penalty(PenaltyPhase::Ready));
+    game
+}
 
 /// A match in which blue may take its kickoff.
 fn kickoff() -> Match {
@@ -45,8 +58,9 @@ fn every_command_leads_to_its_state() {
         assert_eq!(prepared, GameState::Kickoff { team, ready: false });
         assert_eq!(game.command(Command::NormalStart), GameState::Kickoff { team, ready: true });
         let prepared = game.command(Command::PreparePenalty { team });
-        assert_eq!(prepared, GameState::Penalty { team, ready: false });
-        assert_eq!(game.command(Command::NormalStart), GameState::Penalty { team, ready: true });
+        assert_eq!(prepared, GameState::Penalty { team, phase: PenaltyPhase::Prepare });
+        let ready = GameState::Penalty { team, phase: PenaltyPhase::Ready };
+        assert_eq!(game.command(Command::NormalStart), ready);
     }
 }
 
@@ -193,19 +207,48 @@ fn no_countdown_is_not_time_up() {
 /// it into normal play once the ball has moved or the countdown is at 0.
 #[test]
 fn a_penalty_ends_with_the_next_command() {
-    let mut game = Match::new();
-    game.command(Command::Stop);
-    game.command(Command::PreparePenalty { team: YELLOW });
-    let penalty = GameState::Penalty { team: YELLOW, ready: true };
-    let begin = game.now;
-    assert_eq!(game.command(Command::NormalStart), penalty);
+    let mut game = penalty_kick();
     game.run(ms(500));
+    assert_eq!(game.game(), penalty(PenaltyPhase::Ready));
     game.move_ball(Vec2::new(4000.0, 0.0));
+    let kicked = game.now;
     game.run(ms(12_000));
     assert!(game.out.action_time_left.unwrap() < ms(0));
-    assert_eq!(game.game(), penalty);
-    assert_eq!(game.out.since, begin);
+    assert_eq!(game.game(), penalty(PenaltyPhase::InPlay));
+    assert_eq!(game.out.since, kicked + game.cfg.ball_moved_hold);
     assert_eq!(game.command(Command::Stop), GameState::Stop);
+}
+
+/// Rules 5.3.5 and 5.4: the keeper may leave its line once the ball has moved 0.05 m. The
+/// ball is measured from the normal start, as for a kickoff.
+#[test]
+fn the_ball_of_a_penalty_is_in_play_when_it_has_moved() {
+    for (moved, phase) in [(49.0, PenaltyPhase::Ready), (51.0, PenaltyPhase::InPlay)] {
+        let mut game = Match::new();
+        game.command(Command::PreparePenalty { team: YELLOW });
+        game.move_ball(Vec2::new(500.0, 0.0));
+        game.run(ms(500));
+        assert_eq!(game.game(), penalty(PenaltyPhase::Prepare), "the ball is put on its mark");
+        game.command(Command::NormalStart);
+        game.move_ball(Vec2::new(0.0, moved));
+        game.run(ms(500));
+        assert_eq!(game.game(), penalty(phase), "{moved} mm");
+    }
+}
+
+/// A kicker that does not shoot leaves the keeper on its line: the time puts no ball in
+/// play, with a countdown or without one. The game controller stops the penalty.
+#[test]
+fn time_does_not_put_the_ball_of_a_penalty_in_play() {
+    for countdown in [true, false] {
+        let mut game = Match::new();
+        game.countdown = countdown;
+        game.command(Command::PreparePenalty { team: YELLOW });
+        let begin = game.now;
+        game.command(Command::NormalStart);
+        game.run(ms(12_000));
+        assert_eq!((game.game(), game.out.since), (penalty(PenaltyPhase::Ready), begin));
+    }
 }
 
 /// The game controller sends one packet with the goal as its command and a new counter, and
@@ -224,6 +267,31 @@ fn a_goal_changes_nothing() {
     assert!(goal.action_time_left.unwrap() > ms(4000), "a free kick given again would not time out");
     game.run(ms(200));
     assert_eq!(game.game(), GameState::Running, "the free kick is not given again");
+}
+
+/// The one packet of the goal can be lost. Then the normal start that was in force comes
+/// under the next counter, and it starts nothing.
+#[test]
+fn a_normal_start_said_again_starts_nothing() {
+    let mut in_play = kickoff();
+    let mut shot = penalty_kick();
+    for game in [&mut in_play, &mut shot] {
+        game.move_ball(Vec2::new(500.0, 0.0));
+        game.run(ms(200));
+    }
+    assert_eq!(in_play.game(), GameState::Running);
+    assert_eq!(shot.game(), penalty(PenaltyPhase::InPlay));
+
+    for mut game in [in_play, shot] {
+        let (before, now) = (game.out, game.gc_time(game.now));
+        let packet = game.packet.as_mut().unwrap();
+        packet.command_counter += 1;
+        packet.command_time = now;
+        assert!(packet.action_time_left.unwrap() > ms(9000), "a kick started again would not time out");
+        game.move_ball(Vec2::new(500.0, 0.0));
+        game.run(ms(200));
+        assert_eq!((game.game(), game.out.since), (before.game, before.since));
+    }
 }
 
 /// When the goal is the first thing we hear, the command after it still counts.
@@ -281,6 +349,13 @@ fn a_normal_start_out_of_nowhere_waits_for_its_kick() {
     game.tick_with(&[Referee { action_time_left: Some(-ms(180_000)), ..late }]);
     assert_eq!(game.game(), GameState::Running);
 
+    // A game controller that does not count: our own limit.
+    let mut game = Match::new();
+    game.countdown = false;
+    assert_eq!(game.command(Command::NormalStart), GameState::Stop);
+    let waited = game.run_until(GameState::Running, ms(11_000)).expect("the time runs out");
+    assert!(waited >= game.cfg.kick_timeout - ms(100), "{waited}");
+
     // In a shootout it is a penalty, and only a command ends that.
     let mut game = Match::new();
     game.packet = Some(Referee { stage: Some(Stage::PenaltyShootout), ..Default::default() });
@@ -297,7 +372,7 @@ fn a_silent_game_controller_is_no_referee() {
     game.command(Command::ForceStart);
     let packet = game.packet.take();
     let silence = game.cfg.silence_timeout;
-    let waited = game.run_until(GameState::Unknown, ms(5_000)).expect("the silence is noticed");
+    let waited = game.run_until(GameState::Lost, ms(5_000)).expect("the silence is noticed");
     // The last packet came up to one period before the silence began.
     assert!((silence - PACKET_PERIOD..=silence + game.tick_period).contains(&waited), "{waited}");
     assert_eq!(game.out.action_time_left, None);
@@ -314,19 +389,20 @@ fn a_silent_game_controller_is_no_referee() {
 /// that was taken a second time.
 #[test]
 fn a_gap_loses_nothing_when_the_command_is_the_same_after_it() {
-    let mut penalty = Match::new();
-    penalty.command(Command::PreparePenalty { team: BLUE });
-    penalty.command(Command::NormalStart);
+    let mut shot = penalty_kick();
+    shot.move_ball(Vec2::new(500.0, 0.0));
+    shot.run(ms(200));
+    assert_eq!(shot.game(), penalty(PenaltyPhase::InPlay));
     let mut taken = free_kick();
     taken.move_ball(Vec2::new(500.0, 0.0));
     taken.run(ms(200));
     assert_eq!(taken.game(), GameState::Running);
 
-    for mut game in [penalty, kickoff(), free_kick(), taken] {
+    for mut game in [penalty_kick(), shot, kickoff(), free_kick(), taken] {
         let before = game.game();
         let packet = game.packet.take();
         game.run(game.cfg.silence_timeout + ms(100));
-        assert_eq!(game.game(), GameState::Unknown);
+        assert_eq!(game.game(), GameState::Lost);
         game.packet = packet;
         game.run(PACKET_PERIOD);
         assert_eq!(game.game(), before);
@@ -341,7 +417,7 @@ fn the_ball_is_watched_through_a_gap() {
     game.run(game.cfg.silence_timeout + ms(100));
     game.move_ball(Vec2::new(700.0, 0.0));
     game.run(ms(200));
-    assert_eq!(game.game(), GameState::Unknown);
+    assert_eq!(game.game(), GameState::Lost);
     game.packet = packet;
     game.run(PACKET_PERIOD);
     assert_eq!(game.game(), GameState::Running);
@@ -471,6 +547,24 @@ fn a_lost_ball_is_not_a_kicked_ball() {
     assert!(game.run_until(GameState::Running, ms(200)).is_some());
 }
 
+/// A ball that a robot or a person covers while it is placed is held where vision last saw
+/// it. Where it shows up again is where the kick starts from, not how far it was kicked.
+#[test]
+fn a_kick_is_measured_between_places_the_ball_was_seen_at() {
+    let mut game = Match::new();
+    game.command(Command::Stop);
+    game.ball_seen = false;
+    game.run(ms(300));
+    game.command(Command::FreeKick { team: YELLOW });
+    game.run(ms(300));
+    game.move_ball(Vec2::new(300.0, 0.0));
+    game.ball_seen = true;
+    game.run(ms(1000));
+    assert_eq!(game.game(), FREE_KICK, "it shows up 300 mm from where it was lost");
+    game.move_ball(Vec2::new(60.0, 0.0));
+    assert!(game.run_until(GameState::Running, ms(200)).is_some());
+}
+
 /// The game controller sends on every network interface it has, so an old packet can come
 /// by a longer way after a newer one.
 #[test]
@@ -539,6 +633,17 @@ fn a_command_given_again_starts_its_kick_again() {
     assert_eq!(game.game(), FREE_KICK, "80 mm from the first place, 40 from the second");
 }
 
+/// A state that a command brings began when its packet came, which is before the tick.
+#[test]
+fn since_is_when_the_packet_came() {
+    let mut game = Match::new();
+    game.command(Command::Stop);
+    let arrival = game.now - ms(3);
+    let halt = Referee { command: Command::Halt, command_counter: 1, ..game.packet.unwrap() };
+    game.tick_with(&[Referee { arrival, sent: game.gc_time(arrival), ..halt }]);
+    assert_eq!((game.game(), game.out.since), (GameState::Halt, arrival));
+}
+
 /// The shell stamps a packet on its receive thread, which can be a moment after the tick
 /// took its own time.
 #[test]
@@ -547,4 +652,21 @@ fn since_is_never_after_the_tick() {
     let now = game.now;
     game.tick_with(&[Referee { arrival: now + ms(3), ..Default::default() }]);
     assert_eq!((game.game(), game.out.since), (GameState::Halt, now));
+}
+
+/// A tick that comes late can find packets older than the silence limit. They count, but
+/// the referee is lost, and that began now.
+#[test]
+fn the_referee_is_lost_from_the_tick_that_finds_it_so() {
+    let mut game = Match::new();
+    game.command(Command::Stop);
+    let arrival = game.now;
+    let halt = Referee { command: Command::Halt, command_counter: 1, ..game.packet.unwrap() };
+    game.now += ms(2000);
+    let now = game.now;
+    game.tick_with(&[Referee { arrival, sent: game.gc_time(arrival), ..halt }]);
+    assert_eq!((game.game(), game.out.since), (GameState::Lost, now));
+    let back = game.now;
+    game.tick_with(&[Referee { arrival: back, sent: game.gc_time(back), ..halt }]);
+    assert_eq!((game.game(), game.out.since), (GameState::Halt, back));
 }

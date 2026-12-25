@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::PathBuf;
 
 use base::msg::raw::{Command, Referee};
-use base::msg::{BallState, GameState, RefereeState, TickInfo};
+use base::msg::{BallState, GameState, PenaltyPhase, RefereeState, TickInfo};
 use base::{Duration, TeamColor, Timestamp, Vec2, Vec3};
 use io::gamelog::{self, MessageType, Reader};
 use proto::Message as _;
@@ -21,11 +21,10 @@ enum End {
     BallMoved,
     TimeRanOut,
     NextCommand,
-    Silence,
     LogEnded,
 }
 
-/// A kickoff or free kick.
+/// A kickoff, free kick or penalty.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Kick {
     /// The state in which the kick may be taken, with the team that takes it.
@@ -41,6 +40,8 @@ struct Summary {
     referee_packets: usize,
     /// Referee and tracker packets that could not be read.
     bad_packets: usize,
+    /// Referee packets that were sent before one that came earlier.
+    late_packets: usize,
     tracker_frames: usize,
     without_countdown: usize,
     /// Between good referee packets, shortest first.
@@ -62,7 +63,7 @@ impl fmt::Display for Summary {
             self.referee_packets, self.without_countdown
         )?;
         writeln!(f, "tracker frames: {}", self.tracker_frames)?;
-        writeln!(f, "bad packets: {}", self.bad_packets)?;
+        writeln!(f, "bad packets: {}, late packets: {}", self.bad_packets, self.late_packets)?;
         if let (Some(median), Some(max)) =
             (self.intervals.get(self.intervals.len() / 2), self.intervals.last())
         {
@@ -92,9 +93,10 @@ fn replay<R: Read>(mut log: Reader<R>) -> Summary {
     let mut summary = Summary::default();
     let mut tracker: Option<String> = None;
     let mut ball = None;
+    // The newest packet the module took in, and the newest command that is not a goal.
     let mut heard: Option<Referee> = None;
-    // As in the module: `None` before the first packet and after a silence.
     let mut command = None;
+    let mut last_packet = None;
     let mut open: Option<Kick> = None;
     let mut index = 0;
     let mut last = None;
@@ -119,8 +121,7 @@ fn replay<R: Read>(mut log: Reader<R>) -> Summary {
                 };
                 summary.referee_packets += 1;
                 summary.without_countdown += usize::from(packet.action_time_left.is_none());
-                summary.intervals.extend(heard.map(|heard| now - heard.arrival));
-                heard = Some(packet);
+                summary.intervals.extend(last_packet.replace(now).map(|last| now - last));
                 Some(packet)
             }
             MessageType::Tracker => {
@@ -150,38 +151,54 @@ fn replay<R: Read>(mut log: Reader<R>) -> Summary {
         index += 1;
         last = Some(now);
 
+        // As much of what the module does with a packet as it takes to say which command is
+        // a new one: a late packet is left out, and a goal is no command.
+        let late = packet.zip(heard).is_some_and(|(packet, heard)| {
+            packet.sent < heard.sent && now - heard.arrival <= cfg.silence_timeout
+        });
+        summary.late_packets += usize::from(late);
+        let id = |packet: Referee| (packet.command_counter, packet.command_time);
+        let taken_in = packet.filter(|_| !late);
+        let says = taken_in.filter(|packet| !matches!(packet.command, Command::Goal { .. }));
+        let new = says.filter(|says| heard.map(id) != Some(id(*says)) || command != Some(says.command));
+        heard = taken_in.or(heard);
+        command = says.map(|says| says.command).or(command);
+        let silent = heard.is_some_and(|heard| now - heard.arrival > cfg.silence_timeout);
+
         let (was, is) = (before.game, out.game);
-        let id = packet.map(|packet| (packet.command_counter, packet.command_time));
-        let new = packet.filter(|_| id != command);
-        let silent =
-            command.is_some() && heard.is_some_and(|heard| now - heard.arrival > cfg.silence_timeout);
-        check(&before, &out, new.is_some(), silent, now);
+        if let Some(says) = says {
+            assert!(fits(&says, is), "{now}: {is:?} with {:?}", says.command);
+        }
+        check(&before, &out, command, new.is_some(), silent, now);
 
         if was != is {
             summary.games.push(is);
         }
-        if silent {
-            command = None;
-            summary.kicks.extend(open.take().map(|kick| ended(kick, End::Silence, now)));
-        }
         if let Some(packet) = new {
-            command = id;
             match summary.commands.iter_mut().find(|(seen, _)| *seen == packet.command) {
                 Some((_, count)) => *count += 1,
                 None => summary.commands.push((packet.command, 1)),
             }
             summary.kicks.extend(open.take().map(|kick| ended(kick, End::NextCommand, now)));
-            open = allowed(was, packet.command, now);
+            let kick = matches!(
+                is,
+                GameState::Kickoff { ready: true, .. }
+                    | GameState::FreeKick { .. }
+                    | GameState::Penalty { phase: PenaltyPhase::Ready, .. }
+            );
+            open = kick.then_some(Kick { game: is, allowed: now, after: Duration::ZERO, end: End::LogEnded });
         }
-        if is == GameState::Running
-            && let Some(kick) = open.take()
-        {
-            // The module does not say why, but it is the ball as long as there is time.
+        // The module watches the ball through a silence, and says so when it is over.
+        if let Some(kick) = open.filter(|kick| is != kick.game && !silent) {
+            open = None;
+            // The module does not say why. It is the ball as long as there is time, and
+            // time does not put the ball of a penalty in play.
             let time_is_up = match out.action_time_left {
                 Some(left) => left <= Duration::ZERO,
                 None => now - kick.allowed >= cfg.kick_timeout,
             };
-            let end = if time_is_up { End::TimeRanOut } else { End::BallMoved };
+            let penalty = matches!(is, GameState::Penalty { .. });
+            let end = if time_is_up && !penalty { End::TimeRanOut } else { End::BallMoved };
             summary.kicks.push(ended(kick, end, now));
         }
     }
@@ -192,28 +209,65 @@ fn replay<R: Read>(mut log: Reader<R>) -> Summary {
     summary
 }
 
-fn check(before: &RefereeState, after: &RefereeState, command_is_new: bool, silent: bool, now: Timestamp) {
-    let (was, is) = (before.game, after.game);
-    if was != is && !command_is_new {
-        let kick = matches!(was, GameState::Kickoff { ready: true, .. } | GameState::FreeKick { .. });
-        let allowed = if silent { is == GameState::Unknown } else { kick && is == GameState::Running };
-        assert!(allowed, "{now}: {was:?} -> {is:?} without a command");
+/// Whether `game` is a state that the command of `packet` can lead to.
+fn fits(packet: &Referee, game: GameState) -> bool {
+    match packet.command {
+        Command::Halt => game == GameState::Halt,
+        Command::Stop => game == GameState::Stop,
+        Command::ForceStart => game == GameState::Running,
+        Command::Timeout { team } => game == GameState::Timeout { team },
+        Command::PrepareKickoff { team } => game == GameState::Kickoff { team, ready: false },
+        Command::PreparePenalty { team } => game == GameState::Penalty { team, phase: PenaltyPhase::Prepare },
+        Command::FreeKick { team } => game == GameState::FreeKick { team } || game == GameState::Running,
+        Command::BallPlacement { team } => match packet.designated_position {
+            Some(target) => game == GameState::BallPlacement { team, target },
+            None => game == GameState::Stop,
+        },
+        // The stop is for a normal start with no kickoff or penalty before it.
+        Command::NormalStart => matches!(
+            game,
+            GameState::Kickoff { ready: true, .. }
+                | GameState::Penalty { phase: PenaltyPhase::Ready | PenaltyPhase::InPlay, .. }
+                | GameState::Stop
+                | GameState::Running
+        ),
+        Command::Goal { .. } => true,
     }
-    assert!(!silent || is == GameState::Unknown, "{now}: {is:?} in a silence");
-    let since = if was == is { before.since } else { now };
-    assert_eq!(after.since, since, "{now}: {was:?} -> {is:?}");
 }
 
-/// The kick that `command` allows when it comes in the state `game`.
-fn allowed(game: GameState, command: Command, now: Timestamp) -> Option<Kick> {
-    let game = match (command, game) {
-        (Command::FreeKick { team }, _) => GameState::FreeKick { team },
-        (Command::NormalStart, GameState::Kickoff { team, .. }) => GameState::Kickoff { team, ready: true },
-        // It changes nothing, so the kick is still to be taken.
-        (Command::Goal { .. }, GameState::Kickoff { ready: true, .. } | GameState::FreeKick { .. }) => game,
-        _ => return None,
-    };
-    Some(Kick { game, allowed: now, after: Duration::ZERO, end: End::LogEnded })
+/// `command` is the one in force, `command_is_new` whether this tick brought it.
+fn check(
+    before: &RefereeState,
+    after: &RefereeState,
+    command: Option<Command>,
+    command_is_new: bool,
+    silent: bool,
+    now: Timestamp,
+) {
+    use GameState::{BallPlacement, FreeKick, Kickoff, Lost, Penalty, Running, Stop, Unknown};
+    let (was, is) = (before.game, after.game);
+    assert_eq!(is == Lost, silent, "{now}: {is:?}");
+    assert_eq!(is == Unknown, command.is_none(), "{now}: {is:?}");
+    if was != is && !command_is_new && !silent {
+        let allowed = match (was, is) {
+            // Back to the state from before the silence; `fits` has checked it.
+            (Lost, _) => true,
+            (Kickoff { ready: true, .. } | FreeKick { .. }, Running) => true,
+            (Stop, Running) => command == Some(Command::NormalStart),
+            (
+                Penalty { team, phase: PenaltyPhase::Ready },
+                Penalty { team: still, phase: PenaltyPhase::InPlay },
+            ) => team == still,
+            // The game controller can move the place while the command stands.
+            (BallPlacement { .. } | Stop, BallPlacement { .. } | Stop) => {
+                matches!(command, Some(Command::BallPlacement { .. }))
+            }
+            _ => false,
+        };
+        assert!(allowed, "{now}: {was:?} -> {is:?} without a command");
+    }
+    let since = if was == is { before.since } else { now };
+    assert_eq!(after.since, since, "{now}: {was:?} -> {is:?}");
 }
 
 fn ended(kick: Kick, end: End, now: Timestamp) -> Kick {
@@ -232,10 +286,16 @@ struct Step {
     lasts: i64,
     countdown: i64,
     kicked: Option<i64>,
+    /// The command before is taken back: the packets say halt under its counter and time.
+    takes_back: bool,
 }
 
 fn step(command: Wire, lasts: i64, countdown: i64, kicked: Option<i64>) -> Step {
-    Step { command, lasts, countdown, kicked }
+    Step { command, lasts, countdown, kicked, takes_back: false }
+}
+
+fn take_back(lasts: i64) -> Step {
+    Step { takes_back: true, ..step(Wire::Halt, lasts, 0, None) }
 }
 
 fn append(log: &mut Vec<u8>, ms: i64, kind: i32, payload: &[u8]) {
@@ -257,12 +317,17 @@ fn tracker_packet(uuid: &str, number: i64, ms: i64, x: f32) -> Vec<u8> {
 }
 
 /// A referee packet every 25 ms and a frame of each of two trackers every 10 ms. A kicked ball
-/// rolls at 3 m/s until the next command.
+/// rolls at 3 m/s until the next command. The place of a ball placement moves 500 mm half
+/// way through it.
 fn build(steps: &[Step]) -> Vec<u8> {
     let mut log = [&b"SSL_LOG_FILE"[..], &1_i32.to_be_bytes()].concat();
     let mut start = START;
     let mut x = 0.0;
+    let mut id = (0, START);
     for (counter, step) in steps.iter().enumerate() {
+        if !step.takes_back {
+            id = (counter as u32, start);
+        }
         let counts = matches!(
             step.command,
             Wire::NormalStart | Wire::ForceStart | Wire::DirectFreeYellow | Wire::BallPlacementBlue
@@ -282,11 +347,14 @@ fn build(steps: &[Step]) -> Vec<u8> {
                     packet_timestamp: now as u64 * 1000,
                     stage: wire::Stage::NormalFirstHalf.into(),
                     command: step.command.into(),
-                    command_counter: counter as u32,
-                    command_timestamp: start as u64 * 1000,
+                    command_counter: id.0,
+                    command_timestamp: id.1 as u64 * 1000,
                     yellow: team("yellow", 1),
                     blue: team("blue", 2),
-                    designated_position: placement.then_some(wire::Point { x: 1000.0, y: -2000.0 }),
+                    designated_position: placement.then_some(wire::Point {
+                        x: if 2 * at < step.lasts { 1000.0 } else { 1500.0 },
+                        y: -2000.0,
+                    }),
                     blue_team_on_positive_half: Some(true),
                     current_action_time_remaining: Some(left * 1000),
                     ..Default::default()
@@ -322,6 +390,7 @@ fn a_log_we_wrote_ourselves() {
         step(Wire::PreparePenaltyYellow, 1000, 10_000, None),
         step(Wire::NormalStart, 2000, 10_000, Some(500)),
         step(Wire::Stop, 500, 0, None),
+        take_back(500),
     ];
     let length: i64 = steps.iter().map(|step| step.lasts).sum();
     let mut log = build(&steps);
@@ -333,6 +402,7 @@ fn a_log_we_wrote_ourselves() {
     let summary = replay(Reader::new(&log[..]).unwrap());
     let kickoff = GameState::Kickoff { team: Blue, ready: true };
     let free_kick = GameState::FreeKick { team: Yellow };
+    let penalty = |phase| GameState::Penalty { team: Yellow, phase };
     let expected = [
         GameState::Halt,
         GameState::Stop,
@@ -344,9 +414,12 @@ fn a_log_we_wrote_ourselves() {
         GameState::Running,
         GameState::Stop,
         GameState::BallPlacement { team: Blue, target: Vec2::new(1000.0, -2000.0) },
-        GameState::Penalty { team: Yellow, ready: false },
-        GameState::Penalty { team: Yellow, ready: true },
+        GameState::BallPlacement { team: Blue, target: Vec2::new(1500.0, -2000.0) },
+        penalty(PenaltyPhase::Prepare),
+        penalty(PenaltyPhase::Ready),
+        penalty(PenaltyPhase::InPlay),
         GameState::Stop,
+        GameState::Halt,
     ];
     assert_eq!(summary.games, expected);
 
@@ -354,6 +427,7 @@ fn a_log_we_wrote_ourselves() {
     let expected = [
         (kickoff, End::BallMoved, Duration::from_millis(1000 + 20 + 50)),
         (free_kick, End::TimeRanOut, Duration::from_millis(5000)),
+        (penalty(PenaltyPhase::Ready), End::BallMoved, Duration::from_millis(500 + 20 + 50)),
     ];
     let kicks: Vec<_> = summary.kicks.iter().map(|k| (k.game, k.end, k.after)).collect();
     assert_eq!(kicks, expected);
@@ -361,9 +435,21 @@ fn a_log_we_wrote_ourselves() {
     assert_eq!(summary.referee_packets as i64, length / 25);
     assert_eq!(summary.tracker_frames as i64, length / 10);
     assert_eq!((summary.bad_packets, summary.without_countdown, summary.cut), (1, 0, true));
+    assert_eq!(summary.late_packets, 0);
     assert!(summary.intervals.iter().all(|&interval| interval == Duration::from_millis(25)));
-    let stops = summary.commands.iter().find(|(command, _)| *command == Command::Stop);
-    assert_eq!((summary.commands.len(), stops), (7, Some(&(Command::Stop, 4))));
+    let count =
+        |command| summary.commands.iter().find(|(given, _)| *given == command).map(|(_, count)| *count);
+    assert_eq!(summary.commands.len(), 7);
+    assert_eq!((count(Command::Stop), count(Command::Halt)), (Some(4), Some(2)));
+}
+
+/// A log that starts in the middle of a game: the normal start has no kickoff before it.
+#[test]
+fn a_log_that_starts_after_the_kickoff_was_prepared() {
+    let steps = [step(Wire::NormalStart, 2000, 8000, Some(1000)), step(Wire::Stop, 500, 0, None)];
+    let summary = replay(Reader::new(&build(&steps)[..]).unwrap());
+    assert_eq!(summary.games, [GameState::Stop, GameState::Running, GameState::Stop]);
+    assert_eq!(summary.kicks, []);
 }
 
 #[allow(clippy::disallowed_methods)] // Only the person running the test knows where a log is.

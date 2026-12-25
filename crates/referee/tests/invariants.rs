@@ -3,14 +3,14 @@
 mod common;
 
 use base::msg::raw::{Command, Referee};
-use base::msg::{BallState, GameState, RefereeState, TickInfo};
+use base::msg::{BallState, GameState, PenaltyPhase, RefereeState, TickInfo};
 use base::rng::Rng;
 use base::{Duration, TeamColor, Timestamp, Vec2};
 use common::ms;
 use referee::{Input, RefereeCfg, State, tick};
 
-/// A match of 2000 ticks from `seed`: commands in any order, lost packets, silences, a ball
-/// that jumps about, uneven ticks. Calls `check` after every tick with the newest packet
+/// A match of 2000 ticks from `seed`: commands in any order, some taken back, lost packets,
+/// silences, a ball that jumps about and is not always seen, uneven ticks. Calls `check` after every tick with the newest packet
 /// that got through, if the game controller has not been silent too long since.
 fn play(seed: u64, mut check: impl FnMut(Option<&Referee>, &RefereeState, &RefereeState, Timestamp)) {
     let mut rng = Rng::new(seed);
@@ -20,6 +20,7 @@ fn play(seed: u64, mut check: impl FnMut(Option<&Referee>, &RefereeState, &Refer
     let mut sending = Referee::default();
     let mut heard: Option<Referee> = None;
     let mut ball = None;
+    let mut ball_seen = now;
     let mut silent = false;
     // The command the game controller goes back to after the one packet of a goal.
     let mut after_goal = None;
@@ -55,6 +56,10 @@ fn play(seed: u64, mut check: impl FnMut(Option<&Referee>, &RefereeState, &Refer
         if let Some(left) = &mut sending.action_time_left {
             *left -= dt;
         }
+        // The operator takes a command back: halt, under the counter there was.
+        if rng.below(300) == 0 {
+            sending.command = Command::Halt;
+        }
         if rng.below(100) == 0 {
             silent = !silent;
         }
@@ -73,8 +78,11 @@ fn play(seed: u64, mut check: impl FnMut(Option<&Referee>, &RefereeState, &Refer
         }
         let before = out;
         let info = TickInfo { index, time: now, dt };
+        if rng.below(4) > 0 {
+            ball_seen = now;
+        }
         let ball =
-            ball.map(|at| BallState { position: at.extend(0.0), last_seen: now, ..Default::default() });
+            ball.map(|at| BallState { position: at.extend(0.0), last_seen: ball_seen, ..Default::default() });
         tick(&mut state, &Input { tick: info, packets, ball }, &cfg, &mut out);
 
         let in_touch = heard.as_ref().filter(|heard| now - heard.arrival <= cfg.silence_timeout);
@@ -91,7 +99,8 @@ fn only_a_kick_ends_without_a_command() {
         let mut silent = true;
         play(seed, |heard, before, now_state, now| {
             let Some(heard) = heard else {
-                assert_eq!(now_state.game, GameState::Unknown, "silence");
+                let nothing = if counter.is_some() { GameState::Lost } else { GameState::Unknown };
+                assert_eq!(now_state.game, nothing, "silence");
                 silent = true;
                 return;
             };
@@ -111,7 +120,9 @@ fn only_a_kick_ends_without_a_command() {
                 Command::Stop => assert_eq!(is, GameState::Stop),
                 Command::Timeout { team } => assert_eq!(is, GameState::Timeout { team }),
                 Command::PrepareKickoff { team } => assert_eq!(is, GameState::Kickoff { team, ready: false }),
-                Command::PreparePenalty { team } => assert_eq!(is, GameState::Penalty { team, ready: false }),
+                Command::PreparePenalty { team } => {
+                    assert_eq!(is, GameState::Penalty { team, phase: PenaltyPhase::Prepare });
+                }
                 Command::BallPlacement { team } => match heard.designated_position {
                     Some(target) => assert_eq!(is, GameState::BallPlacement { team, target }),
                     None => assert_eq!(is, GameState::Stop),
@@ -124,7 +135,7 @@ fn only_a_kick_ends_without_a_command() {
                     matches!(
                         is,
                         GameState::Kickoff { ready: true, .. }
-                            | GameState::Penalty { ready: true, .. }
+                            | GameState::Penalty { phase: PenaltyPhase::Ready | PenaltyPhase::InPlay, .. }
                             | GameState::Stop
                             | GameState::Running
                     ),
@@ -138,7 +149,16 @@ fn only_a_kick_ends_without_a_command() {
             let placement = matches!(heard.command, Command::BallPlacement { .. });
             if !command_is_new && !back && !placement && was != is {
                 let kick = matches!(was, GameState::Kickoff { ready: true, .. } | GameState::FreeKick { .. });
-                assert!((kick || guess) && is == GameState::Running, "{was:?} -> {is:?} without a command");
+                let allowed = match (was, is) {
+                    (_, GameState::Running) => kick || guess,
+                    // The ball of a penalty is in play; the penalty goes on.
+                    (
+                        GameState::Penalty { team, phase: PenaltyPhase::Ready },
+                        GameState::Penalty { team: still, phase: PenaltyPhase::InPlay },
+                    ) => team == still,
+                    _ => false,
+                };
+                assert!(allowed, "{was:?} -> {is:?} without a command");
             }
             assert_eq!(was != is, before.since != now_state.since);
             assert!(now_state.since <= now);

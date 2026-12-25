@@ -40,8 +40,12 @@ are in [io.md](io.md): a missing placement position and an unknown side.
   ball "throughout the procedure", and the game controller keeps its state at penalty until it
   sends the stop. C++ Tyr had a state of its own for it (`PenaltyInPlay`). Run: `Running` 41 to
   50 ms after the ball moved with packets every 100 ms, and after 10 000 ms by the countdown.
-- What Rust does: `Penalty { ready: true }` until the next command.
+- What Rust does: a penalty until the next command. Its phase goes from `Ready` to `InPlay` when
+  the ball has moved, which is when the keeper may leave its line. Time running out changes
+  nothing: the game controller stops a penalty that takes too long.
 - Test: `referee` test `rules::a_penalty_ends_with_the_next_command`,
+  `rules::the_ball_of_a_penalty_is_in_play_when_it_has_moved`,
+  `rules::time_does_not_put_the_ball_of_a_penalty_in_play`,
   `invariants::only_a_kick_ends_without_a_command`
 - Parity: the state after the kick of a penalty.
 
@@ -61,12 +65,16 @@ are in [io.md](io.md): a missing placement position and an unknown side.
 - TyrSharp: `Referee/Referee.cs:60` and `:85` at 568d84c
 - What C# does: two kicks given without a stop between them share the place of the first. A
   command that comes before the first vision frame measures from (0, 0). Run: in both cases a ball
-  that lay still was "kicked" after five frames.
-- What Rust does: every command that allows a kick takes the ball's place anew, and a ball not
-  seen yet gives its place when it is.
+  that lay still was "kicked" after five frames. A ball that vision has lost is measured from
+  where it was last seen (read, not run), so one that a robot covered while it was placed is
+  "kicked" when it shows up.
+- What Rust does: every command that allows a kick measures from where the ball is first seen
+  after it. The cost is a kick that is taken while the ball is hidden and stops within 50 mm of
+  where it shows up; the countdown ends that one.
 - Test: `referee` test `rules::every_kick_measures_from_where_the_ball_is_then`,
-  `rules::a_ball_first_seen_during_the_kick_is_the_reference`
-- Parity: none in a match with vision running.
+  `rules::a_ball_first_seen_during_the_kick_is_the_reference`,
+  `rules::a_kick_is_measured_between_places_the_ball_was_seen_at`
+- Parity: none while the ball is seen.
 
 ### A normal start without a prepare command is ignored
 - Kind: bug
@@ -76,9 +84,11 @@ are in [io.md](io.md): a missing placement position and an unknown side.
   the network it plays the stop play through the whole action.
 - What Rust does: a normal start starts a kickoff or a penalty (rules 5.3.1), and here we do not
   know which or for whom. When its countdown is over, the game is `Running`. While it is not, the
-  state is `Stop`, which keeps us off the ball, until the ball moves or the countdown ends. In the
-  shootout stage it is a penalty, so `Stop` until the next command. A penalty in normal time that
-  we missed the preparation of does become `Running` when its ball moves.
+  state is `Stop`, which keeps us off the ball, until the ball moves or the countdown ends
+  (`kick_timeout` when there is no countdown). In the shootout stage it is a penalty, so `Stop`
+  until the next command. A penalty in normal time that we missed the preparation of does become
+  `Running` when its ball moves. A game controller that is started again during a kickoff or a
+  penalty is heard the same way: `Stop` is wrong for the team that kicks, and safe.
 - Test: `referee` test `rules::a_normal_start_out_of_nowhere_waits_for_its_kick`
 - Parity: none in a match heard from its start.
 
@@ -120,10 +130,11 @@ are in [io.md](io.md): a missing placement position and an unknown side.
 ### A silent game controller is no referee
 - Kind: design
 - What C# does: keeps the last state for ever.
-- What Rust does: after `silence_timeout` (500 ms, twenty packets) the state is `Unknown`, in
-  which the AI halts: we would not hear a stop. The state from before is kept and comes back when
-  the game controller is heard again with the same command, so a gap does not lose a penalty or
-  give a free kick twice. The ball is watched through the gap.
+- What Rust does: after `silence_timeout` (500 ms, twenty packets) the state is `Lost`, which is
+  acted on as a halt: we would not hear a stop. `Unknown` is only for the time before the first
+  packet. The state from before is kept and comes back when the game controller is heard again
+  with the same command, so a gap does not lose a penalty or give a free kick twice. The ball is
+  watched through the gap.
 - Test: `referee` test `rules::a_silent_game_controller_is_no_referee`,
   `rules::a_gap_loses_nothing_when_the_command_is_the_same_after_it`,
   `rules::the_ball_is_watched_through_a_gap`
@@ -135,7 +146,8 @@ are in [io.md](io.md): a missing placement position and an unknown side.
 - What Rust does: a packet sent before the newest one we have is dropped. The game controller
   sends on every network interface, so a copy can come by a longer way and bring back the command
   before. After a silence any packet is taken, so a game controller whose clock was set back is
-  heard again after `silence_timeout`.
+  heard again after `silence_timeout`. Of two game controllers on one network the one whose clock
+  is ahead is heard, and a warning says once a second that packets are left out.
 - Test: `referee` test `rules::a_late_packet_does_not_bring_its_command_back`,
   `rules::an_older_clock_is_heard_after_a_silence`
 - Parity: none for packets in order.
@@ -167,7 +179,5 @@ are in [io.md](io.md): a missing placement position and an unknown side.
 
 ## Open
 
-- During a penalty the defending keeper may leave the goal line once the ball is in play (rules
-  5.3.5). `GameState::Penalty` cannot say that yet; the change to `base` is asked for.
 - The module has run on game logs built in its own tests only. `referee` test
   `gamelog::a_published_log` replays any league log named by `TYR_GAMELOG`.
