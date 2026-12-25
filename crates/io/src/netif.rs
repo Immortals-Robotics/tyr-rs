@@ -15,8 +15,10 @@ pub struct Interface {
     /// The OS's number for the interface.
     pub index: u32,
     pub addr: Ipv4Addr,
-    /// Enabled and with a working link.
+    /// Switched on. Programs on this machine reach each other through it, cable or not.
     pub up: bool,
+    /// Has a working link. Windows does not tell the two apart: there it is the same as `up`.
+    pub carrier: bool,
     pub loopback: bool,
     /// What the OS claims. Linux does not set it for loopback, where multicast works anyway.
     pub multicast: bool,
@@ -57,7 +59,8 @@ pub fn interfaces() -> Result<Vec<Interface>, Error> {
             name: name.to_string_lossy().into_owned(),
             index,
             addr: Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)),
-            up: has(libc::IFF_UP) && has(libc::IFF_RUNNING),
+            up: has(libc::IFF_UP),
+            carrier: has(libc::IFF_RUNNING),
             loopback: has(libc::IFF_LOOPBACK),
             multicast: has(libc::IFF_MULTICAST),
         });
@@ -129,7 +132,12 @@ pub fn interfaces() -> Result<Vec<Interface>, Error> {
         // SAFETY: null or an address entry inside `buf`.
         while let Some(entry) = unsafe { unicast.as_ref() } {
             unicast = entry.Next;
-            // SAFETY: only IPv4 addresses were asked for, so this is a `SOCKADDR_IN`.
+            // SAFETY: every socket address starts with its family.
+            let family = unsafe { entry.Address.lpSockaddr.cast::<u16>().read_unaligned() };
+            if family != AF_INET || (entry.Address.iSockaddrLength as usize) < size_of::<SOCKADDR_IN>() {
+                continue;
+            }
+            // SAFETY: an IPv4 address of full length is a `SOCKADDR_IN`.
             let addr = unsafe { entry.Address.lpSockaddr.cast::<SOCKADDR_IN>().read_unaligned() };
             // SAFETY: every form of the union is the same four bytes.
             let addr = unsafe { addr.sin_addr.S_un.S_addr };
@@ -138,6 +146,7 @@ pub fn interfaces() -> Result<Vec<Interface>, Error> {
                 index,
                 addr: Ipv4Addr::from(u32::from_be(addr)),
                 up: adapter.OperStatus == IfOperStatusUp,
+                carrier: adapter.OperStatus == IfOperStatusUp,
                 loopback: adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK,
                 multicast: flags & IP_ADAPTER_NO_MULTICAST == 0,
             });
@@ -154,8 +163,9 @@ mod tests {
     fn loopback_is_listed() {
         let found = interfaces().unwrap();
         let lo = found.iter().find(|i| i.addr == Ipv4Addr::LOCALHOST).unwrap();
-        assert!(lo.loopback && lo.up, "{lo:?}");
+        assert!(lo.loopback && lo.up && lo.carrier, "{lo:?}");
         assert!(lo.index > 0 && !lo.name.is_empty(), "{lo:?}");
-        assert!(found.iter().all(|i| i.loopback == i.addr.is_loopback()), "{found:?}");
+        // Loopback can have other addresses too, as in some containers.
+        assert!(found.iter().all(|i| i.loopback || !i.addr.is_loopback()), "{found:?}");
     }
 }

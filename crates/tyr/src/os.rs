@@ -6,7 +6,7 @@
 mod sys;
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 
 use base::time::{Duration, Timestamp};
@@ -60,7 +60,8 @@ pub fn spawn<T: Send + 'static>(
 /// Settings of the whole process, made once at the start and kept for its life.
 ///
 /// On Windows: timers that fire to the millisecond, no slowing down while in the background,
-/// and an above-normal priority class. Other systems need nothing.
+/// and an above-normal priority class. Each is tried whether or not the others worked, and the
+/// first error is returned. Other systems need nothing.
 pub fn prepare_process() -> io::Result<()> {
     sys::prepare_process()
 }
@@ -93,14 +94,28 @@ static STOP: AtomicBool = AtomicBool::new(false);
 /// Makes Ctrl+C, a request to terminate and a closed terminal window set the flag behind
 /// [`stop_requested`] instead of ending the process, so that the robots get their final halt.
 ///
-/// The signals do nothing else, however often they come: a process that hangs has to be
-/// killed (`kill -9`, or the task manager). Windows allows about 5 seconds after its window
-/// is closed.
+/// The first two do nothing else, so an impatient user does not cut the final halt short. The
+/// third ends the process at once, without a halt, for when it hangs. Windows allows about 5
+/// seconds after its window is closed.
+///
+/// On Unix a closed terminal is left ignored if it was ignored at the start, as under `nohup`.
 pub fn catch_stop_signals() -> io::Result<()> {
     sys::catch_stop_signals()
 }
 
-/// Whether the process should end. Every thread polls this, so none may block for long.
+/// Counts a stop signal and sets the flag. Returns whether the process has to end now. Only two
+/// atomic operations, so a signal handler can call it.
+fn stop_signal() -> bool {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    request_stop();
+    COUNT.fetch_add(1, Ordering::Relaxed) >= 2
+}
+
+/// Whether the process should end. Every thread polls this.
+///
+/// **Every blocking call in a driver needs a timeout** (a socket's `recv`, a queue's `pop`, a
+/// slot's `wait`). A signal does not interrupt them, so a thread that blocks without one never
+/// sees the flag and never ends.
 pub fn stop_requested() -> bool {
     STOP.load(Ordering::Relaxed)
 }
@@ -122,9 +137,10 @@ mod tests {
             sleep_until(&clock, deadline);
             assert!(clock.now() >= deadline);
         }
-        // Long past, as after a tick that overran.
+        // Long past, as after a tick that overran, and as far as a time can be.
         let start = clock.now();
         sleep_until(&clock, Timestamp::ZERO);
+        sleep_until(&clock, Timestamp::from_nanos(i64::MIN));
         assert!(clock.now() - start < Duration::from_secs(1));
     }
 
