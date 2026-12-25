@@ -20,6 +20,7 @@ proto = { path = "crates/proto" }
 jobs = { path = "crates/jobs" }
 testkit = { path = "crates/testkit" }
 io = { path = "crates/io" }
+sim = { path = "crates/sim" }
 
 # stack
 glam = { version = "0.34.4", default-features = false, features = ["std", "f64"] }
@@ -36,6 +37,13 @@ windows-sys = "0.61.2"
 syn = { version = "3.0.10", default-features = false, features = ["derive", "parsing", "printing", "proc-macro"] }
 quote = "1.0.47"
 proc-macro2 = "1.0.107"
+
+# The simulator crates only, until they are moved to our own code. See docs/sim/README.md.
+rand = "0.9"
+rand_xoshiro = "0.7"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+approx = "0.5"
 
 # tests only
 prost-build = "=0.14.6"
