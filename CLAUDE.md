@@ -46,8 +46,8 @@ pub fn tick(state: &mut State, input: &Input, cfg: &Config, jobs: &mut Jobs, out
   `Duration`, never a tick count.
 - Randomness is state: a seeded generator in the module state, a stream per planner job.
 - Same inputs give the same outputs on the same binary, single-threaded or not.
-- No allocation inside a tick. State has fixed capacities, scratch data comes from the
-  per-tick bump arena, and a test with the counting allocator in `testkit` checks it.
+- No allocation inside a tick. State has fixed capacities, scratch data is on the stack or in
+  the state, and a test with the counting allocator in `testkit` checks it.
 
 The same module code runs under three drivers: live (sockets, real time), replay (a
 recording, recorded time) and the in-process simulator (virtual time).
