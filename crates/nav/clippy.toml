@@ -1,0 +1,87 @@
+# The clippy.toml of a module crate, copied from docs/module-clippy.toml. A crate-level
+# clippy.toml replaces the workspace one, so the test allowances are repeated here.
+#
+# It bans what would make a tick depend on anything but its inputs: clocks, threads,
+# sockets, files, shared state, and maths functions whose last bit differs by platform.
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+
+disallowed-methods = [
+  { path = "std::time::Instant::now", reason = "time is data: use the tick input" },
+  { path = "std::time::SystemTime::now", reason = "time is data: use the tick input" },
+  { path = "std::thread::spawn", reason = "threads belong to the shell; use `jobs`" },
+  { path = "std::thread::scope", reason = "threads belong to the shell; use `jobs`" },
+  { path = "std::thread::sleep", reason = "a tick never waits" },
+  { path = "std::thread::Builder::spawn", reason = "threads belong to the shell; use `jobs`" },
+  { path = "std::net::UdpSocket::bind", reason = "sockets belong to `io`" },
+  { path = "std::net::TcpStream::connect", reason = "sockets belong to `io`" },
+  { path = "std::net::TcpListener::bind", reason = "sockets belong to `io`" },
+  { path = "std::fs::File::open", reason = "files belong to the shell" },
+  { path = "std::fs::File::create", reason = "files belong to the shell" },
+  { path = "std::fs::OpenOptions::open", reason = "files belong to the shell" },
+  { path = "std::fs::read", reason = "files belong to the shell" },
+  { path = "std::fs::read_to_string", reason = "files belong to the shell" },
+  { path = "std::fs::write", reason = "files belong to the shell" },
+  { path = "std::env::var", reason = "configuration comes in through `Config`" },
+  { path = "std::process::exit", reason = "a module never ends the process" },
+
+  { path = "f32::sin", reason = "use base::math or Angle" },
+  { path = "f32::cos", reason = "use base::math or Angle" },
+  { path = "f32::tan", reason = "use base::math or Angle" },
+  { path = "f32::sin_cos", reason = "use base::math or Angle" },
+  { path = "f32::asin", reason = "use base::math" },
+  { path = "f32::acos", reason = "use base::math" },
+  { path = "f32::atan", reason = "use base::math::atan2" },
+  { path = "f32::atan2", reason = "use base::math or Angle::from_vec" },
+  { path = "f32::exp", reason = "use base::math" },
+  { path = "f32::ln", reason = "use base::math" },
+  { path = "f32::log", reason = "use base::math::ln" },
+  { path = "f32::log2", reason = "use base::math::ln" },
+  { path = "f32::log10", reason = "use base::math::ln" },
+  { path = "f32::powf", reason = "use base::math" },
+  { path = "f32::hypot", reason = "use sqrt of the sum of squares" },
+  { path = "f64::sin", reason = "use base::math::f64" },
+  { path = "f64::cos", reason = "use base::math::f64" },
+  { path = "f64::tan", reason = "use base::math::f64" },
+  { path = "f64::sin_cos", reason = "use base::math::f64" },
+  { path = "f64::asin", reason = "use base::math::f64" },
+  { path = "f64::acos", reason = "use base::math::f64" },
+  { path = "f64::atan", reason = "use base::math::f64::atan2" },
+  { path = "f64::atan2", reason = "use base::math::f64" },
+  { path = "f64::exp", reason = "use base::math::f64" },
+  { path = "f64::ln", reason = "use base::math::f64" },
+  { path = "f64::log", reason = "use base::math::f64::ln" },
+  { path = "f64::log2", reason = "use base::math::f64::ln" },
+  { path = "f64::log10", reason = "use base::math::f64::ln" },
+  { path = "f64::powf", reason = "use base::math::f64" },
+  { path = "f64::hypot", reason = "use sqrt of the sum of squares" },
+]
+
+disallowed-types = [
+  { path = "std::time::Instant", reason = "time is data: use base::Timestamp" },
+  { path = "std::time::SystemTime", reason = "time is data: use base::Timestamp" },
+  { path = "std::sync::Mutex", reason = "module state is not shared" },
+  { path = "std::sync::RwLock", reason = "module state is not shared" },
+  { path = "std::sync::OnceLock", reason = "no globals: hot reload would reset them" },
+  { path = "std::sync::LazyLock", reason = "no globals: hot reload would reset them" },
+  { path = "std::sync::atomic::AtomicBool", reason = "no globals" },
+  { path = "std::sync::atomic::AtomicU8", reason = "no globals" },
+  { path = "std::sync::atomic::AtomicU16", reason = "no globals" },
+  { path = "std::sync::atomic::AtomicU32", reason = "no globals" },
+  { path = "std::sync::atomic::AtomicU64", reason = "no globals" },
+  { path = "std::sync::atomic::AtomicUsize", reason = "no globals" },
+  { path = "std::sync::atomic::AtomicI32", reason = "no globals" },
+  { path = "std::sync::atomic::AtomicI64", reason = "no globals" },
+  { path = "std::sync::atomic::AtomicIsize", reason = "no globals" },
+  { path = "std::collections::HashMap", reason = "iteration order is random per process and it allocates" },
+  { path = "std::collections::HashSet", reason = "iteration order is random per process and it allocates" },
+  { path = "std::rc::Rc", reason = "use indices into fixed arrays" },
+  { path = "std::cell::RefCell", reason = "use indices into fixed arrays" },
+]
+
+disallowed-macros = [
+  { path = "std::thread_local", reason = "no globals: hot reload would reset them" },
+]
