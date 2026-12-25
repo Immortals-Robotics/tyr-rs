@@ -81,6 +81,53 @@ impl fmt::Debug for RobotId {
     }
 }
 
+/// A part of the stack that ticks: the owner of a tick block, a log line or a debug draw.
+///
+/// The numbers are stored in recordings, so a new module gets a new number and an old one
+/// keeps its own.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[repr(u8)]
+pub enum Module {
+    /// The driver itself: thread wiring, sockets, the robot link.
+    #[default]
+    Shell = 0,
+    Vision = 1,
+    Referee = 2,
+    Nav = 3,
+    Soccer = 4,
+}
+
+impl Module {
+    pub const ALL: [Self; 5] = [Self::Shell, Self::Vision, Self::Referee, Self::Nav, Self::Soccer];
+
+    pub const fn from_u8(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(Self::Shell),
+            1 => Some(Self::Vision),
+            2 => Some(Self::Referee),
+            3 => Some(Self::Nav),
+            4 => Some(Self::Soccer),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Shell => "shell",
+            Self::Vision => "vision",
+            Self::Referee => "referee",
+            Self::Nav => "nav",
+            Self::Soccer => "soccer",
+        }
+    }
+}
+
+impl fmt::Display for Module {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,6 +138,15 @@ mod tests {
         assert_eq!(RobotId::new(16), None);
         assert_eq!(RobotId::new(u32::MAX), None);
         assert_eq!(RobotId::all().count(), MAX_ROBOTS);
+    }
+
+    #[test]
+    fn module_numbers_are_stable() {
+        for module in Module::ALL {
+            assert_eq!(Module::from_u8(module as u8), Some(module));
+        }
+        assert_eq!(Module::from_u8(5), None);
+        assert_eq!(Module::Soccer as u8, 4, "recordings store this number");
     }
 
     #[test]
