@@ -259,7 +259,7 @@ mod tests {
     use crate::testing::{Scene, US};
 
     fn know(scene: &Scene, goaling: bool) -> Know {
-        let mut know = know::update(&mut know::Memory::default(), &scene.ctx(), 2);
+        let mut know = know::update(&mut know::Memory::default(), &scene.ctx(), 2, true);
         know.defense.ball_predicted = scene.ctx().ball_pos();
         know.defense.ball_is_goaling = goaling;
         know

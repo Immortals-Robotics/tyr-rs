@@ -110,7 +110,7 @@ mod tests {
             let ball = rng.in_rect(Vec2::new(-3000.0, -2000.0), Vec2::new(4000.0, 2000.0));
             let scene = scene(ball, PenaltyPhase::Prepare);
             let (ctx, me) = (scene.ctx(), scene.me(3));
-            let know = know::update(&mut know::Memory::default(), &ctx, 1);
+            let know = know::update(&mut know::Memory::default(), &ctx, 1, true);
             let mut order = Order::new(&me);
             tick(&ctx, &know, &me, &mut State::default(), &mut order);
             assert_eq!(order.kick, Kick::None);

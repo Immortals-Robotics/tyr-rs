@@ -184,7 +184,7 @@ mod tests {
 
     fn run(scene: &Scene, robot: usize, defending: bool, state: &mut State) -> Order {
         let ctx = scene.ctx();
-        let know = know::update(&mut know::Memory::default(), &ctx, 1);
+        let know = know::update(&mut know::Memory::default(), &ctx, 1, true);
         let me = scene.me(robot);
         let mut order = Order::new(&me);
         tick(&ctx, &know, &me, defending, !defending, state, &mut order);

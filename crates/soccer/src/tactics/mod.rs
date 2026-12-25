@@ -250,7 +250,7 @@ mod tests {
         let mut scene = Scene::new();
         scene.us(1, 0.0, 0.0);
         let ctx = scene.ctx();
-        let mut know = know::update(&mut know::Memory::default(), &ctx, 1);
+        let mut know = know::update(&mut know::Memory::default(), &ctx, 1, true);
         // Two points that cannot be mistaken for each other.
         let zone = 5;
         know.zones.all[zone].best_offence = Vec2::new(1000.0, 500.0);

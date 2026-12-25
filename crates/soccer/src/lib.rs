@@ -80,6 +80,12 @@ pub struct State {
     pub sent: [predict::History; MAX_ROBOTS],
     pub frame_age: predict::FrameAge,
     pub ball_moving: bool,
+    /// See [`Ctx::restart_kicker`].
+    pub restart_kicker: Option<RobotId>,
+    /// How many required roles had no robot last tick, to report a change once.
+    pub unfilled: u8,
+    /// The last world was not side-normalised, to report it once.
+    pub not_normalised: bool,
 }
 
 /// What is remembered about one robot.
@@ -104,6 +110,9 @@ impl State {
             sent: [predict::History::new(); MAX_ROBOTS],
             frame_age: predict::FrameAge::default(),
             ball_moving: false,
+            restart_kicker: None,
+            unfilled: 0,
+            not_normalised: false,
         }
     }
 }
@@ -118,8 +127,12 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
 
     // A world that still has our goal at +x was not turned. Playing on it would attack our
     // own goal.
-    if input.world.referee.defends_positive_x(team) {
+    let not_normalised = input.world.referee.defends_positive_x(team);
+    if not_normalised && !state.not_normalised {
         record::log::error!("the world is not side-normalised: every robot halts");
+    }
+    state.not_normalised = not_normalised;
+    if not_normalised {
         for id in input.world.team(team).ids() {
             out.commands.robots.insert(id, RobotCommand::HALT);
         }
@@ -127,7 +140,7 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
     }
 
     // A frame that is used a second time has aged by a tick, and so has what it predicts.
-    let waited = state.frame_age.waited(input.world.id, input.tick.time);
+    let waited = state.frame_age.waited(input.world.time, input.tick.time);
     let now = input.world.time + cfg.prediction + waited;
     let world = predict::world(input.world, team, &state.sent, now);
 
@@ -147,7 +160,6 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
 
     let ctx = Ctx {
         now,
-        dt: input.tick.dt,
         team,
         cfg,
         world: &world,
@@ -160,7 +172,14 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
         facing: &facing,
         roles: &previous_roles,
         ball_moving: state.ball_moving,
+        restart_kicker: state.restart_kicker,
     };
+    // The kicker of a restart is free again once another robot is at the ball.
+    if ctx.game != Game::Running || ctx.restart_kicker.is_some_and(|kicker| touched_by_another(&ctx, kicker))
+    {
+        state.restart_kicker = None;
+    }
+    let ctx = Ctx { restart_kicker: state.restart_kicker, ..ctx };
 
     let owner =
         |id: RobotId| if input.manual.team == team { input.manual.owner(id) } else { CommandOwner::Ai };
@@ -171,11 +190,20 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
         }
     }
 
-    let know = know::update(&mut state.know, &ctx, ai_robots.count_ones() as usize);
+    let keeper_plays = ctx.our_keeper().is_some_and(|keeper| ai_robots & (1 << keeper.index()) != 0);
+    let know = know::update(&mut state.know, &ctx, ai_robots.count_ones() as usize, keeper_plays);
     let formation = plays::formation(&ctx, &know);
     let assignment = assign::solve(&ctx, &know, &formation, ai_robots);
-    for role in assignment.unfilled.iter() {
-        record::log::warn!("no robot for the required role {:?}", role.key());
+    if assignment.unfilled.len() != state.unfilled as usize {
+        for role in assignment.unfilled.iter() {
+            record::log::warn!("no robot for the required role {:?}", role.key());
+        }
+        state.unfilled = assignment.unfilled.len() as u8;
+    }
+    // Whoever takes our kickoff or free kick is remembered into open play.
+    if matches!(ctx.game, Game::Kickoff { ours: true, .. } | Game::FreeKick { ours: true }) {
+        let kicks = |role: &Option<Role>| matches!(role, Some(Role::CircleBall { .. }));
+        state.restart_kicker = assignment.roles.iter().position(kicks).map(RobotId::from_index);
     }
     out.roles = assignment.roles;
     // From here on "who plays what" is this tick's answer.
@@ -235,6 +263,15 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
     show_ball(&ctx);
 }
 
+/// A robot other than `kicker` is close enough to the ball to have touched it.
+fn touched_by_another(ctx: &Ctx<'_>, kicker: RobotId) -> bool {
+    // A little more than contact, for what vision is off by.
+    let reach = ctx.robot_radius() + ctx.ball_radius() + 30.0;
+    let ball = ctx.ball_pos();
+    let ours = ctx.own().iter().any(|(id, robot)| id != kicker && robot.position.distance(ball) < reach);
+    ours || ctx.opp().iter().any(|(_, robot)| robot.position.distance(ball) < reach)
+}
+
 /// One tick of a robot the AI drives: its role's tactic, or standing still without one.
 fn play(
     ctx: &Ctx<'_>,
@@ -247,7 +284,15 @@ fn play(
     let Some(role) = role else {
         memory.role = None;
         memory.tactic = Tactic::None;
-        skills::halt(me, ctx.cfg.profiles.normal, order);
+        if matches!(ctx.game, Game::Halt | Game::Timeout { .. }) {
+            skills::halt(me, ctx.cfg.profiles.normal, order);
+        } else {
+            // A robot the play has no use for still has to obey the rules, and standing
+            // where it is does not: navigation moves it out of whatever the game state
+            // closes.
+            order.look_at(me, ctx.ball_pos());
+            stay_in_own_half(ctx, skills::go_to_point(me.position, ctx.cfg.profiles.calm, order));
+        }
         return;
     };
     // The tactic starts over when the robot gets another role, and only then: the role's
@@ -264,12 +309,17 @@ fn play(
     memory.role = Some(role);
     tactics::tick(ctx, know, me, &role, &mut memory.tactic, order);
 
-    // At a kickoff everyone but the kicker stays in our half until the ball is in play.
-    // Navigation closes the other half at their kickoff by itself.
-    if tactics::must_stay_in_own_half(&ctx.game)
-        && !matches!(role, Role::CircleBall { .. })
+    if !matches!(role, Role::CircleBall { .. })
         && let Request::Move(drive) = &mut order.drive
     {
+        stay_in_own_half(ctx, drive);
+    }
+}
+
+/// At a kickoff everyone but the kicker stays in our half until the ball is in play.
+/// Navigation closes the other half at their kickoff by itself.
+fn stay_in_own_half(ctx: &Ctx<'_>, drive: &mut nav::Move) {
+    if tactics::must_stay_in_own_half(&ctx.game) {
         drive.avoid_opp_half = true;
     }
 }

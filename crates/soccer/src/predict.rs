@@ -26,19 +26,23 @@ pub struct Sent {
 pub type History = Ring<Sent, HISTORY>;
 
 /// Which frame the last tick used and when, to tell how long a frame has been waiting.
+///
+/// A frame is known by its time, not its number: perception may hand out a new number for a
+/// world that no camera has added to, and such a world is as old as the one before.
 #[derive(Record, Clone, Copy, PartialEq, Debug, Default)]
 #[repr(C)]
 pub struct FrameAge {
-    frame: u64,
+    frame_time: Timestamp,
     first_tick: Timestamp,
     seen: bool,
 }
 
 impl FrameAge {
-    /// How long ago the tick ran that first used frame `id`. Zero for a new frame.
-    pub fn waited(&mut self, id: u64, tick: Timestamp) -> Duration {
-        if !self.seen || self.frame != id {
-            *self = Self { frame: id, first_tick: tick, seen: true };
+    /// How long ago the tick ran that first used a frame taken at `frame_time`. Zero for a
+    /// new frame.
+    pub fn waited(&mut self, frame_time: Timestamp, tick: Timestamp) -> Duration {
+        if !self.seen || self.frame_time != frame_time {
+            *self = Self { frame_time, first_tick: tick, seen: true };
         }
         (tick - self.first_tick).max(Duration::ZERO)
     }
@@ -94,9 +98,15 @@ pub fn remember(history: &mut History, frame_time: Timestamp, from: Timestamp, v
     while history.len() >= 2 && history.get(1).is_some_and(|second| second.from <= frame_time) {
         let _ = history.pop_oldest();
     }
-    // A clock that went backwards would leave the history out of order.
+    // The history stays in order of time: what was planned for this moment or a later one is
+    // replaced by the new command. That happens when the prediction is turned down, or the
+    // clock of the frames steps back.
     if history.newest().is_some_and(|newest| newest.from >= from) {
-        history.clear();
+        let mut earlier = History::new();
+        for sent in history.iter().filter(|sent| sent.from < from) {
+            let _ = earlier.push(*sent);
+        }
+        *history = earlier;
     }
     let _ = history.push(Sent { from, velocity });
 }
@@ -119,7 +129,7 @@ mod tests {
     fn a_command_holds_until_the_next_one() {
         // TyrSharp applied each command to the stretch before it and left out the stretch
         // after the newest one (`Common/Vision/Data/FilteredRobot.cs:28-39`): here it would
-        // give 10 mm.
+        // give 20 mm.
         let mut history = History::new();
         let _ = history.push(Sent { from: at(100), velocity: Vec2::new(1000.0, 0.0) });
         let _ = history.push(Sent { from: at(110), velocity: Vec2::new(2000.0, 0.0) });
@@ -179,8 +189,59 @@ mod tests {
     #[test]
     fn a_frame_that_is_used_again_has_waited() {
         let mut age = FrameAge::default();
-        assert_eq!(age.waited(0, at(10)), Duration::ZERO);
-        assert_eq!(age.waited(0, at(20)), Duration::from_millis(10));
-        assert_eq!(age.waited(1, at(30)), Duration::ZERO);
+        assert_eq!(age.waited(at(0), at(10)), Duration::ZERO);
+        assert_eq!(age.waited(at(0), at(20)), Duration::from_millis(10));
+        assert_eq!(age.waited(at(16), at(30)), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_command_for_the_same_moment_replaces_the_old_one_and_keeps_the_rest() {
+        let mut history = History::new();
+        for tick in 0..5 {
+            remember(&mut history, at(0), at(100 + 10 * tick), Vec2::X * tick as f32);
+        }
+        remember(&mut history, at(0), at(130), Vec2::Y);
+        let times: Vec<_> = history.iter().map(|sent| sent.from).collect();
+        assert_eq!(times, [at(100), at(110), at(120), at(130)]);
+        assert_eq!(history.newest().map(|sent| sent.velocity), Some(Vec2::Y));
+    }
+
+    /// The whole loop as the tick runs it, with a robot that does what it is told one loop
+    /// delay later: the predicted position is where the robot will be.
+    fn worst_error(frame_every: i64) -> f32 {
+        const DELAY: i64 = 120;
+        let mut age = FrameAge::default();
+        let mut history = History::new();
+        // Velocity commands by the time they take effect, and the position they lead to.
+        let command = |ms: i64| Vec2::new(2000.0 * base::math::sin(ms as f32 / 300.0), 500.0);
+        let position = |ms: i64| (0..ms).map(|step| command(step) * 0.001).sum::<Vec2>();
+        let mut worst = 0.0_f32;
+        for tick in 0..200 {
+            let now = 10 * tick;
+            // The newest frame was taken a while ago, and frames come less often than ticks.
+            let frame_time = (now - 60) / frame_every * frame_every;
+            let waited = age.waited(at(frame_time), at(now));
+            let to = at(frame_time) + Duration::from_millis(DELAY) + waited;
+            let seen = RobotState { position: position(frame_time), ..Default::default() };
+            let predicted = seen.position + travelled(&seen, &history, at(frame_time), to);
+            let ahead = (to - Timestamp::ZERO).as_nanos() / 1_000_000;
+            if tick > 30 {
+                worst = worst.max(predicted.distance(position(ahead)));
+            }
+            // The command of this tick is in force from `to`, for one tick.
+            let average = (ahead..ahead + 10).map(command).sum::<Vec2>() / 10.0;
+            remember(&mut history, at(frame_time), to, average);
+        }
+        worst
+    }
+
+    #[test]
+    fn the_prediction_is_where_the_robot_will_be_however_often_frames_come() {
+        // One frame per tick, one every other tick (the same world twice), and frames that
+        // do not line up with the ticks.
+        for frame_every in [10, 20, 16] {
+            let worst = worst_error(frame_every);
+            assert!(worst < 12.0, "a frame every {frame_every} ms: {worst} mm off");
+        }
     }
 }

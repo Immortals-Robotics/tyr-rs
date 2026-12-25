@@ -5,7 +5,7 @@
 //! never the parameters.
 
 use base::msg::Kick;
-use base::{Record, RobotId, Vec2};
+use base::{Duration, Record, RobotId, Vec2};
 
 use crate::ctx::{Ctx, Me};
 use crate::know::{Know, threats};
@@ -149,12 +149,25 @@ impl Role {
                 }
             }
             Self::Defender { slot } => time_to(tactics::defender::static_position(ctx, know, slot)),
-            Self::Attacker { .. } => know.attack.cost(me.id)?,
+            Self::Attacker { .. } => {
+                // Whoever took the restart may not touch the ball again before another robot
+                // has.
+                if ctx.restart_kicker == Some(me.id) {
+                    return None;
+                }
+                know.attack.cost(me.id)?
+            }
             Self::Supporter { zone, .. } => time_to(know.zones.all.get(zone as usize)?.rect.center()),
             Self::Mark { opponent } => threats::mark_cost(ctx, me, opponent)?,
             Self::StopWall => time_to(tactics::stop_wall_target(ctx)),
             Self::DefenceWall { .. } => time_to(tactics::defence_wall_start(ctx)),
-            Self::CircleBall { .. } | Self::PenaltyKicker => time_to(ctx.ball_pos()),
+            // A restart is a kick. Which kind is only known once it is due, so the robot
+            // should have both.
+            Self::CircleBall { .. } | Self::PenaltyKicker => {
+                let can_kick = me.caps.flat_kick && (me.caps.chip_kick || *self == Self::PenaltyKicker);
+                let penalty = if can_kick { Duration::ZERO } else { ctx.cfg.know.attack.no_kick_penalty };
+                time_to(ctx.ball_pos()) + penalty.as_secs_f32()
+            }
             Self::BallPlacer { slot } => {
                 let mut cost = time_to(tactics::placement::start_position(ctx, slot));
                 // Swapping the two placers restarts the placement.

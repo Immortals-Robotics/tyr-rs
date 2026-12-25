@@ -552,9 +552,8 @@ mod tests {
         let mut scene = pass_scene();
         let mut memory = Memory::default();
         let zones = Zones::default();
-        let mut decide = |scene: &Scene| {
-            update(&mut memory, &Ctx { dt, ..scene.ctx() }, &zones).decision(id(1), false, true).is_pass
-        };
+        let mut decide =
+            |scene: &Scene| update(&mut memory, &scene.ctx(), &zones).decision(id(1), false, true).is_pass;
         for _ in 0..20 {
             assert!(decide(&scene));
             scene.world.time += dt;

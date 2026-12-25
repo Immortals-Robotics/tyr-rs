@@ -8,11 +8,12 @@ use record::{Color, Style, draw};
 
 use crate::ctx::{Ctx, Game};
 use crate::know::threats::shot_score;
+use crate::role::Role;
 
 /// The most zones the grid can have.
 pub const MAX_ZONES: usize = 64;
 
-/// A zone with more of our robots in it than this needs no other.
+/// A zone with more of our robots in it than this, supporters aside, needs no supporter.
 const CROWD: usize = 2;
 /// A robot that defends a zone from closer to the ball than this is in the attacker's way.
 const MIN_BALL_DISTANCE: f32 = 400.0;
@@ -107,7 +108,11 @@ fn scored(ctx: &Ctx<'_>, rect: Rect) -> Zone {
     if in_penalty_area || over_halfway {
         return zone(-1.0, -1.0);
     }
-    let inside = ctx.own().iter().filter(|(_, robot)| rect.contains(robot.position)).count();
+    // Supporters do not count: one that made its own zone crowded by arriving would be sent
+    // away again, and come back, for ever.
+    let supports = |id: base::RobotId| matches!(ctx.roles[id.index()], Some(Role::Supporter { .. }));
+    let inside =
+        ctx.own().iter().filter(|(id, robot)| rect.contains(robot.position) && !supports(*id)).count();
     if rect.contains(ball) || inside > CROWD {
         return zone(0.0, 0.0);
     }

@@ -1,7 +1,7 @@
 //! Plays: for each game state, the roles the team needs. Required ones first, in order of
 //! how the team is built up, then the ones that are only filled when robots are left.
 
-use base::msg::{Kick, PenaltyPhase};
+use base::msg::Kick;
 use base::{Duration, FixedVec, MAX_ROBOTS, Vec2};
 
 use crate::ctx::{Ctx, Game};
@@ -43,7 +43,9 @@ impl Formation {
 
 /// The roles for this tick, for `know.own_count` robots.
 pub fn formation(ctx: &Ctx<'_>, know: &Know) -> Formation {
-    let robots = know.own_count;
+    // Only the robot the referee names can keep the goal. Without it the goalkeeper's role
+    // stays empty, and must not cost a field robot its role.
+    let robots = know.own_count + usize::from(!know.keeper_plays);
     let defending = know.defense.is_defending;
     let goal_and_defenders = [Role::Goalie, Role::Defender { slot: 1 }, Role::Defender { slot: 2 }];
     let with = |fourth: Role| {
@@ -98,8 +100,7 @@ pub fn formation(ctx: &Ctx<'_>, know: &Know) -> Formation {
             wait_behind_ball(&mut formation, robots, true);
             formation
         }
-        Game::Penalty { ours: false, phase } => {
-            let _: PenaltyPhase = phase;
+        Game::Penalty { ours: false, .. } => {
             let mut formation = Formation::of(&[Role::Goalie]);
             wait_behind_ball(&mut formation, robots, false);
             formation
@@ -230,7 +231,7 @@ mod tests {
     /// The formation for `robots` of ours in `scene`.
     fn formation_of(scene: &Scene, robots: usize) -> Formation {
         let ctx = scene.ctx();
-        let know = know::update(&mut know::Memory::default(), &ctx, robots);
+        let know = know::update(&mut know::Memory::default(), &ctx, robots, true);
         formation(&ctx, &know)
     }
 

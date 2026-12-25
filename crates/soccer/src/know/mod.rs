@@ -28,6 +28,8 @@ pub struct Cfg {
 pub struct Know {
     /// How many of our robots the AI has to give roles to.
     pub own_count: usize,
+    /// The robot the referee names as our goalkeeper is one of them.
+    pub keeper_plays: bool,
     pub defense: defense::Defense,
     /// Opponents worth marking, the most dangerous first.
     pub threats: FixedVec<threats::Threat, MAX_ROBOTS>,
@@ -43,13 +45,14 @@ pub struct Memory {
     pub attack: attack::Memory,
 }
 
-/// `own_count` is the number of our robots that take roles this tick.
-pub fn update(memory: &mut Memory, ctx: &Ctx<'_>, own_count: usize) -> Know {
+/// `own_count` is the number of our robots that take roles this tick, and `keeper_plays`
+/// whether the goalkeeper is one of them.
+pub fn update(memory: &mut Memory, ctx: &Ctx<'_>, own_count: usize, keeper_plays: bool) -> Know {
     let defense = defense::update(&mut memory.defense, ctx);
     let threats = threats::update(ctx);
     let zones = zones::update(ctx);
     let attack = attack::update(&mut memory.attack, ctx, &zones);
-    Know { own_count, defense, threats, zones, attack }
+    Know { own_count, keeper_plays, defense, threats, zones, attack }
 }
 
 /// The opponent closest to the ball within `max_distance` of it: the one about to kick.

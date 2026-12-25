@@ -24,6 +24,7 @@ pub(crate) struct Scene {
     pub(crate) facing: [Angle; MAX_ROBOTS],
     pub(crate) roles: [Option<Role>; MAX_ROBOTS],
     pub(crate) ball_moving: bool,
+    pub(crate) restart_kicker: Option<RobotId>,
 }
 
 impl Scene {
@@ -41,6 +42,7 @@ impl Scene {
             facing: [Angle::ZERO; MAX_ROBOTS],
             roles: [None; MAX_ROBOTS],
             ball_moving: false,
+            restart_kicker: None,
         }
     }
 
@@ -93,7 +95,6 @@ impl Scene {
     pub(crate) fn ctx(&self) -> Ctx<'_> {
         Ctx {
             now: self.world.time,
-            dt: Duration::from_millis(10),
             team: US,
             cfg: &self.cfg,
             world: &self.world,
@@ -106,6 +107,7 @@ impl Scene {
             facing: &self.facing,
             roles: &self.roles,
             ball_moving: self.ball_moving,
+            restart_kicker: self.restart_kicker,
         }
     }
 

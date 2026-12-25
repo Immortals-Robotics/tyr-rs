@@ -218,7 +218,7 @@ mod tests {
 
     /// Knowledge of the scene, with nothing asked of the keeper.
     fn quiet(scene: &Scene, dive_allowed: bool) -> Know {
-        let mut know = know::update(&mut know::Memory::default(), &scene.ctx(), 1);
+        let mut know = know::update(&mut know::Memory::default(), &scene.ctx(), 1, true);
         know.defense.ball_predicted = scene.ctx().ball_pos();
         know.defense.dive_allowed = dive_allowed;
         know.defense.ball_is_goaling = false;

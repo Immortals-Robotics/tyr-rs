@@ -18,8 +18,6 @@ use crate::role::Role;
 pub struct Ctx<'a> {
     /// The moment the world is predicted to: when this tick's commands reach the robots.
     pub now: Timestamp,
-    /// Time since the previous tick.
-    pub dt: Duration,
     pub team: TeamColor,
     pub cfg: &'a Config,
     pub world: &'a WorldFrame,
@@ -41,6 +39,9 @@ pub struct Ctx<'a> {
     /// The ball is rolling, with hysteresis so that a slow ball does not flicker between
     /// "at rest" and "moving".
     pub ball_moving: bool,
+    /// The robot of ours that took the last kickoff or free kick, until another robot has
+    /// touched the ball or the game stops. The rules forbid it to touch the ball again.
+    pub restart_kicker: Option<RobotId>,
 }
 
 /// The referee's state from our side: who "we" are is already decided.
@@ -97,18 +98,6 @@ impl Game {
         }
     }
 
-    /// The rules let us near the ball.
-    pub fn allowed_near_ball(&self) -> bool {
-        matches!(
-            self,
-            Self::Running
-                | Self::FreeKick { ours: true }
-                | Self::Kickoff { ours: true, .. }
-                | Self::Penalty { ours: true, .. }
-                | Self::Placement { ours: true, .. }
-        )
-    }
-
     /// A robot may kick or chip the ball. Besides the states in which we play, this is true
     /// for their penalty kick, where our goalkeeper clears the shot.
     pub fn may_touch_ball(&self) -> bool {
@@ -129,12 +118,9 @@ impl Game {
 pub struct Me {
     pub id: RobotId,
     pub position: Vec2,
-    /// Filtered, so it lags. See [`Me::commanded`].
-    pub velocity: Vec2,
     pub angle: Angle,
-    /// rad/s.
-    pub angular_velocity: f32,
-    /// The velocity commanded last tick: what the robot is doing now.
+    /// The velocity commanded last tick: what the robot is doing now. Its filtered velocity
+    /// lags behind, so nothing here uses it.
     pub commanded: Vec2,
     /// Where the robot was told to face last tick.
     pub facing: Angle,
@@ -168,9 +154,7 @@ impl<'a> Ctx<'a> {
         Some(Me {
             id,
             position: state.position,
-            velocity: state.velocity,
             angle: state.angle,
-            angular_velocity: state.angular_velocity,
             commanded: self.commanded[id.index()],
             facing: self.facing[id.index()],
             caps,
