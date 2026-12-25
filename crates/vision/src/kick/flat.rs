@@ -128,6 +128,12 @@ impl FlatEstimator {
         estimator
     }
 
+    /// An estimator that has come to `fit`, however.
+    #[cfg(test)]
+    pub(super) fn with_fit(fit: KickFit) -> Self {
+        Self { fit: Some(fit), ..Self::default() }
+    }
+
     /// Takes one more detection and fits again.
     pub fn add(&mut self, ball: &RawBall, ctx: &Ctx<'_>) {
         self.records.push(*ball, 1);

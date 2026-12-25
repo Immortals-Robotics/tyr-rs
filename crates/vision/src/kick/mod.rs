@@ -571,6 +571,43 @@ mod tests {
         let false_alarm = world.event(&flat(Vec2::new(0.0, 0.0), Vec2::new(0.0, 3000.0)), 55, 5, false);
         let after = kicks.update(Some(&false_alarm), None, &Robots::default(), &world.at(60));
         assert_eq!((kicks.flat, kicks.chip, after), (None, chip, Some(fit)));
+
+        // So does a bounce: the ball comes down after 0.71 s and goes on slower.
+        world.follow(&mut kicks, &kick, 0, 60..75).expect("still the chip");
+        let chip = kicks.chip;
+        let landed = base::ball::predict(&kick, &world.model, FRAME * 72);
+        assert!(landed.velocity.z > 0.0, "{landed:?}");
+        let bounce = world.event(&flat(landed.position.truncate(), Vec2::new(900.0, 1500.0)), 72, 4, false);
+        let after = kicks.update(Some(&bounce), None, &Robots::default(), &world.at(75));
+        assert_eq!((kicks.flat, kicks.chip, kicks.best()), (None, chip, Some(Kind::Chip)));
+        assert_eq!(after.map(|fit| fit.solver), Some(Solver::ChipBounces));
+    }
+
+    #[test]
+    fn the_believed_fit_stays_unless_the_other_is_clearly_better() {
+        let world = World::new();
+        let fit = |error| KickFit {
+            kick: flat(Vec2::ZERO, Vec2::new(1000.0, 0.0)),
+            time: START,
+            error,
+            solver: Solver::default(),
+        };
+        let mut kicks = Kicks { last_kick: START, ..Default::default() };
+        let mut choose = |flat: f64, chip: f64| {
+            kicks.flat = Some(FlatEstimator::with_fit(fit(flat)));
+            kicks.chip = Some(ChipEstimator::with_fit(fit(chip)));
+            kicks.choose(&world.at(1)).map(|fit| fit.error);
+            kicks.best()
+        };
+        // Nothing is believed yet: the one that fits better.
+        assert_eq!(choose(10.0, 11.0), Some(Kind::Flat));
+        // The two errors go up and down with the noise. A fifth better is not noise.
+        assert_eq!(choose(10.0, 9.0), Some(Kind::Flat));
+        assert_eq!(choose(10.0, 8.1), Some(Kind::Flat));
+        assert_eq!(choose(10.0, 7.9), Some(Kind::Chip));
+        assert_eq!(choose(7.0, 7.9), Some(Kind::Chip));
+        assert_eq!(choose(6.4, 7.9), Some(Kind::Chip));
+        assert_eq!(choose(6.2, 7.9), Some(Kind::Flat));
     }
 
     #[test]
