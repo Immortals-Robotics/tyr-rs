@@ -122,7 +122,9 @@ pub fn show(
     if let Some(row) = scroll_to {
         let spacing = ui.spacing().item_spacing.y;
         let middle = (row as f32 + 0.5) * (row_height + spacing) - ui.available_height() / 2.0;
-        area = area.vertical_scroll_offset(middle.max(0.0));
+        // The scroll area accepts an offset past the end for a frame and shows a gap there.
+        let end = rows as f32 * (row_height + spacing) - spacing - ui.available_height();
+        area = area.vertical_scroll_offset(middle.min(end).max(0.0));
     }
     area.show_rows(ui, row_height, rows, |ui, range| {
         for index in range {
