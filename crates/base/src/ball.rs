@@ -44,6 +44,13 @@ pub struct PathPoint {
     pub after: Duration,
 }
 
+/// Whether the ball is in a hop, or about to start one, that `predict` lets it fly. This is
+/// the only test for "chipped" the stack uses: a height or an upward speed alone does not
+/// make a hop. True exactly when [`next_touchdown`] has one.
+pub fn is_flying(ball: &BallState, model: &BallModel) -> bool {
+    Motion::new(ball, &Surface::new(model)).is_flying(model)
+}
+
 /// The state of the ball after `dt`. A `dt` that is zero or negative returns the ball as it is.
 pub fn predict(ball: &BallState, model: &BallModel, dt: Duration) -> BallState {
     if dt <= Duration::ZERO {
@@ -543,7 +550,7 @@ mod tests {
             // Kicks and bounces leave a flying ball without spin or with that of rolling. A
             // bounce gives it the latter, which would add energy to any other spin.
             let slip = ball.velocity.truncate() - ball.spin * model.radius;
-            if ball.is_airborne() && ball.spin != Vec2::ZERO && slip.length() > 0.01 {
+            if is_flying(&ball, &model) && ball.spin != Vec2::ZERO && slip.length() > 0.01 {
                 return;
             }
             // Per unit of mass, times two.
@@ -757,6 +764,26 @@ mod tests {
     }
 
     #[test]
+    fn flying_is_what_predict_says_it_is() {
+        let model = BallModel::default();
+        // Rises, but not to 10 mm.
+        assert!(!is_flying(&kicked(3000.0, 0.0, 300.0), &model));
+        assert!(!is_flying(&kicked(3000.0, 0.0, 0.0), &model));
+        assert!(is_flying(&kicked(3000.0, 0.0, 450.0), &model));
+        assert!(is_flying(&kicked(3000.0, 0.0, -500.0), &model));
+        // The top of a hop.
+        let top = |z| BallState { position: Vec3::new(0.0, 0.0, z), ..Default::default() };
+        assert!(is_flying(&top(80.0), &model));
+        assert!(!is_flying(&top(8.0), &model));
+        for_seeds(1000, |seed| {
+            let mut rng = Rng::new(seed);
+            let model = random_model(&mut rng);
+            let ball = random_ball(&mut rng, &model);
+            assert_eq!(is_flying(&ball, &model), next_touchdown(&ball, &model).is_some(), "{ball:?}");
+        });
+    }
+
+    #[test]
     fn bad_numbers_neither_hang_nor_panic() {
         // TyrSharp never returns from `RestTime` when a bounce keeps all of the height.
         let bouncy = BallModel { chip_damping_z: 1.0, ..Default::default() };
@@ -786,6 +813,7 @@ mod tests {
             rest_position(&ball, &model);
             next_touchdown(&ball, &model);
             closest_point_on_path(&ball, &model, Vec2::new(any(1.0), 0.0), any(150.0));
+            is_flying(&ball, &model);
         });
 
         // Without friction the ball keeps its speed, and without slide friction it rolls.

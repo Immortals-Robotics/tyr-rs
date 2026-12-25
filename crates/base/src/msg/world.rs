@@ -69,13 +69,6 @@ pub struct BallState {
     pub last_seen: Timestamp,
 }
 
-impl BallState {
-    /// Off the ground or about to be. Selects the chip model over the flat one.
-    pub fn is_airborne(&self) -> bool {
-        self.position.z > 0.0 || self.velocity.z != 0.0
-    }
-}
-
 /// The parameters of the ball trajectory model in force.
 ///
 /// They come from config or, when enabled, from the vision geometry packet, so they are data
@@ -146,18 +139,6 @@ mod tests {
     fn frame_is_cheap_to_copy() {
         assert!(size_of::<RobotState>() <= 40, "{}", size_of::<RobotState>());
         assert!(size_of::<WorldFrame>() <= 1536, "{}", size_of::<WorldFrame>());
-    }
-
-    #[test]
-    fn airborne_ball() {
-        let mut ball = BallState { velocity: Vec3::new(2000.0, 0.0, 0.0), ..Default::default() };
-        assert!(!ball.is_airborne());
-        ball.velocity.z = -500.0;
-        assert!(ball.is_airborne());
-        // The top of a hop.
-        ball.velocity.z = 0.0;
-        ball.position.z = 80.0;
-        assert!(ball.is_airborne());
     }
 
     #[test]
