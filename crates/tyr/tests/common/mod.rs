@@ -132,7 +132,7 @@ pub fn play(h: &mut Headless) {
                 }
                 let operator = operator_at(team, ms);
                 let out = h.tick_team(team, now, &operator, &feedback[team.index()]);
-                assert_eq!(out.panic.is_some(), team == YELLOW && ms == 5800);
+                assert_eq!(out.panic.is_some(), team == YELLOW && ms == 6100);
             }
         }
     }
@@ -161,7 +161,7 @@ fn operator_at(team: TeamColor, ms: i64) -> Operator {
         operator.latch = StopLatch { stop: Some(Stop { reason: StopReason::Operator, time: at(2000) }) };
     }
     if team == YELLOW && ms >= 1200 {
-        let target = if ms == 5800 { Vec2::INFINITY } else { Vec2::new(-2000.0, 1000.0) };
+        let target = if ms == 6100 { Vec2::INFINITY } else { Vec2::new(-2000.0, 1000.0) };
         let facing = Facing::Point { point: Vec2::ZERO };
         operator.manual = Manual { team, time: at(ms - 100), ..Manual::default() };
         operator.manual.orders.insert(id(1), ManualOrder::GoTo { target, facing });

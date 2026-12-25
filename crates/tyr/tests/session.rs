@@ -8,12 +8,14 @@ use std::path::PathBuf;
 
 use base::ids::{Module, TeamColor};
 use base::time::Timestamp;
+use config::{Change, Restart, Source};
 use record::reader::{Body, Reader, State, StreamId};
 use record::recorder::Room;
 use record::store::{ConfigPart, SegmentSize};
 use tyr::safety::{Arbitrated, halt_all};
 use tyr::session;
 use tyr::shell_cfg::{Cfg, Live};
+use tyr::streams::CONFIG_ROOM;
 
 const SIZE: SegmentSize = SegmentSize { bytes: 1 << 20, rows: 256 };
 const ROOM: Room = Room { records: 8, record_bytes: 8192, debug: 2, debug_bytes: 1024 };
@@ -86,6 +88,43 @@ fn a_session_holds_the_config_and_what_was_recorded() {
     let entry = first(StreamId::message(Module::Shell as u8, Some(team), ty));
     let Body::Message(message) = entry.body else { panic!() };
     assert_eq!(message.read::<Arbitrated>().unwrap(), sent);
+}
+
+/// Replay needs the values of every version, and people want to know what changed.
+#[test]
+fn a_change_records_all_values_and_the_change() {
+    let dir = Dir::new("session-config");
+    let mut cfg = Cfg::default();
+    let started = session::begin(&dir.0, &cfg, 1, NOW, NOW, [CONFIG_ROOM], SIZE).unwrap();
+    let [mut rec] = started.producers;
+    cfg.shell.tick_rate = 250;
+    let change = Change {
+        path: "shell.tick_rate".into(),
+        old: "100".into(),
+        new: "250".into(),
+        source: Source::Edit,
+        restart: Restart::Live,
+    };
+    session::record_config(&mut rec, 2, NOW, &cfg, &[change]);
+    session::record_config(&mut rec, 3, NOW, &Cfg::default(), &[]);
+    let (stats, result) = started.recorder.stop();
+    result.unwrap();
+    assert_eq!((stats.records_written, stats.records_too_large), (3, 0));
+
+    let reader = Reader::open(&started.dir).unwrap();
+    let text = |part, version| {
+        let number = reader.with_key(StreamId::config(part), version)?;
+        let Body::Config(_, bytes) = reader.get(number).unwrap().body else { panic!() };
+        Some(String::from_utf8(bytes.to_vec()).unwrap())
+    };
+    let rates = [1, 2, 3].map(|version| {
+        let (cfg, problems) = config::from_text::<Cfg>(&text(ConfigPart::Values, version).unwrap());
+        assert_eq!(problems, []);
+        cfg.shell.tick_rate
+    });
+    assert_eq!(rates, [100, 250, 100]);
+    assert!(text(ConfigPart::Change, 2).unwrap().contains("old = 100, new = 250"));
+    assert_eq!(text(ConfigPart::Change, 3), None);
 }
 
 #[test]

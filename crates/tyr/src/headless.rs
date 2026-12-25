@@ -65,7 +65,7 @@ impl Headless {
     }
 
     /// Ready to write what the next call has to record.
-    fn rec(&mut self) -> Option<&mut Producer> {
+    pub(crate) fn rec(&mut self) -> Option<&mut Producer> {
         if let Some(rec) = &self.rec {
             rec.wait_for_room();
         }
