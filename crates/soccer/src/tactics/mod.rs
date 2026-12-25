@@ -99,9 +99,7 @@ pub fn tick(ctx: &Ctx<'_>, know: &Know, me: &Me, role: &Role, tactic: &mut Tacti
             let kick = if ctx.game.can_kick_ball() { kick } else { base::msg::Kick::None };
             circle_ball::tick(ctx, me, away_from, kick, state, order);
         }
-        (Role::BallPlacer { slot }, Tactic::Placer(state)) => {
-            placement::tick(ctx, know, me, slot, state, order)
-        }
+        (Role::BallPlacer { slot }, Tactic::Placer(state)) => placement::tick(ctx, me, slot, state, order),
         (Role::PenaltyKicker, Tactic::PenaltyKicker(state)) => {
             penalty_kick::tick(ctx, know, me, state, order)
         }
