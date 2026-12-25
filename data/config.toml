@@ -513,7 +513,8 @@ silence_timeout = "500ms"
 [soccer]
 
 # How far ahead of the newest vision frame the AI plans: the time from a camera frame to the
-# moment a command made from it moves the robot. From "0s" to "500ms"
+# moment a command made from it moves the robot, without the time the frame waits for a tick. From
+# "0s" to "500ms"
 prediction = "125ms"
 
 # What leaving a required role empty costs in the role assignment, per unit of the role's

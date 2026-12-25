@@ -165,8 +165,9 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
         return;
     }
 
-    // A frame that is used a second time has aged by a tick, and so has what it predicts.
-    let waited = state.frame_age.waited(input.world.time, input.tick.time);
+    // The prediction is for a frame that is used as it arrives. This one may have waited for the
+    // tick, or have been used before.
+    let waited = state.frame_age.waited(input.world.time, input.world_arrival, input.tick.time);
     let now = input.world.time + cfg.prediction + waited;
     let world = predict::world(input.world, team, &state.sent, now);
 

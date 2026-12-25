@@ -25,7 +25,8 @@ pub struct Sent {
 /// The commands sent to one robot, oldest first.
 pub type History = Ring<Sent, HISTORY>;
 
-/// Which frame the last tick used and when, to tell how long a frame has been waiting.
+/// Which frame the last tick used and since when it was there, to tell how long a frame has
+/// been waiting.
 ///
 /// A frame is known by its time, not its number: perception may hand out a new number for a
 /// world that no camera has added to, and such a world is as old as the one before.
@@ -33,18 +34,22 @@ pub type History = Ring<Sent, HISTORY>;
 #[repr(C)]
 pub struct FrameAge {
     frame_time: Timestamp,
-    first_tick: Timestamp,
+    since: Timestamp,
     seen: bool,
 }
 
 impl FrameAge {
-    /// How long ago the tick ran that first used a frame taken at `frame_time`. Zero for a
-    /// new frame.
-    pub fn waited(&mut self, frame_time: Timestamp, tick: Timestamp) -> Duration {
+    /// How long before `tick` a frame taken at `frame_time` arrived. `arrival` is when the
+    /// newest frame did; without it, a frame counts from the first tick that uses it.
+    ///
+    /// The arrival that came with `frame_time` first is the one that counts: a later one is of an
+    /// older frame of another camera. When such a frame arrives before the first tick, the wait
+    /// comes out too short by the time between the two.
+    pub fn waited(&mut self, frame_time: Timestamp, arrival: Option<Timestamp>, tick: Timestamp) -> Duration {
         if !self.seen || self.frame_time != frame_time {
-            *self = Self { frame_time, first_tick: tick, seen: true };
+            *self = Self { frame_time, since: arrival.unwrap_or(tick), seen: true };
         }
-        (tick - self.first_tick).max(Duration::ZERO)
+        (tick - self.since).max(Duration::ZERO)
     }
 }
 
@@ -189,9 +194,21 @@ mod tests {
     #[test]
     fn a_frame_that_is_used_again_has_waited() {
         let mut age = FrameAge::default();
-        assert_eq!(age.waited(at(0), at(10)), Duration::ZERO);
-        assert_eq!(age.waited(at(0), at(20)), Duration::from_millis(10));
-        assert_eq!(age.waited(at(16), at(30)), Duration::ZERO);
+        assert_eq!(age.waited(at(0), None, at(10)), Duration::ZERO);
+        assert_eq!(age.waited(at(0), None, at(20)), Duration::from_millis(10));
+        assert_eq!(age.waited(at(16), None, at(30)), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_frame_waits_from_its_arrival_on() {
+        let mut age = FrameAge::default();
+        assert_eq!(age.waited(at(0), Some(at(3)), at(10)), Duration::from_millis(7));
+        assert_eq!(age.waited(at(0), Some(at(3)), at(20)), Duration::from_millis(17));
+        // An older frame of another camera comes late: the world is still that of the first.
+        assert_eq!(age.waited(at(0), Some(at(28)), at(30)), Duration::from_millis(27));
+        assert_eq!(age.waited(at(16), Some(at(35)), at(40)), Duration::from_millis(5));
+        // It arrived while the tick was already on its way.
+        assert_eq!(age.waited(at(32), Some(at(51)), at(50)), Duration::ZERO);
     }
 
     #[test]
@@ -209,7 +226,7 @@ mod tests {
     /// The whole loop as the tick runs it, with a robot that does what it is told a fixed
     /// time after the tick: how far the predicted position is from where the robot is when
     /// the tick's command takes hold, at worst.
-    fn worst_error(frame_every: i64) -> f32 {
+    fn worst_error(frame_every: i64, arrival_known: bool) -> f32 {
         // A frame is this old when it arrives, and a command takes this long to take hold.
         const SEEN_AFTER: i64 = 60;
         const ACTS_AFTER: i64 = 60;
@@ -224,7 +241,8 @@ mod tests {
             let now = 10 * tick;
             // Frames come less often than ticks, so the newest one is used more than once.
             let frame_time = (now - SEEN_AFTER) / frame_every * frame_every;
-            let waited = age.waited(at(frame_time), at(now));
+            let arrival = arrival_known.then_some(at(frame_time + SEEN_AFTER));
+            let waited = age.waited(at(frame_time), arrival, at(now));
             let to = at(frame_time) + prediction + waited;
             let seen = RobotState { position: position(frame_time), ..Default::default() };
             let predicted = seen.position + travelled(&seen, &history, at(frame_time), to);
@@ -241,15 +259,24 @@ mod tests {
 
     #[test]
     fn the_prediction_is_where_the_robot_will_be_however_often_frames_come() {
-        // One frame per tick, and one every other tick (the same world twice).
-        for frame_every in [10, 20] {
-            let worst = worst_error(frame_every);
+        // One frame per tick, one every other tick (the same world twice), and frames that do
+        // not line up with the ticks.
+        for frame_every in [10, 20, 16, 7] {
+            let worst = worst_error(frame_every, true);
             assert!(worst < 1.0, "a frame every {frame_every} ms: {worst} mm off");
         }
-        // Frames that do not line up with the ticks arrive up to a tick before the tick that
-        // sees them first. Nothing tells how long, so that much travel is the limit.
+    }
+
+    #[test]
+    fn without_the_arrival_the_prediction_is_off_by_a_tick_at_most() {
+        for frame_every in [10, 20] {
+            let worst = worst_error(frame_every, false);
+            assert!(worst < 1.0, "a frame every {frame_every} ms: {worst} mm off");
+        }
+        // A frame arrives up to a tick before the tick that sees it first, and nothing tells how
+        // long.
         let one_tick = Vec2::new(2000.0, 500.0).length() * 0.01;
-        let worst = worst_error(16);
+        let worst = worst_error(16, false);
         assert!(worst < one_tick, "a frame every 16 ms: {worst} mm off");
     }
 }
