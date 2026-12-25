@@ -6,7 +6,8 @@
 //! gives other outputs. A few inputs make them panic, which nothing does to the real ones on
 //! purpose.
 
-use base::ids::RobotId;
+use base::containers::FixedVec;
+use base::ids::{MAX_ROBOTS, RobotId};
 use base::msg::raw::Command;
 use base::msg::{
     BallState, Commands, Dribbler, Facing, GameState, ManualOrder, RefereeState, RobotCommand, RobotState,
@@ -14,11 +15,10 @@ use base::msg::{
 };
 use base::time::{Duration, Timestamp};
 use base::{Angle, RobotArray, Vec2};
-use bumpalo::Bump;
 use jobs::Jobs;
 use record::{Color, draw, log, plot};
 
-use super::{AiInput, RefereeInput, VisionInput};
+use super::VisionInput;
 use crate::shell_cfg::Cfg;
 
 /// The stand-in for vision panics when this camera sends a frame, so that tests can see what a
@@ -35,7 +35,7 @@ pub struct Vision {
 /// Every robot and the ball are where they were last detected, and a robot moves as fast as that
 /// changed over the step. Everything in `out` is overwritten but the `id`, which the pipeline
 /// counts, and the referee's state, which [`obey`] makes.
-pub fn see(state: &mut Vision, input: &VisionInput<'_>, _cfg: &Cfg, _jobs: &mut Jobs, out: &mut WorldFrame) {
+pub fn see(state: &mut Vision, input: &VisionInput<'_>, _cfg: &Cfg, out: &mut WorldFrame) {
     let world = &mut state.world;
     let before = world.robots;
     // Half of it on odd ticks, for the index to show.
@@ -94,7 +94,7 @@ pub struct Referee {
 }
 
 /// The newest command is the state of the game.
-pub fn obey(referee: &mut Referee, input: &RefereeInput<'_>, _cfg: &Cfg, out: &mut RefereeState) {
+pub fn obey(referee: &mut Referee, input: &referee::Input<'_>, _cfg: &Cfg, out: &mut RefereeState) {
     const SILENCE: Duration = Duration::from_secs(1);
     let Referee { state, heard } = referee;
     let now = input.tick.time;
@@ -125,7 +125,7 @@ pub struct Ai {
     ticks: u64,
 }
 
-/// One tick. `commands` comes in empty. `arena` was reset and is only for this tick.
+/// One tick. `commands` comes in empty.
 ///
 /// Robots with a `GoTo` drive straight there and all others halt. Without `play` the robots that
 /// nobody holds get no command. The dribbler, also that of a robot that halts, tells what the tick
@@ -136,13 +136,12 @@ pub struct Ai {
 /// AI must ignore such an order. (The arbiter halts that robot either way.)
 pub fn think(
     state: &mut Ai,
-    input: &AiInput<'_>,
+    input: &soccer::Input<'_>,
     _cfg: &Cfg,
     jobs: &mut Jobs,
-    arena: &Bump,
     commands: &mut Commands,
 ) {
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     struct Plan {
         id: RobotId,
         robot: RobotState,
@@ -151,12 +150,11 @@ pub fn think(
     state.ticks += 1;
     let robots: &RobotArray<RobotState> = input.world.team(input.team);
     let ours = robots.iter().filter(|(id, _)| input.play || input.manual.orders.get(*id).is_some());
-    let plans = ours.map(|(id, &robot)| Plan { id, robot, command: RobotCommand::HALT });
-    // A `Vec` that is dropped gives its memory back. Most of what a real tick puts here does not.
-    let plans = bumpalo::collections::Vec::from_iter_in(plans, arena).into_bump_slice_mut();
+    let mut plans: FixedVec<Plan, MAX_ROBOTS> =
+        ours.map(|(id, &robot)| Plan { id, robot, command: RobotCommand::HALT }).collect();
     // In 10 s, far from the numbers it is added to. No arrival is one that no test comes near.
     let age = input.world_arrival.map_or(0.25, |arrival| 0.1 * (input.tick.time - arrival).as_secs_f32());
-    jobs.for_each(plans, |_, plan| {
+    jobs.for_each(&mut plans, |_, plan| {
         if let Some(ManualOrder::GoTo { target, facing }) = input.manual.orders.get(plan.id) {
             assert!(target.is_finite(), "robot {} was sent to {target}", plan.id);
             plan.command = go_to(&plan.robot, *target, *facing);
@@ -168,7 +166,7 @@ pub fn think(
             force: f32::from(u8::from(contact)) + 0.5 * f32::from(u8::from(odd)) + age,
         });
     });
-    for plan in &*plans {
+    for plan in &plans {
         commands.robots.insert(plan.id, plan.command);
         if let Some(ManualOrder::GoTo { target, .. }) = input.manual.orders.get(plan.id) {
             draw::arrow(plan.robot.position, *target, Color::GREEN);

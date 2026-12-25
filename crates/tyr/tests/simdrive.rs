@@ -15,15 +15,14 @@ use record::reader::{Body, Reader, StreamId};
 use record::store::{ConfigPart, TickRecord};
 use sim::Realism;
 use sim::params::VisionOutage;
+use tyr::guard;
 use tyr::modules::Modules;
 use tyr::replay::{self, Options};
 use tyr::shell_cfg::Cfg;
 use tyr::simdrive::{
-    CONFIG_VERSION, Placed, RefereeOrder, RefereeSetup, Run, START, Scenario, Truth, hash, line_up, panics,
-    start, step, truth,
+    Placed, RefereeOrder, RefereeSetup, Run, START, Scenario, Truth, hash, line_up, panics, start,
+    start_recorded, step, truth,
 };
-use tyr::streams::HEADLESS_ROOM;
-use tyr::{guard, session};
 
 const fn ms(ms: i64) -> Duration {
     Duration::from_millis(ms)
@@ -31,7 +30,7 @@ const fn ms(ms: i64) -> Duration {
 
 /// With the stand-ins: these tests are about the driver, and need modules whose every answer is known.
 fn begin(scenario: &Scenario) -> Run {
-    start(&Scenario { modules: Modules::StandIn, ..scenario.clone() }, Jobs::inline(), None)
+    start(&Scenario { modules: Modules::StandIn, ..scenario.clone() }, Jobs::inline())
 }
 
 /// Steps until `time` after the start.
@@ -120,15 +119,12 @@ fn a_recorded_run_replays_without_a_mismatch() {
     testkit::for_seeds(3, |seed| {
         let root = Dir::new(&format!("simdrive-replay-{seed}"));
         let scenario = Scenario { play: [seed != 1, seed != 2], modules: Modules::StandIn, ..a_game(seed) };
-        let session =
-            session::begin(&root.0, &scenario.cfg, CONFIG_VERSION, START, START, [HEADLESS_ROOM], SIZE)
-                .unwrap();
-        let [rec] = session.producers;
-        let mut run = start(&scenario, Jobs::inline(), Some(rec));
+        let (mut run, recorder, dir) =
+            start_recorded(&scenario, Jobs::inline(), &root.0, START, SIZE).unwrap();
         let end = play(&mut run, seed);
         let hash = hash(&run);
         drop(run);
-        let (stats, result) = session.recorder.stop();
+        let (stats, result) = recorder.stop();
         result.unwrap();
         assert_eq!((stats.records_dropped, stats.records_too_large, stats.debug_dropped), (0, 0, 0));
 
@@ -137,7 +133,7 @@ fn a_recorded_run_replays_without_a_mismatch() {
 
         let options =
             Options { cfg: None, teams: None, record: None, created: START, modules: Modules::StandIn };
-        let report = replay::run(&session.dir, &options, Jobs::inline()).unwrap();
+        let report = replay::run(&dir, &options, Jobs::inline()).unwrap();
         assert!(report.passed(), "{report}");
         assert_eq!((report.hash, report.panics), (hash, 0));
         assert_eq!(report.team_ticks, scenario.play.map(|play| if play { 300 } else { 0 }));
@@ -145,14 +141,14 @@ fn a_recorded_run_replays_without_a_mismatch() {
         assert_eq!(report.config_problems, Vec::<String>::new());
 
         // The simulator's settings are there for whoever wants to know.
-        let reader = Reader::open(&session.dir).unwrap();
+        let reader = Reader::open(&dir).unwrap();
         let changes = reader.stream(StreamId::config(ConfigPart::Change));
         let entry = reader.get(changes[0]).unwrap();
         let Body::Config(_, bytes) = entry.body else { panic!() };
         let changes = config::parse_changes(std::str::from_utf8(bytes).unwrap()).unwrap();
         let of_seed = changes.iter().find(|change| change.path == "sim.seed");
         assert_eq!(of_seed.map(|change| change.new.clone()), (seed != 0).then(|| seed.to_string()));
-        assert_eq!(entry.key, CONFIG_VERSION);
+        assert_eq!(entry.key, 1);
 
         // Nothing was newer than what a team played on.
         let worlds: Vec<_> = ticks(&reader, Module::Vision, None)
@@ -328,7 +324,7 @@ fn referee_after_each(orders: &[RefereeOrder], setup: RefereeSetup, modules: Mod
         robots: line_up(Division::B, 3),
         ..Scenario::default()
     };
-    let mut run = start(&scenario, Jobs::inline(), None);
+    let mut run = start(&scenario, Jobs::inline());
     let mut seen = vec![];
     for i in 0..orders.len() as i64 {
         run_to(&mut run, ms(100 * i + 30));
@@ -428,7 +424,7 @@ fn a_free_kick_is_over_when_its_time_is_up() {
         referee_setup: RefereeSetup { action_time: Some(ms(1000)), ..RefereeSetup::default() },
         ..Scenario::default()
     };
-    let mut run = start(&scenario, Jobs::inline(), None);
+    let mut run = start(&scenario, Jobs::inline());
     let game = |run: &Run| run.headless.world.frame.referee.game;
     run_to(&mut run, ms(1000));
     assert_eq!(game(&run), GameState::FreeKick { team: YELLOW });

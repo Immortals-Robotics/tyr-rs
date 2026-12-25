@@ -6,7 +6,7 @@ use ::io::convert::expire;
 use base::ids::{MAX_ROBOTS, Module, TeamColor};
 use base::msg::shell::Operator;
 use base::msg::{Feedback, Manual};
-use base::time::{Duration, Timestamp};
+use base::time::Timestamp;
 use config::Snapshot;
 use jobs::Jobs;
 use record::log;
@@ -15,15 +15,10 @@ use record::sink::{Context, install};
 
 use super::link::{NotSent, Wire};
 use super::{Count, Shared};
-use crate::pipeline::{Team, TeamInput, TeamOutput, World, team_record, team_step};
+use crate::pipeline::{FEEDBACK_AGE, Team, TeamInput, TeamOutput, World, team_record, team_step};
 use crate::safety::{PanicCount, check_at_link, hold_still, is_stale};
 use crate::shell_cfg::Cfg;
 use crate::ticker::{self, Ticker};
-
-/// A robot that has not reported for this long is left out of the feedback, so that an old ball
-/// contact does not linger. A simulator answers every command, and a real robot reports every
-/// 10 ms.
-const SILENT: Duration = Duration::from_millis(300);
 
 pub(super) fn run(shared: &Shared, color: TeamColor, wire: Wire, jobs: Jobs, rec: Option<Producer>) {
     let mut player = Player::new(shared, color, wire, jobs, rec);
@@ -189,7 +184,7 @@ impl Player {
                 shared.counts.add(Count::BadStatus, bad);
             }
         }
-        expire(&mut self.feedback, now, SILENT);
+        expire(&mut self.feedback, now, FEEDBACK_AGE);
     }
 }
 

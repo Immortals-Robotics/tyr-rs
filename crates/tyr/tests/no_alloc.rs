@@ -126,7 +126,7 @@ fn tick_without_allocating(color: TeamColor, positive: TeamColor, workers: usize
         let order = ManualOrder::GoTo { target: base::Vec2::splat(tick as f32), facing };
         operator.manual.orders.insert(RobotId::from_index(3), order);
         let mut step = || {
-            let step = perception_step(&mut perception, now, now, &cfg, 1, &mut jobs, &mut world);
+            let step = perception_step(&mut perception, now, now, &cfg, 1, &mut world);
             assert!(step.is_ok());
             perception_record(&mut perception, now, recording.then_some(&mut for_perception));
             let input = TeamInput {

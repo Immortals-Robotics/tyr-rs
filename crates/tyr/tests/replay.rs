@@ -479,8 +479,7 @@ fn ticks_that_overlapped_come_out_the_same() {
         let packet = vision_packet(0, i as u32, at(start), &[Vec2::splat(i as f32)], &detections(start));
         let bytes = packet.encode_to_vec();
         perception_packet(&mut perception, Source::Vision, at(start), &bytes, Some(&mut for_perception));
-        let result =
-            perception_step(&mut perception, at(start + 3), at(start + 3), &old, 1, &mut jobs, &mut world);
+        let result = perception_step(&mut perception, at(start + 3), at(start + 3), &old, 1, &mut world);
         assert!(result.is_ok());
         world.published = Some(at(start + 4));
         perception_record(&mut perception, at(start + 5), Some(&mut for_perception));
@@ -552,7 +551,6 @@ fn a_team_that_stalled_does_not_hold_up_the_other() {
         let mut perception = Perception::new(Some(&for_perception), Modules::StandIn);
         let mut yellow = Team::new(YELLOW, Some(&for_yellow), Modules::StandIn);
         let mut blue = Team::new(TeamColor::Blue, Some(&for_blue), Modules::StandIn);
-        let mut jobs = Jobs::inline();
         let mut world = World::default();
         let time = |step: i64| START + Duration::from_micros(1400 * step);
         let tick = |team: &mut Team, rec: &mut Producer, start, now, world: &World| {
@@ -580,7 +578,7 @@ fn a_team_that_stalled_does_not_hold_up_the_other() {
             let packet = vision_packet(0, step as u32, now, &ball, &detections(step)).encode_to_vec();
             for_perception.wait_for_room();
             perception_packet(&mut perception, Source::Vision, now, &packet, Some(&mut for_perception));
-            perception_step(&mut perception, now, now, &cfg, 1, &mut jobs, &mut world).unwrap();
+            perception_step(&mut perception, now, now, &cfg, 1, &mut world).unwrap();
             perception_record(&mut perception, now, Some(&mut for_perception));
             // Yellow began right after step 20 and got no further until now.
             if step == 20 + stall {
@@ -621,7 +619,7 @@ fn a_new_recording_has_everything_again() {
             let packet = vision_packet(0, 1, now, &[Vec2::ONE], &detections(0)).encode_to_vec();
             let rec = recording.then_some(&mut for_perception);
             perception_packet(&mut perception, Source::Vision, now, &packet, rec);
-            perception_step(&mut perception, now, now, &cfg, 1, &mut jobs, &mut world).unwrap();
+            perception_step(&mut perception, now, now, &cfg, 1, &mut world).unwrap();
             perception_record(&mut perception, now, recording.then_some(&mut for_perception));
             let input = TeamInput {
                 start: now,

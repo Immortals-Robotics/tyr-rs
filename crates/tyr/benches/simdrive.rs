@@ -24,7 +24,7 @@ fn main() {
             modules: tyr::modules::Modules::StandIn,
             ..Scenario::default()
         };
-        let mut run = start(&scenario, Jobs::inline(), None);
+        let mut run = start(&scenario, Jobs::inline());
         // Everybody drives to the opposite place and back.
         let mut steps = 0_u32;
         let mut turn = || {

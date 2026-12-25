@@ -16,7 +16,7 @@
 //!     referee: vec![(Duration::ZERO, RefereeOrder::Stop)],
 //!     ..Scenario::default()
 //! };
-//! let mut run = start(&scenario, Jobs::inline(), None);
+//! let mut run = start(&scenario, Jobs::inline());
 //! while step(&mut run) {
 //!     let truth = truth(&run);
 //!     for (id, robot) in truth.robots[TeamColor::Yellow.index()].iter() {
@@ -62,9 +62,11 @@
 //!
 //! # Recording
 //!
-//! With a producer a run records what a live one does, and [`replay`](crate::replay) repeats it. The
+//! [`start_recorded`] records what a live run does, and [`replay`](crate::replay) repeats it. The
 //! simulator's settings are not part of [`Cfg`], so they are recorded as changes of configuration version
 //! 1, for people: each that is not at its default, under `sim`, the seed included.
+
+use std::path::{Path, PathBuf};
 
 use base::field::Division;
 use base::ids::{RobotId, TeamColor};
@@ -73,13 +75,13 @@ use base::msg::{Commands, Feedback, Manual};
 use base::time::{Duration, Timestamp};
 use base::{Angle, RobotArray, Vec2};
 use config::{Change, Config as _};
-use io::convert::{LinkCfg, expire};
+use io::convert::expire;
 use jobs::Jobs;
 use proto::Message as _;
 use proto::referee::{Command, Point, Stage};
-use record::recorder::Producer;
-use record::store::ConfigPart;
-use sim::adapter::{Input, Link, Output, Sim};
+use record::recorder::{Producer, Recorder};
+use record::store::{ConfigPart, Error, SegmentSize};
+use sim::adapter::{Input, Output, Sim};
 use sim::{SimConfig, World};
 use sim_net::datagrams::{self, Datagrams};
 
@@ -87,25 +89,21 @@ pub use sim::adapter::{BallTruth, Event, Truth};
 
 use crate::headless::{Headless, referee_packet};
 use crate::modules::{Modules, Roles};
+use crate::pipeline::{FEEDBACK_AGE, SILENCE};
 use crate::safety::{PanicCount, SharedLatch, check_at_link};
+use crate::session;
 use crate::shell_cfg::Cfg;
-use crate::streams::Source;
+use crate::streams::{HEADLESS_ROOM, Source};
 
 /// The stack time at which every run starts, the first moment of 2025. Any time would do that
 /// a referee's packet can carry.
 pub const START: Timestamp = Timestamp::from_nanos(1_735_689_600_000_000_000);
 
 /// The version of [`Scenario::cfg`] in the recording.
-pub const CONFIG_VERSION: u64 = 1;
+const CONFIG_VERSION: u64 = 1;
 
 /// How long after its last packet the referee sends the next one.
 const REFEREE_INTERVAL: Duration = Duration::from_millis(25);
-
-/// Perception runs after this long without a packet, as in the live driver.
-const SILENCE: Duration = Duration::from_millis(20);
-
-/// Feedback older than this is left out, as in the live driver with a simulator.
-const FEEDBACK_AGE: Duration = Duration::from_millis(300);
 
 /// Everything that decides a run.
 ///
@@ -171,13 +169,15 @@ pub struct Placed {
     pub angle: Angle,
 }
 
-/// What the referee's packets say beside the command.
+/// What the referee's packets say beside the command. The stage is always the first half, and the
+/// score, the cards and the timeouts are always zero.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RefereeSetup {
     /// The robot that each team named as its keeper, by [`TeamColor::index`]. It need not be on the
     /// field.
     pub keeper: [RobotId; 2],
-    /// How many robots each team may have on the field, by [`TeamColor::index`].
+    /// How many robots each team may have on the field, by [`TeamColor::index`]. It does not follow from
+    /// [`Scenario::division`]: say 6 for a game of division B.
     pub allowed: [u8; 2],
     /// The time that a team has for a kickoff, a penalty, a free kick or a ball placement. The
     /// packets count it down from the command on, and below zero. It starts again at the normal
@@ -185,15 +185,16 @@ pub struct RefereeSetup {
     pub action_time: Option<Duration>,
 }
 
-/// Robot 0 keeps both goals, eleven robots are allowed, and there is no action time.
+/// Robot 0 keeps both goals, eleven robots are allowed in either division, and there is no action time.
 impl Default for RefereeSetup {
     fn default() -> Self {
         Self { keeper: [RobotId::from_index(0); 2], allowed: [11; 2], action_time: None }
     }
 }
 
-/// What a test can have the referee say. It is no game controller: it calls no fouls, keeps no
-/// score, and does not notice when something is done.
+/// What a test can have the referee say. It is no game controller and does not watch the game: a foul, a
+/// goal, a ball that leaves the field or is placed, and a time that is up change nothing in what it says,
+/// so a script has to stop the game and restart it. It does not remove a robot that is one too many either.
 ///
 /// Down to `BallPlacement` they are the league's commands. The others are no new command, and what
 /// they change stays so. The referee sends a packet at once for each order and goes on sending the
@@ -261,11 +262,26 @@ pub struct Run {
 }
 
 /// Puts everything in its place. The first tick is one period after [`START`].
-///
-/// `rec` is a producer with [`HEADLESS_ROOM`](crate::streams::HEADLESS_ROOM) of a session that
-/// [`session::begin`](crate::session::begin) started at [`START`] with `scenario.cfg` as
-/// [`CONFIG_VERSION`].
-pub fn start(scenario: &Scenario, jobs: Jobs, mut rec: Option<Producer>) -> Run {
+pub fn start(scenario: &Scenario, jobs: Jobs) -> Run {
+    begin(scenario, jobs, None)
+}
+
+/// [`start`], and records the run to a new session in `root`, which is named by `created`. Returns also
+/// the recorder, to stop after the last step, and the directory of the session.
+pub fn start_recorded(
+    scenario: &Scenario,
+    jobs: Jobs,
+    root: &Path,
+    created: Timestamp,
+    size: SegmentSize,
+) -> Result<(Run, Recorder, PathBuf), Error> {
+    let session = session::begin(root, &scenario.cfg, CONFIG_VERSION, created, START, [HEADLESS_ROOM], size)?;
+    let [rec] = session.producers;
+    Ok((begin(scenario, jobs, Some(rec)), session.recorder, session.dir))
+}
+
+/// `rec` belongs to a session with `scenario.cfg` as [`CONFIG_VERSION`].
+fn begin(scenario: &Scenario, jobs: Jobs, mut rec: Option<Producer>) -> Run {
     // Beyond any field. The walls hold it back, so it ends up in their corner.
     const OUT_OF_THE_WAY: Vec2 = Vec2::splat(100_000.0);
 
@@ -322,7 +338,7 @@ pub fn step(run: &mut Run) -> bool {
         [false, false] => &[],
     };
     let input = Input { until: now, commands };
-    datagrams::step(&mut run.sim, &input, &link(&cfg.link), &mut run.out, &mut run.vision);
+    datagrams::step(&mut run.sim, &input, &datagrams::link(&cfg.link), &mut run.out, &mut run.vision);
     perceive(run, &cfg);
     for team in TeamColor::BOTH {
         if run.play[team.index()] {
@@ -539,21 +555,11 @@ fn division_to_sim(division: Division) -> sim::field::Division {
     }
 }
 
-/// The part of the link's configuration that a simulated robot goes by.
-fn link(cfg: &LinkCfg) -> Link {
-    Link {
-        max_speed: cfg.max_speed,
-        max_angular_speed: cfg.max_angular_speed,
-        max_dribbler_speed: cfg.max_dribbler_speed,
-        max_kick_speed: cfg.max_kick_speed,
-        chip_angle: cfg.chip_angle,
-        turn_gain: cfg.sim.turn_gain,
-        dribbler_radius: cfg.sim.dribbler_radius,
-    }
-}
-
-/// The simulator's settings that are not at their defaults.
+/// The simulator's settings that are not at their defaults, but for the number of robots: the scenario
+/// places them, whatever that one says.
 fn settings(cfg: &SimConfig) -> Vec<Change> {
+    let initial_robots_per_team = SimConfig::default().initial_robots_per_team;
+    let cfg = SimConfig { initial_robots_per_team, ..cfg.clone() };
     let tree = config::toml::Item::Value(cfg.to_toml());
     let changed = |entry: config::Entry| {
         let value = entry.path.split('.').try_fold(&tree, |item, key| item.get(key))?;
@@ -574,16 +580,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_robot_goes_by_the_configured_link() {
-        assert_eq!(link(&LinkCfg::default()), Link::default());
-        let cfg = LinkCfg { max_speed: 1.0, ..LinkCfg::default() };
-        assert_eq!(link(&cfg), Link { max_speed: 1.0, ..Link::default() });
-    }
-
-    #[test]
     fn only_what_was_changed_is_written_down() {
         assert_eq!(settings(&SimConfig::default()), []);
-        let mut cfg = SimConfig { seed: 7, ..SimConfig::default() };
+        let mut cfg = SimConfig { seed: 7, initial_robots_per_team: 3, ..SimConfig::default() };
         cfg.realism.vision_delay = 0.5;
         let changes = settings(&cfg);
         let texts: Vec<_> =

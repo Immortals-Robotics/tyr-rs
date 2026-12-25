@@ -29,7 +29,6 @@ use base::msg::raw::{CameraFrame, Geometry, Referee};
 use base::msg::shell::{Arbitrated, Operator};
 use base::msg::{CommandOwner, Commands, Feedback, Manual, TickInfo, WorldFrame};
 use base::time::{Duration, Timestamp};
-use bumpalo::Bump;
 use jobs::Jobs;
 use record::buffer::Buffer;
 use record::log;
@@ -38,7 +37,7 @@ use record::sink::{Context, install};
 use record::store::TickRecord;
 
 use crate::guard::{self, Panic};
-use crate::modules::{self, AiInput, Modules, PerceptionDebug, RefereeInput, Roles, VisionInput};
+use crate::modules::{self, Modules, PerceptionDebug, Roles, VisionInput};
 use crate::safety::{AiTick, Sources, arbitrate};
 use crate::shell_cfg::Cfg;
 use crate::streams::{PERCEPTION_DEBUG, Source, TEAM_DEBUG};
@@ -49,8 +48,14 @@ pub const MAX_FRAMES: usize = 64;
 /// The same for the game controller, which sends about 40 packets a second.
 pub const MAX_REFEREE: usize = 16;
 
-/// Scratch memory of one tick of a team, allocated once. The arena grows if a tick needs more.
-const ARENA_BYTES: usize = 1 << 20;
+/// Perception runs with no packet after this long without one. Silence is news too: the referee module
+/// must notice that nothing comes.
+pub const SILENCE: Duration = Duration::from_millis(20);
+
+/// A robot that has not reported for this long is left out of the feedback, so that an old ball
+/// contact does not linger. A simulator answers every command, and a real robot reports every
+/// 10 ms.
+pub const FEEDBACK_AGE: Duration = Duration::from_millis(300);
 
 /// Counts the ticks of one module.
 #[derive(Default)]
@@ -166,15 +171,6 @@ impl Perception {
     }
 }
 
-/// The memory is there before a real-time thread writes to it.
-fn arena() -> Bump {
-    let mut arena = Bump::with_capacity(ARENA_BYTES);
-    // Ones, since zeros could come from the allocator untouched.
-    arena.alloc_slice_fill_copy(arena.chunk_capacity(), 1_u8);
-    arena.reset();
-    arena
-}
-
 fn debug_buffer(bytes: usize, rec: Option<&Producer>) -> Buffer {
     let mut buffer = Buffer::new(bytes);
     buffer.session = rec.map_or(0, Producer::session);
@@ -262,7 +258,6 @@ pub fn perception_step(
     now: Timestamp,
     cfg: &Cfg,
     config_version: u64,
-    jobs: &mut Jobs,
     world: &mut World,
 ) -> Result<(), Panic> {
     let tick = p.ticks.advance(now);
@@ -274,11 +269,12 @@ pub fn perception_step(
     let input = VisionInput { tick, frames: &p.frames, geometry: p.geometry.as_ref() };
     let seen = guard::run(|| {
         let _sink = install(&mut p.debug.vision, ctx);
-        modules::see(&mut p.vision, &input, cfg, jobs, &mut p.frame);
+        modules::see(&mut p.vision, &input, cfg, &mut p.frame);
     });
     let geometry = p.geometry.take();
     let newest = p.frames.iter().map(|frame| frame.arrival).max();
     p.frames.clear();
+    // Where vision saw it before, when it panicked in this step.
     let ball = match &seen {
         Ok(()) => {
             p.good_geometry = geometry.or(p.good_geometry);
@@ -296,7 +292,7 @@ pub fn perception_step(
     };
 
     let ctx = context(Module::Referee, None, &tick, false);
-    let input = RefereeInput { tick, packets: &p.packets, ball };
+    let input = referee::Input { tick, packets: &p.packets, ball };
     let obeyed = guard::run(|| {
         let _sink = install(&mut p.debug.referee, ctx);
         modules::obey(&mut p.referee, &input, cfg, &mut p.frame.referee);
@@ -381,7 +377,6 @@ pub struct Team {
     fresh: bool,
     /// Whether the AI was switched on in the last tick.
     run: bool,
-    arena: Bump,
     /// Of the last tick. The driver may set the filter and read the items before it records.
     pub debug: Buffer,
     /// The inputs as the AI sees them.
@@ -407,7 +402,6 @@ impl Team {
             ai: modules::Ai::new(modules),
             fresh: true,
             run: false,
-            arena: arena(),
             debug: debug_buffer(TEAM_DEBUG, rec),
             view: WorldFrame::default(),
             manual: Manual::default(),
@@ -507,9 +501,7 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
             team.view.mirror();
             team.manual.mirror();
         }
-        // Reset on this side and not by the AI: a reloaded library must not do it.
-        team.arena.reset();
-        let input = AiInput {
+        let input = soccer::Input {
             tick,
             team: color,
             world: &team.view,
@@ -525,7 +517,7 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
         }
         let result = guard::run(|| {
             let _sink = install(&mut team.debug, ctx);
-            modules::think(&mut team.ai, &input, cfg, jobs, &team.arena, &mut commands)
+            modules::think(&mut team.ai, &input, cfg, jobs, &mut commands)
         });
         match result {
             Ok(mut roles) => {
@@ -639,68 +631,7 @@ impl Latest {
 
 #[cfg(test)]
 mod tests {
-    use base::ids::RobotId;
-
     use super::*;
-
-    /// Ticks `team` at `ms` on a world with all its robots, of which robot 0 is sent to `target`.
-    fn tick(team: &mut Team, ms: i64, target: base::Vec2) -> TeamOutput {
-        let now = Timestamp::ZERO + Duration::from_millis(ms);
-        let mut world = World::default();
-        world.frame.id = 1;
-        for id in RobotId::all() {
-            world.frame.robots[team.color.index()].insert(id, base::msg::RobotState::default());
-        }
-        let mut operator = Operator::playing(team.color);
-        let facing = base::msg::Facing::Point { point: base::Vec2::ZERO };
-        let order = base::msg::ManualOrder::GoTo { target, facing };
-        operator.manual.orders.insert(RobotId::from_index(0), order);
-        let input = TeamInput {
-            start: now,
-            now,
-            world: Some(&world),
-            operator: &operator,
-            feedback: &Feedback::default(),
-            cfg: &Cfg::default(),
-            config_version: 1,
-        };
-        let mut out = TeamOutput::default();
-        team_step(team, &input, &mut Jobs::inline(), &mut out);
-        out
-    }
-
-    /// Prevents: the arena grows with every tick until the memory is full.
-    #[test]
-    fn a_tick_starts_with_an_empty_arena() {
-        let mut team = Team::new(TeamColor::Blue, None, Modules::StandIn);
-        let empty = team.arena.chunk_capacity();
-        tick(&mut team, 0, base::Vec2::ONE);
-        let left = team.arena.chunk_capacity();
-        assert!(left < empty, "the tick used it");
-        for i in 1..10 {
-            tick(&mut team, 10 * i, base::Vec2::ONE);
-            assert_eq!(team.arena.chunk_capacity(), left);
-        }
-    }
-
-    /// Prevents: a megabyte is freed and allocated on a real-time thread, for nothing, since the
-    /// next tick resets the arena anyway.
-    #[test]
-    fn the_arena_outlives_a_panic() {
-        guard::install_hook();
-        let mut team = Team::new(TeamColor::Blue, None, Modules::StandIn);
-        let bytes = team.arena.allocated_bytes();
-        assert!((ARENA_BYTES..ARENA_BYTES + 4096).contains(&bytes), "{bytes}");
-        let place = |team: &mut Team| {
-            team.arena.reset();
-            std::ptr::from_ref(team.arena.alloc(0_u8)).addr()
-        };
-        let before = place(&mut team);
-        assert!(tick(&mut team, 0, base::Vec2::INFINITY).panic.is_some());
-        assert_eq!(place(&mut team), before);
-        assert!(tick(&mut team, 10, base::Vec2::ONE).panic.is_none());
-        assert_eq!(team.arena.allocated_bytes(), bytes);
-    }
 
     /// Prevents: which packets are dropped depends on how much memory a `Vec` happened to get.
     #[test]

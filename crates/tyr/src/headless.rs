@@ -106,8 +106,7 @@ impl Headless {
     pub(crate) fn perceive_at(&mut self, now: Timestamp, moments: &Moments) -> Result<&World, Panic> {
         let start = moments.start;
         let (cfg, version) = (&self.cfg, self.config_version);
-        let result =
-            perception_step(&mut self.perception, start, now, cfg, version, &mut self.jobs, &mut self.world);
+        let result = perception_step(&mut self.perception, start, now, cfg, version, &mut self.world);
         self.rec();
         perception_record(&mut self.perception, moments.end, self.rec.as_mut());
         result?;

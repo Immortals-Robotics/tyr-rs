@@ -15,9 +15,7 @@ use base::RobotArray;
 use base::hash::Fnv;
 use base::ids::{RobotId, TeamColor};
 use base::msg::raw;
-use base::msg::{BallState, Commands, Feedback, Manual, RefereeState, TickInfo, WorldFrame};
-use base::time::Timestamp;
-use bumpalo::Bump;
+use base::msg::{Commands, RefereeState, TickInfo, WorldFrame};
 use jobs::Jobs;
 use record::buffer::Buffer;
 use soccer::role::Role;
@@ -27,17 +25,20 @@ use crate::shell_cfg::Cfg;
 /// Which modules a pipeline runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Modules {
+    /// Those that play matches.
     Real,
     /// See [`standin`].
     StandIn,
 }
 
+/// The state of vision.
 pub enum Vision {
     Real(Box<vision::State>),
     StandIn(Box<standin::Vision>),
 }
 
 impl Vision {
+    /// One that has seen nothing.
     pub fn new(modules: Modules) -> Self {
         match modules {
             Modules::Real => Self::Real(Box::default()),
@@ -54,7 +55,9 @@ impl Vision {
     }
 }
 
+/// What one step of perception gives to vision.
 pub struct VisionInput<'a> {
+    /// Only the stand-in looks at it. The real vision goes by the times in the frames.
     pub tick: TickInfo,
     /// Oldest first.
     pub frames: &'a [raw::CameraFrame],
@@ -64,16 +67,18 @@ pub struct VisionInput<'a> {
 
 /// Two modules run in perception, and each has a tick record with its own debug items.
 pub struct PerceptionDebug {
+    /// What vision drew, plotted and logged in the last step.
     pub vision: Buffer,
+    /// The same of the referee module.
     pub referee: Buffer,
 }
 
 /// Fills in `out` but for the `id`, which the pipeline counts, and the referee's state, which
 /// [`obey`] makes.
-pub fn see(state: &mut Vision, input: &VisionInput<'_>, cfg: &Cfg, jobs: &mut Jobs, out: &mut WorldFrame) {
+pub fn see(state: &mut Vision, input: &VisionInput<'_>, cfg: &Cfg, out: &mut WorldFrame) {
     let state = match state {
         Vision::Real(state) => state,
-        Vision::StandIn(state) => return standin::see(state, input, cfg, jobs, out),
+        Vision::StandIn(state) => return standin::see(state, input, cfg, out),
     };
     // Vision takes one frame at a time, and a step without any has a world too. The geometry
     // goes first, so that all frames of the step are seen on the field it describes.
@@ -85,12 +90,14 @@ pub fn see(state: &mut Vision, input: &VisionInput<'_>, cfg: &Cfg, jobs: &mut Jo
     }
 }
 
+/// The state of the referee module.
 pub enum Referee {
     Real(referee::State),
     StandIn(standin::Referee),
 }
 
 impl Referee {
+    /// One that has heard nothing.
     pub fn new(modules: Modules) -> Self {
         match modules {
             Modules::Real => Self::Real(referee::State::default()),
@@ -107,20 +114,10 @@ impl Referee {
     }
 }
 
-pub struct RefereeInput<'a> {
-    pub tick: TickInfo,
-    /// Oldest first.
-    pub packets: &'a [raw::Referee],
-    /// Where vision sees the ball in this step, or saw it before when it panicked in this one.
-    pub ball: Option<BallState>,
-}
-
-pub fn obey(state: &mut Referee, input: &RefereeInput<'_>, cfg: &Cfg, out: &mut RefereeState) {
+/// Brings the state of the game up to date, with or without packets.
+pub fn obey(state: &mut Referee, input: &referee::Input<'_>, cfg: &Cfg, out: &mut RefereeState) {
     match state {
-        Referee::Real(state) => {
-            let RefereeInput { tick, packets, ball } = *input;
-            referee::tick(state, &referee::Input { tick, packets, ball }, &cfg.referee, out);
-        }
+        Referee::Real(state) => referee::tick(state, input, &cfg.referee, out),
         Referee::StandIn(state) => standin::obey(state, input, cfg, out),
     }
 }
@@ -159,26 +156,11 @@ pub fn ai_seed(run_seed: u32, team: TeamColor) -> u64 {
     hash.finish()
 }
 
-pub struct AiInput<'a> {
-    pub tick: TickInfo,
-    pub team: TeamColor,
-    /// Turned so that `team` attacks +x.
-    pub world: &'a WorldFrame,
-    /// [`World::frame_arrival`](crate::pipeline::World::frame_arrival) of that world.
-    pub world_arrival: Option<Timestamp>,
-    /// Turned the same way.
-    pub manual: &'a Manual,
-    /// Whether to play. When false the AI is switched off and only carries out the orders in
-    /// `manual`; the arbiter halts the robots without one, whatever the AI says about them.
-    /// `false` comes only with an order to carry out.
-    pub play: bool,
-    pub feedback: &'a Feedback,
-}
-
 /// What each robot was there for in a tick of the AI. The robots without a role are not in it.
 #[derive(Record, Clone, Copy, PartialEq, Debug, Default)]
 #[repr(C)]
 pub struct Roles {
+    /// Places in a role are in the frame of the commands beside it.
     pub robots: RobotArray<Role>,
 }
 
@@ -208,22 +190,22 @@ impl Roles {
     }
 }
 
-/// One tick. `commands` comes in empty. `arena` was reset and is only for this tick. Gives the roles
-/// behind the commands, which the stand-in does not have.
+/// One tick. `commands` comes in empty. Gives the roles behind the commands, which the stand-in does not
+/// have.
+///
+/// `world` and `manual` are turned so that the team attacks +x. Without `play` there is an order to carry
+/// out; the arbiter halts the robots that have none, whatever the AI says about them.
 pub fn think(
     state: &mut Ai,
-    input: &AiInput<'_>,
+    input: &soccer::Input<'_>,
     cfg: &Cfg,
     jobs: &mut Jobs,
-    arena: &Bump,
     commands: &mut Commands,
 ) -> Option<Roles> {
     match state {
         Ai::Real(state) => {
-            let AiInput { tick, team, world, world_arrival, manual, play, feedback } = *input;
-            let input = soccer::Input { tick, world, world_arrival, team, feedback, manual, play };
             let mut out = soccer::Output::default();
-            soccer::tick(state, &input, &cfg.soccer, jobs, &mut out);
+            soccer::tick(state, input, &cfg.soccer, jobs, &mut out);
             *commands = out.commands;
             let mut roles = Roles::default();
             for (id, role) in RobotId::all().zip(out.roles) {
@@ -234,7 +216,7 @@ pub fn think(
             Some(roles)
         }
         Ai::StandIn(state) => {
-            standin::think(state, input, cfg, jobs, arena, commands);
+            standin::think(state, input, cfg, jobs, commands);
             None
         }
     }

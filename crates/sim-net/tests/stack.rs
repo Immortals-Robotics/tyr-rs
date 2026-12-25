@@ -12,20 +12,7 @@ use sim::adapter::{self, Input, Link, Output, Sim};
 use sim::field::Division;
 use sim::params::{Realism, SimConfig};
 use sim::{MoveCommand, World};
-use sim_net::datagrams::{self, Datagrams};
-
-/// What the driver does: the link's configuration, as the simulated robots need it.
-fn link(cfg: &LinkCfg) -> Link {
-    Link {
-        max_speed: cfg.max_speed,
-        max_angular_speed: cfg.max_angular_speed,
-        max_dribbler_speed: cfg.max_dribbler_speed,
-        max_kick_speed: cfg.max_kick_speed,
-        chip_angle: cfg.chip_angle,
-        turn_gain: cfg.sim.turn_gain,
-        dribbler_radius: cfg.sim.dribbler_radius,
-    }
-}
+use sim_net::datagrams::{self, Datagrams, link};
 
 #[test]
 fn the_defaults_are_the_links() {

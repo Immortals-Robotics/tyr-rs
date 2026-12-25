@@ -361,7 +361,7 @@ fn step_through(name: &str, workers: usize, mut check: impl FnMut(&mut dyn FnMut
         for_perception.wait_for_room();
         let mut step = || {
             let start = Instant::now();
-            perception_step(&mut perception, now, now, &cfg, 1, &mut jobs, &mut world).unwrap();
+            perception_step(&mut perception, now, now, &cfg, 1, &mut world).unwrap();
             let took = start.elapsed();
             perception_record(&mut perception, now, Some(&mut for_perception));
             took

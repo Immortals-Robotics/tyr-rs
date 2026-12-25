@@ -145,7 +145,7 @@ fn a_batch_that_is_full_loses_its_oldest() {
     assert_eq!(p.counts.overflow, [more as u64; 2]);
     let mut world = World::default();
     let cfg = Cfg::default();
-    perception_step(&mut p, at(99), at(99), &cfg, 1, &mut Jobs::inline(), &mut world).unwrap();
+    perception_step(&mut p, at(99), at(99), &cfg, 1, &mut world).unwrap();
     let last = (MAX_FRAMES + more - 1) as f32;
     assert_eq!(world.frame.ball.unwrap().position.x, last);
     assert_eq!(world.frame.referee.game, GameState::Running);

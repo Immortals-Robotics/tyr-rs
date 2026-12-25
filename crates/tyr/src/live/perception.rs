@@ -10,12 +10,12 @@ use ::io::net::Error;
 use ::io::netif::Interface;
 use ::io::udp::{self, MAX_DATAGRAM};
 use base::time::{Duration, Timestamp};
-use jobs::Jobs;
 use record::recorder::Producer;
 
 use super::{Count, Shared};
 use crate::pipeline::{
-    MAX_FRAMES, PacketCounts, Perception, World, perception_packet, perception_record, perception_step,
+    MAX_FRAMES, PacketCounts, Perception, SILENCE, World, perception_packet, perception_record,
+    perception_step,
 };
 use crate::safety::PanicCount;
 use crate::streams::Source;
@@ -171,14 +171,10 @@ pub(super) fn receive(shared: &Shared, inlet: Inlet, addr: SocketAddrV4) {
 
 /// The thread that perceives.
 pub(super) fn run(shared: &Shared, packets: Packets, mut rec: Option<Producer>) {
-    /// Silence is news too: the referee module must notice that nothing comes.
-    const SILENCE: Duration = Duration::from_millis(20);
     /// The most packets in one step, so that a flood cannot keep a world from being published.
     const MOST: usize = MAX_FRAMES;
 
     let mut cfg = shared.cfg.snapshot();
-    // One frame at a time has nothing to share out. The filter may want workers one day.
-    let mut jobs = Jobs::inline();
     let mut perception = Perception::new(rec.as_ref(), shared.modules);
     let mut world = World::default();
     let mut panics = PanicCount::default();
@@ -206,7 +202,7 @@ pub(super) fn run(shared: &Shared, packets: Packets, mut rec: Option<Producer>) 
         }
         // After the packets, so that none of them arrives in the future.
         let now = shared.clock.now();
-        match perception_step(&mut perception, now, now, &cfg.value, cfg.version, &mut jobs, &mut world) {
+        match perception_step(&mut perception, now, now, &cfg.value, cfg.version, &mut world) {
             Ok(()) => {
                 world.published = Some(shared.clock.now());
                 shared.world.publish(&world);

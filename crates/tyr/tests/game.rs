@@ -14,14 +14,13 @@ use common::{BLUE, Dir, SIZE, YELLOW, id};
 use jobs::Jobs;
 use sim::{Realism, SimConfig};
 use soccer::role::Role;
+use tyr::guard;
 use tyr::modules::Modules;
 use tyr::replay::{self, Options};
 use tyr::simdrive::{
-    CONFIG_VERSION, Event, RefereeOrder, Run, START, Scenario, events, hash, line_up, panics, start, step,
+    Event, RefereeOrder, Run, START, Scenario, events, hash, line_up, panics, start, start_recorded, step,
     truth,
 };
-use tyr::streams::HEADLESS_ROOM;
-use tyr::{guard, session};
 
 const fn ms(ms: i64) -> Duration {
     Duration::from_millis(ms)
@@ -48,7 +47,7 @@ fn kickoff(seed: u32) -> Scenario {
 #[test]
 fn a_run_shows_the_roles() {
     let scenario = Scenario { play: [true, false], duration: Duration::from_secs(5), ..kickoff(1) };
-    let mut run = start(&scenario, Jobs::inline(), None);
+    let mut run = start(&scenario, Jobs::inline());
     assert_eq!(run.roles, [None; 2]);
     while step(&mut run) {}
     let [Some(yellow), None] = run.roles else { panic!("{:?}", run.roles) };
@@ -56,7 +55,7 @@ fn a_run_shows_the_roles() {
     assert_eq!((of(|it| matches!(it, Role::CircleBall { .. })), of(|it| *it == Role::Goalie)), (1, 1));
 
     // Without a tick of the AI there are none, also not the old ones.
-    let mut run = start(&scenario, Jobs::inline(), None);
+    let mut run = start(&scenario, Jobs::inline());
     while run.roles[0].is_none() {
         assert!(step(&mut run));
     }
@@ -80,7 +79,7 @@ struct Summary {
 }
 
 fn play(scenario: &Scenario) -> (Run, Summary) {
-    let mut run = start(scenario, Jobs::inline(), None);
+    let mut run = start(scenario, Jobs::inline());
     let mut summary =
         Summary { hash: 0, kicks: [0; 2], goals: 0, collisions: 0, travelled: 0.0, kicked: None, ran: None };
     let mut touched = [0_u16; 2];
@@ -171,7 +170,7 @@ fn the_robots_stop_when_the_referee_says_halt() {
         duration: ms(7000),
         ..kickoff(1)
     };
-    let mut run = start(&scenario, Jobs::inline(), None);
+    let mut run = start(&scenario, Jobs::inline());
     while step(&mut run) {
         let since = run.now - START - halt;
         if since == Duration::ZERO {
@@ -196,7 +195,7 @@ fn each_keeper_is_at_its_own_goal() {
             duration: Duration::from_secs(12),
             ..kickoff(5)
         };
-        let mut run = start(&scenario, Jobs::inline(), None);
+        let mut run = start(&scenario, Jobs::inline());
         while step(&mut run) {}
         assert_eq!(panics(&run), 0);
         let robots = truth(&run).robots;
@@ -224,7 +223,7 @@ fn either_team_takes_its_kickoff_from_either_side() {
             duration: Duration::from_secs(20),
             ..kickoff(1)
         };
-        let mut run = start(&scenario, Jobs::inline(), None);
+        let mut run = start(&scenario, Jobs::inline());
         let mut kicked = None;
         loop {
             assert!(step(&mut run), "{context}: over, and the kick was {kicked:?}");
@@ -258,28 +257,25 @@ fn a_recorded_game_replays_without_a_mismatch() {
         duration: ms(7500),
         ..kickoff(7)
     };
-    let session =
-        session::begin(&root.0, &scenario.cfg, CONFIG_VERSION, START, START, [HEADLESS_ROOM], SIZE).unwrap();
-    let [rec] = session.producers;
-    let mut run = start(&scenario, Jobs::inline(), Some(rec));
+    let (mut run, recorder, dir) = start_recorded(&scenario, Jobs::inline(), &root.0, START, SIZE).unwrap();
     while step(&mut run) {
         if run.now == START + ms(5000) {
             let mut cfg = *run.headless.cfg();
             cfg.shell.seed += 1;
-            cfg.soccer.prediction = cfg.soccer.prediction + ms(20);
+            cfg.soccer.prediction += ms(20);
             run.headless.set_config(&cfg, run.now, &[]);
         }
     }
     let (hash, panicked) = (hash(&run), panics(&run));
     drop(run);
-    let (stats, result) = session.recorder.stop();
+    let (stats, result) = recorder.stop();
     result.unwrap();
     assert_eq!(panicked, 0);
     assert_eq!((stats.records_dropped, stats.records_too_large, stats.debug_dropped), (0, 0, 0));
 
     let options = Options { cfg: None, teams: None, record: None, created: START, modules: Modules::Real };
     for jobs in [Jobs::inline(), Jobs::new(3, "worker", Some(|_| guard::guard_worker()))] {
-        let report = replay::run(&session.dir, &options, jobs).unwrap();
+        let report = replay::run(&dir, &options, jobs).unwrap();
         assert!(report.passed(), "{report}");
         assert_eq!((report.hash, report.panics, report.team_ticks), (hash, 0, [750; 2]));
     }
