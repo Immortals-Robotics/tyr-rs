@@ -7,6 +7,7 @@
 use std::net::{SocketAddrV4, UdpSocket};
 
 use ::io::net::Error;
+use ::io::netif::Interface;
 use ::io::udp::{self, MAX_DATAGRAM};
 use base::time::{Duration, Timestamp};
 use jobs::Jobs;
@@ -85,15 +86,16 @@ impl Socket {
         }
     }
 
-    /// Follows the network interfaces of the machine.
-    fn follow(&mut self, name: &str, shared: &Shared) {
+    /// Joins on the network interfaces that this machine has now.
+    fn follow(&mut self, interfaces: &[Interface], name: &str, shared: &Shared) {
         let Self::Multicast(receiver) = self else { return };
-        match receiver.rejoin() {
-            Ok(false) => {}
-            Ok(true) => log_interfaces(receiver, name, shared),
-            // The next try may work, and the interfaces that are joined stay joined.
-            Err(error) => shared.log.warn(format_args!("{name}: {error}")),
+        if receiver.follow(interfaces) {
+            log_interfaces(receiver, name, shared);
         }
+    }
+
+    fn refused(&self) -> bool {
+        matches!(self, Self::Multicast(receiver) if receiver.refused())
     }
 }
 
@@ -133,7 +135,9 @@ pub(super) fn receive(shared: &Shared, inlet: Inlet, addr: SocketAddrV4) {
             log_interfaces(receiver, name, shared);
         }
         failing = false;
-        let mut follow_at = shared.clock.now() + RETRY;
+        // The main thread looks at them, since listing them takes the system and the heap a while.
+        let (mut interfaces, mut interfaces_seen) = (vec![], 0);
+        let mut retry_at = shared.clock.now();
         while !shared.stopping() {
             let received = udp::recv(socket.socket(), &mut spare.bytes);
             let now = shared.clock.now();
@@ -153,9 +157,13 @@ pub(super) fn receive(shared: &Shared, inlet: Inlet, addr: SocketAddrV4) {
                     break;
                 }
             }
-            if now >= follow_at {
-                socket.follow(name, shared);
-                follow_at = now + RETRY;
+            if let Some(newest) = shared.interfaces.refresh(&mut interfaces_seen) {
+                interfaces = newest;
+                socket.follow(&interfaces, name, shared);
+                retry_at = now + RETRY;
+            } else if interfaces_seen > 0 && socket.refused() && now >= retry_at {
+                socket.follow(&interfaces, name, shared);
+                retry_at = now + RETRY;
             }
         }
     }
@@ -222,4 +230,40 @@ fn count(shared: &Shared, now: &PacketCounts, before: &mut PacketCounts) {
         }
     }
     *before = *now;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use super::super::tests::{Page, shared_with_log, wait_until};
+    use super::*;
+
+    /// Prevents: a real-time thread lists the interfaces of the machine every second. It only goes by
+    /// what the main thread has published.
+    #[test]
+    fn a_receive_thread_joins_on_what_the_main_thread_found() {
+        let page = Page::default();
+        let shared = Arc::new(shared_with_log(page.clone()));
+        let addr = SocketAddrV4::new(Ipv4Addr::new(239, 83, 3, 1), 0);
+        let ([inlet, _], _packets) = packets();
+        let thread = std::thread::spawn({
+            let shared = shared.clone();
+            move || receive(&shared, inlet, addr)
+        });
+        let lines = || page.text().matches("listening on interfaces [").count();
+        wait_until("it opens the socket", || lines() == 1);
+        shared.interfaces.publish(vec![]);
+        wait_until("it follows", || page.text().contains("listening on interfaces []"));
+        let all = ::io::netif::interfaces().unwrap();
+        let name = all.iter().find(|interface| interface.loopback).unwrap().name.clone();
+        shared.interfaces.publish(all);
+        wait_until("it follows again", || lines() == 3);
+        let last = page.text().lines().rfind(|line| line.contains("listening on")).unwrap().to_string();
+        assert!(last.contains(&name), "{last}");
+        shared.stop.store(true, Ordering::Release);
+        thread.join().unwrap();
+    }
 }

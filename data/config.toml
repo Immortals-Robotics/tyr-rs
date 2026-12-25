@@ -25,6 +25,10 @@ world_timeout = "150ms"
 # periods. From "50ms" to "1s"
 commands_timeout = "100ms"
 
+# Robots halt when the thread that hears the stop button has not run for this long. From "50ms" to
+# "2s"
+housekeeping_timeout = "250ms"
+
 # Lets manual and bench control move robots while the referee says halt, or went silent. For the
 # lab only. When no referee was heard since the start they can move robots anyway
 manual_ignores_halt = false

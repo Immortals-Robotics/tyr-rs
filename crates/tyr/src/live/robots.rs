@@ -271,12 +271,14 @@ enum End {
 }
 
 impl Pilot {
-    /// The commands to send now, if any.
+    /// The commands to send now, if any. `alone` says that the housekeeping thread hangs, so that
+    /// nobody could stop the robot.
     fn next(
         &self,
         orders: &Orders,
         end: Option<End>,
         latch: StopLatch,
+        alone: bool,
         now: Timestamp,
         cfg: &SafetyCfg,
     ) -> Option<Commands> {
@@ -285,7 +287,7 @@ impl Pilot {
             let more = orders.playing || self.moving || self.charged;
             return more.then(|| halt_all(orders.commands.team, now, true));
         }
-        let commands = if end.is_some() { hold_still(&orders.commands) } else { orders.commands };
+        let commands = if end.is_some() || alone { hold_still(&orders.commands) } else { orders.commands };
         Some(check_at_link(&commands, latch, now, cfg))
     }
 
@@ -344,7 +346,8 @@ fn command(shared: &Shared, links: &RobotLinks, id: RobotId, addr: SocketAddrV4,
                 return;
             }
         }
-        let Some(commands) = pilot.next(&orders, end, shared.latch.get(), now, safety) else {
+        let alone = shared.housekeeping_hangs(now, safety);
+        let Some(commands) = pilot.next(&orders, end, shared.latch.get(), alone, now, safety) else {
             if end.is_some() {
                 return;
             }
@@ -435,11 +438,10 @@ mod fake;
 mod tests {
     use base::Vec2;
 
-    use super::super::tests::{shared, wait_until};
+    use super::super::tests::{shared, test_cfg, wait_until};
     use super::fake::{FakeRobot, Heard};
     use super::*;
     use crate::safety::{SharedLatch, StopReason};
-    use crate::shell_cfg::Cfg;
 
     const ROBOT: RobotId = RobotId::from_index(4);
     const NOW: Timestamp = Timestamp::from_nanos(1_700_000_000_000_000_000);
@@ -464,7 +466,7 @@ mod tests {
         latch: StopLatch,
         now: Timestamp,
     ) -> Option<(bool, bool)> {
-        let commands = pilot.next(orders, end, latch, now, &SafetyCfg::default())?;
+        let commands = pilot.next(orders, end, latch, false, now, &SafetyCfg::default())?;
         commands.robots.get(ROBOT).map(|command| (command.halt, command.discharge))
     }
 
@@ -483,6 +485,20 @@ mod tests {
             Some((true, true)),
             "the final halt"
         );
+    }
+
+    /// Prevents: the thread that hears the stop button hangs in a file, and the robot drives on.
+    #[test]
+    fn a_robot_that_nobody_could_stop_halts() {
+        let (mut orders, pilot, cfg) = (driving(NOW), Pilot::default(), SafetyCfg::default());
+        let mut told = |command, alone| {
+            orders.commands.robots.insert(ROBOT, command);
+            let commands = pilot.next(&orders, None, StopLatch::default(), alone, NOW, &cfg).unwrap();
+            *commands.robots.get(ROBOT).unwrap()
+        };
+        assert_eq!(told(DRIVE, true), RobotCommand::HALT, "and keeps its charge");
+        assert_eq!(told(RobotCommand::HALT_DISCHARGE, true), RobotCommand::HALT_DISCHARGE);
+        assert_eq!(told(DRIVE, false), DRIVE);
     }
 
     /// Prevents: three seconds without a beacon in the middle of play, while the commands still
@@ -585,7 +601,7 @@ mod tests {
     /// within a few ticks, and its connection is closed for that.
     #[test]
     fn a_robot_hears_the_newest_command_at_most_100_times_a_second() {
-        let mut cfg = Cfg::default();
+        let mut cfg = test_cfg();
         cfg.shell.tick_rate = 1000;
         let (shared, robot) = (Arc::new(shared()), FakeRobot::start());
         shared.cfg.publish(cfg);

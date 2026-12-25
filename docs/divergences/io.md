@@ -56,8 +56,8 @@
 - What C# does: joins the multicast group on the interfaces that are up when the socket is opened.
   The watchdog that opens it again only runs after a first packet has arrived, so a stream that was
   not there at the start stays silent until a restart. Found by reading.
-- What Rust does: `Receiver::rejoin` follows the interfaces and joins on new ones. The shell calls it
-  periodically.
+- What Rust does: `Receiver::follow` joins on new interfaces. The shell looks at the interfaces every
+  second and calls it when they changed.
 - Test: `io::udp::tests::an_interface_that_appears_later_is_joined`
 - Parity: none.
 
