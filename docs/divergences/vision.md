@@ -55,14 +55,28 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
   (`vision::clock::Beat`): no later than any recent stamp plus the periods since. The period
   comes from the promptest stamps of two seconds. A camera whose stamps do not lie on a line
   keeps them, and `clock.regular_frames` turns it off.
+- Limits: a stamp a whole period late looks like an image left out. That frame is given out
+  a period late, and the frame that shows the mistake is left out, as it is on the beat
+  already given out: a stall of several periods costs a frame for each of them. A sender's
+  clock set back by less than the time between two frames looks the same, and takes out an
+  image that was left out in the 16 frames before it. A source without a fixed rate whose
+  gaps vary by less than a millisecond passes for a camera with a beat, and its times are
+  moved by 0.2 ms on average (2.7 ms at worst in a trial with random gaps): turn
+  `clock.regular_frames` off for a simulator that steps by the wall clock.
 - Test: `vision::clock::tests::late_frames_are_put_back_on_the_beat`,
-  `an_image_left_out_is_not_a_late_frame`, `a_camera_without_a_beat_keeps_its_times`,
-  `a_new_rate_is_followed`, `a_silence_starts_the_beat_anew`,
-  `a_sender_clock_set_back_starts_the_beat_anew`; on a chip of a real match,
-  `vision::clips::a_chip_seen_by_one_camera_has_its_height` and
+  `an_image_left_out_is_not_a_late_frame`, `a_stamp_a_period_late_is_not_an_image_left_out`,
+  `images_stamped_all_at_once_are_not_images_left_out`,
+  `a_busy_spell_does_not_take_out_an_image_that_was_left_out`,
+  `a_clock_set_back_a_little_takes_no_beat_out`, `a_camera_without_a_beat_keeps_its_times`,
+  `a_new_rate_is_followed`, `a_beat_found_again_is_right_from_its_first_frame`,
+  `a_silence_starts_the_beat_anew`, `a_sender_clock_set_back_starts_the_beat_anew`,
+  `the_count_of_beats_wraps`;
+  `vision::camera::tests::a_late_capture_time_goes_back_on_the_beat_unless_told_not_to` and
+  `a_frame_on_the_beat_of_the_one_before_is_left_out`; on a
+  chip of a real match, `vision::clips::a_chip_seen_by_one_camera_has_its_height` and
   `either_camera_alone_sees_the_same_chip`
-- Parity: on a recording, frames stamped late differ by up to 9 ms in time; compare with
-  `clock.regular_frames` off
+- Parity: on a recording, frames stamped late differ in time by up to a period (14 ms);
+  compare with `clock.regular_frames` off
 
 ### A late packet is run as the newest frame
 - Kind: bug
@@ -708,6 +722,46 @@ Questions for whoever tunes vision on the field. None of them blocks the port.
 - **Two kicks within 100 ms**, with no fit for the first: the second is taken for the same
   kick, and the chip estimator goes on with the old detections. It takes a pass of less than
   half a metre that is chipped on at once.
-- **No real recording yet.** Everything above was measured on simulated detections, which
-  follow the same ball model that the estimators fit. A league log, or one of ours, is the
-  next thing to run through it.
+
+## Real matches
+
+`cargo run --release -p vision --example gamelog -- <log.gz> a ref=1` runs vision over a league
+log and compares it with the league trackers recorded in it (ER-FORCE's and TIGERs'). A log
+has no ground truth, so a difference is a question, not an error. Three matches were run:
+RoboCup 2023 division A (TIGERs Mannheim against ZJUNlict) and RoboCup 2026 division A
+(RoboCIn against TIGERs Mannheim) and B (Warthog Robotics against TRAPS).
+
+- No error in 1.0 million camera frames. A tick takes 6 µs on average and 0.4 ms at worst.
+- Robots are 0.0 mm from TIGERs' tracker at the median and 17 mm at 99 %; the ball 0.4 to
+  1 mm at the median.
+- Every flight of that tracker longer than 0.2 s is a flight of ours, but one of 0.21 s in
+  2023 that it puts 764 mm high, which no flight of 0.21 s is.
+- It has a kick where we slide or fly in 99.5 % of the cases, and we slide or fly at 93 to
+  96 % of its kicks. With the capture times as sent it was 96 % in 2023 too, with six times
+  as many of ours that it has no kick at: a late frame looks like a ball that speeds up.
+  Three of the 24 kicks of 2023 that we have only with the times as sent were looked at
+  frame by frame (467.4 s, 2121.4 s, 3426.0 s): in each the detections move on at an even
+  12 to 14 mm a frame, and the tracker's kick, like ours without the beat, starts at a frame
+  stamped late.
+- Capture times are on a beat in 98 to 99 % of the frames, and after it by more than 1 ms in
+  4 to 6 % of them. The worst are at the latest that this measure can show, 15/16 of a
+  period (12.8 ms in 2026, 13.4 ms in 2023): some stamps are later than that, and are taken
+  for an image left out until the frames after them show otherwise.
+
+What they leave open:
+
+- **Flights shorter than 0.1 s.** 28 in the 2026 division A match and 14 in 2023: a chip fit
+  that is believed for a few frames of a flat kick, most of them under 60 mm high. TIGERs'
+  tracker has one of them too.
+- **The height of a chip in one camera** is a tenth to a fifth short of what two cameras
+  give, and the ball lands 50 ms early (`clips::either_camera_alone_sees_the_same_chip`). The
+  published ball is within 6 mm of its image in that camera, so it is what the camera's
+  calibrated position is good for, or a model of the image that misses something.
+- **After the first bounce** the published ball is up to 140 mm from its image. How much a
+  bounce keeps is a config value that no log was fitted to.
+- **Jumps.** The ball is published more than 150 mm from where it was going 5, 24 and 74 times
+  a match, by 0.8 m at worst. Most are where a kick fit takes over from the trackers. Not
+  looked at one by one.
+- **A ball hidden at a dribbler** is lost after a moment, as in TIGERs' tracker. ER-FORCE's
+  keeps it at the robot, which is what the AI wants to know.
+- **No recording of our own cameras**, and no numeric run against C#.

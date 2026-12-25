@@ -179,12 +179,6 @@ impl Clip {
         self
     }
 
-    /// The tracker's ball nearest in time to `time`, if it is within 20 ms.
-    pub(crate) fn tracker_at(&self, time: Timestamp) -> Option<Vec3> {
-        let (arrival, ball) = self.tracker.iter().min_by_key(|(arrival, _)| (*arrival - time).abs())?;
-        ((*arrival - time).abs() < Duration::from_millis(20)).then_some(*ball)
-    }
-
     /// Seconds from the start of the clip.
     pub(crate) fn seconds(&self, time: Timestamp) -> f64 {
         (time - ARRIVAL).as_secs_f64()
