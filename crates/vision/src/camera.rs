@@ -242,7 +242,7 @@ impl Camera {
     pub fn follow_kick(&mut self, tracker: usize, fit: &KickFit, model: &BallModel) {
         let ball = fit.state_at(model, self.time);
         // In the air the camera sees the ball move over the ground at another speed.
-        if !ball.is_airborne()
+        if !base::ball::is_flying(&ball, model)
             && let Some(tracker) = self.balls.get_mut(tracker)
         {
             tracker.set_velocity(ball.velocity.truncate());

@@ -478,4 +478,12 @@ fn the_ball_model_comes_from_the_config_or_from_vision() {
     vision.tick(&Input { geometry: Some(&geometry), detection: None });
     let model = vision.world.ball_model;
     assert_eq!((model.radius, model.slide_deceleration, model.roll_deceleration), (22.0, 3000.0, 300.0));
+    // Fields that were never set read as zero. A ball that never slows down is no ball, and
+    // every prediction made with it would be wrong, so nothing of that packet is taken.
+    let unset = BallHints { radius: Some(22.0), straight: Some(StraightModel::default()), chip: None };
+    let geometry = Geometry { ball: unset, ..Default::default() };
+    vision.tick(&Input { geometry: Some(&geometry), detection: None });
+    let model = vision.world.ball_model;
+    assert!(base::ball::usable(&model));
+    assert_eq!((model.radius, model.slide_deceleration, model.roll_deceleration), (21.0, 3000.0, 300.0));
 }

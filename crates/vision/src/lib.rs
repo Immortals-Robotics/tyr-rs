@@ -74,10 +74,10 @@ pub struct BallModelCfg {
     #[config(default = 21.0, unit = "mm", range = 10.0..=50.0)]
     pub radius: f32,
     /// How fast a sliding ball slows down
-    #[config(default = 3000.0, unit = "mm/s²", range = 0.0..=20000.0)]
+    #[config(default = 3000.0, unit = "mm/s²", range = 1.0..=20000.0)]
     pub slide_deceleration: f32,
     /// How fast a rolling ball slows down
-    #[config(default = 260.0, unit = "mm/s²", range = 0.0..=5000.0)]
+    #[config(default = 260.0, unit = "mm/s²", range = 1.0..=5000.0)]
     pub roll_deceleration: f32,
     /// Moment of inertia of the ball over mass times radius squared: 0.4 for a solid ball,
     /// 0.67 for a hollow one
@@ -98,9 +98,16 @@ pub struct BallModelCfg {
 }
 
 impl BallModelCfg {
-    /// The model in force, given what the vision geometry says about the ball.
+    /// The model in force, given what the vision geometry says about the ball. What vision
+    /// says is only taken when it describes a ball: a deceleration of zero, as an unset
+    /// field reads, would have every prediction wrong.
     pub fn model(&self, hints: &BallHints) -> BallModel {
-        let mut model = BallModel {
+        let hinted = self.with_hints(hints);
+        if base::ball::usable(&hinted) { hinted } else { self.own() }
+    }
+
+    fn own(&self) -> BallModel {
+        BallModel {
             radius: self.radius,
             slide_deceleration: self.slide_deceleration,
             roll_deceleration: self.roll_deceleration,
@@ -109,7 +116,12 @@ impl BallModelCfg {
             chip_damping_xy_other_hops: self.chip_damping_xy_other_hops,
             chip_damping_z: self.chip_damping_z,
             min_hop_height: self.min_hop_height,
-        };
+        }
+    }
+
+    /// The model with what vision says in it, whether or not that describes a ball.
+    fn with_hints(&self, hints: &BallHints) -> BallModel {
+        let mut model = self.own();
         if !self.use_vision {
             return model;
         }
@@ -166,7 +178,7 @@ pub struct State {
 /// ball, robots, field and ball model. The referee's part of `out` is left as it is.
 pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, out: &mut WorldFrame) {
     if let Some(geometry) = input.geometry {
-        on_geometry(state, geometry);
+        on_geometry(state, geometry, cfg);
     }
     let model = cfg.ball_model.model(&state.hints);
 
@@ -278,14 +290,14 @@ fn seen_ball(
     // The fit knows how the ball moves, and where it is while it flies. On the ground the
     // trackers know better where it is: they are not tied to one straight line.
     let mut ball = fit.state_at(model, time);
-    if !ball.is_airborne() {
+    if !base::ball::is_flying(&ball, model) {
         ball.position = on_ground;
     }
     ball.last_seen = merged.last_seen;
     ball
 }
 
-fn on_geometry(state: &mut State, geometry: &Geometry) {
+fn on_geometry(state: &mut State, geometry: &Geometry, cfg: &Config) {
     if state.field != geometry.field {
         log::info!(
             "field is {:.0} by {:.0} mm",
@@ -294,6 +306,9 @@ fn on_geometry(state: &mut State, geometry: &Geometry) {
         );
     }
     state.field = geometry.field;
+    if state.hints != geometry.ball && !base::ball::usable(&cfg.ball_model.with_hints(&geometry.ball)) {
+        log::warn!("the ball model that vision sends does not describe a ball; it is not used");
+    }
     state.hints = geometry.ball;
     // One vision computer knows only its own cameras, so a packet replaces what it names
     // and leaves the rest.

@@ -287,7 +287,7 @@ impl Kicks {
         // A chipped ball jumps from one camera's view of it to the next, and every bounce
         // turns its velocity. Both look like kicks.
         if self.best == Some(Kind::Chip)
-            && followed.is_some_and(|fit| fit.state_at(ctx.model, ctx.time).is_airborne())
+            && followed.is_some_and(|fit| base::ball::is_flying(&fit.state_at(ctx.model, ctx.time), ctx.model))
         {
             return;
         }

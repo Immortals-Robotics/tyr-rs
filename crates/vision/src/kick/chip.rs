@@ -168,7 +168,7 @@ impl ChipEstimator {
         }
         let ball = fit.state_at(ctx.model, ctx.time);
         let position = ball.position.truncate();
-        (!ball.is_airborne() && under_a_robot(robots, position, ctx.field.robot_radius))
+        (!base::ball::is_flying(&ball, ctx.model) && under_a_robot(robots, position, ctx.field.robot_radius))
             || ball.velocity.length() < 1.0
             || !ctx.field.playing_area(FIELD_MARGIN).contains(position)
     }
@@ -715,7 +715,7 @@ mod tests {
         let under = |after: f64| robot_at(scene.state(T0 + secs(after)).position.truncate());
         assert!(!done(&under(0.4), 0.4));
         assert!(!done(&no_robots(), 1.5));
-        assert!(!scene.state(T0 + secs(1.5)).is_airborne());
+        assert!(!base::ball::is_flying(&scene.state(T0 + secs(1.5)), &scene.model));
         assert!(done(&under(1.5), 1.5));
         assert!(!done(&robot_at(Vec2::new(-3000.0, 0.0)), 1.5));
 
