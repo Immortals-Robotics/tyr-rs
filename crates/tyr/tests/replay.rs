@@ -38,8 +38,10 @@ use tyr::shell_cfg::{Cfg, Teams};
 use tyr::streams::{HEADLESS_ROOM, Source};
 use tyr::{guard, session};
 
-const OPTIONS: Options =
-    Options { cfg: None, teams: None, record: None, created: START, modules: Modules::StandIn };
+/// A replay with the stand-in modules, which is what most of these tests are about.
+fn stand_ins() -> Options {
+    Options { cfg: None, teams: None, record: None, created: START, modules: Modules::StandIn }
+}
 
 fn replay(path: &Path, options: &Options) -> Report {
     run(path, options, Jobs::inline()).unwrap()
@@ -55,7 +57,7 @@ fn a_recorded_game_comes_out_the_same() {
     let (dir, hash, stats) = record_scenario(&root.0);
     assert!(fs::read_dir(&dir).unwrap().count() > 3, "it should take several segments: {stats:?}");
 
-    let report = replay(&dir, &OPTIONS);
+    let report = replay(&dir, &stand_ins());
     assert_eq!((report.first_mismatch, report.first_missing), (None, None));
     assert_eq!((report.perception_ticks, report.team_ticks), (STEPS, [TICKS; 2]));
     assert_eq!((report.compared, report.mismatches), (OUTPUTS, 0));
@@ -67,8 +69,8 @@ fn a_recorded_game_comes_out_the_same() {
     assert!(report.passed());
 
     let workers = Jobs::new(2, "worker", Some(|_| guard::guard_worker()));
-    assert_eq!(run(&dir, &OPTIONS, workers).unwrap().hash, hash);
-    let one = replay(&dir, &Options { teams: Some(Teams::Blue), ..OPTIONS });
+    assert_eq!(run(&dir, &stand_ins(), workers).unwrap().hash, hash);
+    let one = replay(&dir, &Options { teams: Some(Teams::Blue), ..stand_ins() });
     assert_eq!((one.team_ticks, one.passed()), ([0, TICKS], true));
 }
 
@@ -152,7 +154,7 @@ fn the_results_can_be_recorded_and_replayed_again() {
     let root = Dir::new("replay-again");
     let (dir, hash, first) = record_scenario(&root.0);
     let created = at(3_600_000);
-    let options = Options { record: Some(root.0.join("new")), created, ..OPTIONS };
+    let options = Options { record: Some(root.0.join("new")), created, ..stand_ins() };
     let report = replay(&dir, &options);
     assert!(report.passed());
     let (copy, stats) = report.recorded.unwrap();
@@ -171,7 +173,7 @@ fn the_results_can_be_recorded_and_replayed_again() {
     };
     assert_eq!((keys(&old), keys(&new)), (vec![1, 2, 3], vec![1, 2, 3]));
 
-    let again = replay(&copy, &OPTIONS);
+    let again = replay(&copy, &stand_ins());
     assert!(again.passed());
     assert_eq!((again.hash, again.compared), (hash, OUTPUTS));
 }
@@ -182,7 +184,7 @@ fn another_configuration_gives_other_results() {
     let (dir, hash, _) = record_scenario(&root.0);
     // The recording changed `manual_timeout` in the middle, so this also shows that replay
     // follows such a change.
-    let report = replay(&dir, &Options { cfg: Some(Cfg::default()), ..OPTIONS });
+    let report = replay(&dir, &Options { cfg: Some(Cfg::default()), ..stand_ins() });
     assert_eq!((report.compared, report.missing), (OUTPUTS, 0));
     assert!(report.mismatches > 100 && report.mismatches < OUTPUTS / 2, "{}", report.mismatches);
     let first = report.first_mismatch.unwrap();
@@ -259,7 +261,7 @@ fn a_panic_on_one_side_only_is_no_gap() {
         |name: &str, lost: &dyn Fn(&Entry<'_>) -> bool, edit: &dyn Fn(&mut TickRecord)| -> Report {
             let copy = root.0.join(name);
             copy_edited(&dir, &copy, |entry| !lost(entry), edit);
-            let report = replay(&copy, &OPTIONS);
+            let report = replay(&copy, &stand_ins());
             assert!(!report.passed(), "{name}");
             assert_eq!((report.missing, report.mismatches), (0, 0), "{name}: {report}");
             report
@@ -320,7 +322,7 @@ fn a_session_with_gaps_replays_the_rest() {
     let gap = |name: &str, lost: &dyn Fn(&Entry<'_>) -> bool| {
         let copy = root.0.join(name);
         copy_some(&dir, &copy, |entry| !lost(entry));
-        let report = replay(&copy, &OPTIONS);
+        let report = replay(&copy, &stand_ins());
         assert_eq!(report.state, Some(State::Crashed), "it was not closed");
         assert_eq!(report.passed(), name == "none", "{name}");
         report
@@ -439,7 +441,7 @@ fn the_ai_is_told_when_its_world_arrived() {
         }
     }
     recorder.stop().1.unwrap();
-    let report = replay(&dir, &OPTIONS);
+    let report = replay(&dir, &stand_ins());
     assert!(report.passed(), "{report}");
     assert_eq!(report.hash, h.hash());
 
@@ -448,7 +450,7 @@ fn the_ai_is_told_when_its_world_arrived() {
     copy_some(&dir, &copy, |entry| {
         !(matches!(entry.body, Body::Tick(_)) && entry.source == Module::Vision as u8 && entry.key == LOST)
     });
-    let report = replay(&copy, &OPTIONS);
+    let report = replay(&copy, &stand_ins());
     assert_eq!((report.missing, report.mismatches), (3, 0), "the tick and a world for each team: {report}");
     assert_eq!(report.team_ticks, [TICKS as u64; 2]);
 
@@ -460,7 +462,7 @@ fn the_ai_is_told_when_its_world_arrived() {
             && entry.source == Source::Vision as u8
             && entry.time == at(176))
     });
-    let report = replay(&copy, &OPTIONS);
+    let report = replay(&copy, &stand_ins());
     assert_eq!((report.missing, report.mismatches), (1, 3), "the worlds up to the next packet: {report}");
     assert_eq!(report.first_mismatch.unwrap().what, "WorldFrame");
 }
@@ -524,13 +526,13 @@ fn ticks_that_overlapped_come_out_the_same() {
         for_perception.wait_for_room();
     }
     started.recorder.stop().1.unwrap();
-    let report = replay(&started.dir, &OPTIONS);
+    let report = replay(&started.dir, &stand_ins());
     assert!(report.passed(), "{report}");
     // Blue had no world in its first tick, and so no commands.
     assert_eq!(report.compared, 5 * 100 - 1);
 
     // A copy has the same ticks, also when each began and ended, and that nothing was sent.
-    let copy = replay(&started.dir, &Options { record: Some(root.0.join("copy")), ..OPTIONS });
+    let copy = replay(&started.dir, &Options { record: Some(root.0.join("copy")), ..stand_ins() });
     let [old, new] = [&started.dir, &copy.recorded.unwrap().0].map(|dir| Reader::open(dir).unwrap());
     for (module, team) in [
         (Module::Vision, None),
@@ -603,7 +605,7 @@ fn a_team_that_stalled_does_not_hold_up_the_other() {
         let (stats, result) = started.recorder.stop();
         result.unwrap();
         assert_eq!(stats.records_dropped, 0);
-        let report = replay(&started.dir, &OPTIONS);
+        let report = replay(&started.dir, &stand_ins());
         assert!(report.passed(), "{stall} steps: {report}");
         assert_eq!((report.perception_ticks, report.team_ticks), (200, [1, 29]));
     }
@@ -696,7 +698,7 @@ fn a_damaged_session_never_panics() {
 
     let segments = copy_files(&dir, &copy);
     fs::remove_file(&segments[2]).unwrap();
-    let report = replay(&copy, &OPTIONS);
+    let report = replay(&copy, &stand_ins());
     assert_eq!(report.state, Some(State::Damaged));
     assert!(report.damage.is_some() && !report.passed());
     assert!(report.perception_ticks > 100 && report.perception_ticks < STEPS);
@@ -704,7 +706,7 @@ fn a_damaged_session_never_panics() {
 
     let segments = copy_files(&dir, &copy);
     fs::write(&segments[0], b"").unwrap();
-    assert!(matches!(run(&copy, &OPTIONS, Jobs::inline()), Err(Error::Session(_))));
+    assert!(matches!(run(&copy, &stand_ins(), Jobs::inline()), Err(Error::Session(_))));
 
     testkit::for_seeds(40, |seed| {
         let mut rng = Rng::new(seed);
@@ -723,7 +725,7 @@ fn a_damaged_session_never_panics() {
             }
         }
         fs::write(segment, &bytes).unwrap();
-        if let Ok(report) = run(&copy, &OPTIONS, Jobs::inline()) {
+        if let Ok(report) = run(&copy, &stand_ins(), Jobs::inline()) {
             assert!(report.perception_ticks <= STEPS);
             assert!(!report.to_string().is_empty());
         }
@@ -769,7 +771,7 @@ fn a_league_log_becomes_a_session() {
     gzip.write_all(&league_log()).unwrap();
     gzip.finish().unwrap();
 
-    let options = Options { teams: Some(Teams::Both), record: Some(root.0.join("sessions")), ..OPTIONS };
+    let options = Options { teams: Some(Teams::Both), record: Some(root.0.join("sessions")), ..stand_ins() };
     let report = replay(&path, &options);
     assert_eq!((report.damage, report.state), (None, None));
     assert_eq!((report.perception_ticks, report.skipped), (LOG_STEPS, 3));
@@ -780,7 +782,7 @@ fn a_league_log_becomes_a_session() {
 
     let (dir, stats) = report.recorded.unwrap();
     assert_eq!((stats.records_dropped, stats.records_too_large, stats.debug_dropped), (0, 0, 0));
-    let session = replay(&dir, &OPTIONS);
+    let session = replay(&dir, &stand_ins());
     assert!(session.passed(), "{session}");
     assert_eq!((session.hash, session.team_ticks), (report.hash, [300; 2]));
     assert_eq!(session.perception_ticks, LOG_STEPS);
@@ -795,7 +797,7 @@ fn a_league_log_becomes_a_session() {
     assert_eq!(reader.stream(StreamId::input(Source::Referee as u8)).len(), 40);
 
     // Nobody plays unless asked to.
-    assert_eq!(replay(&path, &OPTIONS).team_ticks, [0; 2]);
+    assert_eq!(replay(&path, &stand_ins()).team_ticks, [0; 2]);
 }
 
 #[test]
@@ -804,14 +806,14 @@ fn a_cut_league_log_replays_up_to_the_cut() {
     let path = root.0.join("cut.log");
     let log = league_log();
     fs::write(&path, &log[..log.len() / 2]).unwrap();
-    let report = replay(&path, &OPTIONS);
+    let report = replay(&path, &stand_ins());
     assert!(report.damage.unwrap().contains("ends inside a message"));
     assert!((LOG_STEPS / 2 - 5..=LOG_STEPS / 2 + 5).contains(&report.perception_ticks));
 
     fs::write(&path, &log[..16]).unwrap();
-    assert_eq!(replay(&path, &OPTIONS).perception_ticks, 0);
+    assert_eq!(replay(&path, &stand_ins()).perception_ticks, 0);
     fs::write(&path, b"something else").unwrap();
-    assert!(matches!(run(&path, &OPTIONS, Jobs::inline()), Err(Error::Log(_))));
+    assert!(matches!(run(&path, &stand_ins(), Jobs::inline()), Err(Error::Log(_))));
 }
 
 #[test]
@@ -838,7 +840,7 @@ fn the_command_reports_and_checks() {
     assert!(text.contains("outputs differ, the first is the Arbitrated of soccer yellow tick 1"), "{text}");
 
     // Roles that are not there are missed, and in ticks that are not there nobody misses them.
-    let options = Options { modules: Modules::Real, ..OPTIONS };
+    let options = Options { modules: Modules::Real, ..stand_ins() };
     let copy = root.0.join("roles");
     copy_some(&dir, &copy, |entry| !(is_message(entry, "Roles") && entry.key == 130));
     let report = replay(&copy, &options);

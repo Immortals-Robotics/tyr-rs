@@ -7,6 +7,7 @@ use base::{Duration, FixedVec, MAX_ROBOTS, Vec2};
 use crate::ctx::{Ctx, Game};
 use crate::know::Know;
 use crate::role::Role;
+use crate::script::Script;
 use crate::tactics::toward;
 
 /// What our kickoff is passed with, mm/s.
@@ -34,6 +35,12 @@ impl Formation {
         formation
     }
 
+    /// Adds a required role. The desired ones come after all of these.
+    fn require(&mut self, role: Role) {
+        debug_assert_eq!(self.required, self.roles.len());
+        self.required += usize::from(self.roles.push(role));
+    }
+
     /// Adds a role that is filled only when a robot is left for it. False when there is no
     /// robot left.
     fn desire(&mut self, role: Role, robots: usize) -> bool {
@@ -42,42 +49,50 @@ impl Formation {
 }
 
 /// The roles for this tick, for `know.own_count` robots.
-pub fn formation(ctx: &Ctx<'_>, know: &Know) -> Formation {
-    // Only the robot the referee names can keep the goal. Without it the goalkeeper's role
-    // stays empty, and must not cost a field robot its role.
-    let robots = know.own_count + usize::from(!know.keeper_plays);
+///
+/// While a play from the playbook is on, it says how many defenders stay back, and its runners come
+/// before the markers and supporters. They are not required: the referee does not wait for them.
+pub fn formation(ctx: &Ctx<'_>, know: &Know, script: &Script) -> Formation {
+    let robots = know.team_size();
     let defending = know.defense.is_defending;
-    let goal_and_defenders = [Role::Goalie, Role::Defender { slot: 1 }, Role::Defender { slot: 2 }];
-    let with = |fourth: Role| {
-        Formation::of(&[goal_and_defenders[0], goal_and_defenders[1], goal_and_defenders[2], fourth])
+    let defenders = script.play().map_or(2, |play| play.defenders);
+    let with = |on_ball: &[Role]| {
+        let mut formation = Formation::of(on_ball);
+        formation.require(Role::Goalie);
+        (1..=defenders).for_each(|slot| formation.require(Role::Defender { slot }));
+        for runner in script.roles().iter() {
+            formation.desire(*runner, robots);
+        }
+        formation
     };
 
     let mut formation = match ctx.game {
         // Nobody may move, or the robots are being worked on: no roles, every robot stands.
         Game::Halt | Game::Timeout { .. } => Formation::default(),
         Game::Running => {
-            let mut formation = with(Role::Attacker { defending, allow_passing: !defending });
+            let attacker = [Role::Attacker { defending, allow_passing: !defending }];
+            let mut formation = with(if script.is_passing() { &[] } else { &attacker });
             if defending {
-                defend(&mut formation, know, robots, true);
+                defend(&mut formation, know, script, robots, true);
             } else {
-                support(&mut formation, know, robots, false);
+                support(&mut formation, know, script, robots, false);
             }
             formation
         }
         Game::Stop => {
-            let mut formation = with(Role::StopWall);
+            let mut formation = with(&[Role::StopWall]);
             if defending && ctx.cfg.mark_in_stop {
-                defend(&mut formation, know, robots, true);
+                defend(&mut formation, know, script, robots, true);
             } else {
-                support(&mut formation, know, robots, false);
+                support(&mut formation, know, script, robots, false);
             }
             formation
         }
-        Game::Kickoff { ours: true, ready } => our_kickoff(ctx, know, ready, robots),
+        Game::Kickoff { ours: true, ready } => our_kickoff(ctx, know, script, ready, robots),
         Game::Kickoff { ours: false, .. } => {
-            let mut formation = with(Role::DefenceWall { kickoff: true });
+            let mut formation = with(&[Role::DefenceWall { kickoff: true }]);
             block_kickoff_lanes(&mut formation, ctx, robots);
-            support(&mut formation, know, robots, true);
+            support(&mut formation, know, script, robots, true);
             formation
         }
         Game::FreeKick { ours: true } => {
@@ -85,14 +100,15 @@ pub fn formation(ctx: &Ctx<'_>, know: &Know) -> Formation {
             let target = best.map_or(ctx.field.opp_goal(), |zone| zone.best_offence);
             let kick =
                 if free_kick_is_due(ctx) { Kick::Chip { distance: FREE_KICK_CHIP } } else { Kick::None };
-            let mut formation = with(Role::CircleBall { target, kick });
-            // The first supporter stands where the chip goes.
-            support(&mut formation, know, robots, false);
+            let (target, kick) = script.kick().unwrap_or((target, kick));
+            let mut formation = with(&[Role::CircleBall { target, kick }]);
+            // Without a play the first supporter stands where the chip goes.
+            support(&mut formation, know, script, robots, false);
             formation
         }
         Game::FreeKick { ours: false } => {
-            let mut formation = with(Role::DefenceWall { kickoff: false });
-            defend(&mut formation, know, robots, false);
+            let mut formation = with(&[Role::DefenceWall { kickoff: false }]);
+            defend(&mut formation, know, script, robots, false);
             formation
         }
         Game::Penalty { ours: true, .. } => {
@@ -106,21 +122,15 @@ pub fn formation(ctx: &Ctx<'_>, know: &Know) -> Formation {
             formation
         }
         Game::Placement { ours: true, .. } => {
-            let mut formation = Formation::of(&[
-                Role::BallPlacer { slot: 1 },
-                Role::BallPlacer { slot: 2 },
-                Role::Goalie,
-                Role::Defender { slot: 1 },
-                Role::Defender { slot: 2 },
-            ]);
-            support(&mut formation, know, robots, false);
+            let mut formation = with(&[Role::BallPlacer { slot: 1 }, Role::BallPlacer { slot: 2 }]);
+            support(&mut formation, know, script, robots, false);
             formation
         }
         Game::Placement { ours: false, .. } => {
             // Their free kick comes next. By the ball and not by the target: once the ball is
             // on its way over the halfway line there is still time to change.
-            let mut formation = with(Role::StopWall);
-            support(&mut formation, know, robots, defending);
+            let mut formation = with(&[Role::StopWall]);
+            support(&mut formation, know, script, robots, defending);
             formation
         }
     };
@@ -159,14 +169,16 @@ fn make_room_for_the_ball(formation: &mut Formation, robots: usize) {
 }
 
 /// Fills up with supporters in the best zones, for attack or for defence.
-fn support(formation: &mut Formation, know: &Know, robots: usize, defensive: bool) {
+fn support(formation: &mut Formation, know: &Know, script: &Script, robots: usize, defensive: bool) {
     let order = if defensive { &know.zones.by_defence } else { &know.zones.by_offence };
     for zone in order.iter() {
-        // Two robots sent to one zone would stand on the same spot.
+        // Two robots sent to one zone would stand on the same spot. One sent to where a runner or
+        // the ball goes would bring an opponent there.
         let taken = formation
             .roles
             .iter()
-            .any(|role| matches!(role, Role::Supporter { zone: other, .. } if other == zone));
+            .any(|role| matches!(role, Role::Supporter { zone: other, .. } if other == zone))
+            || know.zones.all.get(*zone as usize).is_some_and(|zone| script.uses(zone.rect));
         if !taken && !formation.desire(Role::Supporter { zone: *zone, defensive }, robots) {
             break;
         }
@@ -176,7 +188,7 @@ fn support(formation: &mut Formation, know: &Know, robots: usize, defensive: boo
 /// Fills up for a ball in our half: a marker for every dangerous opponent, then, if asked
 /// for, one robot left up front for the counter-attack, then supporters in the zones that
 /// defend best.
-fn defend(formation: &mut Formation, know: &Know, robots: usize, keep_one_forward: bool) {
+fn defend(formation: &mut Formation, know: &Know, script: &Script, robots: usize, keep_one_forward: bool) {
     for threat in know.threats.iter() {
         if !formation.desire(Role::Mark { opponent: threat.opponent }, robots) {
             return;
@@ -185,10 +197,10 @@ fn defend(formation: &mut Formation, know: &Know, robots: usize, keep_one_forwar
     if keep_one_forward && let Some(zone) = know.zones.by_offence.first() {
         formation.desire(Role::Supporter { zone: *zone, defensive: false }, robots);
     }
-    support(formation, know, robots, true);
+    support(formation, know, script, robots, true);
 }
 
-fn our_kickoff(ctx: &Ctx<'_>, know: &Know, ready: bool, robots: usize) -> Formation {
+fn our_kickoff(ctx: &Ctx<'_>, know: &Know, script: &Script, ready: bool, robots: usize) -> Formation {
     let ball = ctx.ball_pos();
     let goal = ctx.field.own_goal();
     // Two receivers just behind the halfway line near the touch lines, two straight behind
@@ -211,7 +223,7 @@ fn our_kickoff(ctx: &Ctx<'_>, know: &Know, ready: bool, robots: usize) -> Format
         formation.desire(Role::Waiter { slot: slot as u8, target, look_at: None }, robots);
     }
     // Whoever is left must be in our half too, so it needs a place there.
-    support(&mut formation, know, robots, true);
+    support(&mut formation, know, script, robots, true);
     formation
 }
 
@@ -266,7 +278,7 @@ mod tests {
     fn formation_of(scene: &Scene, robots: usize) -> Formation {
         let ctx = scene.ctx();
         let know = know::update(&mut know::Memory::default(), &ctx, robots, true);
-        formation(&ctx, &know)
+        formation(&ctx, &know, &Script::new(1))
     }
 
     fn full_field() -> Scene {

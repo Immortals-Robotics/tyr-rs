@@ -1991,6 +1991,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
+name = "playbook"
+version = "0.1.0"
+dependencies = [
+ "base",
+ "config",
+]
+
+[[package]]
 name = "png"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2620,6 +2628,7 @@ dependencies = [
  "config",
  "jobs",
  "nav",
+ "playbook",
  "record",
  "testkit",
 ]
@@ -2848,6 +2857,7 @@ dependencies = [
  "jobs",
  "libc",
  "libloading 0.9.1",
+ "playbook",
  "proto",
  "record",
  "referee",

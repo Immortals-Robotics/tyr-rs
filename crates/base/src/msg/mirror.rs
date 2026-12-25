@@ -58,6 +58,7 @@ impl WorldFrame {
             positive_half,
             goalkeepers: _,
             max_robots: _,
+            next_command: _,
         } = referee;
         if let GameState::BallPlacement { target, .. } = game {
             half_turn_point(target);

@@ -5,7 +5,7 @@ use base::{Duration, MAX_ROBOTS};
 use config::Config as ConfigDerive;
 use nav::traj::Profile;
 
-use crate::{know, skills, tactics};
+use crate::{know, script, skills, tactics};
 
 #[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Config {
@@ -35,6 +35,9 @@ pub struct Config {
     pub know: know::Cfg,
     pub skills: skills::Cfg,
     pub tactics: tactics::Cfg,
+    pub script: script::Cfg,
+    /// How we take our free kicks
+    pub plays: playbook::Playbook,
 }
 
 /// The four speeds robots drive at.
