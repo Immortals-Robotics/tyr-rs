@@ -42,7 +42,9 @@
 //!   records, every site is as declared.
 //! - **Snapshots** are there so that replay can start in the middle. Perception and each team write
 //!   one every [`SNAPSHOT_PERIOD`], at ticks of their own. A session that replay made from the middle of
-//!   another begins with the ones that it started from, and with the world that was the newest then. A
+//!   another begins with the ones that it started from, and with the worlds that were made before and are
+//!   still needed. A team can have started before perception, and then its ticks and those worlds are older
+//!   than the session. A
 //!   module that is about to start afresh has no state, which the [`PerceptionMemory`] or [`TeamMemory`]
 //!   says. The type of a state is that of the module that ran, so the stand-ins have others, and so may
 //!   an AI that was loaded.

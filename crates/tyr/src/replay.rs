@@ -530,8 +530,8 @@ fn snapshot<T: Record>(
     newest.or_else(|| {
         // A session that began in the middle of another has no tick before its first snapshot, and none
         // at all if it ended before the next one.
-        let first_tick = reader.stream(ticks).first().and_then(|number| reader.get(*number).ok());
-        all.next().filter(|first| first_tick.is_none_or(|tick| first.key < tick.key))
+        let is_first = |key| reader.from_key(ticks, key).len() == reader.stream(ticks).len();
+        all.next().filter(|first| is_first(first.key))
     })
 }
 
@@ -559,6 +559,9 @@ struct Configs<'r> {
     all: Vec<(u64, Cfg)>,
     /// Replaces them all.
     fixed: Option<Cfg>,
+    /// When the replay starts. What was changed before counts from there in the new session, whose times
+    /// have to rise.
+    began: Timestamp,
     /// The version in force, `None` before the first tick.
     selected: Option<u64>,
     /// Values and changes that the new session does not have yet.
@@ -566,7 +569,7 @@ struct Configs<'r> {
 }
 
 impl<'r> Configs<'r> {
-    fn new(reader: &'r Reader, options: &Options, report: &mut Report) -> Self {
+    fn new(reader: &'r Reader, options: &Options, began: Timestamp, report: &mut Report) -> Self {
         let mut all: Vec<(u64, Cfg)> = vec![];
         let [values, changes] =
             [ConfigPart::Values, ConfigPart::Change].map(|part| reader.stream(StreamId::config(part)));
@@ -584,7 +587,7 @@ impl<'r> Configs<'r> {
             all.push((entry.key, cfg));
         }
         all.sort_by_key(|(version, _)| *version);
-        Self { reader, all, fixed: options.cfg, selected: None, not_copied: [values, changes] }
+        Self { reader, all, fixed: options.cfg, began, selected: None, not_copied: [values, changes] }
     }
 
     fn first(&self) -> (u64, Cfg) {
@@ -618,7 +621,7 @@ impl<'r> Configs<'r> {
                     if key > first
                         && let Some(rec) = headless.rec()
                     {
-                        rec.config(part, key, time, bytes);
+                        rec.config(part, key, time.max(self.began), bytes);
                     }
                 }
                 *records = rest;
@@ -685,9 +688,9 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
     let mut perception = Ticks::new(reader, Module::Vision, None, first, until, &mut report);
     let mut inputs = Inputs::new(reader, perception.next.as_ref().map_or(0, |tick| tick.inputs.start));
 
-    let mut configs = Configs::new(reader, options, &mut report);
-    let (version, cfg) = configs.first();
     let began = start.as_ref().map_or(started, |start| start.time);
+    let mut configs = Configs::new(reader, options, began, &mut report);
+    let (version, cfg) = configs.first();
     report.began = from.map(|_| began - started);
     let Run { mut headless, recorder } = Run::start(options, &cfg, version, began, jobs)?;
 

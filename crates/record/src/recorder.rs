@@ -3,10 +3,11 @@
 //! Every producer has three rings of preallocated slots: one for records that replay needs
 //! (inputs, messages, tick records, config), one for ticks with their debug items and one for
 //! snapshots of the state, which are large and rare. It copies its data into a free slot and
-//! queues a ticket for the recorder. When the recorder falls behind, the ring of a producer fills up and what does not fit is dropped and
-//! counted. The debug ring holds large slots and fills first, and when it is full the tick
-//! record itself still goes through the other ring, so replay stays possible. Descriptions of
-//! call sites go through the ring for records and wait in their buffer until there is a slot.
+//! queues a ticket for the recorder. When the recorder falls behind, the ring of a producer
+//! fills up and what does not fit is dropped and counted. The debug ring holds large slots and
+//! fills first, and when it is full the tick record itself still goes through the other ring,
+//! so replay stays possible. Descriptions of call sites go through the ring for records and
+//! wait in their buffer until there is a slot.
 //! A snapshot that finds no slot is not lost either: the producer tries again at its next tick.
 //!
 //! A producer never waits: it only tries its slot's lock, and the lock is contended only

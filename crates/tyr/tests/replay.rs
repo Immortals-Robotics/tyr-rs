@@ -28,7 +28,7 @@ use proto::referee::{Command, Stage};
 use record::item::decode;
 use record::reader::{Body, Entry, Message, Reader, State, StreamId};
 use record::recorder::{self, Producer, Room};
-use record::store::{ConfigPart, SegmentSize, TickRecord, Writer};
+use record::store::{ConfigPart, Kind, SegmentSize, TickRecord, Writer};
 use tyr::headless::{referee_packet, vision_packet};
 use tyr::modules::standin::{self, PANIC_CAMERA, PANIC_COUNTER};
 use tyr::modules::{Modules, Roles};
@@ -947,6 +947,12 @@ fn a_replay_can_start_at_any_moment() {
         assert!(second.passed(), "{ms}: {second}");
         assert_eq!((second.compared, second.hash), (report.compared, report.hash), "{ms}");
         assert_eq!(second.began, None);
+        let copy = Reader::open(&again).unwrap();
+        for id in copy.streams().filter(|id| id.kind != Kind::Type) {
+            let times: Vec<_> =
+                copy.stream(id).iter().map(|&number| copy.get(number).unwrap().time).collect();
+            assert!(times.is_sorted(), "{ms}: {id:?}");
+        }
         let from_its_start = replay(&again, &Options { from: secs(0), ..stand_ins() });
         assert_eq!((from_its_start.hash, from_its_start.began), (report.hash, secs(0)), "{ms}");
         let later = replay(&again, &Options { from: secs(2100), ..stand_ins() });
@@ -1181,6 +1187,30 @@ fn a_snapshot_that_finds_no_room_is_tried_again() {
     for first in ["Vision", "Ai"] {
         assert_eq!(keys(first), [200, 400, 420], "{first}");
     }
+}
+
+/// Prevents: a session whose first tick is damaged is taken for one that began in the middle, and what
+/// is before its first snapshot is left out without a word.
+#[test]
+fn a_damaged_first_tick_is_no_start_in_the_middle() {
+    let root = Dir::new("replay-first-tick");
+    let (dir, ..) = record_scenario(&root.0);
+    let reader = Reader::open(&dir).unwrap();
+    let first = reader.stream(StreamId::tick(Module::Vision as u8, None))[0];
+    let Body::Tick(tick) = reader.get(first).unwrap().body else { panic!() };
+    // As a tick record begins, see `record::store`.
+    let TickRecord { end, time, dt, .. } = tick.record;
+    let begin = [end.as_nanos(), time.as_nanos(), dt.as_nanos()].map(i64::to_le_bytes).concat();
+    drop(reader);
+    let segment = dir.join("000000.seg");
+    let mut bytes = fs::read(&segment).unwrap();
+    let at = bytes.windows(begin.len()).position(|part| part == begin).unwrap();
+    // No option begins with a 7.
+    bytes[at + begin.len()] = 7;
+    fs::write(&segment, bytes).unwrap();
+    let report = replay(&dir, &stand_ins());
+    assert_eq!((report.perception_ticks, report.passed()), (STEPS - 1, false), "{report}");
+    assert!(report.missing > 0);
 }
 
 #[test]
