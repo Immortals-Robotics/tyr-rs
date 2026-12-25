@@ -30,7 +30,10 @@ down as a bug.
 ## Files
 
 - [design.md](design.md): the deliberate changes from the architecture
-- [base.md](base.md): maths, geometry, time, containers
+- [base.md](base.md): time, angles, containers
+- [base-geom.md](base-geom.md): geometry
+- [base-numeric.md](base-numeric.md): filters, fits, random numbers
+- [base-msg.md](base-msg.md): messages between modules, field geometry
 - [config.md](config.md): configuration
 - [record.md](record.md): debug data and recording
 - [io.md](io.md): protocols, sockets, wire conversion

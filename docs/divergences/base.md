@@ -1,4 +1,4 @@
-# base
+# base: time, angles, containers
 
 ### Average of two angles across ±180°
 - Kind: bug
