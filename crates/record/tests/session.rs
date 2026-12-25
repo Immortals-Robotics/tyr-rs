@@ -65,6 +65,7 @@ fn tick(module: u8, team: Option<TeamColor>, index: u64, start: Timestamp) -> Ti
         dt: Duration::from_millis(10),
         packet_arrival: Some(start - Duration::from_millis(2)),
         world: Some(index * 4),
+        inputs: index * 3..index * 3 + 3,
         feedback: index..index + 2,
         config_version: 1,
         ..TickRecord::default()

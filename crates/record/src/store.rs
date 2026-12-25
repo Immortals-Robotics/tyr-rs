@@ -51,6 +51,23 @@
 //! 9 sites          tick index               descriptions of call sites, see `item`
 //! ```
 //!
+//! The `TickRecord` of a tick, 116 bytes. An option is a byte, 0 or 1, and then the value,
+//! which is zero when there is none. A range is its start and its end, which is not in it.
+//!
+//! ```text
+//!    0  i64          end, ns
+//!    8  i64          time the module was given, ns
+//!   16  i64          step the module was given, ns
+//!   24  option i64   arrival of the newest packet in its world, ns
+//!   33  option i64   when that world was published, ns
+//!   42  option i64   when its commands were sent, ns
+//!   51  option u64   sequence number of its world
+//!   60  range of u64 sequence numbers of the inputs, over all sockets
+//!   76  range of u64 sequence numbers of the feedback
+//!   92  range of u64 sequence numbers of the manual input
+//!  108  u64          config version
+//! ```
+//!
 //! The rows are the record headers. Keeping them together instead of in front of each
 //! payload makes them the index as well: a reader finds any record from 32 bytes per
 //! record, without touching the payloads.
@@ -194,13 +211,15 @@ pub struct TickRecord {
     pub commands_sent: Option<Timestamp>,
     /// Sequence number of the world frame, `None` when the tick ran without one.
     pub world: Option<u64>,
+    /// The packets a perception tick consumed. Empty for other ticks.
+    pub inputs: Range<u64>,
     pub feedback: Range<u64>,
     pub manual: Range<u64>,
     pub config_version: u64,
 }
 
 /// Bytes of a [`TickRecord`] in a payload. Module, team, index and start are in the row.
-pub(crate) const TICK_BYTES: usize = 3 * 8 + 4 * 9 + 5 * 8;
+pub(crate) const TICK_BYTES: usize = 3 * 8 + 4 * 9 + 7 * 8;
 
 impl TickRecord {
     pub(crate) fn encode(&self) -> [u8; TICK_BYTES] {
@@ -218,6 +237,8 @@ impl TickRecord {
         put(rest, self.world_published);
         put(rest, self.commands_sent);
         put(rest, self.world);
+        put(rest, self.inputs.start);
+        put(rest, self.inputs.end);
         put(rest, self.feedback.start);
         put(rest, self.feedback.end);
         put(rest, self.manual.start);
@@ -247,6 +268,7 @@ impl TickRecord {
             world_published: take(rest)?,
             commands_sent: take(rest)?,
             world: take(rest)?,
+            inputs: take(rest)?..take(rest)?,
             feedback: take(rest)?..take(rest)?,
             manual: take(rest)?..take(rest)?,
             config_version: take(rest)?,
@@ -500,6 +522,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_tick_has_the_documented_layout() {
+        let tick = TickRecord { inputs: 17..20, feedback: 5..9, config_version: 6, ..TickRecord::default() };
+        let bytes = tick.encode();
+        assert_eq!(bytes.len(), 116);
+        assert_eq!((bytes[60], bytes[68], bytes[76], bytes[84], bytes[108]), (17, 20, 5, 9, 6));
+    }
+
+    #[test]
     fn tick_record_round_trips() {
         let tick = TickRecord {
             module: 3,
@@ -513,6 +543,7 @@ mod tests {
             world_published: None,
             commands_sent: Some(Timestamp::from_nanos(1_900)),
             world: Some(41),
+            inputs: 17..20,
             feedback: 5..9,
             manual: 2..2,
             config_version: 6,
