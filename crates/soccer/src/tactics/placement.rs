@@ -728,6 +728,25 @@ mod tests {
     }
 
     #[test]
+    fn the_placement_is_done_when_both_robots_are_clear_of_the_ball() {
+        let far = RULE_DISTANCE + 200.0;
+        let mut scene = scene(TARGET, TARGET, [TARGET + Vec2::new(far, 0.0), TARGET - Vec2::new(150.0, 0.0)]);
+        let mut state = in_phase(Phase::Release);
+        for _ in 0..100 {
+            step(&scene, &mut state);
+            scene.world.time += Duration::from_millis(10);
+        }
+        // Slot 2 is still at the ball.
+        assert_eq!(state.phase, Phase::Release);
+        scene.us(2, TARGET.x - far, TARGET.y);
+        for _ in 0..100 {
+            step(&scene, &mut state);
+            scene.world.time += Duration::from_millis(10);
+        }
+        assert_eq!(state.phase, Phase::Done);
+    }
+
+    #[test]
     fn the_wall_kicker_stands_where_a_robot_fits() {
         let field = base::field::FieldGeometry::DIVISION_A;
         let outer = field.walled_area(21.0).max;

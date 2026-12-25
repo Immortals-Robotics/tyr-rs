@@ -399,14 +399,16 @@ In the order of the layers: the frame, knowledge, skills, tactics.
 ### Without the keeper a field robot lost its role
 - Kind: bug
 - TyrSharp: `Soccer/Knowledge/Knowledge.cs:15`, `Soccer/Plays/Stop.cs:37` (and the same loop
-  in the other plays) at 568d84c
+  in the other plays), `Soccer/Ai.cs:215` at 568d84c
 - What C# does: sizes the formation by the robots it sees and always starts it with the
-  keeper. When the referee's keeper id is not on the field, or is driven by hand, nobody
-  can take that role, and the last robot of the formation gets none. A robot without a role
-  keeps its last command.
+  keeper. When the referee's keeper id is not on the field nobody can take that role, and
+  the last robot of the formation gets none. A robot without a role is halted where it
+  stands, also inside a keep-out of the game state.
 - What Rust does: sizes the formation for the field robots plus the keeper whether it plays
-  or not. A robot that still has no role stands where it is through navigation, so the
-  keep-outs of the game state move it, and halts only in a halt or timeout.
+  or not; that covers a keeper driven by hand too, which C# cannot have (its manual mode
+  halts everyone else). A robot that still has no role stands where it is through
+  navigation, so the keep-outs of the game state move it, and halts only in a halt or
+  timeout.
 - Test: `soccer/tests/game.rs::without_the_keeper_every_other_robot_still_has_a_role`,
   `soccer/tests/game.rs::a_robot_the_play_has_no_use_for_still_obeys_the_rules`
 - Parity: only without the keeper, or with more robots than a play has roles.
@@ -414,9 +416,9 @@ In the order of the layers: the frame, knowledge, skills, tactics.
 ### A supporter counted itself among the crowd of its zone
 - Kind: bug
 - TyrSharp: `Soccer/Knowledge/Zone.cs:50-56` at 568d84c
-- What C# does: a zone with more than two of our robots scores 0, and the supporters that
-  stand in it count. A third supporter arriving empties the zone's score, all three are
-  sent elsewhere, the score returns, and they come back.
+- What C# does: a zone with more than two of our robots scores 0, and the supporter that
+  stands in it counts. A supporter that joins two other robots in its zone empties the
+  zone's score, is sent elsewhere, the score returns, and it comes back.
 - What Rust does: robots whose last role was supporter do not count; no two supporters get
   the same zone anyway.
 - Test: `soccer/tests/game.rs::with_a_ball_at_rest_the_roles_settle`
@@ -424,7 +426,7 @@ In the order of the layers: the frame, knowledge, skills, tactics.
 
 ### A robot that cannot kick took the restart
 - Kind: bug
-- TyrSharp: `Soccer/Role/CircleBall.cs:27-32`, `Soccer/Role/PenaltyKicker.cs` at 568d84c
+- TyrSharp: `Soccer/Role/CircleBall.cs:27-32`, `Soccer/Role/PenaltyKicker.cs:16-21` at 568d84c
 - What C# does: the roles that take a kickoff, free kick or penalty cost the travel time to
   the ball and nothing else, so the nearest robot takes it also when its kicker is broken.
 - What Rust does: adds `know.attack.no_kick_penalty` for a robot without a flat kick (for
@@ -434,14 +436,16 @@ In the order of the layers: the frame, knowledge, skills, tactics.
 
 ### The kicker of a restart could touch the ball twice
 - Kind: bug
-- TyrSharp: `Soccer/Plays/NormalPlay.cs`, `Soccer/Role/Attacker.cs` at 568d84c
+- TyrSharp: `Soccer/Plays/NormalPlay.cs:16`, `Soccer/Role/Attacker.cs:24-27` at 568d84c
 - What C# does: nothing remembers who took a kickoff or free kick. When the ball is in play
   the nearest robot becomes the attacker, and that is the kicker whose kick was short. The
   rules call that a double touch: the kicker may not touch the ball again before another
   robot has.
-- What Rust does: remembers the kicker until another robot has been at the ball or the game
-  stops, and gives it no attacker role until then.
-- Test: `soccer/tests/game.rs::the_kicker_of_a_restart_leaves_the_ball_to_the_others`
+- What Rust does: remembers the robot that was at the ball during our restart until another
+  robot has been at the ball or the game stops, and gives it no attacker role until then.
+- Test: `soccer/tests/game.rs::the_kicker_of_a_restart_leaves_the_ball_to_the_others`,
+  `soccer/tests/game.rs::another_robot_at_the_ball_frees_the_kicker_of_a_restart`,
+  `soccer/tests/game.rs::a_robot_on_its_way_to_a_restart_was_not_its_kicker`
 - Parity: after a short restart kick another robot goes for the ball.
 
 ### The keeper could not clear a saved penalty
@@ -942,6 +946,10 @@ Kept as in TyrSharp, for the team to decide. None blocks the port.
   allows 6.5 m/s, so the shell's limit shortens it.
 - **Our kickoff with few robots.** The kick goes to the first receiver's place on the
   wing, also when there are too few robots for anyone to wait there.
+- **Prediction with frames that do not line up with the ticks.** A frame can arrive up to a
+  tick before the tick that first uses it, and the AI cannot tell how long, so the
+  predicted position is off by up to that much travel (20 mm at 2 m/s and 100 Hz). The
+  frame's arrival time in the tick's input would remove it.
 - **Three robots or fewer.** The keeper and the two defenders come before the attacker in
   every play, so with up to three robots nobody goes for the ball. Same in C#.
 - **A restart with an opponent at the ball.** The kicker circles at 244 mm and waits for

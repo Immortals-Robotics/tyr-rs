@@ -68,6 +68,17 @@ pub struct InterceptMem {
     plan: Option<Plan>,
 }
 
+#[cfg(test)]
+impl InterceptMem {
+    pub(crate) fn plan(&self) -> Option<Plan> {
+        self.plan
+    }
+
+    pub(crate) fn with_plan(self, plan: Plan) -> Self {
+        Self { plan: Some(plan), ..self }
+    }
+}
+
 /// Drive to where the ball can be met soonest and take it on the dribbler. With no way to
 /// meet it, go to `fallback`, or to a point between the ball and our goal.
 pub fn intercept(ctx: &Ctx<'_>, me: &Me, mem: &mut InterceptMem, fallback: Option<Vec2>, order: &mut Order) {

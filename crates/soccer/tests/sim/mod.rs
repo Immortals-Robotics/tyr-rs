@@ -127,9 +127,9 @@ impl Sim {
             let turn = (command.target_angle - robot.angle).rad().clamp(-TURN_RATE * dt, TURN_RATE * dt);
             robot.angle += Angle::from_rad(turn);
 
-            // A kick takes a ball that lies at the robot's front.
+            // A kick takes a ball that touches the robot's front, or nearly.
             let front = robot.position + robot.angle.to_vec() * radius;
-            if front.distance(ball.position.truncate()) < 60.0 {
+            if front.distance(ball.position.truncate()) < 40.0 {
                 match command.kick {
                     Kick::Flat { speed } => {
                         ball.velocity = (robot.angle.to_vec() * speed).extend(0.0);

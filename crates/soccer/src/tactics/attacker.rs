@@ -198,21 +198,23 @@ mod tests {
     #[test]
     fn an_interception_remembers_its_plan() {
         let mut scene = Scene::new();
-        scene.us(1, -2000.0, 0.0);
-        scene.ball(Vec2::ZERO, Vec2::new(0.0, 2000.0));
-        let mut state = State::default();
-        let first = run(&scene, 1, false, &mut state);
-        assert_eq!(state.phase, Phase::Intercept);
-        // What the skill keeps to steady its choice is still there for the next tick.
-        let remembered = state.intercept;
-        assert_ne!(remembered, InterceptMem::default());
-        let tick = base::Duration::from_millis(10);
-        scene.world.ball = Some(scene.ctx().ball_in(tick));
-        scene.world.time += tick;
-        let second = run(&scene, 1, false, &mut state);
-        assert_eq!(state.phase, Phase::Intercept);
-        let (first, second) = (first.target().unwrap(), second.target().unwrap());
-        assert!(first.distance(second) < 1.0, "the meeting point moved from {first} to {second}");
+        scene.us(1, 1000.0, -800.0);
+        scene.ball(Vec2::new(-1500.0, 0.0), Vec2::new(2500.0, 0.0));
+        let intercepting = State { phase: Phase::Intercept, ..Default::default() };
+        let mut fresh = intercepting;
+        let best = run(&scene, 1, false, &mut fresh).target().unwrap();
+        assert_eq!(fresh.phase, Phase::Intercept);
+        let plan = fresh.intercept.plan().expect("the tactic keeps what the skill found");
+
+        // The robot was on its way to a meeting a little later on the ball's path. Without a
+        // memory that one is worse, and a tactic that forgets would switch to the best.
+        let later = scene.ctx().ball_in(base::Duration::from_secs_f32(plan.time + 0.12));
+        let destination = later.position.truncate() + Vec2::new(196.0, 0.0);
+        assert!(destination.distance(best) > 150.0);
+        let previous = crate::know::intercept::Plan { destination, ..plan };
+        let mut on_its_way = State { intercept: fresh.intercept.with_plan(previous), ..intercepting };
+        let kept = run(&scene, 1, false, &mut on_its_way).target().unwrap();
+        assert!(kept.distance(destination) < 150.0, "went to {kept}, was on its way to {destination}");
     }
 
     #[test]

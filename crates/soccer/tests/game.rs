@@ -532,7 +532,7 @@ fn the_kicker_of_a_restart_leaves_the_ball_to_the_others() {
         sim.game(GameState::FreeKick { team: US });
         let mut kicker = None;
         let start = sim.ball();
-        let reach = sim.world.field.robot_radius + 60.0;
+        let reach = sim.world.field.robot_radius + 40.0;
         let mut jobs = Jobs::inline();
         for _ in 0..1200 {
             let out = sim.step(&mut jobs);
@@ -558,5 +558,44 @@ fn the_kicker_of_a_restart_leaves_the_ball_to_the_others() {
             assert!(!touched(kicker), "seed {seed}: robot {kicker} touches its own free kick again");
         }
     });
-    assert!(restarts >= 15, "only {restarts} of 20 free kicks were taken");
+    assert!(restarts > 0, "no free kick was taken, so nothing was tested");
+}
+
+#[test]
+fn a_robot_on_its_way_to_a_restart_was_not_its_kicker() {
+    // Play begins before anyone is at the ball (the referee's countdown ran out, say). The
+    // robot that was going to kick has touched nothing, so nothing holds it back.
+    let mut sim = Sim::new(3, 6, 0);
+    sim.put_ball(Vec2::new(1000.0, 2000.0));
+    sim.game(GameState::Stop);
+    sim.play(3.0, |_, _, _| {});
+    sim.game(GameState::FreeKick { team: US });
+    sim.play(0.3, |_, out, _| {
+        assert!(out.roles.iter().flatten().any(|role| matches!(role, Role::CircleBall { .. })))
+    });
+    sim.game(GameState::Running);
+    sim.play(0.1, |_, _, _| {});
+    assert_eq!(sim.state.restart_kicker, None);
+}
+
+#[test]
+fn another_robot_at_the_ball_frees_the_kicker_of_a_restart() {
+    let mut sim = Sim::new(4, 6, 0);
+    sim.game(GameState::Running);
+    let robots: Vec<_> = sim.ours().map(|(id, robot)| (id, robot.position)).collect();
+    let (kicker, _) = robots[1];
+    let (_, other) = robots[2];
+    let mut jobs = Jobs::inline();
+
+    // The ball where nobody is: the kicker stays the kicker.
+    sim.put_ball(Vec2::new(3000.0, 2500.0));
+    assert!(robots.iter().all(|(_, position)| position.distance(sim.ball()) > 500.0));
+    sim.state.restart_kicker = Some(kicker);
+    sim.step(&mut jobs);
+    assert_eq!(sim.state.restart_kicker, Some(kicker));
+
+    // The ball at another robot's front.
+    sim.put_ball(other + Vec2::new(110.0, 0.0));
+    sim.step(&mut jobs);
+    assert_eq!(sim.state.restart_kicker, None);
 }

@@ -83,8 +83,8 @@ pub struct State {
     pub team: tactics::Team,
     /// See [`Ctx::restart_kicker`].
     pub restart_kicker: Option<RobotId>,
-    /// How many required roles had no robot last tick, to report a change once.
-    pub unfilled: u8,
+    /// Which required roles had no robot last tick, to report a change once.
+    pub unfilled: u32,
     /// The last world was not side-normalised, to report it once.
     pub not_normalised: bool,
 }
@@ -176,8 +176,13 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
         ball_moving: state.ball_moving,
         restart_kicker: state.restart_kicker,
     };
-    // The kicker of a restart is free again once another robot is at the ball.
-    if ctx.game != Game::Running || ctx.restart_kicker.is_some_and(|kicker| touched_by_another(&ctx, kicker))
+    // The kicker of a restart is free again once another robot is at the ball. There is no
+    // time limit: the rule has none, and the kicker that stays out costs little, because
+    // another robot goes for the ball in its place.
+    let our_restart = matches!(ctx.game, Game::Kickoff { ours: true, .. } | Game::FreeKick { ours: true });
+    let in_play = ctx.game == Game::Running;
+    if !(our_restart || in_play)
+        || (in_play && ctx.restart_kicker.is_some_and(|kicker| touched_by_another(&ctx, kicker)))
     {
         state.restart_kicker = None;
     }
@@ -197,16 +202,26 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
     tactics::update(&ctx, &know, &mut state.team);
     let formation = plays::formation(&ctx, &know);
     let assignment = assign::solve(&ctx, &know, &formation, ai_robots);
-    if assignment.unfilled.len() != state.unfilled as usize {
+    // Which roles nobody could take, folded into one number.
+    let unfilled = assignment.unfilled.iter().fold(0_u32, |all, role| {
+        let key = role.key();
+        all.wrapping_mul(31).wrapping_add(1 + key.kind as u32 * 256 + u32::from(key.slot))
+    });
+    if unfilled != state.unfilled {
         for role in assignment.unfilled.iter() {
             record::log::warn!("no robot for the required role {:?}", role.key());
         }
-        state.unfilled = assignment.unfilled.len() as u8;
+        state.unfilled = unfilled;
     }
-    // Whoever takes our kickoff or free kick is remembered into open play.
-    if matches!(ctx.game, Game::Kickoff { ours: true, .. } | Game::FreeKick { ours: true }) {
+    // Whoever takes our kickoff or free kick is remembered into open play, from when it is
+    // at the ball: a robot that was only on its way there when play began has touched
+    // nothing.
+    if our_restart {
         let kicks = |role: &Option<Role>| matches!(role, Some(Role::CircleBall { .. }));
-        state.restart_kicker = assignment.roles.iter().position(kicks).map(RobotId::from_index);
+        let kicker = assignment.roles.iter().position(kicks).map(RobotId::from_index);
+        let kicker =
+            kicker.filter(|id| ctx.own().get(*id).is_some_and(|robot| at_ball(&ctx, robot.position)));
+        state.restart_kicker = kicker.or(state.restart_kicker);
     }
     out.roles = assignment.roles;
     // From here on "who plays what" is this tick's answer.
@@ -266,13 +281,16 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
     show_ball(&ctx);
 }
 
+/// A robot at `position` is close enough to the ball to have touched it.
+fn at_ball(ctx: &Ctx<'_>, position: Vec2) -> bool {
+    // A little more than contact, for what vision is off by.
+    position.distance(ctx.ball_pos()) < ctx.robot_radius() + ctx.ball_radius() + 30.0
+}
+
 /// A robot other than `kicker` is close enough to the ball to have touched it.
 fn touched_by_another(ctx: &Ctx<'_>, kicker: RobotId) -> bool {
-    // A little more than contact, for what vision is off by.
-    let reach = ctx.robot_radius() + ctx.ball_radius() + 30.0;
-    let ball = ctx.ball_pos();
-    let ours = ctx.own().iter().any(|(id, robot)| id != kicker && robot.position.distance(ball) < reach);
-    ours || ctx.opp().iter().any(|(_, robot)| robot.position.distance(ball) < reach)
+    let ours = ctx.own().iter().any(|(id, robot)| id != kicker && at_ball(ctx, robot.position));
+    ours || ctx.opp().iter().any(|(_, robot)| at_ball(ctx, robot.position))
 }
 
 /// One tick of a robot the AI drives: its role's tactic, or standing still without one.

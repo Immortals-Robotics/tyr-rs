@@ -206,42 +206,50 @@ mod tests {
         assert_eq!(history.newest().map(|sent| sent.velocity), Some(Vec2::Y));
     }
 
-    /// The whole loop as the tick runs it, with a robot that does what it is told one loop
-    /// delay later: the predicted position is where the robot will be.
+    /// The whole loop as the tick runs it, with a robot that does what it is told a fixed
+    /// time after the tick: how far the predicted position is from where the robot is when
+    /// the tick's command takes hold, at worst.
     fn worst_error(frame_every: i64) -> f32 {
-        const DELAY: i64 = 120;
+        // A frame is this old when it arrives, and a command takes this long to take hold.
+        const SEEN_AFTER: i64 = 60;
+        const ACTS_AFTER: i64 = 60;
+        let prediction = Duration::from_millis(SEEN_AFTER + ACTS_AFTER);
         let mut age = FrameAge::default();
         let mut history = History::new();
-        // Velocity commands by the time they take effect, and the position they lead to.
-        let command = |ms: i64| Vec2::new(2000.0 * base::math::sin(ms as f32 / 300.0), 500.0);
-        let position = |ms: i64| (0..ms).map(|step| command(step) * 0.001).sum::<Vec2>();
+        // The velocity the robot has at each moment, and the position that leads to.
+        let velocity = |ms: i64| Vec2::new(2000.0 * base::math::sin(ms as f32 / 300.0), 500.0);
+        let position = |ms: i64| (0..ms).map(|step| velocity(step) * 0.001).sum::<Vec2>();
         let mut worst = 0.0_f32;
         for tick in 0..200 {
             let now = 10 * tick;
-            // The newest frame was taken a while ago, and frames come less often than ticks.
-            let frame_time = (now - 60) / frame_every * frame_every;
+            // Frames come less often than ticks, so the newest one is used more than once.
+            let frame_time = (now - SEEN_AFTER) / frame_every * frame_every;
             let waited = age.waited(at(frame_time), at(now));
-            let to = at(frame_time) + Duration::from_millis(DELAY) + waited;
+            let to = at(frame_time) + prediction + waited;
             let seen = RobotState { position: position(frame_time), ..Default::default() };
             let predicted = seen.position + travelled(&seen, &history, at(frame_time), to);
-            let ahead = (to - Timestamp::ZERO).as_nanos() / 1_000_000;
+            let acts = now + ACTS_AFTER;
             if tick > 30 {
-                worst = worst.max(predicted.distance(position(ahead)));
+                worst = worst.max(predicted.distance(position(acts)));
             }
-            // The command of this tick is in force from `to`, for one tick.
-            let average = (ahead..ahead + 10).map(command).sum::<Vec2>() / 10.0;
-            remember(&mut history, at(frame_time), to, average);
+            // The command of this tick is what the robot does for one tick from `acts`.
+            let command = (acts..acts + 10).map(velocity).sum::<Vec2>() / 10.0;
+            remember(&mut history, at(frame_time), to, command);
         }
         worst
     }
 
     #[test]
     fn the_prediction_is_where_the_robot_will_be_however_often_frames_come() {
-        // One frame per tick, one every other tick (the same world twice), and frames that
-        // do not line up with the ticks.
-        for frame_every in [10, 20, 16] {
+        // One frame per tick, and one every other tick (the same world twice).
+        for frame_every in [10, 20] {
             let worst = worst_error(frame_every);
-            assert!(worst < 12.0, "a frame every {frame_every} ms: {worst} mm off");
+            assert!(worst < 1.0, "a frame every {frame_every} ms: {worst} mm off");
         }
+        // Frames that do not line up with the ticks arrive up to a tick before the tick that
+        // sees them first. Nothing tells how long, so that much travel is the limit.
+        let one_tick = Vec2::new(2000.0, 500.0).length() * 0.01;
+        let worst = worst_error(16);
+        assert!(worst < one_tick, "a frame every 16 ms: {worst} mm off");
     }
 }

@@ -344,7 +344,9 @@ mod tests {
             }
         }
         let bearing = kicked_from.unwrap_or_default();
-        assert!(bearing.distance(run.away_from) < Angle::from_deg(15.0).rad(), "kicking from {bearing}");
+        // The kick is given up beyond this, so it is the most a kick can be off the line.
+        let off_line = KICK_OFF_LINE * run.scene.cfg.tactics.circle_ball.kick_angle.abs_rad();
+        assert!(bearing.distance(run.away_from) <= off_line, "kicking from {bearing}");
         assert!(kicked_from.is_some(), "the robot never got to kick: {:?}", run.state);
     }
 }
