@@ -23,9 +23,10 @@ const MAX_RINGS: usize = 8;
 const MAX_POINTS_PER_RING: usize = 32;
 const MAX_CANDIDATES: usize = MAX_RINGS * MAX_POINTS_PER_RING;
 
-/// The most rings around a blocked point that are searched for a free one. Enough to reach
-/// across half a Division A field at the default spacing.
-const MAX_SEARCH_RINGS: f32 = 64.0;
+/// The most rings around a blocked point that are searched for a free one. The rings are at
+/// least a robot radius apart, so this reaches further than a Division A field is long
+/// whatever the spacing is set to.
+const MAX_SEARCH_RINGS: f32 = 128.0;
 
 /// What a collision within the lookahead costs, on top of a second for each second it comes
 /// before the end of the lookahead. More than any sensible way round, so a detour that hits
@@ -920,6 +921,23 @@ mod tests {
             let Self { map, memory, start, velocity, target, profile, cfg } = self;
             plan(map, memory, &query(*start, *velocity, *target, *profile), cfg)
         }
+    }
+
+    #[test]
+    fn a_field_of_no_sensible_size_does_not_make_the_search_long() {
+        // A kilometre of field, all of it inside one obstacle.
+        let area = Rect { min: Vec2::splat(-1e6), max: Vec2::splat(1e6) };
+        let mut map = Map::new(area, 90.0, &TraceCfg::default());
+        map.add(Shape::Circle(Circle::new(Vec2::ZERO, 1e7)), Kind::Physical);
+        let cfg = NearestFreeCfg::default();
+        let mut memory = Memory::new(Rng::new(1));
+        let mut rng = memory.rng;
+        assert_eq!(nearest_free(&map, &mut memory, Vec2::ZERO, 0.0, 90.0, &cfg), Vec2::ZERO);
+        // One random number a ring, two a random point.
+        for _ in 0..MAX_SEARCH_RINGS as u32 + 2 * cfg.random_samples {
+            rng.next_u64();
+        }
+        assert_eq!(memory.rng, rng);
     }
 
     type PlanFn = fn(&Map, &mut Memory, &Query, &PlannerCfg) -> Plan;

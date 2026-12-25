@@ -371,6 +371,26 @@ mod tests {
     }
 
     #[test]
+    fn a_velocity_that_is_not_a_number_shrinks_nothing() {
+        let still = |position| robot(position, (0.0, 0.0));
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for velocity in [(bad, 0.0), (0.0, bad), (bad, bad)] {
+                let mut world = world(TeamColor::Blue, GameState::Running);
+                insert(&mut world, TeamColor::Blue, ME, robot((0.0, 0.0), velocity));
+                assert_eq!(map(&world, TeamColor::Blue, &order()).margin(), 90.0, "{velocity:?}");
+
+                let near = (500.0, 500.0);
+                let seen = [
+                    seen_radii(robot((0.0, 0.0), velocity), still(near), &order()),
+                    seen_radii(still((0.0, 0.0)), robot(near, velocity), &order()),
+                ];
+                let grown = 90.0 + ObstacleCfg::default().closing_growth;
+                assert!(seen.as_flattened().iter().all(|radius| (90.0..=grown).contains(radius)), "{seen:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_robot_that_is_not_there_gets_a_plain_map() {
         for team in TeamColor::BOTH {
             let mut world = world(team, GameState::Stop);

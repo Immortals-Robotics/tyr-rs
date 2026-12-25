@@ -114,8 +114,8 @@ fn box_around(shape: &Shape, margin: f32) -> Rect {
 
 /// How many boxes are compared at a time.
 const LANES: usize = 8;
-// A chunk of boxes is always whole, and a set of obstacles is the bits of a `u64`.
-const _: () = assert!(MAX_OBSTACLES.is_multiple_of(LANES) && MAX_OBSTACLES <= 64);
+// A chunk of boxes is always whole.
+const _: () = assert!(MAX_OBSTACLES.is_multiple_of(LANES));
 
 /// [`LANES`] boxes, one array per side, so that the compiler compares them all at once.
 #[derive(Clone, Copy, Debug)]
