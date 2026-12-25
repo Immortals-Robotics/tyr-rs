@@ -376,6 +376,18 @@ pub fn check_at_link(commands: &Commands, latch: StopLatch, now: Timestamp, cfg:
     *commands
 }
 
+/// The same commands with a halt for every robot that would move. What is a halt already stays, so
+/// that one which discharges still does.
+pub fn hold_still(commands: &Commands) -> Commands {
+    let mut held = *commands;
+    for id in RobotId::all() {
+        if let Some(command) = held.robots.get_mut(id).filter(|command| !command.halt) {
+            *command = RobotCommand::HALT;
+        }
+    }
+    held
+}
+
 /// A halt for every robot id, whether or not vision or the AI knows of the robot. On shutdown
 /// the driver sends it for `final_halt` as the last thing the robots hear, with `discharge`
 /// set: whoever ends a run is about to pick the robots up.

@@ -103,6 +103,8 @@ struct Shared {
     log: Log,
     /// Everybody stops when it is set. The caller has it too.
     stop: Arc<AtomicBool>,
+    /// A thread of a robot died, which ends the run.
+    broken: AtomicBool,
     latch: SharedLatch,
     cfg: Arc<config::Shared<Cfg>>,
     world: Slot<World>,
@@ -120,6 +122,7 @@ impl Shared {
             clock,
             log,
             stop,
+            broken: AtomicBool::new(false),
             latch: SharedLatch::default(),
             cfg,
             world: Slot::new(World::default()),
@@ -503,6 +506,9 @@ fn keep_house(
         }
         if let Some(name) = threads.dead() {
             return Some(format!("the thread {name} died"));
+        }
+        if shared.broken.load(Ordering::Acquire) {
+            return Some("a thread of a robot died".into());
         }
         let now = shared.clock.now();
         server.poll(now, |request| housekeeper.handle(request));

@@ -803,6 +803,9 @@ fn a_real_robot() {
     let heard = robot.heard();
     let last = heard.iter().rev().skip(1).take_while(|heard| halts(heard)).count();
     assert!(last >= 10, "{last} messages of the halt before the connection closed");
+    let discharges = |heard: &Heard| matches!(heard, Heard::Kicker(kicker) if kicker.discharge);
+    let discharged = heard.iter().rev().skip(1).take(last).filter(|heard| discharges(heard)).count();
+    assert_eq!(discharged, 0, "it is only out of sight, and has to kick when it is back");
     let announced = beacon();
     wait_until("it moves after it came back", moves);
     assert_eq!(robot.heard().iter().filter(|heard| **heard == Heard::Connected).count(), 2);
@@ -813,7 +816,7 @@ fn a_real_robot() {
     let heard = robot.heard();
     let last: Vec<_> = heard.iter().rev().skip(1).take_while(|heard| halts(heard)).collect();
     assert!(last.len() >= 10, "{last:?}");
-    assert!(last.iter().any(|heard| matches!(heard, Heard::Kicker(kicker) if kicker.discharge)), "{last:?}");
+    assert!(last.iter().filter(|heard| discharges(heard)).count() >= 10, "{last:?}");
     assert_eq!((rig.yellow.count(), rig.blue.count()), (0, 0), "nothing for a simulator");
 
     // What it reports reaches the ticks of its team, and of no other.
