@@ -88,6 +88,17 @@
 - Test: `io::zmq::tests::a_dead_robot_fails_fast_and_nothing_queues`
 - Parity: none.
 
+### Two robots with one id take turns
+- Kind: bug
+- TyrSharp: `Common/Network/RobotDiscovery.cs:60` at 568d84c
+- What C# does: the last beacon wins. Two robots set to the same id take the connection from each other
+  at every beacon, and each gets a part of the commands. Found by reading.
+- What Rust does: an address keeps its id until the robot expires. `on_datagram` reports a beacon with
+  that id from another address as `Sighting::Conflict`. A robot that really changes its address is
+  found again once the old one has expired.
+- Test: `io::discovery::tests::a_robot_is_new_once_and_keeps_its_id`
+- Parity: none with unique ids.
+
 ### A change of address can be lost
 - Kind: bug
 - TyrSharp: `Common/Network/UdpReceiver.cs:72`, `Common/Network/ZmqReceiver.cs:97` at 568d84c
