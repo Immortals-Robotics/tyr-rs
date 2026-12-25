@@ -58,13 +58,13 @@ pub fn start<const N: usize>(
 /// The name says when the session began; a second one in the same second gets a number.
 fn create(root: &Path, now: Timestamp, size: SegmentSize) -> Result<Writer, Error> {
     let name = dir_name(now);
-    let mut result = Writer::create(&root.join(&name), now, BUILD, size);
+    let mut result = Writer::create(&root.join(&name), now, now, BUILD, size);
     for number in 2..10 {
         match &result {
             Err(Error::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {}
             _ => break,
         }
-        result = Writer::create(&root.join(format!("{name}-{number}")), now, BUILD, size);
+        result = Writer::create(&root.join(format!("{name}-{number}")), now, now, BUILD, size);
     }
     result
 }

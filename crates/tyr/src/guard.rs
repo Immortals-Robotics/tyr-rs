@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn a_panic_in_a_planner_job_keeps_its_location() {
         install_hook();
-        let jobs = Jobs::new(2, "test-", Some(|_| guard_worker()));
+        let mut jobs = Jobs::new(2, "test-", Some(|_| guard_worker()));
         for _ in 0..20 {
             let line = line!() + 3;
             let result = run(|| {
