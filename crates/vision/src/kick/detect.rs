@@ -91,7 +91,8 @@ pub struct FastCfg {
 }
 
 /// One frame in which a camera saw the ball.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(base::Record, Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
 pub struct Sample {
     /// This camera's detection.
     pub raw: RawBall,
@@ -101,7 +102,8 @@ pub struct Sample {
 
 /// The last frames in which one camera saw the ball, oldest first. Each was captured after
 /// the one before.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(base::Record, Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
 pub struct History {
     samples: Ring<Sample, HISTORY>,
 }

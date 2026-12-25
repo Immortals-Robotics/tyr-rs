@@ -76,7 +76,8 @@ const REDIRECT_PREFERENCE: f64 = 0.5;
 type Unknowns = [f64; 3];
 
 /// Fits flat kicks to the detections since one kick.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(base::Record, Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
 pub struct FlatEstimator {
     /// The first one is the time of the kick and always stays.
     records: Records,
@@ -87,7 +88,8 @@ pub struct FlatEstimator {
 }
 
 /// The redirect fit between detections.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(base::Record, Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
 struct Redirect {
     /// Of the ball as it arrived, rad/s.
     spin: Vec2,

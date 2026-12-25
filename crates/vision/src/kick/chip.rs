@@ -61,7 +61,8 @@ const FIELD_MARGIN: f32 = 100.0;
 const MAX_STEEPNESS: f32 = 1.732_050_8;
 
 /// Fits chip kicks to the detections since one kick.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(base::Record, Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
 pub struct ChipEstimator {
     position: Vec2,
     kicked: Timestamp,
@@ -76,7 +77,8 @@ pub struct ChipEstimator {
     failures: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(base::Record, Clone, Copy, Debug, Default, PartialEq)]
+#[repr(u8)]
 enum Phase {
     #[default]
     FirstFlight,

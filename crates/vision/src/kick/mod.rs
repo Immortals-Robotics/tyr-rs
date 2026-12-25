@@ -63,7 +63,8 @@ pub struct Ctx<'a> {
 }
 
 /// Where a robot is and where it faces.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(base::Record, Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
 pub struct Pose {
     pub position: Vec2,
     pub angle: Angle,
@@ -95,7 +96,8 @@ impl KickEvent {
 }
 
 /// Which fit a [`KickFit`] comes from.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(base::Record, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Solver {
     /// Flat, assuming the ball only slides: linear.
     #[default]
@@ -113,7 +115,8 @@ pub enum Solver {
 }
 
 /// A kick that explains the detections since.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(base::Record, Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
 pub struct KickFit {
     /// The ball as it left the kicker: on the ground at the kick position, with the kick
     /// velocity (upwards too for a chip) and its spin.
@@ -134,7 +137,8 @@ impl KickFit {
 
 /// The detections an estimator fits to. When full it thins out the older ones, so that a
 /// long kick keeps its start and its newest part.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(base::Record, Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
 pub struct Records {
     balls: FixedVec<RawBall, MAX_RECORDS>,
     /// The next one to go.
@@ -192,14 +196,16 @@ const BEFORE: usize = 20;
 const BEFORE_INTERVAL: Duration = Duration::from_millis(10);
 
 /// The two ways a ball is kicked, and the two estimators.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(base::Record, Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Kind {
     Flat,
     Chip,
 }
 
 /// The estimators that follow the current kick, and which of them is believed.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(base::Record, Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
 pub struct Kicks {
     flat: Option<FlatEstimator>,
     chip: Option<ChipEstimator>,

@@ -33,7 +33,8 @@ pub struct Scene<'a> {
     pub ball_radius: f32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(base::Record, Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
 pub struct Camera {
     /// As the camera sends it.
     pub id: u32,
@@ -153,7 +154,9 @@ impl Camera {
             }
             for detection in &frame.robots[team.index()] {
                 let position = detection.position;
-                if cfg.ignored_half.ignores(position) {
+                // Beyond the walls is a robot on its way to or from the field, in someone's
+                // hands.
+                if cfg.ignored_half.ignores(position) || !area.contains(position) {
                     continue;
                 }
                 let reach = scene.field.robot_radius * SAME_ROBOT_RADII;

@@ -60,7 +60,8 @@ pub struct RobotCfg {
 const QUALITY_FRAMES: u32 = u64::BITS;
 
 /// One robot as one camera sees it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(base::Record, Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
 pub struct RobotTracker {
     position: PositionFilter,
     heading: HeadingFilter,

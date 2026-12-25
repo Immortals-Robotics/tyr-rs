@@ -244,7 +244,12 @@ impl Vision {
     }
 
     /// Feeds the packets of `scene` until `end`, and calls `check` after each.
-    pub(crate) fn watch(&mut self, scene: &mut Scene, end: Timestamp, mut check: impl FnMut(&Scene, &WorldFrame)) {
+    pub(crate) fn watch(
+        &mut self,
+        scene: &mut Scene,
+        end: Timestamp,
+        mut check: impl FnMut(&Scene, &WorldFrame),
+    ) {
         while scene.now < end {
             let frame = scene.next_frame();
             self.see(&frame);

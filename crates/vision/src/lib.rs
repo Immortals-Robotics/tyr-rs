@@ -11,6 +11,7 @@
 //! frame of any camera.
 
 #![forbid(unsafe_code)]
+#![forbid(clippy::disallowed_macros, clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub mod ball;
 pub mod camera;
@@ -139,7 +140,8 @@ pub struct Input<'a> {
 }
 
 /// Everything vision remembers between ticks.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(base::Record, Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
 pub struct State {
     /// The cameras heard from lately, by ascending id.
     cameras: FixedVec<Camera, MAX_CAMERAS>,

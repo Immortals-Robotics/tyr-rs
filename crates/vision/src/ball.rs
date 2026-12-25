@@ -61,7 +61,8 @@ pub struct BallCfg {
 }
 
 /// One ball detection, with where it comes from.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(base::Record, Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
 pub struct RawBall {
     /// The ball's image projected to the ground, mm. For a ball in the air this is not the
     /// point below it.
@@ -101,7 +102,8 @@ pub struct Picked {
 }
 
 /// One candidate ball as one camera sees it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(base::Record, Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
 pub struct BallTracker {
     filter: PositionFilter,
     health: u8,

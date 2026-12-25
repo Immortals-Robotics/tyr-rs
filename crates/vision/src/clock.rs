@@ -27,7 +27,8 @@ pub struct ClockCfg {
 }
 
 /// The estimate for one sender.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(base::Record, Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
 pub struct ClockOffset {
     /// What to add to a time of the sender to get ours.
     offset: Duration,
