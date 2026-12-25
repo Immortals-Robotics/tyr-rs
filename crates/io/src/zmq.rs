@@ -58,6 +58,10 @@ impl Push {
     /// which on Linux is after 200 ms at the earliest, so a message can arrive about that old even
     /// under a shorter limit. macOS and Windows count in whole seconds, rounded up here. To stop
     /// sending and be sure that nothing arrives any more, drop the `Push`.
+    ///
+    /// Dropping resets the connection, so a message sent just before may never arrive (a Windows
+    /// peer even loses what it has received and not read). A last message that matters, such as
+    /// the final halt, is sent several times over a while before the drop.
     pub fn new(addr: SocketAddrV4, timeout: Duration, max_age: Duration) -> Self {
         let link = Link::new(addr, timeout, Role::Push { max_age }, &[]);
         Self { link, retry_at: Timestamp::from_nanos(i64::MIN) }
@@ -585,14 +589,16 @@ mod tests {
     fn push_puts_the_right_bytes_on_the_wire() {
         let (listener, addr) = listen();
         let large = [7; 1000];
+        let (all_read, wait_for_peer) = std::sync::mpsc::channel();
         thread::scope(|scope| {
-            scope.spawn(|| {
+            scope.spawn(move || {
                 let mut peer = Peer::pull(&listener);
                 peer.expect(b"\x01\x01\x05\0\x05hello");
                 peer.expect(b"\0\0");
                 peer.expect(&[&b"\0\xff"[..], &[7; 255]].concat());
                 peer.expect(&[&b"\x02\0\0\0\0\0\0\x01\0"[..], &[7; 256]].concat());
                 peer.expect(&[&b"\x01\x01a\x01\x01b\x02\0\0\0\0\0\0\x03\xe8"[..], &large].concat());
+                all_read.send(()).unwrap();
                 peer.expect_end();
             });
             let mut push = Push::new(addr, LONG, LONG);
@@ -601,6 +607,9 @@ mod tests {
             push.send(NOW, &[&large[..255]]).unwrap();
             push.send(NOW, &[&large[..256]]).unwrap();
             push.send(NOW, &[b"a", b"b", &large]).unwrap();
+            // Dropping a push resets the connection, and on Windows a reset also throws away
+            // what the peer has received and not yet read.
+            wait_for_peer.recv().unwrap();
         });
     }
 
