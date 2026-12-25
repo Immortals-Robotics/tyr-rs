@@ -105,6 +105,13 @@ use base::time::{Duration, Timestamp};
 use crate::schema;
 use crate::segment::{self, Header, Row, SegmentWriter};
 
+/// The version of the session format that this build writes, and the only one it reads.
+///
+/// It goes up when a build that knows only the old number would misread a session: the layout of
+/// segments, rows or records changes, or what a field means. A message type that changes needs
+/// none, because a session describes its types. Compare it with [`crate::sessions::Session::version`].
+pub const FORMAT_VERSION: u32 = 1;
+
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
@@ -126,7 +133,7 @@ impl std::fmt::Display for Error {
             Self::Io(error) => write!(f, "{error}"),
             Self::NotASession => write!(f, "not a recorded session"),
             Self::Version(version) => {
-                write!(f, "session format version {version}, this build reads {}", segment::VERSION)
+                write!(f, "session format version {version}, this build reads {FORMAT_VERSION}")
             }
             Self::Corrupt(what) => write!(f, "corrupt session: {what}"),
             Self::TooLarge(bytes) => write!(f, "a record of {bytes} bytes does not fit in a segment"),
@@ -515,7 +522,7 @@ impl Writer {
 }
 
 fn header(size: SegmentSize, created: u64, segment: u32, first: u64) -> Header {
-    Header { version: segment::VERSION, segment, created, bytes: size.bytes, row_cap: size.rows, first }
+    Header { version: FORMAT_VERSION, segment, created, bytes: size.bytes, row_cap: size.rows, first }
 }
 
 pub(crate) const LOCK_FILE: &str = "lock";

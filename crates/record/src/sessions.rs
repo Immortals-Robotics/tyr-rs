@@ -15,17 +15,19 @@ const DOOMED: &str = ".deleting";
 
 pub struct Session {
     pub path: PathBuf,
-    /// When it was created, as Unix time.
+    /// When it was created, as Unix time. Zero when `version` is `None`.
     pub created: Timestamp,
-    /// The format version it is in, which this build may not read.
-    pub version: u32,
+    /// The format version in its header. This build reads only [`crate::store::FORMAT_VERSION`].
+    /// `None` when there is a first segment, but its header is damaged or cannot be read.
+    pub version: Option<u32>,
     /// A writer has it open.
     pub live: bool,
     /// Size on disk.
     pub bytes: u64,
 }
 
-/// The sessions in `dir`, newest first. Anything that is not a session is left out.
+/// The sessions in `dir`, newest first. Anything that is not a session is left
+/// out, and so is one whose writer has not finished creating it or died doing so.
 pub fn list(dir: &Path) -> io::Result<Vec<Session>> {
     let mut sessions = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -35,10 +37,14 @@ pub fn list(dir: &Path) -> io::Result<Vec<Session>> {
             continue;
         }
         let path = entry.path();
-        let Some(header) = read_header(&path) else { continue };
+        let header = read_header(&path);
+        // Asked second: a writer may finish the header at any time.
+        if header.is_none() && segment::is_unfinished(&path) {
+            continue;
+        }
         sessions.push(Session {
-            created: Timestamp::from_nanos(header.created as i64),
-            version: header.version,
+            created: header.map_or(Timestamp::ZERO, |header| Timestamp::from_nanos(header.created as i64)),
+            version: header.map(|header| header.version),
             live: has_writer(&path),
             bytes: size_of_files(&path),
             path,
@@ -90,7 +96,8 @@ pub struct Pruned {
 
 /// Deletes the oldest sessions in `dir` until at most `max_sessions` are left and they take
 /// at most `max_bytes`. Live sessions count towards both but are never deleted. Nothing
-/// else calls this: a session is only ever deleted by asking for it.
+/// else calls this: a session is only ever deleted by asking for it. One without a readable header
+/// stays and does not count, since nobody knows how old it is or whether it is ours.
 ///
 /// Also deletes what is left of sessions whose writer died while creating them, which
 /// [`list`] does not show. Do not call it while another process may be creating a session:
@@ -107,7 +114,8 @@ pub fn prune(dir: &Path, max_sessions: usize, max_bytes: u64) -> io::Result<Prun
             pruned.failed += 1;
         }
     }
-    let sessions = list(dir)?;
+    let mut sessions = list(dir)?;
+    sessions.retain(|session| session.version.is_some());
     let mut count = sessions.len();
     let mut bytes: u64 = sessions.iter().map(|session| session.bytes).sum();
     for session in sessions.iter().rev() {
