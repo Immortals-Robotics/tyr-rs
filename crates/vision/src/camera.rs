@@ -2,8 +2,8 @@
 
 use base::field::FieldGeometry;
 use base::geom::RobotShape;
-use base::msg::BallState;
 use base::msg::raw::{BallDetection, CameraFrame, MAX_BALL_DETECTIONS};
+use base::msg::{BallModel, BallState};
 use base::numeric::frame_time::FrameTimes;
 use base::{FixedVec, MAX_ROBOTS, RobotArray, RobotId, TeamColor, Timestamp, Vec2, Vec3};
 use record::{Color, draw, log, plot};
@@ -12,8 +12,8 @@ use crate::Config;
 use crate::ball::{self, BallTracker, MAX_BALL_TRACKERS, RawBall};
 use crate::clock::ClockOffset;
 use crate::collision::Obstacle;
-use crate::kick::Robots;
 use crate::kick::detect::History;
+use crate::kick::{KickFit, Robots};
 use crate::robot::RobotTracker;
 
 /// A frame whose number is this far behind the newest one is a late packet. Further behind,
@@ -206,7 +206,7 @@ impl Camera {
             let pushed = detections.push(*detection);
             debug_assert!(pushed, "no more than the frame holds");
         }
-        let (field, walled) = (scene.field.playing_area(0.0), scene.field.walled_area(0.0));
+        let walled = scene.field.walled_area(0.0);
         let raw = |detection: &BallDetection| RawBall {
             position: detection.position,
             captured: time,
@@ -224,11 +224,23 @@ impl Camera {
             &mut self.balls,
             &detections,
             raw,
-            |position| field.contains(position),
             |position| walled.contains(position),
             known,
             &cfg.ball,
         );
+    }
+
+    /// Gives the tracker with this index the velocity of the kick that `fit` describes. A
+    /// kick changes the ball's velocity in an instant, and the tracker's own filter would
+    /// take a fifth of a second to follow, with the ball a hand's width ahead of it meanwhile.
+    pub fn follow_kick(&mut self, tracker: usize, fit: &KickFit, model: &BallModel) {
+        let ball = fit.state_at(model, self.time);
+        // In the air the camera sees the ball move over the ground at another speed.
+        if !ball.is_airborne()
+            && let Some(tracker) = self.balls.get_mut(tracker)
+        {
+            tracker.set_velocity(ball.velocity.truncate());
+        }
     }
 
     /// Draws what the camera tracks, at `time`.

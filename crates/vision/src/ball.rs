@@ -5,7 +5,7 @@
 //! one that is where the ball can be by now.
 
 use base::msg::BallState;
-use base::msg::raw::BallDetection;
+use base::msg::raw::{BallDetection, MAX_CAMERAS};
 use base::numeric::kalman::PositionFilter;
 use base::{Duration, FixedVec, Timestamp, Vec2, Vec3};
 use config::Config;
@@ -46,7 +46,7 @@ pub struct BallCfg {
     /// Detections that a tracker needs before it counts as a ball
     #[config(default = 3, range = 1..=200)]
     pub grown_up_age: u8,
-    /// A tracker that has had no detection, or none on the field, for this long is dropped
+    /// A tracker that has had no detection, or none within the walls, for this long is dropped
     #[config(default = Duration::from_secs(1), range = Duration::ZERO..=Duration::from_secs(60))]
     pub invisible_lifetime: Duration,
     /// The ball is looked for at least this far around where it last was. The distance grows
@@ -88,6 +88,16 @@ pub struct MergedBall {
     pub last_seen: Timestamp,
     /// The detection that the frame being processed added, if it added one.
     pub raw: Option<RawBall>,
+    /// The trackers it is merged from.
+    pub trackers: FixedVec<Picked, MAX_CAMERAS>,
+}
+
+/// The tracker of a camera that follows the ball.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Picked {
+    pub camera: u32,
+    /// Index into the camera's trackers.
+    pub tracker: usize,
 }
 
 /// One candidate ball as one camera sees it.
@@ -99,7 +109,7 @@ pub struct BallTracker {
     age: u8,
     /// The newest detection taken.
     last: RawBall,
-    /// Capture time of the newest detection inside the field.
+    /// Capture time of the newest detection within the walls.
     last_in_field: Timestamp,
     /// Whether the camera's newest frame had a detection for it.
     updated: bool,
@@ -180,6 +190,12 @@ impl BallTracker {
         self.updated = true;
     }
 
+    /// Tells the tracker how fast the ball moves, when something knows better than its own
+    /// filter: the fit to a kick.
+    pub fn set_velocity(&mut self, velocity: Vec2) {
+        self.filter.set_velocity(velocity);
+    }
+
     pub fn is_grown_up(&self, cfg: &BallCfg) -> bool {
         self.age >= cfg.grown_up_age
     }
@@ -201,15 +217,14 @@ impl BallTracker {
 /// Gives the ball detections of one frame to the trackers of its camera, each tracker the
 /// nearest one it can reach, and starts trackers for the detections that are left over.
 ///
-/// `in_field` and `may_start` tell for a position whether it is on the field and whether a
-/// new ball may appear there. `known` gives the velocity of the ball already known if a
+/// `in_field` tells for a position whether it is within the walls. A new ball can only
+/// appear there, and a tracker that leaves for long is dropped. `known` gives the velocity of the ball already known if a
 /// detection at a position can be it.
 pub fn assign(
     trackers: &mut FixedVec<BallTracker, MAX_BALL_TRACKERS>,
     detections: &[BallDetection],
     raw: impl Fn(&BallDetection) -> RawBall,
     in_field: impl Fn(Vec2) -> bool,
-    may_start: impl Fn(Vec2) -> bool,
     known: impl Fn(Vec2) -> Option<Vec2>,
     cfg: &BallCfg,
 ) {
@@ -232,7 +247,7 @@ pub fn assign(
         trackers[t].update(raw(&detections[d]), in_field(position), cfg);
     }
     for (d, detection) in detections.iter().enumerate() {
-        if taken & (1 << d) == 0 && may_start(detection.position) {
+        if taken & (1 << d) == 0 && in_field(detection.position) {
             // More candidates than a camera tracks: the rest wait for a tracker to die.
             if !trackers.push(BallTracker::new(raw(detection), known(detection.position), cfg)) {
                 break;
@@ -266,7 +281,10 @@ pub fn merge<'a>(
     let (mut position, mut velocity, mut total) = (Vec2::ZERO, Vec2::ZERO, [0.0f32; 2]);
     let mut merged = MergedBall { time, last_seen: Timestamp::ZERO, ..Default::default() };
     for view in views {
-        let Some(tracker) = pick(&view, time, last, cfg) else { continue };
+        let Some(index) = pick(&view, time, last, cfg) else { continue };
+        let tracker = &view.trackers[index];
+        let pushed = merged.trackers.push(Picked { camera: view.camera, tracker: index });
+        debug_assert!(pushed, "one tracker per camera");
         // A position carried forward from an older frame is off by what the velocity is off.
         let carried = (time - tracker.filter.time()).as_secs_f32().abs();
         let (pos_std, vel_std) = (tracker.filter.pos_std(), tracker.filter.vel_std());
@@ -288,18 +306,15 @@ pub fn merge<'a>(
     Some(merged)
 }
 
-/// The tracker of one camera that is the ball: grown up, where the ball can have got to
-/// since it was last seen, and of those the one seen last, then the nearest.
-fn pick<'a>(
-    view: &View<'a>,
-    time: Timestamp,
-    last: Option<&BallState>,
-    cfg: &BallCfg,
-) -> Option<&'a BallTracker> {
-    let grown_up = view.trackers.iter().filter(|tracker| tracker.is_grown_up(cfg));
+/// The tracker of one camera that is the ball, as an index: grown up, where the ball can have
+/// got to since it was last seen, and of those the one seen last, then the nearest.
+fn pick(view: &View<'_>, time: Timestamp, last: Option<&BallState>, cfg: &BallCfg) -> Option<usize> {
+    let grown_up = view.trackers.iter().enumerate().filter(|(_, tracker)| tracker.is_grown_up(cfg));
     let Some(last) = last else {
         // No ball yet: the first one that has been seen for a while is it.
-        return grown_up.min_by_key(|tracker| core::cmp::Reverse(tracker.last.captured));
+        return grown_up
+            .min_by_key(|(_, tracker)| core::cmp::Reverse(tracker.last.captured))
+            .map(|(index, _)| index);
     };
     let unseen = (time - last.last_seen).as_secs_f32().abs();
     let radius = (unseen * cfg.max_speed).max(cfg.min_search_radius);
@@ -311,12 +326,12 @@ fn pick<'a>(
         _ => last.position.truncate(),
     };
     grown_up
-        .map(|tracker| (tracker, tracker.position_at(time).distance(expected)))
-        .filter(|(_, distance)| *distance < radius)
-        .min_by(|(a, a_distance), (b, b_distance)| {
+        .map(|(index, tracker)| (index, tracker, tracker.position_at(time).distance(expected)))
+        .filter(|(.., distance)| *distance < radius)
+        .min_by(|(_, a, a_distance), (_, b, b_distance)| {
             b.last.captured.cmp(&a.last.captured).then(a_distance.total_cmp(b_distance))
         })
-        .map(|(tracker, _)| tracker)
+        .map(|(index, ..)| index)
 }
 
 #[cfg(test)]
@@ -349,7 +364,7 @@ mod tests {
             tracker.predict(T0 + FRAME * frame, &[], 21.0, &cfg());
         }
         let to_raw = |detection: &BallDetection| raw(detection.position, frame);
-        assign(trackers, detections, to_raw, |_| true, |_| true, |_| None, &cfg());
+        assign(trackers, detections, to_raw, |_| true, |_| None, &cfg());
     }
 
     fn merged(trackers: &Trackers, at: i64, last: Option<&BallState>) -> Option<MergedBall> {
@@ -402,7 +417,7 @@ mod tests {
         for tracker in trackers.iter_mut() {
             tracker.predict(T0 + FRAME * 2, &[], 21.0, &cfg());
         }
-        assign(&mut trackers, &[detection(5000.0, 0.0)], to_raw, |_| true, |_| false, |_| None, &cfg());
+        assign(&mut trackers, &[detection(5000.0, 0.0)], to_raw, |_| false, |_| None, &cfg());
         assert_eq!(trackers.len(), 2);
         // No more than a camera can hold.
         let many: Vec<BallDetection> = (0..32).map(|i| detection(i as f32 * 400.0, 3000.0)).collect();
@@ -415,7 +430,7 @@ mod tests {
         let mut tracker = BallTracker::new(raw(Vec2::ZERO, 0), None, &cfg());
         assert!(!tracker.is_lost(T0 + Duration::from_secs(1), &cfg()));
         assert!(tracker.is_lost(T0 + Duration::from_millis(1001), &cfg()));
-        // Seen all the time, but in the goal or behind the line.
+        // Seen all the time, but beyond the walls: in somebody's hand.
         for step in 1..=101 {
             tracker.predict(T0 + FRAME * step, &[], 21.0, &cfg());
             tracker.update(raw(Vec2::ZERO, step), false, &cfg());

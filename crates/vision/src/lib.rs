@@ -218,6 +218,14 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, out: &mut WorldF
     let raw = merged.as_ref().and_then(|merged| merged.raw.as_ref());
     let fit = state.kicks.update(event.as_ref(), raw, &state.robots, &ctx);
 
+    if let (Some(merged), Some(fit)) = (&merged, &fit) {
+        for picked in &merged.trackers {
+            if let Some(camera) = state.cameras.iter_mut().find(|camera| camera.id == picked.camera) {
+                camera.follow_kick(picked.tracker, fit, &model);
+            }
+        }
+    }
+
     state.ball = match (&merged, &state.ball) {
         (Some(merged), _) => Some(seen_ball(merged, fit.as_ref(), &model, time)),
         // A ball that was in the air when it was lost has come down by now, somewhere. Where

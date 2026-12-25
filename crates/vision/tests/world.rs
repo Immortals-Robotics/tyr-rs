@@ -1,0 +1,461 @@
+//! Vision from end to end: packets of a simulated scene in, the published world out.
+
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use base::msg::raw::{BallHints, ChipModel, Geometry, StraightModel};
+use base::msg::{BallState, WorldFrame};
+use base::{Angle, Duration, TeamColor, Timestamp, Vec2, Vec3};
+use common::{START, Scene, Vision, ms};
+use testkit::{assert_close, for_seeds};
+use vision::{IgnoredHalf, Input};
+
+const YELLOW: TeamColor = TeamColor::Yellow;
+const BLUE: TeamColor = TeamColor::Blue;
+
+fn rolling(position: Vec2, velocity: Vec2) -> BallState {
+    BallState {
+        position: position.extend(0.0),
+        velocity: velocity.extend(0.0),
+        spin: velocity / 21.0,
+        ..Default::default()
+    }
+}
+
+/// A kicked ball: no spin yet.
+fn kicked(position: Vec2, velocity: Vec3) -> BallState {
+    BallState { position: position.extend(0.0), velocity, ..Default::default() }
+}
+
+#[test]
+fn an_empty_field_gives_an_empty_world() {
+    let mut scene = Scene::new(0);
+    let mut vision = Vision::new(&scene);
+    assert_eq!(vision.world.id, 1);
+    assert_eq!(vision.world.field, scene.field);
+    let mut last = vision.world;
+    vision.watch(&mut scene, START + ms(500), |_, world| {
+        assert_eq!(world.id, last.id + 1);
+        assert!(world.time >= last.time);
+        assert_eq!(world.ball, None);
+        assert!(world.robots.iter().all(|team| team.is_empty()));
+        last = *world;
+    });
+    // The time is that of the newest image, on our clock.
+    assert!((scene.now - last.time - ms(5)).abs() < ms(1), "{}", scene.now - last.time);
+}
+
+#[test]
+fn robots_are_followed_across_the_cameras() {
+    for_seeds(5, |seed| {
+        let mut scene = Scene::new(seed);
+        // One drives from one camera's view into the other's, one turns on the spot in the
+        // overlap, one stands in a corner.
+        let driver = scene.add_robot(YELLOW, 3, Vec2::new(-2500.0, 800.0), Vec2::new(2000.0, -300.0));
+        let turner = scene.add_robot(BLUE, 3, Vec2::new(100.0, -1500.0), Vec2::ZERO);
+        scene.steer(turner, Vec2::ZERO, 4.0);
+        scene.add_robot(BLUE, 15, Vec2::new(4300.0, 2800.0), Vec2::ZERO);
+
+        let mut vision = Vision::new(&scene);
+        let warm = START + ms(300);
+        vision.watch(&mut scene, START + ms(2500), |scene, world| {
+            if world.time < warm {
+                return;
+            }
+            assert_eq!((world.team(YELLOW).len(), world.team(BLUE).len()), (1, 2));
+            for (index, robot) in scene.robots.iter().enumerate() {
+                let seen = world.team(robot.team).get(robot.id).unwrap();
+                let (position, angle) = scene.robot_at(index, world.time);
+                let what = format!("robot {index} at {}", world.time - START);
+                assert!(
+                    seen.position.distance(position) < 10.0,
+                    "{what}: {} mm",
+                    seen.position.distance(position)
+                );
+                assert!(seen.velocity.distance(robot.velocity) < 150.0, "{what}: {}", seen.velocity);
+                assert!(seen.angle.distance(angle) < 0.05, "{what}: {} rad", seen.angle.distance(angle));
+                assert_close!(seen.angular_velocity, robot.turn_rate, 0.5, "{what}");
+                assert!(world.time - seen.last_seen < ms(20), "{what}");
+                assert!(seen.quality > 0.2, "{what}");
+            }
+            let _ = (driver, turner);
+        });
+        // By now each camera has seen its robots in every one of its last frames.
+        assert_eq!(vision.robot(BLUE, 15).unwrap().quality, 1.0);
+    });
+}
+
+#[test]
+fn a_robot_that_leaves_is_dropped() {
+    let mut scene = Scene::new(1);
+    scene.add_robot(YELLOW, 0, Vec2::new(1000.0, 0.0), Vec2::ZERO);
+    scene.add_robot(YELLOW, 1, Vec2::new(-1000.0, 0.0), Vec2::ZERO);
+    let mut vision = Vision::new(&scene);
+    vision.watch(&mut scene, START + ms(500), |_, _| {});
+    assert_eq!(vision.world.team(YELLOW).len(), 2);
+
+    // Taken off the field: nothing in the packets any more.
+    let gone = scene.now;
+    scene.robots.pop();
+    let lifetime = vision.cfg.robot.invisible_lifetime;
+    vision.watch(&mut scene, gone + lifetime + ms(100), |scene, world| {
+        if let Some(robot) = world.team(YELLOW).get(base::RobotId::from_index(1)) {
+            assert!(scene.now - gone < lifetime + ms(50), "kept for {}", scene.now - gone);
+            // Meanwhile it says how long it has not been seen, and that less and less of
+            // the recent frames show it.
+            assert!(robot.last_seen <= gone);
+            assert!(robot.quality <= 1.0);
+        }
+    });
+    assert_eq!(vision.world.team(YELLOW).len(), 1);
+    assert!(vision.robot(YELLOW, 0).is_some());
+}
+
+#[test]
+fn a_rolling_ball_is_followed_across_the_cameras() {
+    for_seeds(5, |seed| {
+        let mut scene = Scene::new(seed);
+        scene.set_ball(rolling(Vec2::new(-2500.0, 500.0), Vec2::new(2500.0, -400.0)));
+        let mut vision = Vision::new(&scene);
+        let warm = START + ms(300);
+        vision.watch(&mut scene, START + ms(2000), |scene, world| {
+            if world.time < warm {
+                return;
+            }
+            let (seen, truth) = (world.ball.unwrap(), scene.ball_at(world.time).unwrap());
+            let what = format!("at {}", world.time - START);
+            let error = seen.position.distance(truth.position);
+            assert!(error < 15.0, "{what}: {error} mm");
+            assert!(seen.velocity.distance(truth.velocity) < 250.0, "{what}: {}", seen.velocity);
+            assert_eq!(seen.position.z, 0.0);
+            assert!(world.time - seen.last_seen < ms(20), "{what}");
+        });
+    });
+}
+
+#[test]
+fn things_that_look_like_balls_do_not_take_the_ball() {
+    let mut scene = Scene::new(2);
+    scene.set_ball(rolling(Vec2::new(-1500.0, 0.0), Vec2::new(1500.0, 0.0)));
+    // An orange shoe beside the field, a cable on it, and something right on the ball's path.
+    scene.false_balls = vec![Vec2::new(-1000.0, 3200.0), Vec2::new(2000.0, -1000.0), Vec2::new(0.0, 60.0)];
+    let mut vision = Vision::new(&scene);
+    vision.watch(&mut scene, START + ms(2000), |scene, world| {
+        if world.time < START + ms(300) {
+            return;
+        }
+        let (seen, truth) = (world.ball.unwrap(), scene.ball_at(world.time).unwrap());
+        let error = seen.position.distance(truth.position);
+        assert!(error < 30.0, "at {}: {error} mm", world.time - START);
+    });
+}
+
+#[test]
+fn a_lost_ball_stays_where_it_was_seen_last() {
+    let mut scene = Scene::new(3);
+    scene.set_ball(rolling(Vec2::new(-1500.0, 0.0), Vec2::new(1000.0, 0.0)));
+    let mut vision = Vision::new(&scene);
+    vision.watch(&mut scene, START + ms(500), |_, _| {});
+    let before = vision.world.ball.unwrap();
+
+    // A robot drives over it, say.
+    scene.ball = None;
+    let lost = scene.now;
+    vision.watch(&mut scene, lost + ms(3000), |scene, world| {
+        let ball = world.ball.expect("a ball that was seen is never forgotten");
+        assert!(ball.last_seen <= lost);
+        assert_eq!(ball.position.z, 0.0);
+        // The trackers carry it on for a while, at the speed it had; then it stops.
+        let carried = (scene.now - lost).min(vision_lifetime()).as_secs_f32();
+        assert!(ball.position.distance(before.position) < 100.0 + 1100.0 * carried);
+    });
+    let ball = vision.world.ball.unwrap();
+    assert_eq!((ball.velocity, ball.spin), (Vec3::ZERO, Vec2::ZERO));
+    assert!(vision.world.time - ball.last_seen > ms(2900));
+
+    // It is found again wherever it turns up.
+    scene.set_ball(rolling(Vec2::new(3000.0, -2000.0), Vec2::ZERO));
+    vision.watch(&mut scene, lost + ms(3300), |_, _| {});
+    let ball = vision.world.ball.unwrap();
+    assert!(ball.position.truncate().distance(Vec2::new(3000.0, -2000.0)) < 10.0, "{ball:?}");
+}
+
+#[test]
+fn a_ball_out_of_play_stays_in_sight() {
+    let mut scene = Scene::new(7);
+    // Out over the goal line, where it lies until it is placed. TyrSharp drops its tracker
+    // every second there, and has no ball until the next tracker has grown up.
+    scene.set_ball(rolling(Vec2::new(4650.0, 1200.0), Vec2::ZERO));
+    let mut vision = Vision::new(&scene);
+    vision.watch(&mut scene, START + ms(3500), |_, world| {
+        if world.time > START + ms(200) {
+            let ball = world.ball.unwrap();
+            assert!(world.time - ball.last_seen < ms(20), "at {}", world.time - START);
+            assert!(ball.position.truncate().distance(Vec2::new(4650.0, 1200.0)) < 5.0);
+        }
+    });
+}
+
+fn vision_lifetime() -> Duration {
+    vision::Config::default().ball.invisible_lifetime
+}
+
+/// A robot at the origin with the ball at its kicker, facing along `direction`.
+fn kick_scene(seed: u64, direction: Angle) -> Scene {
+    let mut scene = Scene::new(seed);
+    let kicker = scene.add_robot(YELLOW, 5, Vec2::new(-1500.0, 300.0), Vec2::ZERO);
+    scene.robots[kicker].angle = direction;
+    scene.set_ball(rolling(Vec2::new(-1500.0, 300.0) + direction.to_vec() * 95.0, Vec2::ZERO));
+    scene
+}
+
+#[test]
+fn a_flat_kick_is_followed_by_the_ball_model() {
+    for_seeds(8, |seed| {
+        let direction = Angle::from_deg(-170.0 + 45.0 * seed as f32);
+        let mut scene = kick_scene(seed, direction);
+        let mut vision = Vision::new(&scene);
+        vision.watch(&mut scene, START + ms(500), |_, _| {});
+        let resting = vision.world.ball.unwrap();
+        assert!(resting.velocity.length() < 60.0, "{resting:?}");
+
+        let speed = 5000.0;
+        let from = scene.ball_at(scene.now).unwrap().position.truncate();
+        scene.set_ball(kicked(from, (direction.to_vec() * speed).extend(0.0)));
+        let kick = scene.now;
+        vision.watch(&mut scene, kick + ms(450), |scene, world| {
+            let (seen, truth) = (world.ball.unwrap(), scene.ball_at(world.time).unwrap());
+            let age = world.time - kick;
+            let what = format!("seed {seed}, {age} after the kick");
+            let error = seen.position.distance(truth.position);
+            // The trackers cannot know of the kick before the detector does, and by then the
+            // ball is a few frames ahead of them. With the fit they catch up at once.
+            assert!(error < 100.0, "{what}: {error} mm");
+            if age > ms(150) {
+                assert!(error < 15.0, "{what}: {error} mm");
+                let off = seen.velocity.distance(truth.velocity);
+                assert!(off < 250.0, "{what}: {} against {}", seen.velocity, truth.velocity);
+                // Only a fit knows that a kicked ball slides: its surface is slower than it.
+                let surface = seen.spin * 21.0;
+                assert!(surface.length() < seen.velocity.length() - 300.0, "{what}: spin {surface}");
+                assert_eq!(seen.position.z, 0.0, "{what}");
+            }
+        });
+    });
+}
+
+#[test]
+fn a_chipped_ball_is_followed_through_the_air() {
+    for_seeds(6, |seed| {
+        let direction = Angle::from_deg(-30.0 + 15.0 * seed as f32);
+        let mut scene = kick_scene(seed, direction);
+        let mut vision = Vision::new(&scene);
+        vision.watch(&mut scene, START + ms(500), |_, _| {});
+
+        let from = scene.ball_at(scene.now).unwrap().position.truncate();
+        scene.set_ball(kicked(from, (direction.to_vec() * 3000.0).extend(3500.0)));
+        let kick = scene.now;
+        let (mut highest, mut flying) = (0.0f32, 0);
+        vision.watch(&mut scene, kick + ms(650), |scene, world| {
+            let (seen, truth) = (world.ball.unwrap(), scene.ball_at(world.time).unwrap());
+            let age = world.time - kick;
+            highest = highest.max(seen.position.z);
+            if age > ms(350) {
+                let what = format!("seed {seed}, {age} after the kick");
+                let error = seen.position.distance(truth.position);
+                assert!(error < 150.0, "{what}: {error} mm, {seen:?} against {truth:?}");
+                assert!(seen.velocity.distance(truth.velocity) < 600.0, "{what}: {seen:?} against {truth:?}");
+                flying += 1;
+            }
+        });
+        // The flight tops out at 3.5² / (2 · 9.81) m.
+        assert!(flying > 10);
+        assert_close!(highest, 624.0, 120.0, "seed {seed}");
+    });
+}
+
+#[test]
+fn a_camera_that_falls_silent_is_forgotten_and_the_rest_carries_on() {
+    let mut scene = Scene::new(4);
+    scene.add_robot(YELLOW, 1, Vec2::new(-3000.0, 0.0), Vec2::new(0.0, 500.0));
+    scene.add_robot(YELLOW, 2, Vec2::new(0.0, 0.0), Vec2::new(0.0, 500.0));
+    scene.add_robot(YELLOW, 3, Vec2::new(3000.0, 0.0), Vec2::new(0.0, 500.0));
+    scene.set_ball(rolling(Vec2::new(2000.0, -1000.0), Vec2::new(0.0, 800.0)));
+    let silence = START + ms(1000);
+    scene.cameras[0].silent = Some((silence, START + ms(4000)));
+
+    let mut vision = Vision::new(&scene);
+    let timeout = vision.cfg.camera_timeout;
+    let mut last = Timestamp::ZERO;
+    vision.watch(&mut scene, START + ms(3500), |scene, world| {
+        // Time goes on with the camera that is left.
+        assert!(world.time >= last);
+        assert!(scene.now - world.time < ms(30));
+        last = world.time;
+        if world.time < START + ms(300) {
+            return;
+        }
+        // What the other camera sees is as good as before, the robot in the overlap too.
+        for index in [1, 2] {
+            let seen = world.team(YELLOW).get(scene.robots[index].id).unwrap();
+            let error = seen.position.distance(scene.robot_at(index, world.time).0);
+            assert!(error < 10.0, "robot {index} at {}: {error} mm", world.time - START);
+        }
+        let error = world.ball.unwrap().position.distance(scene.ball_at(world.time).unwrap().position);
+        assert!(error < 15.0, "ball at {}: {error} mm", world.time - START);
+        // What only the silent camera saw goes with it.
+        let alone = world.team(YELLOW).get(scene.robots[0].id);
+        if world.time < silence {
+            assert!(alone.is_some());
+        } else if let Some(robot) = alone {
+            assert!(world.time - silence < timeout + ms(50));
+            assert!(robot.last_seen < silence);
+        }
+    });
+    assert_eq!(vision.world.team(YELLOW).len(), 2);
+
+    // It comes back.
+    vision.watch(&mut scene, START + ms(4500), |_, _| {});
+    assert_eq!(vision.world.team(YELLOW).len(), 3);
+}
+
+/// Runs a scene with a ball and robots in both views and returns every world published.
+fn busy_scene(
+    prepare: impl FnOnce(&mut Scene),
+    each: impl Fn(&mut Vision, &base::msg::raw::CameraFrame),
+) -> Vec<WorldFrame> {
+    let mut scene = Scene::new(5);
+    scene.add_robot(YELLOW, 1, Vec2::new(-3000.0, 0.0), Vec2::new(900.0, 500.0));
+    scene.add_robot(BLUE, 2, Vec2::new(200.0, -2000.0), Vec2::new(-700.0, 1500.0));
+    scene.set_ball(rolling(Vec2::new(2000.0, -1000.0), Vec2::new(-3000.0, 800.0)));
+    prepare(&mut scene);
+    let mut vision = Vision::new(&scene);
+    let mut worlds = vec![];
+    while scene.now < START + ms(1500) {
+        let frame = scene.next_frame();
+        each(&mut vision, &frame);
+        worlds.push(vision.world);
+    }
+    worlds
+}
+
+fn assert_same_world(a: &WorldFrame, b: &WorldFrame, tolerance: f32) {
+    let what = format!("at {}", a.time - START);
+    assert!((a.time - b.time).abs() < Duration::from_micros(300), "{what}: {}", a.time - b.time);
+    for team in TeamColor::BOTH {
+        assert_eq!(a.team(team).mask(), b.team(team).mask(), "{what}");
+        for ((_, a), (_, b)) in a.team(team).iter().zip(b.team(team).iter()) {
+            assert!(a.position.distance(b.position) <= tolerance, "{what}: {a:?}\n{b:?}");
+            assert!(a.velocity.distance(b.velocity) <= 20.0 * tolerance, "{what}: {a:?}\n{b:?}");
+        }
+    }
+    match (a.ball, b.ball) {
+        (Some(a), Some(b)) => {
+            assert!(a.position.distance(b.position) <= 2.0 * tolerance, "{what}: {a:?}\n{b:?}");
+            assert!(a.velocity.distance(b.velocity) <= 40.0 * tolerance, "{what}: {a:?}\n{b:?}");
+        }
+        (a, b) => assert_eq!(a, b, "{what}"),
+    }
+}
+
+#[test]
+fn the_same_packets_give_the_same_world() {
+    let run = || busy_scene(|_| {}, |vision, frame| vision.see(frame));
+    assert_eq!(run(), run());
+}
+
+#[test]
+fn the_clocks_of_the_camera_computers_do_not_matter() {
+    let reference = busy_scene(|_| {}, |vision, frame| vision.see(frame));
+    // One computer is three seconds ahead, the other five hours behind, and one of them
+    // takes four times as long to send its packets.
+    let skewed = busy_scene(
+        |scene| {
+            scene.cameras[0].clock = Duration::from_secs(3);
+            scene.cameras[1].clock = Duration::from_secs(-5 * 3600);
+        },
+        |vision, frame| vision.see(frame),
+    );
+    assert_eq!(reference.len(), skewed.len());
+    for (a, b) in reference.iter().zip(&skewed) {
+        assert_same_world(a, b, 0.5);
+    }
+}
+
+#[test]
+fn repeated_and_late_packets_change_nothing() {
+    let reference = busy_scene(|_| {}, |vision, frame| vision.see(frame));
+    let previous = std::cell::Cell::new(None);
+    let repeated = busy_scene(
+        |_| {},
+        |vision, frame| {
+            // Every packet comes twice, and the one before it once more after it.
+            vision.see(frame);
+            vision.see(frame);
+            if let Some(late) = previous.replace(Some(*frame)) {
+                vision.see(&late);
+            }
+        },
+    );
+    for (a, b) in reference.iter().zip(&repeated) {
+        assert_eq!((a.time, a.ball, a.robots), (b.time, b.ball, b.robots), "at {}", a.time - START);
+    }
+}
+
+#[test]
+fn an_ignored_half_is_empty() {
+    for (half, sign) in [(IgnoredHalf::Negative, 1.0), (IgnoredHalf::Positive, -1.0)] {
+        let mut scene = Scene::new(6);
+        for (id, x) in [-3000.0, -500.0, 500.0, 3000.0].into_iter().enumerate() {
+            scene.add_robot(YELLOW, id, Vec2::new(x, 1000.0), Vec2::ZERO);
+        }
+        // Our half has a ball, and so has theirs. Theirs is the one seen first and better.
+        scene.set_ball(rolling(Vec2::new(-2000.0 * sign, 0.0), Vec2::ZERO));
+        scene.false_balls.push(Vec2::new(2000.0 * sign, 0.0));
+        let mut vision = Vision::new(&scene);
+        vision.cfg.ignored_half = half;
+        vision.watch(&mut scene, START + ms(500), |_, world| {
+            assert!(world.team(YELLOW).iter().all(|(_, robot)| robot.position.x * sign > 0.0));
+            assert!(world.ball.is_none_or(|ball| ball.position.x * sign > 0.0));
+        });
+        assert_eq!(vision.world.team(YELLOW).len(), 2);
+        assert!(vision.world.ball.is_some());
+    }
+}
+
+#[test]
+fn the_ball_model_comes_from_the_config_or_from_vision() {
+    let mut vision = Box::<Vision>::default();
+    let hints = BallHints {
+        radius: Some(21.5),
+        straight: Some(StraightModel {
+            slide_deceleration: 3600.0,
+            roll_deceleration: 400.0,
+            k_switch: 0.65,
+        }),
+        chip: Some(ChipModel { damping_xy_first_hop: 0.75, damping_xy_other_hops: 0.95, damping_z: 0.5 }),
+    };
+    let geometry = Geometry { ball: hints, ..Default::default() };
+    vision.cfg.ball_model.roll_deceleration = 300.0;
+    vision.tick(&Input { geometry: Some(&geometry), detection: None });
+    let model = vision.world.ball_model;
+    assert_eq!((model.radius, model.slide_deceleration, model.roll_deceleration), (21.0, 3000.0, 300.0));
+
+    // Switched on, it applies from the next tick, without a new geometry packet.
+    vision.cfg.ball_model.use_vision = true;
+    vision.tick(&Input::default());
+    let model = vision.world.ball_model;
+    assert_eq!((model.radius, model.slide_deceleration, model.roll_deceleration), (21.5, 3600.0, 400.0));
+    assert_close!(model.inertia_factor, 1.0 / 0.65 - 1.0, 1e-6);
+    assert_eq!(
+        (model.chip_damping_xy_first_hop, model.chip_damping_xy_other_hops, model.chip_damping_z),
+        (0.75, 0.95, 0.5)
+    );
+    // What vision does not say stays as configured.
+    let geometry =
+        Geometry { ball: BallHints { radius: Some(22.0), ..Default::default() }, ..Default::default() };
+    vision.tick(&Input { geometry: Some(&geometry), detection: None });
+    let model = vision.world.ball_model;
+    assert_eq!((model.radius, model.slide_deceleration, model.roll_deceleration), (22.0, 3000.0, 300.0));
+}
