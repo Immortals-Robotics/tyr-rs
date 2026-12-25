@@ -1,11 +1,12 @@
 //! The thread that writes the session, and the handles real-time threads feed it through.
 //!
 //! Every producer has two rings of preallocated slots: one for records that replay needs
-//! (inputs, messages, tick records, config) and one for ticks with their debug bytes. It
+//! (inputs, messages, tick records, config) and one for ticks with their debug items. It
 //! copies its data into a free slot and queues a ticket for the recorder. When the recorder
 //! falls behind, the ring of a producer fills up and what does not fit is dropped and
 //! counted. The debug ring holds large slots and fills first, and when it is full the tick
-//! record itself still goes through the other ring, so replay stays possible.
+//! record itself still goes through the other ring, so replay stays possible. Descriptions of
+//! call sites go through the ring for records and wait in their buffer until there is a slot.
 //!
 //! A producer never waits: it only tries its slot's lock, and the lock is contended only
 //! while the recorder is writing that very slot, which means the ring is full. It never
@@ -21,13 +22,22 @@ use base::ids::TeamColor;
 use base::schema::{Record, TypeDesc};
 use base::time::Timestamp;
 
-use crate::store::{ConfigPart, Error, Head, Kind, TICK_BYTES, TickRecord, Writer};
+use crate::buffer::{Buffer, Dropped, leading_items};
+use crate::item::raw_items;
+use crate::store::{
+    ConfigPart, Error, FLAG_DEBUG_CUT, FLAG_DEBUG_LOST, Head, Kind, TICK_BYTES, TickRecord, Writer,
+};
 
 /// The room one producer gets, all of it allocated up front.
+///
+/// It has to last while the recorder starts a new segment, which it does every few seconds.
+/// With the default [`crate::store::SegmentSize`] that was measured to take 26 to 70 ms on a
+/// busy machine, so allow for some hundred milliseconds.
 #[derive(Clone, Copy, Debug)]
 pub struct Room {
-    /// Slots for inputs, messages, config and ticks without debug bytes.
+    /// Slots for inputs, messages, config, call sites and ticks without debug bytes.
     pub records: usize,
+    /// The largest of these that can be recorded.
     pub record_bytes: usize,
     /// Slots for ticks with debug bytes.
     pub debug: usize,
@@ -58,6 +68,7 @@ struct Shared {
     records_written: AtomicU64,
     bytes_written: AtomicU64,
     records_dropped: AtomicU64,
+    records_too_large: AtomicU64,
     debug_dropped: AtomicU64,
     debug_bytes_dropped: AtomicU64,
 }
@@ -68,6 +79,7 @@ impl Shared {
             records_written: self.records_written.load(Ordering::Relaxed),
             bytes_written: self.bytes_written.load(Ordering::Relaxed),
             records_dropped: self.records_dropped.load(Ordering::Relaxed),
+            records_too_large: self.records_too_large.load(Ordering::Relaxed),
             debug_dropped: self.debug_dropped.load(Ordering::Relaxed),
             debug_bytes_dropped: self.debug_bytes_dropped.load(Ordering::Relaxed),
             failed: self.failed.load(Ordering::Relaxed),
@@ -89,10 +101,14 @@ pub struct Stats {
     /// Inputs, messages, config and whole ticks that were lost. Anything but zero means that
     /// replay has a gap.
     pub records_dropped: u64,
+    /// The same for what is larger than [`Room::record_bytes`] and so can never be recorded.
+    /// These are not in `records_dropped`.
+    pub records_too_large: u64,
     /// Ticks that were recorded without their debug bytes, and how many bytes that was.
     pub debug_dropped: u64,
     pub debug_bytes_dropped: u64,
-    /// The disk failed. Nothing is written any more; [`Recorder::stop`] returns the reason.
+    /// The disk failed or the recorder thread panicked. Nothing is written any more;
+    /// [`Recorder::stop`] returns the reason.
     pub failed: bool,
 }
 
@@ -100,6 +116,7 @@ pub struct Stats {
 pub struct Producer {
     shared: Arc<Shared>,
     index: usize,
+    record_bytes: usize,
     next_record: usize,
     next_debug: usize,
     tickets: SyncSender<Ticket>,
@@ -126,6 +143,8 @@ pub fn start<const N: usize>(
             return Err(Error::TooLarge(largest));
         }
     }
+    // A tick record must fit in a record slot.
+    let record_bytes = |room: &Room| room.record_bytes.max(TICK_BYTES);
     let ring = |slots: usize, bytes: usize| -> Ring {
         let slot = || {
             // Filled with ones, so that the pages are there before a real-time thread
@@ -138,8 +157,7 @@ pub fn start<const N: usize>(
         (0..slots).map(|_| slot()).collect()
     };
     let rings = rooms.iter().map(|room| Rings {
-        // A tick record must fit in a record slot.
-        records: ring(room.records, room.record_bytes.max(TICK_BYTES)),
+        records: ring(room.records, record_bytes(room)),
         debug: ring(room.debug, room.debug_bytes + TICK_BYTES),
     });
     let shared = Arc::new(Shared {
@@ -149,6 +167,7 @@ pub fn start<const N: usize>(
         records_written: AtomicU64::new(0),
         bytes_written: AtomicU64::new(0),
         records_dropped: AtomicU64::new(0),
+        records_too_large: AtomicU64::new(0),
         debug_dropped: AtomicU64::new(0),
         debug_bytes_dropped: AtomicU64::new(0),
     });
@@ -158,6 +177,7 @@ pub fn start<const N: usize>(
     let thread = thread::Builder::new().name("recorder".into()).spawn({
         let shared = shared.clone();
         move || {
+            let _guard = FailOnPanic(&shared);
             setup();
             run(writer, &shared, &queue)
         }
@@ -165,12 +185,23 @@ pub fn start<const N: usize>(
     let producers = std::array::from_fn(|index| Producer {
         shared: shared.clone(),
         index,
+        record_bytes: record_bytes(&rooms[index]),
         next_record: 0,
         next_debug: 0,
         tickets: tickets.clone(),
         recorder: thread.thread().clone(),
     });
     Ok((Recorder { shared, thread }, producers))
+}
+
+struct FailOnPanic<'a>(&'a Shared);
+
+impl Drop for FailOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.failed.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 fn run(mut writer: Writer, shared: &Shared, queue: &Receiver<Ticket>) -> Result<(), Error> {
@@ -262,7 +293,9 @@ impl Producer {
         len: usize,
         fill: impl FnOnce(&mut Vec<u8>),
     ) {
-        if !self.push(false, head, desc, len, fill) {
+        if len > self.record_bytes {
+            self.shared.records_too_large.fetch_add(1, Ordering::Relaxed);
+        } else if !self.push(false, head, desc, len, fill) {
             self.shared.records_dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -294,23 +327,53 @@ impl Producer {
         self.record(head, None, bytes.len(), |out| out.extend_from_slice(bytes));
     }
 
-    /// A finished tick with the debug bytes it emitted.
-    pub fn tick(&mut self, tick: &TickRecord, debug: &[u8]) {
+    /// A finished tick with what it emitted. Takes the descriptions of call sites out of
+    /// `debug`; if there is no slot for them now, they stay there for the next tick. The items
+    /// stay until [`Buffer::clear`].
+    pub fn tick(&mut self, tick: &TickRecord, debug: &mut Buffer) {
         let record = tick.encode();
-        if !debug.is_empty() {
-            let pushed = self.push(true, Head::tick(tick, false), None, TICK_BYTES + debug.len(), |out| {
-                out.extend_from_slice(&record);
-                out.extend_from_slice(debug);
-            });
-            if pushed {
-                return;
+        let items = debug.as_bytes();
+        let mut flags = if debug.dropped() == Dropped::default() { 0 } else { FLAG_DEBUG_CUT };
+        let pushed = !items.is_empty()
+            && self.push(
+                true,
+                Head::of_tick(Kind::Tick, tick, flags),
+                None,
+                TICK_BYTES + items.len(),
+                |out| {
+                    out.extend_from_slice(&record);
+                    out.extend_from_slice(items);
+                },
+            );
+        if !pushed {
+            if !items.is_empty() {
+                flags |= FLAG_DEBUG_LOST;
+                self.shared.debug_dropped.fetch_add(1, Ordering::Relaxed);
+                self.shared.debug_bytes_dropped.fetch_add(items.len() as u64, Ordering::Relaxed);
             }
-            self.shared.debug_dropped.fetch_add(1, Ordering::Relaxed);
-            self.shared.debug_bytes_dropped.fetch_add(debug.len() as u64, Ordering::Relaxed);
+            self.record(Head::of_tick(Kind::Tick, tick, flags), None, TICK_BYTES, |out| {
+                out.extend_from_slice(&record);
+            });
         }
-        self.record(Head::tick(tick, !debug.is_empty()), None, TICK_BYTES, |out| {
-            out.extend_from_slice(&record);
-        });
+        self.sites(tick, debug);
+    }
+
+    /// Uses at most one slot per tick, so that the many sites of a first tick do not take the
+    /// room of records that replay needs.
+    fn sites(&mut self, tick: &TickRecord, debug: &mut Buffer) {
+        let sites = debug.sites();
+        let Some(first) = raw_items(sites).next() else { return };
+        let mut len = leading_items(sites, self.record_bytes);
+        if len == 0 {
+            // It would block the others for good.
+            self.shared.records_too_large.fetch_add(1, Ordering::Relaxed);
+            len = first.bytes.len();
+        } else if !self.push(false, Head::of_tick(Kind::Sites, tick, 0), None, len, |out| {
+            out.extend_from_slice(&sites[..len]);
+        }) {
+            return;
+        }
+        debug.remove_sites(len);
     }
 }
 

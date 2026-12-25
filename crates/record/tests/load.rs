@@ -5,13 +5,18 @@
 use std::path::PathBuf;
 use std::time::{Duration as StdDuration, Instant};
 
+use base::Vec2;
 use base::ids::TeamColor;
 use base::time::{Duration, Timestamp};
+use record::buffer::Buffer;
 use record::reader::{Body, Reader, StreamId};
 use record::recorder::{self, Room};
+use record::sink::{Context, install};
 use record::store::{SegmentSize, TickRecord, Writer};
+use record::{Color, draw};
 
-const DEBUG_BYTES: usize = 50_000;
+/// One polyline.
+const DEBUG_BYTES: usize = 8 + 12 + 6250 * 8;
 const PACKET_BYTES: usize = 1_000;
 /// Stand-in for a world frame.
 type World = [u8; 4096];
@@ -32,7 +37,7 @@ fn percentile(samples: &mut [StdDuration], percent: usize) -> StdDuration {
 fn paced() {
     let seconds = 10;
     let dir = session_dir("paced");
-    let writer = Writer::create(&dir, Timestamp::ZERO, "", SegmentSize::default()).unwrap();
+    let writer = Writer::create(&dir, Timestamp::ZERO, Timestamp::ZERO, "", SegmentSize::default()).unwrap();
     let ai = Room { records: 64, record_bytes: 4096, debug: 32, debug_bytes: 256 << 10 };
     let vision = Room { records: 256, record_bytes: 4096, debug: 0, debug_bytes: 0 };
     let (recorder, [mut yellow, mut blue, mut vision]) =
@@ -46,15 +51,22 @@ fn paced() {
     std::thread::scope(|scope| {
         for (producer, team) in [(&mut yellow, TeamColor::Yellow), (&mut blue, TeamColor::Blue)] {
             scope.spawn(move || {
-                let debug = vec![7; DEBUG_BYTES];
+                let mut debug = Buffer::new(DEBUG_BYTES);
                 let mut costs = Vec::new();
                 for index in 0..100 * seconds {
                     pace(index, 100);
                     let time = now();
                     let tick =
                         TickRecord { module: 1, team: Some(team), index, start: time, ..Default::default() };
+                    debug.clear();
+                    {
+                        let ctx = Context { module: 1, team: Some(team), tick: index, time, mirror: false };
+                        let _sink = install(&mut debug, ctx);
+                        draw::polyline([Vec2::ONE; 6250], Color::RED);
+                    }
+                    assert_eq!(debug.as_bytes().len(), DEBUG_BYTES);
                     let before = Instant::now();
-                    producer.tick(&tick, &debug);
+                    producer.tick(&tick, &mut debug);
                     costs.push(before.elapsed());
                 }
                 println!(
@@ -93,7 +105,8 @@ fn paced() {
 #[ignore = "writes 4 GB and measures"]
 fn five_minutes_unpaced() {
     let dir = session_dir("unpaced");
-    let mut writer = Writer::create(&dir, Timestamp::ZERO, "", SegmentSize::default()).unwrap();
+    let mut writer =
+        Writer::create(&dir, Timestamp::ZERO, Timestamp::ZERO, "", SegmentSize::default()).unwrap();
     let (debug, packet, world) = (vec![7; DEBUG_BYTES], [1; PACKET_BYTES], [2; 4096]);
     let ticks = 5 * 60 * 100;
     let time = |index: u64| Timestamp::ZERO + Duration::from_micros(index as i64 * 2500);

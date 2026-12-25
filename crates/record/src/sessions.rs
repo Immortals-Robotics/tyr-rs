@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use base::time::Timestamp;
 
 use crate::segment::{self, Header};
-use crate::store::has_writer;
+use crate::store::{LOCK_FILE, has_writer};
 
 /// Added to the name of a session just before it is deleted, so that an interrupted
 /// deletion does not leave half a session under its old name.
@@ -60,6 +60,21 @@ fn size_of_files(dir: &Path) -> u64 {
     entries.filter_map(|entry| Some(entry.ok()?.metadata().ok()?.len())).sum()
 }
 
+/// What is left when a writer died while it was creating the session: its lock, perhaps a first
+/// segment without a header, and nothing else.
+fn is_orphan(dir: &Path) -> io::Result<bool> {
+    let mut locked = false;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path == dir.join(LOCK_FILE) {
+            locked = true;
+        } else if path != segment::path(dir, 0) {
+            return Ok(false);
+        }
+    }
+    Ok(locked && !has_writer(dir) && segment::is_unfinished(dir))
+}
+
 fn is_doomed(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == &DOOMED[1..])
 }
@@ -76,13 +91,17 @@ pub struct Pruned {
 /// Deletes the oldest sessions in `dir` until at most `max_sessions` are left and they take
 /// at most `max_bytes`. Live sessions count towards both but are never deleted. Nothing
 /// else calls this: a session is only ever deleted by asking for it.
+///
+/// Also deletes what is left of sessions whose writer died while creating them, which
+/// [`list`] does not show. Do not call it while another process may be creating a session:
+/// there is a moment in which that looks the same.
 pub fn prune(dir: &Path, max_sessions: usize, max_bytes: u64) -> io::Result<Pruned> {
     let mut pruned = Pruned::default();
-    // Finish what an interrupted call began.
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
+        // The first is what an interrupted call began.
         if entry.file_type()?.is_dir()
-            && is_doomed(&entry.path())
+            && (is_doomed(&entry.path()) || is_orphan(&entry.path()).unwrap_or(false))
             && fs::remove_dir_all(entry.path()).is_err()
         {
             pruned.failed += 1;
