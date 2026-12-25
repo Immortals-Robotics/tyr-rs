@@ -24,6 +24,8 @@
 //! sends. On all of them a robot that is not in the array, is halted, or has a command with a
 //! number that is not finite gets a halt. So does one whose numbers stop being finite on the
 //! way to the wire. Speeds, dribbler and kick are limited to what [`LinkCfg`] allows.
+//! None of them looks at [`Commands::time`](base::msg::Commands::time): the shell halts commands
+//! that are too old just before it calls them (`check_at_link` in `tyr`).
 //!
 //! None of these functions allocates, except that [`sim_control`] grows the caller's vector
 //! the first time.

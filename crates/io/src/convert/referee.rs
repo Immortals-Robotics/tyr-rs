@@ -88,6 +88,7 @@ fn stage(number: i32) -> Option<Stage> {
 #[cfg(test)]
 mod tests {
     use base::Vec2;
+    use proto::Message;
     use proto::referee::{Point, TeamInfo};
 
     use super::*;
@@ -197,8 +198,10 @@ mod tests {
 
     #[test]
     fn an_unknown_stage_keeps_the_command() {
-        let result = referee(&wire::Referee { stage: 14, ..packet() }, ARRIVAL).unwrap();
-        assert_eq!((result.stage, result.command), (None, referee(&packet(), ARRIVAL).unwrap().command));
+        // From the bytes, because the decoder could refuse it as well.
+        let bytes = wire::Referee { stage: 14, ..packet() }.encode_to_vec();
+        let result = referee(&wire::decode(&bytes).unwrap(), ARRIVAL).unwrap();
+        assert_eq!(result, Referee { stage: None, ..referee(&packet(), ARRIVAL).unwrap() });
     }
 
     /// Our variants have the wire's names without the colour, so a mix-up shows in the text.
