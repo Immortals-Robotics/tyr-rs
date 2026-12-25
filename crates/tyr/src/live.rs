@@ -14,8 +14,8 @@
 //! Every team has a worker pool besides. The recorder and the log printer are threads of
 //! [`crate::session`] and [`crate::logging`].
 //!
-//! The threads share [`Shared`]. The real-time ones only copy out of it and try its locks. What they
-//! have to say to people they count in [`Counts`], and this thread prints it.
+//! The threads share `Shared`. The real-time ones only copy out of it and try its locks. What they
+//! have to say to people they count in `Counts`, and this thread prints it.
 //!
 //! **Everything that stops robots from outside runs on the caller's thread**: the stop button, the halt
 //! for a team that hangs, the end of the run. It also reads and writes files. So it is as urgent as the
