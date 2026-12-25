@@ -785,8 +785,9 @@ What they leave open:
   the 0.2 % a camera has a detection at our ball too, so we are likely on another ball than
   the tracker for a while. Not looked at. The 2026 matches hardly show it.
 - **Slides the tracker has no kick at.** 5 of 404 in 2023 and 2 of 143 in division B, where
-  it was 2 and 0 before a frame was left out after a stamp a period late: the frame before
-  it is given out a period late, which looks like a ball that stops and starts.
+  it was 2 and 0 before a frame was left out after a stamp a period late. Likely the frame
+  before that one, which is given out a period late and looks like a ball that stops and
+  starts. Not looked at.
 - **A ball hidden at a dribbler** is lost after a moment, as in TIGERs' tracker. ER-FORCE's
   keeps it at the robot, which is what the AI wants to know.
 - **No recording of our own cameras**, and no numeric run against C#.
