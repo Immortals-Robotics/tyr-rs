@@ -12,6 +12,7 @@ config.workspace = true
 record.workspace = true
 jobs.workspace = true
 nav.workspace = true
+playbook.workspace = true
 
 [dev-dependencies]
 testkit.workspace = true

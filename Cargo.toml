@@ -22,6 +22,7 @@ guard = { path = "crates/guard" }
 testkit = { path = "crates/testkit" }
 io = { path = "crates/io" }
 nav = { path = "crates/nav" }
+playbook = { path = "crates/playbook" }
 vision = { path = "crates/vision" }
 referee = { path = "crates/referee" }
 soccer = { path = "crates/soccer" }

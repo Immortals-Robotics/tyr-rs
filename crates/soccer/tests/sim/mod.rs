@@ -93,6 +93,11 @@ impl Sim {
         });
     }
 
+    /// Sends the ball on its way along the ground from where it is.
+    pub(crate) fn kick_ball(&mut self, velocity: Vec2) {
+        self.world.ball.as_mut().expect("the sim always has a ball").velocity = velocity.extend(0.0);
+    }
+
     pub(crate) fn ours(&self) -> impl Iterator<Item = (RobotId, &RobotState)> {
         self.world.team(US).iter()
     }

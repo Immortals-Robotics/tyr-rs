@@ -1,27 +1,29 @@
 //! The stack binary.
 
 use std::fs;
+use std::path::Path;
 #[cfg(feature = "hot-reload")]
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use base::time::Timestamp;
-use config::ProblemKind;
+use config::{ProblemKind, Store};
 use jobs::Jobs;
+use playbook::Play;
 use record::log::Level;
-use tyr::cli::{self, Args, Command, ReplayArgs};
+use tyr::cli::{self, Args, Command, PlaySource, ReplayArgs, TryArgs};
 use tyr::clock::Clock;
 use tyr::logging::{self, Log};
 use tyr::modules::Modules;
 #[cfg(feature = "hot-reload")]
 use tyr::reload;
 use tyr::shell_cfg::Cfg;
-use tyr::{live, os, replay};
+use tyr::{live, os, replay, tryout};
 
 fn main() -> ExitCode {
     let command = match cli::parse(std::env::args_os().skip(1)) {
-        Ok(command @ (Command::Run(_) | Command::Replay(_))) => command,
+        Ok(command @ (Command::Run(_) | Command::Replay(_) | Command::Try(_))) => command,
         Ok(Command::Help) => {
             logging::print_answer(format_args!("{}", cli::USAGE.trim_end()));
             return ExitCode::SUCCESS;
@@ -50,6 +52,7 @@ fn main() -> ExitCode {
         // Ctrl+C just ends it: there are no robots to halt.
         Command::Replay(args) if args.watch => replay_again_and_again(args, clock, &log),
         Command::Replay(args) => run_replay(args, clock.now(), &log, Modules::Real),
+        Command::Try(args) => run_try(args, clock.now(), &log),
         Command::Help | Command::Version => true,
     };
     printer.finish();
@@ -110,31 +113,79 @@ fn replay_again_and_again(_: &ReplayArgs, _: Clock, log: &Log) -> bool {
     false
 }
 
+/// The values in a file, or `None` when it cannot be used, which is logged like any problem in it.
+fn read<T: config::Config + Default>(path: &Path, log: &Log) -> Option<T> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            log.error(format_args!("{}: {error}", path.display()));
+            return None;
+        }
+    };
+    let (value, problems) = config::from_text::<T>(&text);
+    problems.iter().for_each(|problem| log.warn(format_args!("{problem}")));
+    if problems.iter().any(|problem| matches!(problem.kind, ProblemKind::File | ProblemKind::Syntax)) {
+        log.error(format_args!("{} cannot be used", path.display()));
+        return None;
+    }
+    Some(value)
+}
+
+/// For a run that nothing in real time depends on. The thread that asks is one more.
+fn workers() -> Jobs {
+    let workers = std::thread::available_parallelism().map_or(0, |cores| cores.get().min(8) - 1);
+    Jobs::new(workers, "worker", Some(|_| guard::guard_worker()))
+}
+
+/// Returns whether the free kick was played, however it went.
+fn run_try(args: &TryArgs, now: Timestamp, log: &Log) -> bool {
+    let store = Store::<Cfg>::open(&args.config, &args.user);
+    store.problems().iter().for_each(|problem| log.warn(format_args!("{problem}")));
+    let cfg = store.running();
+    let play = match &args.play {
+        PlaySource::File(path) => read::<Play>(path, log),
+        PlaySource::Named(name) => {
+            let play = cfg.soccer.plays.list.iter().find(|play| play.name.as_str() == name);
+            if play.is_none() {
+                log.error(format_args!("there is no play `{name}` in {}", args.config.display()));
+            }
+            play.copied()
+        }
+    };
+    let Some(play) = play else { return false };
+    let options = tryout::Options {
+        cfg,
+        play,
+        ball: args.ball,
+        opponents: args.opponents,
+        seed: args.seed,
+        record: args.record.clone().map(|root| (root, now)),
+    };
+    match tryout::run(&options, workers()) {
+        Ok(report) => {
+            report.to_string().lines().for_each(|line| logging::print_answer(format_args!("{line}")));
+            if let Some(session) = &report.session {
+                log.info(format_args!("recorded to {}", session.display()));
+            }
+            true
+        }
+        Err(error) => {
+            log.error(format_args!("{error}"));
+            false
+        }
+    }
+}
+
 /// Returns whether the replay ran, and with `--check` whether it also passed.
 fn run_replay(args: &ReplayArgs, now: Timestamp, log: &Log, modules: Modules) -> bool {
-    let mut cfg = None;
-    if let Some(path) = &args.config {
-        let text = match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) => {
-                log.error(format_args!("{}: {error}", path.display()));
-                return false;
-            }
-        };
-        let (value, problems) = config::from_text::<Cfg>(&text);
-        problems.iter().for_each(|problem| log.warn(format_args!("{problem}")));
-        if problems.iter().any(|problem| matches!(problem.kind, ProblemKind::File | ProblemKind::Syntax)) {
-            log.error(format_args!("{} cannot be used", path.display()));
-            return false;
-        }
-        cfg = Some(value);
-    }
+    let cfg = match args.config.as_deref().map(|path| read::<Cfg>(path, log)) {
+        None => None,
+        Some(Some(cfg)) => Some(cfg),
+        Some(None) => return false,
+    };
     let options =
         replay::Options { cfg, teams: args.teams, record: args.record.clone(), created: now, modules };
-    // The replaying thread is one more.
-    let workers = std::thread::available_parallelism().map_or(0, |cores| cores.get().min(8) - 1);
-    let jobs = Jobs::new(workers, "worker", Some(|_| guard::guard_worker()));
-    match replay::run(&args.recording, &options, jobs) {
+    match replay::run(&args.recording, &options, workers()) {
         Ok(report) => {
             report.to_string().lines().for_each(|line| log.info(format_args!("{line}")));
             let passed = report.passed();

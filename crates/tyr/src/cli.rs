@@ -4,12 +4,16 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 
+use base::Vec2;
+
 use crate::modules::Modules;
 use crate::shell_cfg::Teams;
+use crate::tryout::MOST_ROBOTS;
 
 pub const USAGE: &str = "\
 Usage: tyr [CONFIG] [options]
        tyr replay <RECORDING> [options]
+       tyr try [CONFIG] --play <name> [options]
 
 Plays live:
 
@@ -29,14 +33,30 @@ Runs a recording again and compares the results:
   --check             fail unless everything is there and comes out the same
   --watch             run it again each time the AI is built (needs the feature hot-reload)
 
+Takes one free kick with a play in the simulator:
+
+  CONFIG              as for playing live
+  --user <file>       as for playing live
+  --play <name>       a play in the configuration
+  --play-file <file>  a play in a file of its own, as the GUI writes it
+  --ball <x,y>        where the free kick is, in mm (default: the middle of the play's area)
+  --opponents <n>     how many robots play against it (default: 11)
+  --seed <n>          where all random numbers start (default: 1)
+  --record <dir>      record to a new session in this directory
+
   --help, -h          show this text
   --version           show the version
 ";
+
+/// The files that are read when nobody names others.
+const CONFIG: &str = "data/config.toml";
+const USER: &str = "user.toml";
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Command {
     Run(Args),
     Replay(ReplayArgs),
+    Try(TryArgs),
     Help,
     Version,
 }
@@ -71,6 +91,25 @@ pub struct ReplayArgs {
 }
 
 #[derive(Clone, PartialEq, Debug)]
+pub struct TryArgs {
+    pub config: PathBuf,
+    pub user: PathBuf,
+    pub play: PlaySource,
+    /// In mm.
+    pub ball: Option<Vec2>,
+    pub opponents: u8,
+    pub seed: u32,
+    pub record: Option<PathBuf>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum PlaySource {
+    /// In the configuration.
+    Named(String),
+    File(PathBuf),
+}
+
+#[derive(Clone, PartialEq, Debug)]
 pub enum Record {
     AsConfigured,
     To(PathBuf),
@@ -86,8 +125,12 @@ pub enum Error {
     UnknownTeam(String),
     NotAPort(String),
     ExtraArgument(String),
+    NotAPlace(String),
+    NotACount(String),
     /// `replay` alone.
     NoRecording,
+    /// `try` alone.
+    NoPlay,
 }
 
 impl fmt::Display for Error {
@@ -99,6 +142,9 @@ impl fmt::Display for Error {
             Self::UnknownTeam(team) => write!(f, "`{team}` is not a team: use yellow, blue or both"),
             Self::NotAPort(port) => write!(f, "`{port}` is not a port: use a number from 1 to 65535"),
             Self::ExtraArgument(argument) => write!(f, "unexpected argument `{argument}`"),
+            Self::NotAPlace(place) => write!(f, "`{place}` is not a place: use two numbers, as in 1500,-800"),
+            Self::NotACount(count) => write!(f, "`{count}` is not a number that fits here"),
+            Self::NoPlay => write!(f, "`try` needs `--play` or `--play-file`"),
             Self::NoRecording => write!(f, "`replay` needs a session or a league log"),
         }
     }
@@ -111,6 +157,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
     // A configuration file of that name is `./replay`.
     if args.next_if(|first| first == "replay").is_some() {
         return parse_replay(args);
+    }
+    if args.next_if(|first| first == "try").is_some() {
+        return parse_try(args);
     }
     let (mut config, mut user, mut teams, mut record, mut control) = (None, None, None, None, None);
     while let Some(arg) = args.next() {
@@ -133,8 +182,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
         }
     }
     Ok(Command::Run(Args {
-        config: config.unwrap_or_else(|| "data/config.toml".into()),
-        user: user.unwrap_or_else(|| "user.toml".into()),
+        config: config.unwrap_or_else(|| CONFIG.into()),
+        user: user.unwrap_or_else(|| USER.into()),
         teams,
         record: record.unwrap_or(Record::AsConfigured),
         control_port: control,
@@ -173,6 +222,48 @@ fn parse_replay(mut args: impl Iterator<Item = OsString>) -> Result<Command, Err
     Ok(Command::Replay(ReplayArgs { recording, config, teams, record, check, watch }))
 }
 
+fn parse_try(mut args: impl Iterator<Item = OsString>) -> Result<Command, Error> {
+    let (mut config, mut user, mut play, mut ball) = (None, None, None, None);
+    let (mut opponents, mut seed, mut record) = (None, None, None);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--help" | "-h") => return Ok(Command::Help),
+            Some("--version") => return Ok(Command::Version),
+            Some("--user") => set(&mut user, "--user", value(&mut args, "--user")?.into())?,
+            Some("--play") => {
+                let name = value(&mut args, "--play")?.to_string_lossy().into();
+                set(&mut play, "--play", PlaySource::Named(name))?;
+            }
+            Some("--play-file") => {
+                let file = value(&mut args, "--play-file")?.into();
+                set(&mut play, "--play-file", PlaySource::File(file))?;
+            }
+            // Its value may begin with a minus.
+            Some("--ball") => {
+                set(&mut ball, "--ball", place(&args.next().ok_or(Error::MissingValue("--ball"))?)?)?;
+            }
+            Some("--opponents") => {
+                let count = value(&mut args, "--opponents")?;
+                set(&mut opponents, "--opponents", number(&count, MOST_ROBOTS.into())? as u8)?;
+            }
+            Some("--seed") => set(&mut seed, "--seed", number(&value(&mut args, "--seed")?, u32::MAX)?)?,
+            Some("--record") => set(&mut record, "--record", value(&mut args, "--record")?.into())?,
+            _ if is_option(&arg) => return Err(Error::UnknownOption(arg.to_string_lossy().into())),
+            _ if config.is_none() && !arg.is_empty() => config = Some(PathBuf::from(arg)),
+            _ => return Err(Error::ExtraArgument(arg.to_string_lossy().into())),
+        }
+    }
+    Ok(Command::Try(TryArgs {
+        config: config.unwrap_or_else(|| CONFIG.into()),
+        user: user.unwrap_or_else(|| USER.into()),
+        play: play.ok_or(Error::NoPlay)?,
+        ball,
+        opponents: opponents.unwrap_or(MOST_ROBOTS),
+        seed: seed.unwrap_or(1),
+        record,
+    }))
+}
+
 /// The value after `option`. One that looks like an option is a forgotten value.
 fn value(args: &mut impl Iterator<Item = OsString>, option: &'static str) -> Result<OsString, Error> {
     let value = args.next().filter(|value| !value.is_empty() && !is_option(value));
@@ -191,6 +282,19 @@ fn team(name: &OsString) -> Result<Teams, Error> {
 fn port(number: &OsString) -> Result<u16, Error> {
     let port = number.to_str().and_then(|number| number.parse().ok()).filter(|&port| port != 0);
     port.ok_or_else(|| Error::NotAPort(number.to_string_lossy().into()))
+}
+
+fn number(text: &OsString, most: u32) -> Result<u32, Error> {
+    let number = text.to_str().and_then(|text| text.parse().ok()).filter(|&number| number <= most);
+    number.ok_or_else(|| Error::NotACount(text.to_string_lossy().into()))
+}
+
+fn place(text: &OsString) -> Result<Vec2, Error> {
+    let place = text.to_str().and_then(|text| {
+        let (x, y) = text.split_once(',')?;
+        Some(Vec2::new(x.trim().parse().ok()?, y.trim().parse().ok()?))
+    });
+    place.filter(|place| place.is_finite()).ok_or_else(|| Error::NotAPlace(text.to_string_lossy().into()))
 }
 
 fn is_option(arg: &OsString) -> bool {
@@ -258,8 +362,15 @@ mod tests {
         assert_eq!(parse_line("my.toml -h --nonsense"), Ok(Command::Help));
         assert_eq!(parse_line("--version"), Ok(Command::Version));
         assert_eq!(parse_line("replay --help"), Ok(Command::Help));
+        assert_eq!(parse_line("try --help"), Ok(Command::Help));
         for option in [
             "replay",
+            "try",
+            "--play",
+            "--play-file",
+            "--ball",
+            "--opponents",
+            "--seed",
             "--user",
             "--team",
             "--record",
@@ -302,6 +413,30 @@ mod tests {
     }
 
     #[test]
+    fn a_play_is_tried_with_its_own_options() {
+        let mut expected = TryArgs {
+            config: "data/config.toml".into(),
+            user: "user.toml".into(),
+            play: PlaySource::Named("shirje".into()),
+            ball: None,
+            opponents: 11,
+            seed: 1,
+            record: None,
+        };
+        assert_eq!(parse_line("try --play shirje"), Ok(Command::Try(expected.clone())));
+        expected.config = "my.toml".into();
+        expected.user = "me.toml".into();
+        expected.play = PlaySource::File("p.toml".into());
+        expected.ball = Some(Vec2::new(-1500.0, 800.5));
+        (expected.opponents, expected.seed) = (0, 7);
+        expected.record = Some("out".into());
+        let line = "try my.toml --user me.toml --play-file p.toml --ball -1500,800.5 --opponents 0 \
+                    --seed 7 --record out";
+        assert_eq!(parse_line(line), Ok(Command::Try(expected)));
+        assert_eq!(args("./try").config, PathBuf::from("./try"));
+    }
+
+    #[test]
     fn mistakes_are_errors() {
         for (line, error) in [
             ("--recrod x", Error::UnknownOption("--recrod".into())),
@@ -317,6 +452,13 @@ mod tests {
             ("replay a --check --check", Error::Conflict("--check")),
             ("replay a --check --config b", Error::Conflict("--check")),
             ("replay a --check --watch", Error::Conflict("--watch")),
+            ("try", Error::NoPlay),
+            ("try --play a --play-file b", Error::Conflict("--play-file")),
+            ("try --play a --ball", Error::MissingValue("--ball")),
+            ("try --play a --ball 5", Error::NotAPlace("5".into())),
+            ("try --play a --ball 5,inf", Error::NotAPlace("5,inf".into())),
+            ("try --play a --opponents 12", Error::NotACount("12".into())),
+            ("try --play a --seed -1", Error::MissingValue("--seed")),
             ("--check", Error::UnknownOption("--check".into())),
             ("--user", Error::MissingValue("--user")),
             ("--team", Error::MissingValue("--team")),

@@ -21,3 +21,4 @@ pub mod simdrive;
 pub mod streams;
 pub mod sync;
 pub mod ticker;
+pub mod tryout;

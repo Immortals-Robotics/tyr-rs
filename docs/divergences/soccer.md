@@ -54,6 +54,42 @@ section "Open questions" at the end lists what looks doubtful in C# and was kept
 - Test: `soccer::role::tests::a_role_keeps_its_key_when_its_parameters_change`
 - Parity: see the bug.
 
+### Free kicks from a playbook
+- Kind: design. TyrSharp has nothing like it; it always chips towards the best zone.
+- C++ Tyr: `source/soccer/plays/strategy.cpp`, `helpers/strategy_weight.cpp`,
+  `data/strategy.ims` at ebb81c6, and the editor `Immortals-Robotics/Startegy`
+- What C++ does: a play has an area for the ball, a weight, and a path of waypoints for each of
+  the roles dmf, lmf, rmf and attack. It uses the last two waypoints of a path. The kicker
+  goes once the receivers are on their last leg and 3 s have passed, or after 4.5 s. The
+  attack role's last waypoint is the kick's target, and its `tolerance` is the kick's
+  strength: speed over 100 for a flat kick, a number without a unit for a chip.
+- What Rust does: the crate `playbook` says what a play is and what is wrong with one, and
+  `soccer::script` runs it.
+  - A play is configuration (`soccer.plays.list`), so a recording has it and a replay
+    repeats it. The random choice is state.
+  - Any robot can be any runner: the assignment gives a start to whoever costs least. Once
+    they run nobody swaps. A play says how many runners and defenders it has.
+  - The kick has a target and the speed there, or how much of the way it flies. The ball
+    model gives the kick and how long the ball takes.
+  - Runners arrive with the ball: each sets off when its way takes as long as is left until
+    then. The kick is ordered when the longest run left takes as long as the ball, or when
+    the time for the free kick is nearly up.
+  - While the ball is on its way to the runner that it is for nobody else goes for it, and
+    the play ends when an opponent gets it.
+  - The runners line up during the stop and the ball placement before the free kick, when
+    the game controller announces it (`next_command`).
+  - A play with a fault, such as a runner in a penalty area, is never chosen.
+  - What a robot does after its run keeps the meaning of C++'s `afterlife`: wait for the ball
+    (1), stay in the way (3), or nothing (0, and 2, which C++ treats like 0).
+- The 13 plays of C++ are in `data/config.toml` with their names and weights, turned by 180°
+  since they were drawn for a team that attacks -x. Paths keep the two waypoints that were
+  used. Points in or too close to the penalty area were moved to its edge, where the robots
+  could at most get. The flat kicks' speeds are estimates of what the old numbers gave at the target.
+- Try one: `tyr try --play Sade_chip_tigers`.
+- Test: `soccer/tests/game.rs::a_play_sends_ball_and_runners_to_the_same_place` and the five
+  after it, `tyr/tests/tryout.rs`
+- Parity: none.
+
 ### Tick counts are times
 - Kind: design
 - TyrSharp: `Soccer/Tactics/Defender.cs:171` (10 ticks),

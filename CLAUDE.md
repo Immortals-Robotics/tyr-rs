@@ -24,6 +24,7 @@ cargo test -p base angle                  # one crate, tests matching "angle"
 cargo clippy --workspace --all-targets    # CI fails on any warning
 cargo fmt --all
 cargo run -p tyr-gui -- --demo            # the GUI on a made-up live session and stack
+cargo run -p tyr -- try --play <name>     # one free kick with a play, in the simulator
 cargo run -p tyr --features hot-reload    # a stack that takes over the AI when it is built again:
 cargo build -p soccer-hot                 #   this builds it
 BLESS=1 cargo test -p proto --test drift  # regenerate the committed protobuf code
@@ -68,7 +69,8 @@ recording, recorded time) and the in-process simulator (virtual time).
 | `io` | sockets, wire-to-internal conversion, robot link, log reader | base, proto, config, record |
 | `tyr` | drivers, thread wiring, CLI | all of the above |
 | `hot`, `soccer-hot` | the AI behind a table of functions, and the library that a `hot-reload` build of `tyr` loads | soccer, base, config, record, jobs, guard |
-| module crates | `vision`, `referee`, `nav`, `soccer` | base, config, record, jobs (soccer also nav) |
+| `playbook` | the plays for our free kicks: what one is, what is wrong with it, the kick it needs | base, config |
+| module crates | `vision`, `referee`, `nav`, `soccer` | base, config, record, jobs (soccer also nav and playbook) |
 | `sim` | the simulator: robots, ball and cameras in SI units and `f64`, and `sim::adapter`, its face in the stack's units | base, config |
 | `sim-net`, `sim-cli`, `sim-logtool` | the simulator's league protocols over UDP, its binary, and the tool that fits it to recorded games | sim, proto, io, base, config |
 | `tyr-gui` | the viewer and the controls of a running stack | base, config, record, io, the egui crates |

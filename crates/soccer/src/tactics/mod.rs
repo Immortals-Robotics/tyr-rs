@@ -17,7 +17,7 @@ use crate::ctx::{Ctx, Game, Me};
 use crate::know::Know;
 use crate::order::Order;
 use crate::role::Role;
-use crate::skills;
+use crate::{script, skills};
 
 #[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Cfg {
@@ -90,7 +90,8 @@ impl Tactic {
             | Role::StopWall
             | Role::DefenceWall { .. }
             | Role::PenaltyWaiter { .. }
-            | Role::Waiter { .. } => Self::None,
+            | Role::Waiter { .. }
+            | Role::Runner { .. } => Self::None,
         }
     }
 }
@@ -131,6 +132,7 @@ pub fn tick(
             order.look_at(me, look_at.unwrap_or(ctx.ball_pos()));
             skills::go_to_point(target, normal, order);
         }
+        (Role::Runner { target, receive, .. }, _) => script::tick(ctx, me, target, receive, order),
         (Role::StopWall, _) => {
             order.look_at(me, ctx.ball_pos());
             skills::go_to_point(stop_wall_target(ctx), ctx.cfg.profiles.calm, order);

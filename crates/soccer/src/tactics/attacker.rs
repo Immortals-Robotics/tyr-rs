@@ -37,7 +37,7 @@ const MAX_ONE_TOUCH_ANGLE: f32 = PI / 3.0;
 /// or past it slower than this, mm/s. The robot then goes for the ball where it is: a path
 /// that the opponent will change says nothing. A pass of ours that rolls by an opponent is
 /// not challenged.
-const CHALLENGE: (f32, f32) = (500.0, 1000.0);
+pub const CHALLENGE: (f32, f32) = (500.0, 1000.0);
 /// The robot stops challenging beyond these.
 const CHALLENGE_OVER: (f32, f32) = (600.0, 1500.0);
 /// The ball rolls to its target by itself when its direction is off by less than this, rad.
@@ -153,7 +153,7 @@ fn ball_to_target(ctx: &Ctx<'_>, me: &Me, decision: &Decision) -> Angle {
 
 /// An opponent is within `reach` of the ball, and the ball no faster than `speed` relative to
 /// it.
-fn opponent_has_ball(ctx: &Ctx<'_>, (reach, speed): (f32, f32)) -> bool {
+pub fn opponent_has_ball(ctx: &Ctx<'_>, (reach, speed): (f32, f32)) -> bool {
     ctx.opp().iter().any(|(_, robot)| {
         robot.position.distance(ctx.ball_pos()) < reach && robot.velocity.distance(ctx.ball_vel()) < speed
     })

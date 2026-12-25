@@ -519,6 +519,21 @@ fn keepers_sides_and_limits_follow_every_packet() {
     assert_eq!(game.out.max_robots, [None, Some(8)]);
 }
 
+/// The AI lines up for a free kick while the game is still stopped, so it has to know what comes.
+#[test]
+fn the_announced_command_follows_every_packet() {
+    let mut game = Match::new();
+    game.command(Command::Stop);
+    assert_eq!(game.out.next_command, None);
+    let next = Command::FreeKick { team: BLUE };
+    game.packet.as_mut().unwrap().next_command = Some(next);
+    game.run(PACKET_PERIOD);
+    assert_eq!((game.out.next_command, game.game()), (Some(next), GameState::Stop));
+    game.packet.as_mut().unwrap().next_command = None;
+    game.command(next);
+    assert_eq!(game.out.next_command, None);
+}
+
 /// TyrSharp restarts the state's clock at every packet of a timed action, and takes it from
 /// the game controller's clock.
 #[test]

@@ -221,6 +221,9 @@ pub enum RefereeOrder {
     Keeper(TeamColor, RobotId),
     /// See [`RefereeSetup::allowed`]. A yellow card takes one away.
     Allowed(TeamColor, u8),
+    /// The team's free kick comes next, which a game controller says from the foul on. It stays so
+    /// through a stop and a ball placement.
+    FreeKickNext(TeamColor),
     /// See [`RefereeSetup::action_time`]. It holds for the commands after this order, so it goes
     /// before the free kick that it is meant for.
     ActionTime(Option<Duration>),
@@ -432,6 +435,8 @@ struct Referee {
     command: Command,
     counter: u32,
     command_time: Timestamp,
+    /// The command that is announced.
+    next_command: Option<Command>,
     place: Option<Vec2>,
     positive_half: TeamColor,
     setup: RefereeSetup,
@@ -453,6 +458,7 @@ impl Referee {
             repeat_at: Timestamp::MAX,
             command: Command::Halt,
             counter: 0,
+            next_command: None,
             place: None,
             positive_half: TeamColor::Yellow,
             setup,
@@ -477,6 +483,7 @@ impl Referee {
         self.repeat_at = now + REFEREE_INTERVAL;
         let stage = Stage::NormalFirstHalf;
         let mut packet = referee_packet(self.command, stage, self.counter, self.command_time, now);
+        packet.next_command = self.next_command.map(Into::into);
         packet.designated_position = self.place.map(|place| Point { x: place.x, y: place.y });
         packet.blue_team_on_positive_half = Some(self.positive_half == TeamColor::Blue);
         for (i, team) in [&mut packet.yellow, &mut packet.blue].into_iter().enumerate() {
@@ -536,11 +543,18 @@ impl Referee {
                 self.setup.allowed[team.index()] = count;
                 return;
             }
+            RefereeOrder::FreeKickNext(team) => {
+                self.next_command = Some(of(team, Command::DirectFreeYellow, Command::DirectFreeBlue));
+                return;
+            }
             RefereeOrder::ActionTime(time) => {
                 self.setup.action_time = time;
                 return;
             }
         };
+        if !matches!(order, RefereeOrder::Stop | RefereeOrder::BallPlacement(..)) {
+            self.next_command = None;
+        }
         self.place = place;
         self.counter += 1;
         self.command_time = now;
@@ -631,5 +645,26 @@ mod tests {
         ];
         assert_eq!(sent, expected);
         assert_eq!(Referee::new(&[], RefereeSetup::default()).next(), Timestamp::MAX);
+    }
+
+    #[test]
+    fn a_free_kick_is_announced_until_it_is_given() {
+        let (ms, team) = (Duration::from_millis, TeamColor::Blue);
+        let script = [
+            (ms(0), RefereeOrder::FreeKickNext(team)),
+            (ms(0), RefereeOrder::Stop),
+            (ms(10), RefereeOrder::BallPlacement(team, Vec2::ZERO)),
+            (ms(20), RefereeOrder::Stop),
+            (ms(30), RefereeOrder::FreeKick(team)),
+        ];
+        let mut referee = Referee::new(&script, RefereeSetup::default());
+        let announced: Vec<_> = (0..script.len())
+            .map(|_| {
+                let (at, bytes) = referee.send();
+                io::convert::referee(&proto::referee::decode(bytes).unwrap(), at).unwrap().next_command
+            })
+            .collect();
+        let next = Some(base::msg::raw::Command::FreeKick { team });
+        assert_eq!(announced, [next, next, next, next, None]);
     }
 }

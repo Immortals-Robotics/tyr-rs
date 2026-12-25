@@ -180,6 +180,7 @@ fn apply(state: &mut State, packet: &Referee, cfg: &RefereeCfg) -> bool {
     let out = &mut state.out;
     out.action_time_left = packet.action_time_left;
     out.max_robots = packet.max_robots;
+    out.next_command = packet.next_command;
     // A packet that leaves these out, or names a keeper no robot can be, changes nothing.
     out.positive_half = packet.positive_half.unwrap_or(out.positive_half);
     for (ours, theirs) in out.goalkeepers.iter_mut().zip(packet.goalkeepers) {

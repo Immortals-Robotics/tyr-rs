@@ -1014,3 +1014,185 @@ shot_speed = 5000.0
 # The kicker shoots once the ball is this close to the opponent's goal. In mm. From 1000.0 to
 # 12000.0
 shot_distance = 5500.0
+
+[soccer.script]
+
+# How long the kicker takes from being told to kick, when it waits behind the ball, until the ball
+# leaves. From "0s" to "3s"
+kicker_delay = "250ms"
+
+# The kicker is told to kick at the latest when this much of our time is left. From "0s" to "5s"
+latest_kick = "1800ms"
+
+# A runner this close to where it lines up is ready. In mm. From 20.0 to 1000.0
+ready_distance = 200.0
+
+# A runner this close to a point in the middle of its run goes on to the next one. In mm. From
+# 20.0 to 1000.0
+pass_distance = 350.0
+
+# How far runners stay from the ball and the robot that kicks it. In mm. From 0.0 to 1000.0
+ball_distance = 400.0
+
+# How long after the ball should have arrived a runner still waits for it. From "0s" to "5s"
+receive_time = "1s"
+
+# How long after the ball should have arrived a runner that is to stay does so. From "0s" to "10s"
+stay_time = "3s"
+
+[soccer.plays]
+
+# Take our free kicks with a play from the list when one fits. Without one the ball is chipped
+# towards the best zone when the time is nearly up
+enabled = true
+
+# The plays. They are drawn for a team that attacks +x, with the ball on the +y side of the field,
+# and are played mirrored on the other side. The GUI has an editor for them, the pane "Plays"
+[[soccer.plays.list]]
+name = "Sade_Zamini"
+weight = 0.0
+area = { min = [0.0, 0.0], max = [6000.0, 4500.0] }
+defenders = 2
+ball = { target = [1670.0, 120.0], lift = "Flat", speed = 2000.0, flight = 0.7 }
+runners = [
+  { start = [270.0, 120.0], run = [[1370.0, 120.0]], early = "0s", optional = false, after = "Free" },
+]
+
+[[soccer.plays.list]]
+name = "Sade_Chip_Penalty"
+weight = 0.0
+area = { min = [0.0, 0.0], max = [6000.0, 4500.0] }
+defenders = 2
+ball = { target = [2670.0, 120.0], lift = "Chip", speed = 3000.0, flight = 0.7 }
+runners = [
+  { start = [1170.0, -330.0], run = [[2370.0, -330.0]], early = "0s", optional = false, after = "Free" },
+]
+
+[[soccer.plays.list]]
+name = "Sade_Zamini2"
+weight = 0.0
+area = { min = [0.0, 0.0], max = [6000.0, 4500.0] }
+defenders = 2
+ball = { target = [670.0, -1680.0], lift = "Flat", speed = 2000.0, flight = 0.7 }
+runners = [
+  { start = [1870.0, -1680.0], run = [[470.0, -1680.0]], early = "0s", optional = false, after = "Free" },
+]
+
+[[soccer.plays.list]]
+name = "Sade_chip_tigers"
+weight = 10.0
+area = { min = [0.0, 0.0], max = [6000.0, 4500.0] }
+defenders = 2
+ball = { target = [2060.0, -350.0], lift = "Chip", speed = 3000.0, flight = 0.7 }
+runners = [
+  { start = [1330.0, -1090.0], run = [[2060.0, -1820.0]], early = "0s", optional = false, after = "Receive" },
+  { start = [3570.0, 1230.0], run = [[3670.0, 1020.0]], early = "0s", optional = false, after = "Stay" },
+  { start = [5170.0, -3320.0], run = [], early = "0s", optional = false, after = "Receive" },
+]
+
+[[soccer.plays.list]]
+name = "Sade_chip_tigers_LMF"
+weight = 0.0
+area = { min = [2500.0, 0.0], max = [6000.0, 4500.0] }
+defenders = 2
+ball = { target = [4970.0, -780.0], lift = "Chip", speed = 3000.0, flight = 0.7 }
+runners = [
+  { start = [3570.0, 570.0], run = [[4090.0, 1020.0]], early = "0s", optional = false, after = "Stay" },
+  { start = [2970.0, -1230.0], run = [[4470.0, -1910.0]], early = "0s", optional = false, after = "Receive" },
+  { start = [3870.0, -160.0], run = [], early = "0s", optional = false, after = "Stay" },
+]
+
+[[soccer.plays.list]]
+name = "Sade_chip_tigers_RMF"
+weight = 0.0
+area = { min = [2500.0, 0.0], max = [6000.0, 4500.0] }
+defenders = 2
+ball = { target = [5070.0, -780.0], lift = "Chip", speed = 3000.0, flight = 0.7 }
+runners = [
+  { start = [3570.0, 1470.0], run = [[4090.0, 1020.0]], early = "0s", optional = false, after = "Stay" },
+  { start = [3370.0, 260.0], run = [[4090.0, 120.0]], early = "0s", optional = false, after = "Stay" },
+  { start = [3270.0, -1680.0], run = [[4970.0, -1910.0]], early = "0s", optional = false, after = "Receive" },
+]
+
+[[soccer.plays.list]]
+name = "Shirje"
+weight = 0.0
+area = { min = [2500.0, 0.0], max = [6000.0, 4500.0] }
+defenders = 2
+ball = { target = [4670.0, 1020.0], lift = "Flat", speed = 2500.0, flight = 0.7 }
+runners = [
+  { start = [1970.0, 1020.0], run = [[2570.0, 640.0]], early = "0s", optional = false, after = "Free" },
+  { start = [2570.0, 2370.0], run = [[3870.0, 1200.0]], early = "0s", optional = false, after = "Stay" },
+  { start = [2970.0, -2540.0], run = [[4070.0, -1680.0]], early = "0s", optional = false, after = "Receive" },
+]
+
+[[soccer.plays.list]]
+name = "one-touch-test"
+weight = 0.0
+area = { min = [2500.0, 0.0], max = [6000.0, 4500.0] }
+defenders = 2
+ball = { target = [4170.0, 1060.0], lift = "Flat", speed = 1500.0, flight = 0.7 }
+runners = [
+  { start = [1570.0, 1060.0], run = [[3070.0, 280.0]], early = "0s", optional = false, after = "Receive" },
+  { start = [2570.0, 2370.0], run = [[3570.0, 1510.0]], early = "0s", optional = false, after = "Stay" },
+  { start = [2970.0, -2540.0], run = [[3770.0, -1900.0]], early = "0s", optional = false, after = "Receive" },
+]
+
+[[soccer.plays.list]]
+name = "Sade_chip_tigers_Dup1"
+weight = 0.0
+area = { min = [2500.0, 0.0], max = [6000.0, 4500.0] }
+defenders = 2
+ball = { target = [4970.0, -780.0], lift = "Chip", speed = 3000.0, flight = 0.7 }
+runners = [
+  { start = [3270.0, -260.0], run = [[4070.0, -320.0]], early = "0s", optional = false, after = "Receive" },
+  { start = [3870.0, 1470.0], run = [], early = "0s", optional = false, after = "Receive" },
+  { start = [4470.0, -2130.0], run = [], early = "0s", optional = false, after = "Receive" },
+]
+
+[[soccer.plays.list]]
+name = "Sade_chip_tigers_Dup2"
+weight = 0.0
+area = { min = [2500.0, 0.0], max = [6000.0, 4500.0] }
+defenders = 2
+ball = { target = [4970.0, -780.0], lift = "Chip", speed = 3000.0, flight = 0.7 }
+runners = [
+  { start = [3370.0, 1650.0], run = [[4070.0, 1470.0]], early = "0s", optional = false, after = "Receive" },
+  { start = [4370.0, -2130.0], run = [], early = "0s", optional = false, after = "Receive" },
+  { start = [3870.0, -200.0], run = [], early = "0s", optional = false, after = "Receive" },
+]
+
+[[soccer.plays.list]]
+name = "one-touch-test_Dup"
+weight = 0.0
+area = { min = [2500.0, 0.0], max = [6000.0, 4500.0] }
+defenders = 2
+ball = { target = [3770.0, 1580.0], lift = "Flat", speed = 1500.0, flight = 0.7 }
+runners = [
+  { start = [1570.0, 1060.0], run = [[2270.0, 750.0]], early = "0s", optional = false, after = "Receive" },
+  { start = [2470.0, 2520.0], run = [[2870.0, 2050.0]], early = "0s", optional = false, after = "Stay" },
+  { start = [2970.0, -2540.0], run = [[3670.0, -1440.0]], early = "0s", optional = false, after = "Receive" },
+]
+
+[[soccer.plays.list]]
+name = "Sade_Zamini_Dup"
+weight = 0.0
+area = { min = [0.0, 0.0], max = [2000.0, 4500.0] }
+defenders = 2
+ball = { target = [470.0, -4300.0], lift = "Flat", speed = 2500.0, flight = 0.7 }
+runners = [
+  { start = [770.0, -2790.0], run = [[1270.0, -2800.0]], early = "0s", optional = false, after = "Receive" },
+]
+
+[[soccer.plays.list]]
+name = "Sade_chip_tigers_Dup"
+weight = 10.0
+area = { min = [0.0, 0.0], max = [6000.0, 4500.0] }
+defenders = 2
+ball = { target = [1800.0, -800.0], lift = "Chip", speed = 3000.0, flight = 0.7 }
+runners = [
+  { start = [710.0, -540.0], run = [[2040.0, -320.0]], early = "0s", optional = false, after = "Receive" },
+  { start = [3440.0, -2830.0], run = [[1270.0, -2310.0]], early = "0s", optional = false, after = "Receive" },
+  { start = [1730.0, -1390.0], run = [], early = "0s", optional = false, after = "Receive" },
+]
+

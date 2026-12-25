@@ -189,6 +189,7 @@ impl Roles {
             // Every role is named, so that a place in a new one cannot be forgotten here.
             match role {
                 Role::CircleBall { target, kick: _ } => *target = -*target,
+                Role::Runner { slot: _, target, holder: _, receive: _ } => *target = -*target,
                 Role::Waiter { slot: _, target, look_at } => {
                     *target = -*target;
                     *look_at = look_at.map(|place| -place);
@@ -271,6 +272,7 @@ mod tests {
             Role::CircleBall { target: place, kick },
             Role::Waiter { slot: 1, target: place, look_at: Some(Vec2::Y) },
             Role::Waiter { slot: 2, target: place, look_at: None },
+            Role::Runner { slot: 3, target: place, holder: None, receive: true },
             Role::StopWall,
         ]
         .into_iter()
@@ -285,6 +287,7 @@ mod tests {
             Role::CircleBall { target: -place, kick },
             Role::Waiter { slot: 1, target: -place, look_at: Some(-Vec2::Y) },
             Role::Waiter { slot: 2, target: -place, look_at: None },
+            Role::Runner { slot: 3, target: -place, holder: None, receive: true },
             Role::StopWall,
         ];
         assert_eq!(roles, expected);
