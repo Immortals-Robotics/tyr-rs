@@ -49,20 +49,47 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
   like a jump forward.
 - What Rust does: drops a frame whose number is up to 10 behind, like a repeated one. Further
   behind means the camera computer has started again, and the camera starts from nothing, as
-  in C#. A frame whose capture time is not after the one before is dropped too.
+  in C#. A frame whose capture time is not after the one before is dropped too. A packet that
+  is dropped changes nothing at all: the same world is published again.
 - Test: `vision::camera::tests::frames_are_taken_once_and_in_order`,
   `vision::camera::tests::a_time_that_does_not_advance_is_not_a_frame`,
   `vision::world::repeated_and_late_packets_change_nothing`
 - Parity: none unless packets arrive out of order
 
+### Frames lost on the network are not a restart
+- Kind: bug
+- TyrSharp: `Vision/Camera.cs:80`
+- What C# does: resets the camera when the frame number is more than 10 away from the expected
+  one in either direction. A hole of a sixth of a second in the network throws away every
+  tracker of that camera, and the ball and the robots only it sees are gone until new trackers
+  have grown up.
+- What Rust does: only a number that goes back is a restart. After a jump forward the trackers
+  carry on, and the frames that never came count as frames without a detection.
+- Test: `vision::camera::tests::frames_that_never_came_count_against_a_robot`,
+  `vision::camera::tests::a_camera_that_starts_again_starts_from_nothing`
+- Parity: none unless packets are lost
+
+### Time does not go back
+- Kind: design
+- TyrSharp: `Vision/Vision.cs:68`
+- What C# does: the time of a frame is the newest capture time of any camera, whatever it was
+  before.
+- What Rust does: the same, but never earlier than the frame before. A camera whose clock was
+  estimated from a slow first packet and that then starts again would otherwise take the
+  world back in time.
+- Test: `vision::world::time_does_not_go_back_when_a_camera_starts_again`
+- Parity: none
+
 ### The ball model in force is published, not written into the config
 - Kind: design
-- TyrSharp: `Vision/Data/BallParameters.cs:48` and `:61`, `Vision/Runner.cs:50`
+- TyrSharp: `Vision/Data/BallParameters.cs:48` and `:61`, `Vision/Runner.cs:52`
 - What C# does: overwrites its own config values with what the vision geometry says about the
   ball, with change notification switched off so that they are not saved.
 - What Rust does: the config stays what the user set. `BallModelCfg::model` combines it with
   the geometry's values every tick and publishes the result in `WorldFrame::ball_model`.
-  `k_switch` becomes the inertia factor the trajectory model uses (see base-ball.md).
+  `k_switch` becomes the inertia factor the trajectory model uses (see base-ball.md). What
+  vision says is taken only when the result describes a ball (`base::ball::usable`): unset
+  fields read as a deceleration of zero, which C# would predict with.
 - Test: `vision::world::the_ball_model_comes_from_the_config_or_from_vision`
 - Parity: none with `use_vision` off
 
@@ -117,6 +144,18 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
 - Test: `vision::camera::tests::a_robot_is_not_seen_inside_another_or_beyond_the_walls`
 - Parity: none on the field
 
+### A tracker for a known robot starts where the others had it
+- Kind: bug
+- TyrSharp: `Vision/Tracking/RobotTracker.cs:80` and `:84`
+- What C# does: when another camera already tracks the robot, a new tracker starts at the
+  merged position and heading of the tick before, not at the detection that started it. That
+  is off by what the robot moved since, 30 mm at 3 m/s, and by what the two cameras disagree.
+- What Rust does: takes velocity and turn rate from the known robot, and position and heading
+  from the detection.
+- Test: `vision::robot::tests::a_tracker_from_a_known_robot_starts_with_its_velocity`,
+  `vision::camera::tests::a_robot_another_camera_knows_brings_its_velocity`
+- Parity: a robot's first frames in a second camera
+
 ## Ball trackers and the merged ball
 
 ### A ball out of play loses its tracker every second
@@ -159,9 +198,27 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
   starts at the ball's speed and, sure of it (see the entry on the initial variance), is slow
   to lose it.
 - What Rust does: a new tracker within `min_search_radius` of the published ball takes its
-  velocity; any other starts at rest and unsure. The 500 mm limit is dropped.
-- Test: `vision::camera::tests::a_ball_coming_into_view_is_followed_at_once_and_another_ball_is_not_given_its_speed`
+  velocity; any other starts at rest and unsure. The 500 mm limit is dropped. A ball that no
+  camera sees is published at rest, which is no knowledge of how it moves: a tracker that
+  starts near it is unsure too.
+- Test: `vision::camera::tests::a_ball_coming_into_view_is_followed_at_once_and_another_ball_is_not_given_its_speed`,
+  `vision::camera::tests::a_lost_ball_says_nothing_about_how_a_new_one_moves`
 - Parity: none for the ball itself
+
+### A frame without the ball hands it to something else
+- Kind: bug
+- TyrSharp: `Vision/Tracking/BallMerger.cs:58`
+- What C# does: of the trackers of one camera that are where the ball can be, takes the one
+  with the newest detection, and the first in the list when they are level. When a frame
+  misses the ball and shows something else within reach (300 mm at least), that is the ball
+  for a frame, and for good if its tracker is the older one.
+- What Rust does: takes the nearest to where the ball was. A tracker counts as
+  `unseen_penalty` (3 m/s) further away for the time since its last detection, so that one
+  the ball has left behind does not stay the nearest until it dies.
+- Test: `vision::ball::tests::a_frame_without_the_ball_does_not_hand_it_to_something_else`,
+  `vision::ball::tests::the_ball_is_looked_for_where_it_can_be`,
+  `vision::world::detections_that_drop_out_change_little`
+- Parity: mask the ball while a second tracker is within its search radius
 
 ### The detection of a frame is handed on once, by that frame
 - Kind: design
@@ -179,9 +236,10 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
 - Kind: bug
 - TyrSharp: `Vision/Vision.cs:130`
 - What C# does: a ball without a tracker keeps its last position with zero velocity, height
-  included. A chip that leaves the cameras' sight hangs there until the ball is found again,
-  and the merger looks for it where each camera would see a ball at that height.
-- What Rust does: puts it on the ground below where it was.
+  included. A chip whose trackers die before it lands hangs there until the ball is found
+  again, and the merger looks for it where each camera would see a ball at that height.
+- What Rust does: puts it on the ground below where it was. While a tracker still lives, a
+  ball out of sight follows the fit in both, and comes down with it.
 - Test: `vision::world::a_ball_lost_in_the_air_is_put_on_the_ground`
 - Parity: mask the height of a lost ball
 
@@ -447,6 +505,16 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
 - Test: `vision::kick::chip::tests::done_when_the_ball_stays_out_of_sight`, `done_when_the_ball_is_somewhere_else`
 - Parity: how long an estimator lives when the ball is lost.
 
+### A chip estimator gives up after a time, not after a count
+- Kind: design
+- TyrSharp: `Vision/Estimators/Chip/ChipKickEstimator.cs:92` and `:136`
+- What C# does: counts the failed fits of the whole kick and gives up after 12, however far
+  apart they were and however many cameras deliver them: twice as fast under two cameras as
+  under one.
+- What Rust does: gives up when every fit has failed for `max_time_failing` (150 ms, which is
+  12 frames of one camera). A fit that works starts the time again.
+- Test: `vision::kick::chip::tests::done_when_the_fit_is_lost`
+- Parity: none while fits succeed
 
 ### A chip that does not hop is no chip
 - Kind: design
@@ -496,10 +564,38 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
 - What C# does: starts a chip estimator only when there is none. When a detected kick differs
   enough from the one being followed to replace the flat estimator, the chip estimator of the
   old kick stays, and the new kick cannot be a chip until that one has given up.
-- What Rust does: replaces both.
+- What Rust does: a new kick ends both. That holds when the fast detector is the first to
+  find it, which starts no chip estimator: the slow detector starts one a few frames later.
 - Test: `vision::kick::tests::a_kick_back_the_way_the_ball_came_is_a_new_kick`,
-  `vision::kick::tests::a_kick_somewhere_else_is_a_new_kick`
+  `vision::kick::tests::a_kick_somewhere_else_is_a_new_kick`,
+  `vision::kick::tests::a_new_kick_found_by_the_fast_detector_ends_the_old_chip_estimator`
 - Parity: chips that follow another kick within about a second
+
+### A chip over a robot is never a chip
+- Kind: bug
+- TyrSharp: `Vision/Estimators/KickEstimators.cs:81` with
+  `Vision/Estimators/Direct/DirectKickEstimator.cs:126`
+- What C# does: when the estimator it believes is done, drops all of them. Every chip is
+  first taken for a flat kick, because a chip fit needs eight detections, and a flat kick is
+  done when its ball reaches a robot. With a robot 300 to 600 mm in front of the ball, as at
+  every free kick over a defender, that happens before the chip can be told, and the ball is
+  published on the ground for its whole flight.
+- What Rust does: until `settle_time` (0.5 s) after the kick, a flat estimator that is done
+  goes alone and the chip estimator is left to find out.
+- Test: `vision::world::a_chip_over_a_defender_is_a_chip`,
+  `vision::world::a_ball_kicked_into_a_robot_stays_on_the_ground`
+- Parity: chips over a robot near the kicker
+
+### A kick without a fit is the same kick as any other
+- Kind: bug
+- TyrSharp: `Vision/Estimators/KickEstimators.cs:140`
+- What C# does: a detected kick is compared with the one being followed only when that has a
+  fit. Without one, any kick is taken for the same, and the estimators go on with the
+  detections of the old kick.
+- What Rust does: without a fit, a kick more than `detect.slow.min_interval` (100 ms) after
+  the last one is a new kick.
+- Test: `vision::kick::tests::a_kick_without_a_fit_is_told_from_the_next_by_its_time`
+- Parity: none in practice
 
 ### The trackers take the velocity of the fit
 - Kind: design
@@ -510,16 +606,16 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
   after 140 ms, and catches up after 230 ms (Rust with the C# rule), with a velocity beside
   it that is right.
 - What Rust does: gives the fit's velocity to the tracker of each camera that follows the
-  ball, every frame while the fit is on the ground. On the same kick the position is 53 mm
-  behind when the fit appears, 15 ms after the kick, below 20 mm after 60 ms and below 10 mm
-  after 100 ms.
+  ball, every frame while the fit is on the ground, and merges them again for the ball of
+  that frame. On the same kick the position is up to 55 mm behind in the first 30 ms, about
+  20 mm after 70 ms and below 10 mm from 90 ms on (the worst of eight simulated kicks).
 - Test: `vision::world::a_flat_kick_is_followed_by_the_ball_model`
 - Parity: mask the ball's position for 250 ms after a kick
 
 ### A flat estimator without a fit gives up
 - Kind: bug
 - TyrSharp: `Vision/Estimators/Direct/DirectKickEstimator.cs:126` and `:140`,
-  `Vision/Estimators/KickEstimators.cs:146`
+  `Vision/Estimators/KickEstimators.cs:148`
 - What C# does: an estimator that has no fit is never done, and no new one is started while it
   is there and no fit is followed.
 - What Rust does: it is over one second after its first detection, at once if it has none.
@@ -560,6 +656,26 @@ Questions for whoever tunes vision on the field. None of them blocks the port.
 - **Loss of speed on a robot.** The collision keeps the C# rule (up to 60 % on the hull, all of
   it on the front). A coefficient of restitution per surface would be the physical model.
 - **A ball that only passes a robot** is still taken for a kick in 3.5 % of simulated cases.
+- **A camera clock set back by less than `clock.max_delay`** (100 ms) looks like slow
+  packets, and the estimate follows it only at `max_drift`, 0.5 ms per second. Until then that
+  camera's frames are taken to be older than they are. A minimum over a sliding window would
+  follow in half a second, at the price of believing half a second of congestion. NTP slews
+  steps this small, so it takes a clock set by hand.
+- **Two vision computers that disagree.** A geometry packet replaces the field and the ball
+  model as a whole, and adds to the camera calibrations. If two senders describe different
+  fields, the field flips with every packet.
+- **Counts of camera frames.** `grown_up_age`, `max_health` and the 64 frames behind
+  `quality` count frames of one camera, as in C#, so a 100 Hz camera is trusted sooner than a
+  60 Hz one. They are counts of data, not of ticks, and the same packets give the same result,
+  but durations would be the same on every setup.
+- **The first fits of a kick seen by two cameras.** Where the cameras disagree by a few
+  centimetres, the first three or four fits after a fast kick mix their detections and can
+  point well off the kick. For those 40 ms the trackers are given that velocity. C# has the
+  same fits, without the trackers.
+- **Which one is the ball at the start.** With no ball published yet, the first tracker that
+  grows up is the ball, and stays it while it is seen. Confidence and motion are not looked
+  at. The game controller's ball placement position would be a hint, but vision does not see
+  the referee.
 - **No real recording yet.** Everything above was measured on simulated detections, which
   follow the same ball model that the estimators fit. A league log, or one of ours, is the
   next thing to run through it.

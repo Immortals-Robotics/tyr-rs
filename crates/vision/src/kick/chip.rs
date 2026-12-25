@@ -704,8 +704,8 @@ mod tests {
         assert!(taken.is_done(&no_robots(), &scene.ctx(end)));
 
         scene.cfg.chip.max_error = 100.0;
-        // One fit that fails does not end a kick, however old it is. TyrSharp counts the
-        // failures of the whole kick, and after a second drops it at the first one.
+        // One fit that fails does not end a kick, however old it is: only fits that keep
+        // failing do. TyrSharp counts the failures of the whole kick instead.
         let mut failed = ChipEstimator { fit: None, failing_since: Some(end), ..good };
         let late = T0 + Duration::from_secs(2);
         assert!(
