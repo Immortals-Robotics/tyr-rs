@@ -72,6 +72,26 @@ All TyrSharp paths are at commit 568d84c.
 - Test: `base::numeric::frame_time::tests::a_late_frame_at_the_start_is_harmless`
 - Parity: none in practice
 
+### Frame times stop updating when no frame number is a multiple of ten
+- Kind: bug
+- TyrSharp: `Common/Time/DeltaTimeEstimator.cs:63`
+- What C# does: once the history is full it takes only frames whose number is divisible by ten. A
+  camera that never sends such a number (odd numbers only, or a counter that several cameras share
+  in turn) keeps its first hundred samples for ever, and the frame time never changes again.
+- What Rust does: takes every tenth frame received, whatever its number.
+- Test: `base::numeric::frame_time::tests::keeps_up_with_a_camera_that_never_sends_a_multiple_of_ten`
+- Parity: different frames are sampled, so frame times differ by the jitter of the capture times
+
+### Unusable measurements
+- Kind: design
+- TyrSharp: `Vision/Filter/Filter2D.cs:77`, `Vision/Filter/Filter1D.cs:71`
+- What C# does: applies whatever it is given. One NaN stays in the state for good.
+- What Rust does: `correct` skips a measurement that is not finite, or whose variance is not positive
+  and finite. It also stops rounding from making the velocity variance negative.
+- Test: `base::numeric::kalman::tests::unusable_measurements_are_skipped`,
+  `variances_stay_positive_when_the_time_step_varies_wildly`
+- Parity: none for finite input
+
 ### Angle median lets an opposite outlier through
 - Kind: bug
 - TyrSharp: `Soccer/Knowledge/OpenAngle.cs:233`
@@ -79,17 +99,9 @@ All TyrSharp paths are at commit 568d84c.
   the far side, the circle is cut through the real cluster, half of it lands at each end, and the
   outlier is the median: the one thing a median is there to prevent.
 - What Rust does: `numeric::median::median_angle` orders them by their turn from the mean direction.
+  Of an even number of angles both take the upper, counterclockwise, one of the two middle ones.
 - Test: `base::numeric::median::tests::one_opposite_outlier_changes_nothing`
 - Parity: none in practice
-
-### Median of an even number of values
-- Kind: bug
-- TyrSharp: `Soccer/Knowledge/OpenAngle.cs:272` and `Common/Math/MedianFilter.cs:20`
-- What C# does: takes the upper of the two middle values. The windows hold ten, so the result is
-  always biased upwards, for angles counterclockwise.
-- What Rust does: the mean of the two middle values.
-- Test: `base::numeric::median::tests::median_is_symmetric`
-- Parity: a tolerance of half the gap between the two middle values
 
 ### Least squares without a unique solution
 - Kind: design
@@ -107,3 +119,30 @@ All TyrSharp paths are at commit 568d84c.
 - What Rust does: `base::rng::Rng`, xoshiro256++ with an explicit seed and a stream per job.
 - Test: `base::rng::tests::matches_the_reference_xoshiro256plusplus`
 - Parity: TyrSharp needs a copy of this generator, with the same draws in the same order
+
+## Open
+
+Not a difference: Rust does what C# does, and somebody has to decide whether it should.
+
+### Process noise is per call, not per second
+- TyrSharp: `Vision/Filter/Filter2D.cs:168`, `Vision/Filter/Filter1D.cs:121`; Rust:
+  `numeric::kalman::PosVelFilter::predict`
+- What both do: every prediction adds the same position variance `e` and a velocity variance of
+  `3e / dt²`, whatever `dt` is.
+- Tuning depends on the frame rate. The velocity noise added per second goes with `1 / dt³`, so a
+  100 Hz camera gets 4.6 times as much as a 60 Hz one with the same settings.
+- A short step makes the velocity jump. After 300 steady steps, one more prediction followed by a
+  measurement that is 3 mm off gives:
+
+  | `dt` of that prediction | velocity afterwards |
+  |---|---|
+  | 10 ms | 28.7 mm/s |
+  | 1 ms | 37 mm/s |
+  | 100 µs | 182 mm/s |
+  | 10 µs | 1633 mm/s |
+
+  This is harmless while every camera has its own filter, and not if two cameras ever feed one.
+- Options: a constant noise density, `q·[dt³/3, dt²/2, dt]` with `q = 3e / dt_nominal³`, which changes
+  parity; or a lower limit on `dt` in the noise term.
+- To be decided by the vision port and the owner. Until then the C# model stays, because vision parity
+  is measured against it.

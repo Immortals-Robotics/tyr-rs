@@ -17,16 +17,17 @@ const PARALLEL_SIN: f32 = 1e-4;
 /// `None` when the lines are parallel, coincident ones included.
 pub fn line_line(a: Line, b: Line) -> Option<Vec2> {
     let sin = a.dir.perp_dot(b.dir);
-    if sin.abs() <= PARALLEL_SIN {
-        return None;
-    }
-    Some(a.at((b.point - a.point).perp_dot(b.dir) / sin))
+    let meet = a.at((b.point - a.point).perp_dot(b.dir) / sin);
+    (sin.abs() > PARALLEL_SIN && !meet.is_nan()).then_some(meet)
 }
 
 /// `None` also when the segment lies along the line, where no single point is the answer.
 pub fn line_segment(line: Line, segment: Segment) -> Option<Vec2> {
     let start = line.signed_distance(segment.start);
     let end = line.signed_distance(segment.end);
+    if (start - end).is_nan() {
+        return None;
+    }
     if start.abs() <= TOUCH_MM && end.abs() <= TOUCH_MM {
         return (segment.length() <= TOUCH_MM).then_some(segment.start);
     }
@@ -44,17 +45,13 @@ pub fn line_segment(line: Line, segment: Segment) -> Option<Vec2> {
 
 /// `None` also when the segments are parallel, even if they overlap.
 pub fn segment_segment(a: Segment, b: Segment) -> Option<Vec2> {
-    let (along_a, along_b) = (a.end - a.start, b.end - b.start);
-    let cross = along_a.perp_dot(along_b);
-    let lengths_squared = along_a.length_squared() * along_b.length_squared();
-    if cross * cross <= PARALLEL_SIN * PARALLEL_SIN * lengths_squared {
+    let (line_a, line_b) = (a.line()?, b.line()?);
+    if line_a.dir.perp_dot(line_b.dir).abs() <= PARALLEL_SIN {
         return None;
     }
-    let between = b.start - a.start;
-    let t = between.perp_dot(along_b) / cross;
-    let u = between.perp_dot(along_a) / cross;
-    let unit = 0.0..=1.0;
-    (unit.contains(&t) && unit.contains(&u)).then(|| a.start + along_a * t)
+    // The first finds an end of `a` that only touches `b`, the second an end of `b`.
+    let on_a = line_segment(line_b, a).filter(|p| b.distance(*p) <= TOUCH_MM);
+    on_a.or_else(|| line_segment(line_a, b).filter(|p| a.distance(*p) <= TOUCH_MM))
 }
 
 /// Two points, one for a tangent, or none.
@@ -85,9 +82,14 @@ pub fn line_rect(line: Line, rect: Rect) -> FixedVec<Vec2, 2> {
     let Some((enter, exit)) = clip(rect).or_else(|| clip(rect.expanded(TOUCH_MM))) else {
         return points;
     };
-    points.push(rect.nearest_inside(line.at(enter)));
-    if exit - enter > TOUCH_MM {
-        points.push(rect.nearest_inside(line.at(exit)));
+    let (first, last) = (rect.nearest_inside(line.at(enter)), rect.nearest_inside(line.at(exit)));
+    if first.is_nan() {
+        return points; // The line has no direction.
+    }
+    points.push(first);
+    // Not `exit - enter`, which the second try measures on the larger rectangle.
+    if first.distance(last) > TOUCH_MM {
+        points.push(last);
     }
     points
 }
@@ -96,7 +98,8 @@ pub fn line_rect(line: Line, rect: Rect) -> FixedVec<Vec2, 2> {
 fn crossings(line: Line, circle: Circle) -> FixedVec<f32, 2> {
     let mut found = FixedVec::new();
     let offset = line.distance(circle.center);
-    if offset > circle.radius + TOUCH_MM {
+    let meets = circle.radius >= 0.0 && offset <= circle.radius + TOUCH_MM;
+    if !meets {
         return found;
     }
     let middle = line.project(circle.center);
@@ -112,9 +115,10 @@ fn crossings(line: Line, circle: Circle) -> FixedVec<f32, 2> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testing::{Rand, assert_near};
+    use super::super::testing::{assert_near, point};
     use super::*;
     use crate::angle::Angle;
+    use crate::rng::Rng;
 
     fn v(x: f32, y: f32) -> Vec2 {
         Vec2::new(x, y)
@@ -139,11 +143,11 @@ mod tests {
     #[test]
     fn random_lines_meet_on_both() {
         let seed = 11;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         let mut met = 0;
         for _ in 0..5000 {
-            let a = Line::through(rand.point(6000.0), rand.point(6000.0)).unwrap();
-            let b = Line::through(rand.point(6000.0), rand.point(6000.0)).unwrap();
+            let a = Line::through(point(&mut rng, 6000.0), point(&mut rng, 6000.0)).unwrap();
+            let b = Line::through(point(&mut rng, 6000.0), point(&mut rng, 6000.0)).unwrap();
             let sin = a.dir.perp_dot(b.dir).abs();
             if let Some(p) = line_line(a, b) {
                 met += 1;
@@ -168,10 +172,10 @@ mod tests {
         assert_eq!(line_segment(x2, segment(3.0, 3.0, 3.0, 3.0)), None, "a point off it");
 
         let seed = 12;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..5000 {
-            let l = Line::through(rand.point(6000.0), rand.point(6000.0)).unwrap();
-            let s = Segment::new(rand.point(6000.0), rand.point(6000.0));
+            let l = Line::through(point(&mut rng, 6000.0), point(&mut rng, 6000.0)).unwrap();
+            let s = Segment::new(point(&mut rng, 6000.0), point(&mut rng, 6000.0));
             let crosses = l.signed_distance(s.start) * l.signed_distance(s.end) < 0.0;
             match line_segment(l, s) {
                 Some(p) => assert!(l.distance(p) < 0.02 && s.distance(p) < 0.02, "seed {seed}: {l:?} {s:?}"),
@@ -191,20 +195,34 @@ mod tests {
         assert_eq!(segment_segment(a, segment(10.0, 10.0, 20.0, 0.0)), Some(v(10.0, 10.0)), "shared end");
 
         let seed = 13;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..5000 {
-            let a = Segment::new(rand.point(6000.0), rand.point(6000.0));
-            let b = Segment::new(rand.point(6000.0), rand.point(6000.0));
+            let a = Segment::new(point(&mut rng, 6000.0), point(&mut rng, 6000.0));
+            let b = Segment::new(point(&mut rng, 6000.0), point(&mut rng, 6000.0));
             let (la, lb) = (a.line().unwrap(), b.line().unwrap());
             let crosses = la.signed_distance(b.start) * la.signed_distance(b.end) < 0.0
                 && lb.signed_distance(a.start) * lb.signed_distance(a.end) < 0.0;
             let hit = segment_segment(a, b);
             assert_eq!(hit.is_some(), crosses, "seed {seed}: {a:?} {b:?}");
             if let Some(p) = hit {
-                let sin = la.dir.perp_dot(lb.dir).abs();
-                assert!(a.distance(p).max(b.distance(p)) < 0.01 / sin, "seed {seed}: {a:?} {b:?}");
+                assert!(a.distance(p).max(b.distance(p)) < 0.02, "seed {seed}: {a:?} {b:?}");
+            }
+            // A segment that starts or ends on another meets it, however rounding falls.
+            let on_a = a.start.lerp(a.end, rng.f32());
+            for t in [Segment::new(on_a, b.end), Segment::new(b.start, on_a)] {
+                let sin = la.dir.perp_dot(t.line().unwrap().dir).abs();
+                if sin <= PARALLEL_SIN {
+                    continue;
+                }
+                for hit in [segment_segment(a, t), segment_segment(t, a)] {
+                    let hit = hit.unwrap_or_else(|| panic!("seed {seed}: {a:?} {t:?} {sin}"));
+                    assert!(hit.distance(on_a) < 0.02 / sin, "seed {seed}: {a:?} {t:?} {hit}");
+                }
             }
         }
+        let a = segment(0.0, 0.0, 100.0, 0.0);
+        assert_eq!(segment_segment(a, segment(50.0, 0.005, 50.0, 9.0)), Some(v(50.0, 0.0)), "short by less");
+        assert_eq!(segment_segment(a, segment(50.0, 0.02, 50.0, 9.0)), None, "short by more");
     }
 
     #[test]
@@ -253,17 +271,19 @@ mod tests {
     #[test]
     fn random_circle_hits_are_on_both() {
         let seed = 14;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..5000 {
-            let s = Segment::new(rand.point(6000.0), rand.point(6000.0));
+            let s = Segment::new(point(&mut rng, 6000.0), point(&mut rng, 6000.0));
             let l = s.line().unwrap();
-            let c = Circle::new(rand.point(6000.0), rand.range(1.0, 3000.0));
+            let c = Circle::new(point(&mut rng, 6000.0), rng.range(1.0, 3000.0));
             let on_line = line_circle(l, c);
-            assert_eq!(
-                on_line.is_empty(),
-                l.distance(c.center) > c.radius + TOUCH_MM,
-                "seed {seed}: {l:?} {c:?}"
-            );
+            // The distance from the centre once more, from the two points and in f64.
+            let (along, to_center) = ((s.end - s.start).as_dvec2(), (c.center - s.start).as_dvec2());
+            let offset = along.perp_dot(to_center).abs() / along.length();
+            if (offset - c.radius as f64).abs() > 0.02 {
+                let expected = if offset < c.radius as f64 { 2 } else { 0 };
+                assert_eq!(on_line.len(), expected, "seed {seed}: {l:?} {c:?}");
+            }
             for p in &on_line {
                 assert!(l.distance(*p) < 0.02 && c.distance(*p).abs() < 0.02, "seed {seed}: {l:?} {c:?} {p}");
             }
@@ -299,10 +319,10 @@ mod tests {
     #[test]
     fn random_rect_hits_are_on_both() {
         let seed = 15;
-        let mut rand = Rand::new(seed);
+        let mut rng = Rng::new(seed);
         for _ in 0..5000 {
-            let l = Line::through(rand.point(6000.0), rand.point(6000.0)).unwrap();
-            let r = Rect::from_corners(rand.point(6000.0), rand.point(6000.0));
+            let l = Line::through(point(&mut rng, 6000.0), point(&mut rng, 6000.0)).unwrap();
+            let r = Rect::from_corners(point(&mut rng, 6000.0), point(&mut rng, 6000.0));
             let hits = line_rect(l, r);
             for p in &hits {
                 assert!(l.distance(*p) < 0.03 && r.distance(*p).abs() < 0.01, "seed {seed}: {l:?} {r:?} {p}");
@@ -319,5 +339,65 @@ mod tests {
                 assert!(!hits.is_empty(), "seed {seed}: {l:?} {r:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_line_grazing_a_corner_gives_one_point() {
+        let r = Rect::from_corners(v(-6000.0, -4500.0), v(6000.0, 4500.0));
+        let down = |past: f32| Line::along(v(6000.0 + past, 4500.0), v(1.0, -1.0)).unwrap();
+        for past in [0.0, 0.005] {
+            let hits = line_rect(down(past), r);
+            assert_eq!(hits.len(), 1, "{past}: {hits:?}");
+            assert_near(hits[0], r.max, 0.01);
+        }
+        assert_eq!(line_rect(down(-1.0), r).len(), 2);
+    }
+
+    #[test]
+    fn nan_and_negative_radius_hit_nothing() {
+        const NAN: f32 = f32::NAN;
+        let good = line(0.0, 1.0, 9.0, 1.0);
+        let across = segment(3.0, -9.0, 3.0, 9.0);
+        let circle = Circle::new(v(5.0, 0.0), 2.0);
+        let rect = Rect::from_corners(Vec2::ZERO, v(4.0, 4.0));
+        let is_hit = [
+            line_line(good, across.line().unwrap()).is_some(),
+            line_segment(good, across).is_some(),
+            segment_segment(segment(0.0, 1.0, 9.0, 1.0), across).is_some(),
+            !line_circle(good, circle).is_empty(),
+            !segment_circle(segment(0.0, 1.0, 9.0, 1.0), circle).is_empty(),
+            !line_rect(good, rect).is_empty(),
+        ];
+        assert_eq!(is_hit, [true; 6], "all of them hit before NaN comes in");
+
+        for bad in [v(NAN, 1.0), v(1.0, NAN), Vec2::NAN] {
+            for l in [Line { point: bad, ..good }, Line { dir: bad, ..good }] {
+                for (a, b) in [(l, across.line().unwrap()), (across.line().unwrap(), l)] {
+                    assert_eq!(line_line(a, b), None, "{a:?} {b:?}");
+                }
+                assert_eq!(line_segment(l, across), None, "{l:?}");
+                assert!(line_circle(l, circle).is_empty(), "{l:?}");
+                assert!(line_rect(l, rect).is_empty(), "{l:?}");
+            }
+            // The other end is on the line, on the segment, on the circle.
+            for s in [Segment::new(bad, v(3.0, 1.0)), Segment::new(v(3.0, 1.0), bad)] {
+                assert_eq!(line_segment(good, s), None, "{s:?}");
+                assert_eq!(segment_segment(s, across), None, "{s:?}");
+                assert_eq!(segment_segment(across, s), None, "{s:?}");
+                assert!(segment_circle(s, circle).is_empty(), "{s:?}");
+            }
+            assert!(line_circle(good, Circle::new(bad, 2.0)).is_empty(), "{bad}");
+            for r in [Rect { min: bad, ..rect }, Rect { max: bad, ..rect }, Rect::from_corners(bad, rect.max)]
+            {
+                assert!(line_rect(good, r).is_empty(), "{r:?}");
+            }
+        }
+        for radius in [NAN, -2.0, -0.005] {
+            let c = Circle::new(v(5.0, 1.0), radius);
+            assert!(line_circle(good, c).is_empty(), "{radius}");
+            assert!(segment_circle(segment(0.0, 1.0, 9.0, 1.0), c).is_empty(), "{radius}");
+        }
+        let no_direction = Line { point: v(1.0, 1.0), dir: Vec2::ZERO };
+        assert!(line_rect(no_direction, rect).is_empty());
     }
 }
