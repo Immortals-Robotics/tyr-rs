@@ -50,6 +50,7 @@ use std::thread::{self, JoinHandle};
 use ::io::netif::{self, Interface};
 use base::ids::TeamColor;
 use base::msg::Manual;
+use base::msg::shell::StopReason;
 use base::time::{Duration, Timestamp};
 use config::{ProblemKind, Snapshot, Source as Layer};
 use jobs::Jobs;
@@ -63,10 +64,10 @@ use crate::guard::{self, Panic};
 use crate::logging::Log;
 use crate::os::{self, Priority};
 use crate::pipeline::World;
-use crate::safety::{PanicCount, SharedLatch, StopReason, halt_all, is_stale};
+use crate::safety::{PanicCount, SharedLatch, halt_all, is_stale};
 use crate::session;
 use crate::shell_cfg::{Cfg, Link, Live, SafetyCfg};
-use crate::streams::{CONFIG_ROOM, PERCEPTION_ROOM, Source, TEAM_ROOM};
+use crate::streams::{CONFIG_ROOM, PERCEPTION_ROOM, SITES_ROOM, Source, TEAM_ROOM};
 use crate::sync::{Slot, queue};
 
 use control::Housekeeper;
@@ -151,9 +152,10 @@ impl Shared {
         self.stop.load(Ordering::Acquire)
     }
 
-    /// The housekeeping thread is alive.
-    fn keep_alive(&self) {
-        self.housekeeping.store(self.clock.now().as_nanos(), Ordering::Release);
+    /// The housekeeping thread was alive at `at` and has handled every order that had arrived by
+    /// then.
+    fn keep_alive(&self, at: Timestamp) {
+        self.housekeeping.store(at.as_nanos(), Ordering::Release);
     }
 
     /// Whether the housekeeping thread is stuck, so that nobody could stop the robots.
@@ -379,9 +381,9 @@ fn run_with(
     at(Moment::Recording);
     let (session, recorder, producers) = match start_recording(args, &cfg, &live, clock, log) {
         Some((dir, recorder, producers)) => (Some(dir), Some(recorder), producers.map(Some)),
-        None => (None, None, [const { None }; 4]),
+        None => (None, None, [const { None }; 5]),
     };
-    let [for_perception, for_yellow, for_blue, for_config] = producers;
+    let [for_perception, for_yellow, for_blue, for_config, for_sites] = producers;
     let server = match bind() {
         Ok(server) => server,
         Err(error) => {
@@ -402,7 +404,7 @@ fn run_with(
     ));
 
     let mut threads = Threads { shared: shared.clone(), running: vec![] };
-    shared.keep_alive();
+    shared.keep_alive(shared.clock.now());
     let started = start_threads(&mut threads, &cfg, wires, for_perception, [for_yellow, for_blue]);
     let mut failure = None;
     let mut config_thread = None;
@@ -422,7 +424,7 @@ fn run_with(
             config_thread = Some(thread);
             Some(sender)
         });
-        let mut housekeeper = Housekeeper::new(shared.clone(), live, rec, session.as_deref());
+        let mut housekeeper = Housekeeper::new(shared.clone(), live, rec, for_sites, session.as_deref());
         // A panic in here must not cost the robots their final halt. The hook prints it.
         let end = catch_unwind(AssertUnwindSafe(|| {
             keep_house(&mut housekeeper, server, &mut threads, &mut last_wires, recorder.as_ref(), &mut at)
@@ -468,7 +470,7 @@ fn report_problems(live: &Live, log: &Log) -> bool {
     usable
 }
 
-type Recording = (PathBuf, Recorder, [Producer; 4]);
+type Recording = (PathBuf, Recorder, [Producer; 5]);
 
 /// A recording that cannot start is no reason not to play.
 fn start_recording(args: &Args, cfg: &Cfg, live: &Live, clock: Clock, log: &Log) -> Option<Recording> {
@@ -483,7 +485,7 @@ fn start_recording(args: &Args, cfg: &Cfg, live: &Live, clock: Clock, log: &Log)
     };
     // The GUI is told where it is, and may run in another directory.
     let root = path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
-    let rooms = [PERCEPTION_ROOM, TEAM_ROOM, TEAM_ROOM, CONFIG_ROOM];
+    let rooms = [PERCEPTION_ROOM, TEAM_ROOM, TEAM_ROOM, CONFIG_ROOM, SITES_ROOM];
     match session::start(&root, cfg, live, clock.now(), rooms, SegmentSize::default()) {
         Ok(session) => {
             log.info(format_args!("recording to {}", session.dir.display()));
@@ -589,7 +591,6 @@ fn keep_house(
     let mut seen = [0; COUNTS.len()];
     let mut recorded = Stats::default();
     loop {
-        shared.keep_alive();
         let took = shared.clock.now() - last;
         if took > cfg.value.shell.safety.housekeeping_timeout {
             shared.log.warn(format_args!("housekeeping hung for {took}; no robot moved meanwhile"));
@@ -608,6 +609,10 @@ fn keep_house(
         }
         let now = shared.clock.now();
         server.poll(now, |arrived, request| housekeeper.handle(arrived, request));
+        // Only now, and with the time from before the poll: a stop that arrived while this thread
+        // hung is set before the robots may move again, and after a poll that took too long they
+        // wait for the next one, which reads what arrived during it.
+        shared.keep_alive(now);
         housekeeper.publish_filters();
         if now >= config_due {
             housekeeper.poll_config();
@@ -758,10 +763,14 @@ mod tests {
     }
 
     pub(super) fn shared_with_log(out: impl io::Write + Send + 'static) -> Shared {
+        shared_with(test_cfg(), out)
+    }
+
+    pub(super) fn shared_with(cfg: Cfg, out: impl io::Write + Send + 'static) -> Shared {
         let clock = Clock::start();
         // The thread that prints it lives as long as this.
         let (log, _) = logging::start_to(clock, Level::Info, out).unwrap();
-        Shared::new(clock, log, Arc::default(), Arc::new(config::Shared::new(test_cfg())))
+        Shared::new(clock, log, Arc::default(), Arc::new(config::Shared::new(cfg)))
     }
 
     /// The defaults, for a test in which nobody keeps house.

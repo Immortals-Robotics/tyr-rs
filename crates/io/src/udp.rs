@@ -12,6 +12,22 @@ use socket2::{Domain, InterfaceIndexOrAddress, Protocol, SockRef, Socket, Type};
 use crate::net::{Error, is_timeout, os, wait};
 use crate::netif::{Interface, interfaces};
 
+/// How a membership names its interface. By number where the OS honours it, since a number
+/// survives a change of address.
+#[cfg(not(target_vendor = "apple"))]
+fn member(interface: &Interface) -> InterfaceIndexOrAddress {
+    InterfaceIndexOrAddress::Index(interface.index)
+}
+
+/// macOS ignores the number: a join by number succeeds and nothing arrives, and the second one
+/// fails as a duplicate (seen on macOS 27 with `lo0` and `en0`). So there it is the address.
+/// When an interface changes its address, the leave of the old one may fail and the join of the
+/// new one be refused until the OS has dropped the old membership; nobody has tried.
+#[cfg(target_vendor = "apple")]
+fn member(interface: &Interface) -> InterfaceIndexOrAddress {
+    InterfaceIndexOrAddress::Address(interface.addr)
+}
+
 /// A receive buffer of this size takes any IPv4 datagram, whose payload is at most 65,507 bytes.
 pub const MAX_DATAGRAM: usize = 64 * 1024;
 
@@ -29,6 +45,9 @@ pub fn bind(addr: SocketAddrV4, timeout: Duration) -> Result<UdpSocket, Error> {
 
 /// Opens a socket on a port that other programs may listen to at the same time. Each of them gets
 /// every broadcast and multicast datagram, but a unicast one reaches only one of them.
+///
+/// On macOS a program that sets only `SO_REUSEADDR` shares a multicast address with us and not
+/// a unicast or wildcard one. A [`Receiver`] binds to its group on Unix, so it is not affected.
 pub fn bind_shared(addr: SocketAddrV4, timeout: Duration) -> Result<UdpSocket, Error> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(os("open a socket"))?;
     socket.set_reuse_address(true).map_err(os("share the port"))?;
@@ -148,7 +167,7 @@ impl Receiver {
             let stays = now.contains(old);
             if !stays {
                 // Fails when the interface is gone, which is what we want anyway.
-                let _ = socket.leave_multicast_v4_n(group, &InterfaceIndexOrAddress::Index(old.index));
+                let _ = socket.leave_multicast_v4_n(group, &member(old));
             }
             stays
         });
@@ -158,7 +177,7 @@ impl Receiver {
             if self.joined.contains(&new) {
                 continue;
             }
-            match socket.join_multicast_v4_n(group, &InterfaceIndexOrAddress::Index(new.index)) {
+            match socket.join_multicast_v4_n(group, &member(&new)) {
                 Ok(()) => {
                     self.joined.push(new);
                     changed = true;
@@ -371,7 +390,8 @@ mod tests {
             } else {
                 other.set_reuse_address(true).unwrap();
             }
-            other.bind(&LOCAL.into()).unwrap();
+            // A group, as a receiver binds to: macOS shares no other address on `SO_REUSEADDR` alone.
+            other.bind(&SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 9), 0).into()).unwrap();
             let addr = other.local_addr().unwrap().as_socket_ipv4().unwrap();
             assert!(bind_shared(addr, SHORT).is_ok(), "SO_REUSEPORT: {port_option}");
         }

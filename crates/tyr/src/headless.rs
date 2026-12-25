@@ -18,6 +18,7 @@
 use base::hash::Fnv;
 use base::ids::{RobotId, TeamColor};
 use base::msg::Feedback;
+use base::msg::shell::Operator;
 use base::schema::to_bytes;
 use base::time::Timestamp;
 use base::{Angle, Record, Vec2};
@@ -33,7 +34,7 @@ use crate::pipeline::{
 };
 use crate::session;
 use crate::shell_cfg::Cfg;
-use crate::streams::{Operator, Source};
+use crate::streams::Source;
 
 /// When a step happened on the clock of the run. Only the recording shows it.
 #[derive(Clone, Copy)]

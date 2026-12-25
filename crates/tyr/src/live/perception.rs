@@ -211,7 +211,11 @@ pub(super) fn run(shared: &Shared, packets: Packets, mut rec: Option<Producer>) 
                 world.published = Some(shared.clock.now());
                 shared.world.publish(&world);
             }
-            Err(panic) => shared.tick_panicked("perception", &panic, &mut panics, &cfg.value.shell.safety),
+            Err(panic) => {
+                // Of the two it is vision's that is reported.
+                let who = if perception.panicked[0] { "vision" } else { "the referee" };
+                shared.tick_panicked(who, &panic, &mut panics, &cfg.value.shell.safety);
+            }
         }
         perception_record(&mut perception, shared.clock.now(), rec.as_mut());
         count(shared, &perception.counts, &mut counted);

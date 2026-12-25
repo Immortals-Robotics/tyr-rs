@@ -17,13 +17,14 @@ use ::io::udp;
 use ::io::zmq::{Push, Sub};
 use base::RobotArray;
 use base::ids::{MAX_ROBOTS, RobotId, TeamColor};
+use base::msg::shell::StopLatch;
 use base::msg::{Commands, RobotCommand, RobotFeedback};
 use base::time::{Duration, Timestamp};
 use proto::robot::zmq::{self, MikonaCommand, Status};
 
 use super::{Count, Shared};
 use crate::os::{self, Priority};
-use crate::safety::{StopLatch, check_at_link, halt_all, hold_still};
+use crate::safety::{check_at_link, halt_all, hold_still};
 use crate::shell_cfg::SafetyCfg;
 use crate::sync::Slot;
 
@@ -437,11 +438,12 @@ mod fake;
 #[cfg(test)]
 mod tests {
     use base::Vec2;
+    use base::msg::shell::StopReason;
 
-    use super::super::tests::{shared, test_cfg, wait_until};
+    use super::super::tests::{shared, shared_with, test_cfg, wait_until};
     use super::fake::{FakeRobot, Heard};
     use super::*;
-    use crate::safety::{SharedLatch, StopReason};
+    use crate::safety::SharedLatch;
 
     const ROBOT: RobotId = RobotId::from_index(4);
     const NOW: Timestamp = Timestamp::from_nanos(1_700_000_000_000_000_000);
@@ -705,6 +707,50 @@ mod tests {
         assert!(!others.load(Ordering::Acquire) && !discovery.is_finished());
         shared.stop.store(true, Ordering::Release);
         discovery.join().unwrap();
+    }
+
+    /// Prevents: the thread that hears the stop button hangs, and a robot on the radio drives on,
+    /// because only the team's thread looked at the sign of life.
+    #[test]
+    fn a_robot_halts_while_housekeeping_hangs() {
+        let shared = Arc::new(shared_with(crate::shell_cfg::Cfg::default(), std::io::sink()));
+        let robot = FakeRobot::start();
+        let links = Arc::new(RobotLinks::new(TeamColor::Yellow));
+        let gone = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let (shared, links, gone, addr) = (shared.clone(), links.clone(), gone.clone(), robot.commands);
+            move || command(&shared, &links, ROBOT, addr, &gone)
+        });
+        let moves = || robot.newest().is_some_and(|command| !command.halted);
+        // The team's thread goes on with fresh commands all the time.
+        let tick = |house_keeps: bool| {
+            let now = shared.clock.now();
+            if house_keeps {
+                shared.keep_alive(now);
+            }
+            links.orders.publish(&driving(now));
+        };
+        wait_until("it moves", || {
+            tick(true);
+            moves()
+        });
+        wait_until("it halts", || {
+            tick(false);
+            !moves()
+        });
+        let halted = robot.heard().len();
+        wait_until("it is told again and again", || {
+            tick(false);
+            robot.heard().len() > halted + 10
+        });
+        let halt = |heard: &Heard| matches!(heard, Heard::Robot(command) if command.halted);
+        assert!(robot.heard()[halted..].iter().all(halt), "and keeps its charge: {:?}", robot.heard());
+        wait_until("it moves again", || {
+            tick(true);
+            moves()
+        });
+        gone.store(true, Ordering::Release);
+        thread.join().unwrap();
     }
 
     /// The team's thread delivers one command to move and then hangs.

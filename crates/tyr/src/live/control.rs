@@ -8,28 +8,27 @@ use std::sync::atomic::Ordering;
 
 use ::io::control::Arrived;
 use base::containers::FixedStr;
-use base::ids::TeamColor;
+use base::ids::{Module, TeamColor};
 use base::msg::Manual;
 use base::msg::control::{Reply, Request, Status};
+use base::msg::shell::{MAX_SITES, Override, Sites, StopReason};
 use base::time::{Duration, Timestamp};
 use config::{Change, Problem, Restart, SaveTo, Source};
-use record::buffer::{Filter, Override};
+use record::buffer::Filter;
 use record::recorder::Producer;
 
 use super::{Count, Shared, retire};
-use crate::safety::{StopReason, is_stale};
+use crate::safety::is_stale;
 use crate::session::record_config;
 use crate::shell_cfg::{Cfg, Live, Update};
 use crate::sync::{Receiver, RecvTimeoutError, Sender};
-
-/// The most debug sites that differ from how they are declared. More than the whole stack has; the
-/// numbers come from outside, and each stays until it is taken back.
-const MAX_SITES: usize = 4096;
 
 pub(super) struct Housekeeper {
     shared: Arc<Shared>,
     live: Live,
     rec: Option<Sender<Version>>,
+    /// For [`Sites`] alone, so it is never full because of something else.
+    sites_rec: Option<Producer>,
     /// The directory of the recording, or empty.
     session: String,
     /// The newest orders by hand, and the connection they came from.
@@ -37,6 +36,10 @@ pub(super) struct Housekeeper {
     holder: u64,
     sites: Vec<Override>,
     sites_changed: bool,
+    /// The recording does not have `sites` yet.
+    sites_unrecorded: bool,
+    /// How many times they were recorded.
+    sites_records: u64,
     old_filters: VecDeque<Filter>,
 }
 
@@ -45,19 +48,32 @@ impl Housekeeper {
         shared: Arc<Shared>,
         live: Live,
         rec: Option<Sender<Version>>,
+        sites_rec: Option<Producer>,
         session: Option<&Path>,
     ) -> Self {
         Self {
             shared,
             live,
             rec,
+            sites_rec,
             session: session.map(|dir| dir.display().to_string()).unwrap_or_default(),
             manual: Manual::default(),
             holder: 0,
             sites: vec![],
             sites_changed: false,
+            sites_unrecorded: false,
+            sites_records: 0,
             old_filters: VecDeque::new(),
         }
+    }
+
+    /// Why an order that lets robots move is not carried out: it waited while this thread hung, and
+    /// the person who gave it has not seen what happened since. An order that stops them is never
+    /// too old.
+    fn waited(&self, arrived: Arrived) -> Option<&'static str> {
+        let timeout = self.shared.cfg.snapshot().value.shell.safety.manual_timeout;
+        is_stale(arrived.time, self.shared.clock.now(), timeout)
+            .then_some("the order waited too long while the stack hung; give it again")
     }
 
     pub(super) fn handle(&mut self, arrived: Arrived, request: &Request) -> Reply {
@@ -74,6 +90,10 @@ impl Housekeeper {
                 }
             }
             Request::Rearm { stop } => {
+                if let Some(why) = self.waited(arrived) {
+                    log.warn(format_args!("rearm: {why}"));
+                    return refuse(why);
+                }
                 let before = shared.latch.get();
                 if !shared.latch.rearm(*stop) {
                     let why = match before.stop {
@@ -106,6 +126,10 @@ impl Housekeeper {
                 self.manual = manual;
             }
             Request::Team { team, run } => {
+                if let Some(why) = self.waited(arrived).filter(|_| *run) {
+                    log.warn(format_args!("the AI of {team} is not switched on: {why}"));
+                    return refuse(why);
+                }
                 let before = shared.teams[team.index()].run.swap(*run, Ordering::Relaxed);
                 let name = |run| if run { "on" } else { "off" };
                 log.info(format_args!("the AI of {team} is {}, before {}", name(*run), name(before)));
@@ -201,13 +225,28 @@ impl Housekeeper {
         }
     }
 
-    /// Hands out the switched debug sites, once for all orders since the last call.
+    /// Records and hands out the switched debug sites, once for all orders since the last call.
     pub(super) fn publish_filters(&mut self) {
+        self.sites_unrecorded |= self.sites_changed;
+        if self.sites_unrecorded {
+            self.record_sites();
+        }
         if std::mem::take(&mut self.sites_changed) {
             let filter = Filter::new(&self.sites);
             retire(&mut self.old_filters, filter.clone());
             self.shared.filters.publish(filter);
         }
+    }
+
+    /// Neither waits nor allocates. When there is no room the next turn tries again, with what is
+    /// switched by then.
+    fn record_sites(&mut self) {
+        let recorded = self.sites_rec.as_mut().is_none_or(|rec| {
+            let sites = Sites { switched: self.sites.iter().copied().collect() };
+            rec.message(Module::Shell as u8, None, self.sites_records, self.shared.clock.now(), &sites)
+        });
+        self.sites_records += u64::from(recorded);
+        self.sites_unrecorded = !recorded;
     }
 }
 
@@ -279,8 +318,9 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    use crate::streams::CONFIG_ROOM;
+    use crate::streams::{CONFIG_ROOM, SITES_ROOM};
     use crate::sync::queue;
+    use record::reader::{Body, Reader, StreamId};
     use record::recorder;
     use record::store::{SegmentSize, Writer};
 
@@ -289,7 +329,7 @@ mod tests {
         let live = Live::open("no such file", "no such file");
         shared.cfg = live.shared();
         assert_eq!(shared.cfg.snapshot().value, Cfg::default());
-        Housekeeper::new(Arc::new(shared), live, None, None)
+        Housekeeper::new(Arc::new(shared), live, None, None, None)
     }
 
     /// Prevents: the disk hangs, somebody drags a slider, and the thread that hears the stop button
@@ -336,6 +376,73 @@ mod tests {
         }
         let lost = &housekeeper.shared.counts.0[Count::ConfigNotRecorded as usize];
         assert_eq!(lost.load(Ordering::Relaxed), 3);
+    }
+
+    /// Prevents: the recorder has no room at the moment of the last click, and the recording shows the
+    /// wrong sites from then on.
+    #[test]
+    fn switched_sites_that_found_no_room_are_recorded_later() {
+        let dir = std::env::temp_dir().join(format!("tyr-live-sites-room-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let size = SegmentSize { bytes: 8 << 20, rows: 4096 };
+        let writer =
+            Writer::create(&dir.join("session"), Timestamp::ZERO, Timestamp::ZERO, "", size).unwrap();
+        static DISK: Mutex<()> = Mutex::new(());
+        let hangs = DISK.lock();
+        let room = SITES_ROOM;
+        let (recorder, [producer]) = recorder::start(writer, [room], || drop(DISK.lock())).unwrap();
+        let mut housekeeper = Housekeeper { sites_rec: Some(producer), ..housekeeper() };
+        let arrived = Arrived { connection: 1, time: Timestamp::ZERO };
+        let clicks = room.records as u32 + 3;
+        for id in 0..clicks {
+            assert_eq!(housekeeper.handle(arrived, &Request::Site { id, on: Some(false) }), Reply::Done);
+            housekeeper.publish_filters();
+        }
+        assert!(housekeeper.sites_unrecorded);
+        drop(hangs);
+        while housekeeper.sites_unrecorded {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            housekeeper.publish_filters();
+        }
+        recorder.stop().1.unwrap();
+
+        let reader = Reader::open(&dir.join("session")).unwrap();
+        let ty = reader.type_of::<Sites>().unwrap().number;
+        let records = reader.stream(StreamId::message(Module::Shell as u8, None, ty));
+        assert_eq!(records.len(), room.records + 1);
+        let Body::Message(last) = reader.get(records[room.records]).unwrap().body else { panic!() };
+        assert_eq!(last.read::<Sites>().unwrap().switched.len(), clicks as usize);
+        drop(reader);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Prevents: the stack hangs for seconds while a person presses "rearm" or switches a team on,
+    /// and when it is back it lets the robots go for a person who has looked away long ago.
+    #[test]
+    fn an_order_to_go_that_waited_is_refused_and_an_order_to_stop_is_not() {
+        let mut housekeeper = housekeeper();
+        let shared = housekeeper.shared.clone();
+        let team = TeamColor::Blue;
+        let runs = || shared.teams[team.index()].run.load(Ordering::Relaxed);
+        shared.teams[team.index()].run.store(false, Ordering::Relaxed);
+        let fresh = Arrived { connection: 1, time: shared.clock.now() };
+        let old = Arrived { connection: 1, time: shared.clock.now() - Duration::from_secs(1) };
+        let refused = |reply| matches!(reply, Reply::Refused { .. });
+
+        assert!(refused(housekeeper.handle(old, &Request::Team { team, run: true })));
+        assert!(!runs());
+        assert_eq!(housekeeper.handle(fresh, &Request::Team { team, run: true }), Reply::Done);
+        assert!(runs());
+        assert_eq!(housekeeper.handle(old, &Request::Team { team, run: false }), Reply::Done);
+        assert!(!runs());
+
+        assert_eq!(housekeeper.handle(old, &Request::Stop), Reply::Done);
+        let stop = shared.latch.get().stop.unwrap().time;
+        assert!(refused(housekeeper.handle(old, &Request::Rearm { stop })));
+        assert!(shared.latch.get().is_set());
+        assert_eq!(housekeeper.handle(fresh, &Request::Rearm { stop }), Reply::Done);
+        assert!(!shared.latch.get().is_set());
     }
 
     /// Prevents: a client that makes up numbers fills the memory of the stack.

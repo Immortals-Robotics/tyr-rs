@@ -12,10 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 use memmap2::{MmapOptions, MmapRaw};
 
-use crate::store::Error;
+use crate::store::{Error, FORMAT_VERSION};
 
 pub(crate) const MAGIC: [u8; 8] = *b"TYRREC\r\n";
-pub(crate) const VERSION: u32 = 1;
 pub(crate) const HEADER_BYTES: usize = 64;
 pub(crate) const ROW_BYTES: usize = 32;
 
@@ -322,7 +321,7 @@ impl SegmentReader {
         // was just loaded with acquire ordering.
         unsafe { std::ptr::copy_nonoverlapping(map.as_ptr(), bytes.as_mut_ptr(), bytes.len()) };
         let header = Header::decode(&bytes).ok_or(Error::NotASession)?;
-        if header.version != VERSION {
+        if header.version != FORMAT_VERSION {
             return Err(Error::Version(header.version));
         }
         if header.segment != segment || payload_start(header.row_cap) > header.bytes as usize {

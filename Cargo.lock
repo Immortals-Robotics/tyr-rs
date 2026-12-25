@@ -1403,6 +1403,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nav"
+version = "0.1.0"
+dependencies = [
+ "base",
+ "config",
+ "jobs",
+ "record",
+ "testkit",
+]
+
+[[package]]
 name = "ndk"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2176,6 +2187,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "referee"
+version = "0.1.0"
+dependencies = [
+ "base",
+ "config",
+ "io",
+ "proto",
+ "record",
+ "testkit",
+]
+
+[[package]]
 name = "regex"
 version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2371,6 +2394,46 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "sim"
+version = "0.1.0"
+dependencies = [
+ "base",
+ "config",
+ "glam",
+ "testkit",
+]
+
+[[package]]
+name = "sim-cli"
+version = "0.1.0"
+dependencies = [
+ "config",
+ "sim",
+ "sim-net",
+]
+
+[[package]]
+name = "sim-logtool"
+version = "0.1.0"
+dependencies = [
+ "io",
+ "proto",
+]
+
+[[package]]
+name = "sim-net"
+version = "0.1.0"
+dependencies = [
+ "base",
+ "io",
+ "prost",
+ "prost-types",
+ "proto",
+ "sim",
+ "testkit",
+]
+
+[[package]]
 name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2460,6 +2523,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd538fb6910ac1099850255cf94a94df6551fbdd602454387d0adb2d1ca6dead"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "soccer"
+version = "0.1.0"
+dependencies = [
+ "base",
+ "config",
+ "jobs",
+ "nav",
+ "record",
+ "testkit",
 ]
 
 [[package]]

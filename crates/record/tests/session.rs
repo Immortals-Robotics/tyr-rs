@@ -19,7 +19,7 @@ use record::recorder::{self, Room};
 use record::schema::Value;
 use record::sessions;
 use record::sink::{Context, install};
-use record::store::{ConfigPart, Error, SegmentSize, TickRecord, Writer};
+use record::store::{ConfigPart, Error, FORMAT_VERSION, SegmentSize, TickRecord, Writer};
 use record::{Color, draw, plot};
 
 /// A directory of its own, gone when the test ends.
@@ -728,7 +728,7 @@ fn pruning_takes_the_oldest_and_leaves_live_sessions() {
     };
     assert_eq!(names(), ["s4", "s3", "s2", "s1", "s0"]);
     let session = &sessions::list(&temp.0).unwrap()[4];
-    assert_eq!((session.live, session.bytes, session.version), (true, segment, 1));
+    assert_eq!((session.live, session.bytes, session.version), (true, segment, Some(FORMAT_VERSION)));
     assert_eq!(session.created, at(1_000));
 
     let pruned = sessions::prune(&temp.0, 10, u64::MAX).unwrap();
@@ -743,6 +743,47 @@ fn pruning_takes_the_oldest_and_leaves_live_sessions() {
     assert!(temp.join("not a session").exists());
     drop(live);
     wait_for("its writer to be gone", || sessions::prune(&temp.0, 0, 0).unwrap().deleted == 1);
+}
+
+/// Prevents: a session that cannot be opened is missing in the list, or looks like any other.
+#[test]
+fn listing_tells_which_sessions_can_be_read() {
+    let temp = TempDir::new();
+    create(&temp.join("ours"), SMALL).close();
+    let file = fs::read(temp.join("ours").join("000000.seg")).unwrap();
+    let session = |name: &str, bytes: &[u8]| {
+        fs::create_dir(temp.join(name)).unwrap();
+        fs::write(temp.join(name).join("000000.seg"), bytes).unwrap();
+    };
+    let mut newer = file.clone();
+    newer[8..12].copy_from_slice(&(FORMAT_VERSION + 1).to_le_bytes());
+    session("newer", &newer);
+    session("cut in the header", &file[..39]);
+    session("only a header", &file[..40]);
+    let damaged = [b"X", &file[1..]].concat();
+    session("no magic", &damaged);
+    session("being created", &[0; 4096]);
+    session("empty", b"");
+
+    let mut listed: Vec<_> = sessions::list(&temp.0)
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.path.file_name().unwrap().to_str().unwrap().to_owned(), s.version))
+        .collect();
+    listed.sort_unstable();
+    let expected = [
+        ("cut in the header", None),
+        ("newer", Some(FORMAT_VERSION + 1)),
+        ("no magic", None),
+        ("only a header", Some(FORMAT_VERSION)),
+        ("ours", Some(FORMAT_VERSION)),
+    ];
+    assert_eq!(listed, expected.map(|(name, version)| (name.to_owned(), version)));
+
+    // Nobody knows how old the damaged ones are, so they are not the first to go.
+    assert_eq!(sessions::prune(&temp.0, 0, 0).unwrap().deleted, 3);
+    let left: Vec<_> = sessions::list(&temp.0).unwrap().iter().map(|s| s.version).collect();
+    assert_eq!(left, [None, None]);
 }
 
 /// Names and contents.
