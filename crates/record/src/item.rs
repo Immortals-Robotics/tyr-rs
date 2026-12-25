@@ -32,9 +32,11 @@
 //! angle            radians f32
 //! ```
 //!
-//! The first item from a call site in an installed buffer follows a `site` item that says
-//! where it is, so each tick's bytes can be read without any other tick. A site that is
-//! switched off emits only that description. The same site can be described more than once.
+//! `site` items describe the call sites that the others refer to. They travel in runs of their
+//! own, which [`Sites`] collects: each thread writes one the first time it meets a site,
+//! switched on or not. The same site can be described more than once, and the last one counts.
+
+use std::collections::HashMap;
 
 use base::{Angle, RobotId, Vec2, Vec3};
 
@@ -442,6 +444,38 @@ pub fn decode(bytes: &[u8]) -> impl Iterator<Item = Item<'_>> {
         };
         Some(Item { site: u32::from_le_bytes(site), body })
     })
+}
+
+/// The call sites known so far, by id.
+#[derive(Clone, Debug, Default)]
+pub struct Sites(HashMap<u32, Box<[u8]>>);
+
+impl Sites {
+    /// Takes in a run of descriptions. Allocates, but only if there are any.
+    pub fn add(&mut self, bytes: &[u8]) {
+        for raw in raw_items(bytes) {
+            if let Some(Item { site, body: Body::Site(_) }) = decode(raw.bytes).next() {
+                self.0.insert(site, raw.bytes.into());
+            }
+        }
+    }
+
+    /// `None` until the description has arrived, which can be a few ticks after the first item.
+    pub fn get(&self, site: u32) -> Option<Site<'_>> {
+        described(self.0.get(&site)?)
+    }
+
+    /// In no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, Site<'_>)> {
+        self.0.iter().filter_map(|(id, bytes)| Some((*id, described(bytes)?)))
+    }
+}
+
+fn described(item: &[u8]) -> Option<Site<'_>> {
+    match decode(item).next()?.body {
+        Body::Site(site) => Some(site),
+        _ => None,
+    }
 }
 
 fn read_site(aux: u8, payload: &[u8]) -> Option<Site<'_>> {

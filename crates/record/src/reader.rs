@@ -6,8 +6,9 @@
 //! Records are numbered from 0 in the order they were written. A reader keeps, in memory,
 //! the record numbers of each stream (8 bytes per record) and the highest timestamp seen
 //! before every 64th record. Opening costs one pass over the row tables, 32 bytes per
-//! record. After that every lookup is a binary search in memory plus a few rows: nothing
-//! reads the payloads it passes over.
+//! record, and the payloads of the few that describe types and call sites. After that every
+//! lookup is a binary search in memory plus a few rows: nothing reads the payloads it passes
+//! over.
 
 use std::path::{Path, PathBuf};
 
@@ -15,9 +16,12 @@ use base::ids::TeamColor;
 use base::schema::{Record, layout_hash};
 use base::time::Timestamp;
 
+use crate::item::Sites;
 use crate::schema::{Schema, Value};
 use crate::segment::{self, Row, SegmentReader};
-use crate::store::{ConfigPart, Error, FLAG_DEBUG_LOST, Kind, NO_TEAM, TICK_BYTES, TickRecord, has_writer};
+use crate::store::{
+    ConfigPart, Error, FLAG_DEBUG_CUT, FLAG_DEBUG_LOST, Kind, NO_TEAM, TICK_BYTES, TickRecord, has_writer,
+};
 
 /// Records between two entries of the time index.
 const TIME_STEP: u64 = 64;
@@ -30,6 +34,7 @@ pub struct Reader {
     build: String,
     started: Timestamp,
     types: Vec<RecordedType>,
+    sites: Sites,
     streams: Vec<Stream>,
     /// Entry `i` is the highest timestamp among the first `i * TIME_STEP` records.
     times: Vec<Timestamp>,
@@ -110,6 +115,8 @@ pub enum Body<'a> {
     Input(&'a [u8]),
     Message(Message<'a>),
     Tick(Tick<'a>),
+    /// Descriptions of call sites; [`Reader::sites`] has them all.
+    Sites(&'a [u8]),
 }
 
 pub struct Message<'a> {
@@ -119,9 +126,12 @@ pub struct Message<'a> {
 
 pub struct Tick<'a> {
     pub record: TickRecord,
+    /// Its debug items, for [`crate::item::decode`].
     pub debug: &'a [u8],
     /// The recorder fell behind and dropped this tick's debug bytes.
     pub debug_lost: bool,
+    /// Some of what the tick emitted did not fit in its buffer.
+    pub debug_cut: bool,
 }
 
 impl<'a> Message<'a> {
@@ -165,6 +175,7 @@ impl Reader {
             build,
             started: Timestamp::from_nanos(session.time),
             types: Vec::new(),
+            sites: Sites::default(),
             streams: Vec::new(),
             times: Vec::new(),
             newest: Timestamp::from_nanos(i64::MIN),
@@ -232,6 +243,7 @@ impl Reader {
             },
             Kind::Type => false,
             Kind::Message => known && payload.is_some(),
+            Kind::Sites => payload.map(|bytes| self.sites.add(bytes)).is_some(),
             _ => payload.is_some(),
         };
         if !valid {
@@ -289,6 +301,11 @@ impl Reader {
         &self.types
     }
 
+    /// The call sites that debug items refer to, as far as they are described yet.
+    pub fn sites(&self) -> &Sites {
+        &self.sites
+    }
+
     /// The recorded type with the layout of `T`.
     pub fn type_of<T: Record>(&self) -> Option<&RecordedType> {
         let hash = layout_hash(T::DESC);
@@ -327,6 +344,7 @@ impl Reader {
             Kind::ConfigValues => Body::Config(ConfigPart::Values, payload),
             Kind::ConfigChange => Body::Config(ConfigPart::Change, payload),
             Kind::Input => Body::Input(payload),
+            Kind::Sites => Body::Sites(payload),
             Kind::Message => {
                 let ty = self.types.iter().find(|ty| ty.number == row.ty);
                 Body::Message(Message { ty: ty.ok_or(Error::Corrupt("message type"))?, bytes: payload })
@@ -336,7 +354,12 @@ impl Reader {
                     payload.split_at_checked(TICK_BYTES).ok_or(Error::Corrupt("tick record"))?;
                 let record =
                     TickRecord::decode(&row, id.team, record).ok_or(Error::Corrupt("tick record"))?;
-                Body::Tick(Tick { record, debug, debug_lost: row.flags & FLAG_DEBUG_LOST != 0 })
+                Body::Tick(Tick {
+                    record,
+                    debug,
+                    debug_lost: row.flags & FLAG_DEBUG_LOST != 0,
+                    debug_cut: row.flags & FLAG_DEBUG_CUT != 0,
+                })
             }
         };
         Ok(Entry {

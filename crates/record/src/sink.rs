@@ -24,8 +24,12 @@
 //!
 //! The thread keeps a small table from what is free to know at a call (the addresses of its
 //! `&'static Location` and of its name, and the layer it is in) to the site id, so the text
-//! is hashed once per thread. The table also remembers under which install the site was last
-//! described and whether it is switched on.
+//! is hashed once per thread. The table also remembers whether the site is switched on, which
+//! is looked up once per install.
+//!
+//! The first use on a thread writes a description of the site into a part of the buffer of its
+//! own (see [`Buffer::sites`]), and the items of a tick carry only the site id. A reloaded
+//! library starts with an empty table, so it describes its sites anew, wherever they are now.
 //!
 //! # Purity
 //!
@@ -41,7 +45,7 @@ use base::{TeamColor, Timestamp};
 
 use crate::buffer::{Buffer, Writer};
 use crate::color::Style;
-use crate::item::{KIND_LOG, KIND_PLOT, KIND_POLYLINE, KIND_SITE, Shape, SiteKind, write_style};
+use crate::item::{KIND_POLYLINE, Shape, SiteKind, write_style};
 
 /// What the emitted items belong to. The driver also stores it with the tick; the items
 /// themselves do not repeat it.
@@ -108,8 +112,10 @@ struct Key {
 struct Seen {
     key: Key,
     site: u32,
-    /// The install it was described under, times two, plus one if it is switched on.
+    /// The install it was last used under, times two, plus one if it is switched on.
     state: u32,
+    /// The [`Buffer::session`] it was described for.
+    described: Option<u32>,
 }
 
 const SLOTS: usize = 2048;
@@ -136,7 +142,7 @@ thread_local! {
                 generation: NOTHING,
             },
             generations: 0,
-            seen: [Seen { key: Key { location: 0, name: 0, layer: 0 }, site: 0, state: 0 }; SLOTS],
+            seen: [Seen { key: Key { location: 0, name: 0, layer: 0 }, site: 0, state: 0, described: None }; SLOTS],
         })
     };
 }
@@ -331,31 +337,29 @@ impl Sink {
         let name = || layers.site_name(kind, name);
         let site = if known { seen.site } else { site_id(location.file(), kind, name()) };
         let enabled = buffer.filter.enabled(site).unwrap_or(kind.on_by_default());
-        let described = buffer.push(KIND_SITE, kind.to_byte(), site, |out| {
-            out.bytes(&location.line().to_le_bytes());
-            out.bytes(&u16::try_from(location.column()).unwrap_or(u16::MAX).to_le_bytes());
-            out.bytes(&(name().map(str::len).sum::<usize>() as u16).to_le_bytes());
-            name().for_each(|part| out.bytes(part.as_bytes()));
-            for (index, part) in location.file().split('\\').enumerate() {
-                if index > 0 {
-                    out.bytes(b"/");
+        let session = Some(buffer.session);
+        // Without room for the description its items are still good: it is tried again at every
+        // install, and a reader takes descriptions in any order.
+        let described = known && seen.described == session
+            || buffer.describe(kind.to_byte(), site, |out| {
+                out.bytes(&location.line().to_le_bytes());
+                out.bytes(&u16::try_from(location.column()).unwrap_or(u16::MAX).to_le_bytes());
+                out.bytes(&(name().map(str::len).sum::<usize>() as u16).to_le_bytes());
+                name().for_each(|part| out.bytes(part.as_bytes()));
+                for (index, part) in location.file().split('\\').enumerate() {
+                    if index > 0 {
+                        out.bytes(b"/");
+                    }
+                    out.bytes(part.as_bytes());
                 }
-                out.bytes(part.as_bytes());
-            }
-        });
-        // An item without its description means nothing to a reader, so without room for
-        // the description the item is dropped too, and the next call tries again.
-        let state = if described { generation << 1 | enabled as u32 } else { 0 };
-        self.seen[slot] = Seen { key, site, state };
-        if !described && enabled {
-            match kind {
-                SiteKind::Layer => {}
-                SiteKind::Draw => buffer.count_dropped(KIND_POLYLINE),
-                SiteKind::Plot => buffer.count_dropped(KIND_PLOT),
-                SiteKind::Log(_) => buffer.count_dropped(KIND_LOG),
-            }
-        }
-        (described && enabled).then_some(Token(site))
+            });
+        self.seen[slot] = Seen {
+            key,
+            site,
+            state: generation << 1 | enabled as u32,
+            described: if described { session } else { None },
+        };
+        enabled.then_some(Token(site))
     }
 }
 

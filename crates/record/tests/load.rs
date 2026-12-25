@@ -5,13 +5,18 @@
 use std::path::PathBuf;
 use std::time::{Duration as StdDuration, Instant};
 
+use base::Vec2;
 use base::ids::TeamColor;
 use base::time::{Duration, Timestamp};
+use record::buffer::Buffer;
 use record::reader::{Body, Reader, StreamId};
 use record::recorder::{self, Room};
+use record::sink::{Context, install};
 use record::store::{SegmentSize, TickRecord, Writer};
+use record::{Color, draw};
 
-const DEBUG_BYTES: usize = 50_000;
+/// One polyline.
+const DEBUG_BYTES: usize = 8 + 12 + 6250 * 8;
 const PACKET_BYTES: usize = 1_000;
 /// Stand-in for a world frame.
 type World = [u8; 4096];
@@ -46,15 +51,22 @@ fn paced() {
     std::thread::scope(|scope| {
         for (producer, team) in [(&mut yellow, TeamColor::Yellow), (&mut blue, TeamColor::Blue)] {
             scope.spawn(move || {
-                let debug = vec![7; DEBUG_BYTES];
+                let mut debug = Buffer::new(DEBUG_BYTES);
                 let mut costs = Vec::new();
                 for index in 0..100 * seconds {
                     pace(index, 100);
                     let time = now();
                     let tick =
                         TickRecord { module: 1, team: Some(team), index, start: time, ..Default::default() };
+                    debug.clear();
+                    {
+                        let ctx = Context { module: 1, team: Some(team), tick: index, time, mirror: false };
+                        let _sink = install(&mut debug, ctx);
+                        draw::polyline([Vec2::ONE; 6250], Color::RED);
+                    }
+                    assert_eq!(debug.as_bytes().len(), DEBUG_BYTES);
                     let before = Instant::now();
-                    producer.tick(&tick, &debug);
+                    producer.tick(&tick, &mut debug);
                     costs.push(before.elapsed());
                 }
                 println!(

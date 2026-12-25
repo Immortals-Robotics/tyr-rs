@@ -4,9 +4,13 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+use base::Vec2;
 use base::time::Timestamp;
+use record::buffer::Buffer;
 use record::recorder::{self, Room};
+use record::sink::{Context, install};
 use record::store::{SegmentSize, TickRecord, Writer};
+use record::{Color, draw};
 
 struct Counting;
 
@@ -38,12 +42,20 @@ fn producers_do_not_allocate() {
         Writer::create(&dir, Timestamp::ZERO, "", SegmentSize { bytes: 1 << 20, rows: 1024 }).unwrap();
     let room = Room { records: 8, record_bytes: 256, debug: 2, debug_bytes: 4096 };
     let (recorder, [mut producer]) = recorder::start(writer, [room], || {}).unwrap();
+    let mut buffer = Buffer::new(4096);
     let before = COUNT.get();
     for i in 0..2000 {
         let time = Timestamp::from_nanos(i as i64);
         producer.input(0, i, time, &[1; 200]);
         producer.message(1, None, i, time, &[i; 16]);
-        producer.tick(&TickRecord { index: i, start: time, ..TickRecord::default() }, &[2; 4096]);
+        buffer.clear();
+        buffer.session = i as u32;
+        {
+            let ctx = Context { module: 1, team: None, tick: i, time, mirror: false };
+            let _sink = install(&mut buffer, ctx);
+            draw::polyline([Vec2::ONE; 500], Color::RED);
+        }
+        producer.tick(&TickRecord { index: i, start: time, ..TickRecord::default() }, &mut buffer);
     }
     assert_eq!(COUNT.get(), before);
     let (stats, result) = recorder.stop();

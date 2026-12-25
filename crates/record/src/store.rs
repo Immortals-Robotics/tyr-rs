@@ -31,7 +31,8 @@
 //!   24  u8       kind
 //!   25  u8       source: the module, or the socket of an input
 //!   26  u8       team: 0 yellow, 1 blue, 255 none
-//!   27  u8       flags: bit 0, this tick's debug bytes were dropped
+//!   27  u8       flags of a tick: bit 0, its debug bytes were dropped; bit 1, some of its
+//!                debug items did not fit in the buffer they were emitted into
 //!   28  u32      type number of a message
 //!
 //! payloads, back to back, padded to 8 bytes
@@ -46,7 +47,8 @@
 //! 5 config change  version it leads to      bytes defined by the config side
 //! 6 input          sequence number          the packet as received
 //! 7 message        sequence number          `Record` encoding of the row's type
-//! 8 tick           tick index               `TickRecord`, then the debug bytes
+//! 8 tick           tick index               `TickRecord`, then the debug items, see `item`
+//! 9 sites          tick index               descriptions of call sites, see `item`
 //! ```
 //!
 //! The rows are the record headers. Keeping them together instead of in front of each
@@ -61,6 +63,9 @@
 //! must give the records of one stream rising timestamps and keys; the reader finds
 //! records by binary search on them. Between streams, timestamps are only roughly in order,
 //! because a tick is written when it ends and carries the time it started.
+//!
+//! **Sites.** Debug items refer to call sites that the sites records describe. There is no
+//! order between the two; a reader collects all descriptions first.
 //!
 //! **Open or closed.** State 2 in the last segment says the session was closed. If it is not
 //! there and the lock is held, the session is live; if the lock is free, its writer died.
@@ -133,6 +138,7 @@ pub enum Kind {
     Input = 6,
     Message = 7,
     Tick = 8,
+    Sites = 9,
 }
 
 impl Kind {
@@ -146,6 +152,7 @@ impl Kind {
             6 => Self::Input,
             7 => Self::Message,
             8 => Self::Tick,
+            9 => Self::Sites,
             _ => return None,
         })
     }
@@ -256,25 +263,23 @@ pub(crate) struct Head {
     pub(crate) team: Option<TeamColor>,
     pub(crate) time: Timestamp,
     pub(crate) key: u64,
-    /// Set on a tick whose debug bytes were dropped.
-    pub(crate) debug_lost: bool,
+    pub(crate) flags: u8,
 }
 
+/// A tick whose debug bytes were dropped.
 pub(crate) const FLAG_DEBUG_LOST: u8 = 1;
+/// A tick that emitted more than its buffer holds.
+pub(crate) const FLAG_DEBUG_CUT: u8 = 2;
 pub(crate) const NO_TEAM: u8 = 255;
 
 impl Head {
     pub(crate) fn new(kind: Kind, time: Timestamp, key: u64) -> Self {
-        Self { kind, source: 0, team: None, time, key, debug_lost: false }
+        Self { kind, source: 0, team: None, time, key, flags: 0 }
     }
 
-    pub(crate) fn tick(tick: &TickRecord, debug_lost: bool) -> Self {
-        Self {
-            source: tick.module,
-            team: tick.team,
-            debug_lost,
-            ..Self::new(Kind::Tick, tick.start, tick.index)
-        }
+    /// For the record of a tick or the sites it described.
+    pub(crate) fn of_tick(kind: Kind, tick: &TickRecord, flags: u8) -> Self {
+        Self { source: tick.module, team: tick.team, flags, ..Self::new(kind, tick.start, tick.index) }
     }
 }
 
@@ -395,8 +400,15 @@ impl Writer {
         self.encoded(head, T::DESC, &base::schema::to_bytes(value))
     }
 
+    /// `debug` is the tick's items, [`crate::buffer::Buffer::as_bytes`]. What describes their
+    /// call sites goes to [`Self::sites`].
     pub fn tick(&mut self, tick: &TickRecord, debug: &[u8]) -> Result<(), Error> {
-        self.append(Head::tick(tick, false), 0, &[&tick.encode(), debug])
+        self.append(Head::of_tick(Kind::Tick, tick, 0), 0, &[&tick.encode(), debug])
+    }
+
+    /// The call sites described during `tick`, [`crate::buffer::Buffer::sites`].
+    pub fn sites(&mut self, tick: &TickRecord, sites: &[u8]) -> Result<(), Error> {
+        self.append(Head::of_tick(Kind::Sites, tick, 0), 0, &[sites])
     }
 
     /// A message that is already encoded. The first one of a type writes the type before it.
@@ -447,7 +459,7 @@ impl Writer {
             kind: head.kind as u8,
             source: head.source,
             team: head.team.map_or(NO_TEAM, |team| team as u8),
-            flags: if head.debug_lost { FLAG_DEBUG_LOST } else { 0 },
+            flags: head.flags,
             ty,
         };
         self.segment.push(row, parts);

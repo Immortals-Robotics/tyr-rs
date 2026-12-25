@@ -16,7 +16,7 @@ use core::fmt;
 use std::io;
 
 pub use crate::item::Level;
-use crate::item::{Body, KIND_LOG, SiteKind, decode};
+use crate::item::{Body, KIND_LOG, SiteKind, Sites, decode};
 use crate::sink::{self, Context, Token};
 
 pub use crate::{__debug as debug, __error as error, __info as info, __trace as trace, __warn as warn};
@@ -75,12 +75,16 @@ pub fn line(site: Token, level: Level, text: fmt::Arguments<'_>) {
 }
 
 /// Writes the log lines of a buffer's bytes as text, one per line, leaving out those less
-/// severe than `least`. `module` is the name behind [`Context::module`].
+/// severe than `least`. `sites` says where they come from; add what [`Buffer::sites`] has
+/// before the call. `module` is the name behind [`Context::module`].
 ///
 /// `12.500000s WARN soccer blue crates/soccer/src/assign.rs:42: required role unfilled`
+///
+/// [`Buffer::sites`]: crate::buffer::Buffer::sites
 pub fn write_lines(
     out: &mut impl io::Write,
     bytes: &[u8],
+    sites: &Sites,
     module: &str,
     ctx: &Context,
     least: Level,
@@ -101,12 +105,7 @@ pub fn write_lines(
         if let Some(team) = ctx.team {
             write!(out, "{team} ")?;
         }
-        // Log lines are rare next to the size of a buffer, so a scan beats keeping a table.
-        let place = decode(bytes).find_map(|other| match other.body {
-            Body::Site(place) if other.site == item.site => Some(place),
-            _ => None,
-        });
-        if let Some(place) = place {
+        if let Some(place) = sites.get(item.site) {
             write!(out, "{}:{}: ", place.file, place.line)?;
         }
         writeln!(out, "{text}")?;

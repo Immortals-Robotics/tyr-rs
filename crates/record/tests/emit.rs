@@ -10,7 +10,7 @@ use std::fmt;
 use base::{Angle, RobotId, TeamColor, Timestamp, Vec2, Vec3};
 use record::buffer::{Buffer, Dropped, Filter, Override};
 use record::draw::{self, Align};
-use record::item::{Body, Item, Level, PlotValue, Shape, Site, SiteKind, decode};
+use record::item::{Body, Item, Level, PlotValue, Shape, Site, SiteKind, Sites, decode};
 use record::sink::{Context, install};
 use record::{Color, Style, layer, log, plot};
 
@@ -52,13 +52,13 @@ fn emitted(emit: impl FnOnce()) -> Buffer {
     buffer
 }
 
-/// Everything but the call-site descriptions.
 fn bodies(buffer: &Buffer) -> Vec<Body<'_>> {
-    decode(buffer.as_bytes()).map(|item| item.body).filter(|body| !matches!(body, Body::Site(_))).collect()
+    decode(buffer.as_bytes()).map(|item| item.body).collect()
 }
 
+/// In the order they were described.
 fn sites(buffer: &Buffer) -> Vec<(u32, Site<'_>)> {
-    decode(buffer.as_bytes())
+    decode(buffer.sites())
         .filter_map(|item| if let Body::Site(site) = item.body { Some((item.site, site)) } else { None })
         .collect()
 }
@@ -206,7 +206,7 @@ fn plots_carry_a_name_an_index_and_a_value() {
 }
 
 #[test]
-fn a_site_is_described_once_per_install_at_the_callers_line() {
+fn a_site_is_described_once_at_the_callers_line() {
     let (first, line) = (|| draw::circle(Vec2::ZERO, 1.0, Color::RED), line!());
     let emit = || {
         first();
@@ -221,25 +221,68 @@ fn a_site_is_described_once_per_install_at_the_callers_line() {
     assert_eq!((draw_site.file, draw_site.line), ("crates/record/tests/emit.rs", line));
     assert_eq!((found[1].1.kind, found[1].1.line), (SiteKind::Log(Level::Info), line + 4));
     let order: Vec<_> = decode(buffer.as_bytes()).map(|item| item.site).collect();
-    assert_eq!(order, [draw_id, draw_id, draw_id, found[1].0, found[1].0]);
+    assert_eq!(order, [draw_id, draw_id, found[1].0]);
 
-    let once = buffer.as_bytes().to_vec();
+    let (items, descriptions) = (buffer.as_bytes().to_vec(), buffer.sites().to_vec());
     buffer.clear();
+    assert_eq!(buffer.sites(), descriptions, "nobody took them yet");
+    buffer.forget_sites();
     emit_into(&mut buffer, CTX, emit);
-    assert_eq!(buffer.as_bytes(), once, "the next tick describes its sites again");
+    assert_eq!((buffer.as_bytes(), buffer.sites()), (&items[..], &[][..]), "the next tick has only items");
+
+    buffer.session += 1;
+    emit_into(&mut buffer, CTX, emit);
+    assert_eq!(buffer.sites(), descriptions, "a new recording needs them again");
+    // As a reloaded library, which has its own thread-local too.
+    let other_thread = std::thread::scope(|scope| scope.spawn(|| emitted(emit)).join().unwrap());
+    assert_eq!(other_thread.sites(), descriptions);
+}
+
+#[test]
+fn a_description_without_room_costs_no_item_and_is_tried_again() {
+    let mark = || draw::circle(Vec2::ZERO, 1.0, Color::RED);
+    let mut buffer = Buffer::new(1 << 16);
+    let mut size = 0;
+    // Until nobody taking them has filled the room for descriptions.
+    loop {
+        buffer.clear();
+        buffer.session += 1;
+        emit_into(&mut buffer, CTX, mark);
+        assert_eq!((shapes(&buffer).len(), buffer.dropped()), (1, Dropped::default()));
+        if buffer.sites().len() == size {
+            break;
+        }
+        size = buffer.sites().len();
+    }
+    buffer.forget_sites();
+    emit_into(&mut buffer, CTX, mark);
+    assert_eq!(sites(&buffer).len(), 1);
+}
+
+#[test]
+fn a_site_table_keeps_the_last_description() {
+    let bytes = |line: u8| {
+        let mut bytes = vec![1, 1, 8 + 6 + 4, 0, 7, 0, 0, 0, line, 0, 0, 0, 9, 0, 6, 0];
+        bytes.extend_from_slice(b"circlea.rs");
+        bytes
+    };
+    let mut table = Sites::default();
+    table.add(&bytes(1));
+    table.add(&bytes(2));
+    table.add(&bytes(3)[..20]);
+    let site = Site { kind: SiteKind::Draw, name: "circle", file: "a.rs", line: 2, column: 9 };
+    assert_eq!((table.get(7), table.get(8)), (Some(site), None));
+    assert_eq!(table.iter().collect::<Vec<_>>(), [(7, site)]);
 }
 
 /// What each item is and the name of its site.
 fn named(buffer: &Buffer) -> Vec<(SiteKind, String)> {
     let sites = sites(buffer);
     let name = |item: Item<'_>| {
-        if matches!(item.body, Body::Site(_)) {
-            return None;
-        }
         let (_, site) = sites.iter().find(|(id, _)| *id == item.site).expect("a description");
-        Some((site.kind, site.name.to_owned()))
+        (site.kind, site.name.to_owned())
     };
-    decode(buffer.as_bytes()).filter_map(name).collect()
+    decode(buffer.as_bytes()).map(name).collect()
 }
 
 #[test]
@@ -363,7 +406,10 @@ impl fmt::Display for CountsFormats<'_> {
 
 /// Runs `emit` with every call site switched against its default.
 fn emitted_switched(emit: impl Fn()) -> Buffer {
-    let probe = emitted(&emit);
+    let mut probe = Buffer::new(1 << 16);
+    // The thread may have described them before.
+    probe.session = 1;
+    emit_into(&mut probe, CTX, &emit);
     let overrides: Vec<_> = sites(&probe)
         .iter()
         .map(|&(site, description)| Override { site, enabled: !description.kind.on_by_default() })
@@ -375,7 +421,7 @@ fn emitted_switched(emit: impl Fn()) -> Buffer {
 }
 
 #[test]
-fn a_disabled_site_emits_its_description_once_and_evaluates_nothing() {
+fn a_disabled_site_is_described_and_evaluates_nothing() {
     let (formats, evaluations) = (Cell::new(0), Cell::new(0));
     let evaluate = || {
         evaluations.set(evaluations.get() + 1);
@@ -398,8 +444,7 @@ fn a_disabled_site_emits_its_description_once_and_evaluates_nothing() {
     let off = emitted_switched(default_on);
     // `emitted_switched` runs once with the sites on, to learn them.
     assert_eq!((formats.take(), evaluations.take()), (9, 9));
-    assert_eq!((bodies(&off).len(), sites(&off).len()), (0, 4));
-    assert_eq!(off.dropped(), Dropped::default());
+    assert_eq!((off.as_bytes(), off.dropped()), (&[][..], Dropped::default()));
 
     let default_off = || {
         for _ in 0..3 {
@@ -439,11 +484,16 @@ fn log_lines_print_with_their_source() {
         log::warn!("role {} unfilled", 3);
     });
     let line = line!() - 2;
-    log::write_lines(&mut out, buffer.as_bytes(), "soccer", &CTX, Level::Warn).unwrap();
-    assert_eq!(
-        String::from_utf8(out).unwrap(),
-        format!("12.500000s WARN soccer blue crates/record/tests/emit.rs:{line}: role 3 unfilled\n")
+    let mut table = Sites::default();
+    // Without the description there is still the line.
+    log::write_lines(&mut out, buffer.as_bytes(), &table, "soccer", &CTX, Level::Warn).unwrap();
+    table.add(buffer.sites());
+    log::write_lines(&mut out, buffer.as_bytes(), &table, "soccer", &CTX, Level::Warn).unwrap();
+    let expected = format!(
+        "12.500000s WARN soccer blue role 3 unfilled\n\
+         12.500000s WARN soccer blue crates/record/tests/emit.rs:{line}: role 3 unfilled\n"
     );
+    assert_eq!(String::from_utf8(out).unwrap(), expected);
 }
 
 #[test]
@@ -466,9 +516,6 @@ fn installs_nest_and_restore_and_nothing_installed_is_a_no_op() {
     }
     emit(4.0);
     assert_eq!((centers(&outer), centers(&inner)), (vec![1.0, 3.0], vec![-2.0]));
-    for buffer in [&outer, &inner] {
-        assert!(!sites(buffer).is_empty(), "each buffer can be read alone");
-    }
 }
 
 #[test]
@@ -524,12 +571,6 @@ fn a_full_buffer_drops_and_counts() {
     buffer.clear();
     assert_eq!((buffer.as_bytes().len(), buffer.dropped()), (0, Dropped::default()));
 
-    // No room for a description: the item goes too, or the reader could not place it.
-    let mut tiny = Buffer::new(40);
-    emit_into(&mut tiny, CTX, || emit(2));
-    assert_eq!(tiny.as_bytes(), []);
-    assert_eq!(tiny.dropped(), Dropped { sites: 6, draws: 2, plots: 2, logs: 2 });
-
     // Too long for the 16-bit length, though the buffer has room.
     let mut large = Buffer::new(1 << 20);
     emit_into(&mut large, CTX, || {
@@ -547,29 +588,46 @@ fn buffers_append_in_order() {
             log::info!("robot {robot}");
         })
     };
-    let (a, b) = (job(0), job(1));
+    let (mut a, mut b) = (job(0), job(1));
+    let descriptions = a.sites().to_vec();
+    assert_eq!((sites(&a).len(), b.sites()), (2, &[][..]));
     let mut tick = Buffer::new(4096);
-    tick.append(&a);
-    tick.append(&b);
+    tick.append(&mut a);
+    tick.append(&mut b);
+    assert_eq!((tick.sites(), a.sites()), (&descriptions[..], &[][..]), "descriptions move");
     assert_eq!(tick.as_bytes(), [a.as_bytes(), b.as_bytes()].concat());
 
-    // Room for `a` and the first two items of `b`: a description and its plot.
-    let first_two = b.as_bytes().len() - decode(b.as_bytes()).skip(2).map(encoded_len).sum::<usize>();
-    let mut small = Buffer::new(a.as_bytes().len() + first_two + 5);
-    small.append(&a);
-    small.append(&b);
-    assert_eq!(small.as_bytes(), [a.as_bytes(), &b.as_bytes()[..first_two]].concat());
-    assert_eq!(small.dropped(), Dropped { sites: 1, logs: 1, ..Dropped::default() });
-    tick.append(&small);
+    // Room for `a` and the first item of `b`: a header, an index and a number.
+    let plot = 8 + 2 + 8;
+    let mut small = Buffer::new(a.as_bytes().len() + plot + 5);
+    small.append(&mut a);
+    small.append(&mut b);
+    assert_eq!(small.as_bytes(), [a.as_bytes(), &b.as_bytes()[..plot]].concat());
+    assert_eq!(small.dropped(), Dropped { logs: 1, ..Dropped::default() });
+    tick.append(&mut small);
     assert_eq!(tick.dropped(), small.dropped(), "counts add up");
 }
 
-fn encoded_len(item: Item<'_>) -> usize {
-    8 + match item.body {
-        Body::Site(site) => 8 + site.name.len() + site.file.len(),
-        Body::Log { text, .. } => text.len(),
-        _ => panic!("not needed here"),
+#[test]
+fn descriptions_that_do_not_fit_wait_in_their_buffer() {
+    let mut full = Buffer::new(4096);
+    let mark = || draw::circle(Vec2::ZERO, 1.0, Color::RED);
+    let mut before = usize::MAX;
+    while full.sites().len() != before {
+        before = full.sites().len();
+        full.session += 1;
+        emit_into(&mut full, CTX, mark);
     }
+    let mut job = emitted(|| {
+        plot!("a", 1.0);
+        plot!("b", 1.0);
+    });
+    let waiting = job.sites().to_vec();
+    full.append(&mut job);
+    assert_eq!((job.sites(), full.sites().len()), (&waiting[..], before));
+    full.forget_sites();
+    full.append(&mut job);
+    assert_eq!((full.sites(), job.sites()), (&waiting[..], &[][..]));
 }
 
 #[test]
@@ -602,7 +660,7 @@ fn bad_bytes_never_panic() {
         plot!("q", 1.0);
         log::error!("text é");
     });
-    let good = good.as_bytes();
+    let good = &[good.sites(), good.as_bytes()].concat()[..];
     for end in 0..good.len() {
         visit(&good[..end]);
     }
@@ -632,7 +690,7 @@ fn unknown_kinds_are_skipped() {
     let buffer = emitted(|| log::info!("after"));
     let mut bytes = vec![200, 0, 3, 0, 9, 9, 9, 9, 1, 2, 3];
     bytes.extend_from_slice(buffer.as_bytes());
-    assert_eq!(decode(&bytes).count(), 2);
+    assert_eq!(decode(&bytes).count(), 1);
 }
 
 #[test]
@@ -652,7 +710,11 @@ fn emitting_does_not_allocate() {
             let _inner = install(&mut job, CTX);
             draw_all();
         }
-        buffer.append(&job);
+        buffer.append(&mut job);
+        // Every tick describes all its sites.
+        buffer.forget_sites();
+        buffer.session += 1;
+        job.session += 1;
     };
     tick();
     let before = ALLOCATIONS.get();
