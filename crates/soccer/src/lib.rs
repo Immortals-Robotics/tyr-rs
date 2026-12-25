@@ -55,6 +55,9 @@ pub struct Input<'a> {
     pub feedback: &'a Feedback,
     /// The robots a person controls, turned like the world.
     pub manual: &'a Manual,
+    /// False while the team is switched off: the manual orders are still carried out, and
+    /// every other robot halts.
+    pub play: bool,
 }
 
 /// What one tick of the AI gives.
@@ -192,7 +195,7 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
         |id: RobotId| if input.manual.team == team { input.manual.owner(id) } else { CommandOwner::Ai };
     let mut ai_robots = 0_u16;
     for id in ctx.own().ids() {
-        if owner(id) == CommandOwner::Ai {
+        if input.play && owner(id) == CommandOwner::Ai {
             ai_robots |= 1 << id.index();
         }
     }
@@ -247,6 +250,10 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
                 memory.role = None;
                 memory.tactic = Tactic::None;
                 manual::execute(&ctx, &me, manual, &mut memory.manual, &mut order);
+            }
+            _ if !input.play => {
+                *memory = RobotMemory::default();
+                skills::halt(&me, ctx.cfg.profiles.normal, &mut order);
             }
             _ => {
                 memory.manual = manual::Memory::default();

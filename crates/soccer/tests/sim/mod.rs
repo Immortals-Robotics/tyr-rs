@@ -25,6 +25,8 @@ pub(crate) struct Sim {
     pub(crate) cfg: Config,
     pub(crate) manual: Manual,
     pub(crate) feedback: Feedback,
+    /// Whether the team is switched on.
+    pub(crate) on: bool,
     ticks: u64,
 }
 
@@ -69,6 +71,7 @@ impl Sim {
             cfg,
             manual: Manual { team: US, ..Default::default() },
             feedback: Feedback { team: US, ..Default::default() },
+            on: true,
             ticks: 0,
         }
     }
@@ -105,6 +108,7 @@ impl Sim {
             team: US,
             feedback: &self.feedback,
             manual: &self.manual,
+            play: self.on,
         };
         tick(&mut self.state, &input, &self.cfg, jobs, out);
     }

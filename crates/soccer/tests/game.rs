@@ -267,6 +267,26 @@ fn manual_and_benched_robots_take_no_role() {
 }
 
 #[test]
+fn a_team_that_is_switched_off_only_carries_out_manual_orders() {
+    let mut sim = Sim::new(6, 6, 6);
+    sim.game(GameState::Running);
+    sim.on = false;
+    let target = Vec2::new(-1000.0, 3000.0);
+    sim.manual
+        .orders
+        .insert(id(2), ManualOrder::GoTo { target, facing: Facing::Point { point: Vec2::ZERO } });
+    sim.play(4.0, |_, out, _| {
+        assert_eq!(out.roles, [None; 16]);
+        for (robot, command) in out.commands.robots.iter() {
+            assert!(robot == id(2) || *command == RobotCommand::HALT, "robot {robot}: {command:?}");
+        }
+        assert_eq!(out.commands.robots.len(), 6);
+    });
+    let robot = sim.world.team(US).get(id(2)).expect("robot 2 is on the field");
+    assert!(robot.position.distance(target) < 50.0, "the manual robot is at {}", robot.position);
+}
+
+#[test]
 fn a_world_that_was_not_turned_halts_everyone() {
     let mut sim = Sim::new(5, 6, 6);
     sim.game(GameState::Running);
