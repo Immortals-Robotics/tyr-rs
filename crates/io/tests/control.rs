@@ -585,28 +585,25 @@ fn a_stop_outlives_its_connection() {
     assert_eq!((handled, server.connections()), (0, 0));
 }
 
-/// The same for a tool that connects, sends a stop and exits before the stack has accepted it.
+/// The same for a tool that connects, sends a stop and exits, all before the stack has read the
+/// tool's half of the handshake. The tool has the stack's half by then, as [`Client::connect`]
+/// waits for it: one that left sooner would, on Windows, take along what it sent.
 #[test]
 fn a_stop_right_behind_the_handshake_outlives_its_connection() {
     let mut server = Server::bind(0).unwrap();
-    let mut raw = Raw::connect(&server);
-    raw.say(&hello(VERSION));
+    // Accepted by the last poll in here, which has not read from it yet.
+    let mut raw = greeted(&mut server);
     raw.say(&to_bytes(&site(1)));
     raw.say(&to_bytes(&Request::Stop));
     drop(raw);
+    thread::sleep(std::time::Duration::from_millis(50));
     let mut seen = Vec::new();
-    wait_until(|| {
-        server.poll(NOW, |_, request| {
-            seen.push(*request);
-            answer(request)
-        });
-        !seen.is_empty()
+    server.poll(NOW, |_, request| {
+        seen.push(*request);
+        answer(request)
     });
     assert_eq!(seen, [Request::Stop]);
-    wait_until(|| {
-        server.poll(NOW, reply);
-        server.connections() == 0
-    });
+    assert_eq!(server.connections(), 0);
 }
 
 #[test]
