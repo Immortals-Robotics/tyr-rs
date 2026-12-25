@@ -204,6 +204,33 @@ fn a_text_and_the_drags_after_it_are_steps_of_their_own() {
 }
 
 #[test]
+fn a_try_that_ends_during_a_drag_leaves_the_keys_alone() {
+    let (_dir, path) = file("plays-drag-try");
+    let mut window = Window::open(&path);
+    let runner = window.find("A").into_iter().find(|at| at.x > 400.0).unwrap();
+    window.frame(vec![Event::PointerMoved(runner)]);
+    window.frame(vec![]);
+    window.press(runner, PointerButton::Primary, true);
+    window.frame(vec![Event::PointerMoved(runner + vec2(30.0, 20.0))]);
+    assert!(window.state.before_drag.is_some());
+    let play = *window.state.play().unwrap();
+    window.state.tried = Some(Box::new(Tried {
+        setup: Setup { config: path.clone(), play, ball: Vec2::ZERO, opponents: 0, seed: 0 },
+        report: String::new(),
+        session: PathBuf::new(),
+        frames: vec![trial::Frame { time: 0.0, ball: None, robots: vec![] }],
+        given: None,
+        in_play: None,
+    }));
+    window.state.playback.show(Show::Tried, (0.0, 0.0), false);
+    window.frame(vec![]);
+    window.press(runner, PointerButton::Primary, false);
+    window.frame(vec![]);
+    window.key(Key::Z, Modifiers::COMMAND | Modifiers::CTRL);
+    assert!(!window.state.is_unsaved() && window.state.history.can_redo(), "the drag was undone");
+}
+
+#[test]
 fn a_change_from_outside_is_shown_or_warned_of() {
     let (_dir, path) = file("plays-outside");
     let mut window = Window::open(&path);
@@ -217,6 +244,15 @@ fn a_change_from_outside_is_shown_or_warned_of() {
     std::fs::write(&path, THREE.replace("\"two\"", "\"two\", wieght = 3.0")).unwrap();
     window.wait(State::is_changed_outside);
     assert_eq!((window.weight(), window.names().len()), (5.0, 4));
+
+    // Theirs can be taken instead, and that can be undone.
+    window.click(window.find(TAKE)[0], PointerButton::Primary);
+    assert!(window.weight() == 10.0 && !window.state.is_unsaved());
+    window.state.history.undo();
+    assert_eq!(window.weight(), 5.0);
+    // Whoever took them has seen them, so there is no warning any more. The rest needs it.
+    assert!(!window.state.is_changed_outside());
+    window.state.base = None;
 
     // A play that cannot be read would be lost.
     save_file(&mut window.state);
@@ -276,17 +312,19 @@ fn another_file_is_not_opened_over_edits() {
     let other = dir.path().join("other.toml");
     std::fs::write(&other, "").unwrap();
     let mut window = Window::open(&path);
-    let pick = |window: &mut Window| {
+    let pick = |window: &mut Window, picked: Option<&PathBuf>| {
         let (sender, receiver) = channel();
         window.state.picking = Some(receiver);
-        sender.send(Some(other.clone())).unwrap();
+        sender.send(picked.cloned()).unwrap();
         window.frame(vec![]);
     };
     window.weigh(5.0);
-    pick(&mut window);
+    pick(&mut window, None);
+    assert!(window.state.problems.is_empty(), "nothing was picked");
+    pick(&mut window, Some(&other));
     assert_eq!((window.weight(), &window.state.path, window.state.problems.len()), (5.0, &path, 1));
     window.state.history.undo();
-    pick(&mut window);
+    pick(&mut window, Some(&other));
     window.wait(|state| state.in_file.is_some());
     assert!(window.state.path != path && window.names().is_empty());
 }

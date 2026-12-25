@@ -50,6 +50,8 @@ const DEFAULT_FILE: &str = "data/config.toml";
 /// The field that the plays are for, and that they are tried on.
 const FIELD: FieldGeometry = FieldGeometry::DIVISION_A;
 const LIST: &str = "soccer.plays.list";
+const TAKE: &str = "Take the file's";
+const TAKE_HINT: &str = "Give up the edits here. Undo brings them back";
 
 pub struct State {
     path: PathBuf,
@@ -220,13 +222,18 @@ fn timed(state: &State) -> Option<Timing> {
 fn follow_file(ctx: &egui::Context, state: &mut State) {
     if let Some(picked) = state.picking.as_ref().and_then(|picking| picking.try_recv().ok()) {
         state.picking = None;
-        if state.is_unsaved() || state.is_saving() {
+        let is_busy = state.is_unsaved() || state.is_saving();
+        match picked {
             // The dialog does not stop anybody from editing in the meantime.
-            state.problems = vec!["The other file was not opened: save or undo the edits first.".into()];
-        } else if let Some(path) = picked {
-            state.path = path;
-            state.file = None;
-            state.in_file = None;
+            Some(_) if is_busy => {
+                state.problems.push("The other file was not opened: save or undo the edits first.".into());
+            }
+            Some(path) => {
+                state.path = path;
+                state.file = None;
+                state.in_file = None;
+            }
+            None => {}
         }
     }
     if state.file.is_none() {
@@ -375,6 +382,11 @@ fn toolbar(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
                     "Not saved"
                 };
                 ui.colored_label(ui.visuals().warn_fg_color, note);
+                let take = state.is_changed_outside() && ui.button(TAKE).on_hover_text(TAKE_HINT).clicked();
+                if let Some(in_file) = state.in_file.as_ref().filter(|_| take) {
+                    // One step, so that the edits here can be had back.
+                    state.history.book.clone_from(in_file);
+                }
             } else if let Some(note) = stack_note(cx, state) {
                 ui.colored_label(ui.visuals().warn_fg_color, note);
             }
@@ -541,6 +553,7 @@ fn field(ui: &mut Ui, state: &mut State) {
     };
     if state.shown_try().is_some() {
         state.grab.cancel(&response);
+        state.before_drag = None;
         state.hot = None;
     } else {
         drag(&response, &view, ball, state);
