@@ -99,6 +99,17 @@
 - Test: none, there is no shared request to lose.
 - Parity: none.
 
+### Multicast on a card without a cable
+- Kind: design
+- TyrSharp: `Common/Network/UdpSocket.cs:288` and `:339` at 568d84c
+- What C# does: joins on the interfaces with a working link. Only when there is none, it joins on the
+  default one, so a simulator on the same machine is heard through an unplugged card, unless some other
+  interface is up.
+- What Rust does: on Linux and macOS joins on every interface that is switched on, and leaves and joins
+  again when its cable goes in or out. Windows reports only working links. There is no other fallback.
+- Test: `io::udp::tests::a_card_without_a_cable_is_joined_and_joined_again_when_it_gets_one`
+- Parity: none.
+
 ### Multicast on loopback
 - Kind: design
 - TyrSharp: `Common/Network/UdpSocket.cs:289` at 568d84c
