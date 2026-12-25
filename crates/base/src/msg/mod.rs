@@ -12,6 +12,7 @@ mod command;
 mod feedback;
 mod manual;
 mod mirror;
+pub mod raw;
 mod referee;
 mod world;
 

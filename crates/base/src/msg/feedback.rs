@@ -31,6 +31,8 @@ pub struct RobotFeedback {
     pub ball_contact: bool,
     /// The light barrier in front of the kicker is interrupted.
     pub ir_blocked: Option<bool>,
+    /// How hard the ball presses on the dribbler, in newtons.
+    pub dribbler_force: Option<f32>,
     /// Volts.
     pub battery: Option<f32>,
     /// Of the electronics, °C.

@@ -35,6 +35,9 @@ mod generated {
     pub mod vision;
 }
 
+/// Has `encode`, for the packets we send.
+pub use prost::Message;
+
 use std::fmt;
 
 /// Why received bytes were rejected.
