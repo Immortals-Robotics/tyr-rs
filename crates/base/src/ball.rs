@@ -764,6 +764,25 @@ mod tests {
     }
 
     #[test]
+    fn rounding_does_not_end_a_hop() {
+        for_seeds(2000, |seed| {
+            let mut rng = Rng::new(seed);
+            let model = random_model(&mut rng);
+            // Just high enough to fly.
+            let mut climb = (2.0 * GRAVITY * model.min_hop_height).sqrt();
+            for _ in 0..rng.below(3) {
+                climb = climb.next_up();
+            }
+            let ball = kicked(3000.0, 0.0, climb);
+            let mut stepped = ball;
+            for _ in 0..100 {
+                stepped = predict(&stepped, &model, Duration::from_millis(1));
+            }
+            assert_same(&stepped, &predict(&ball, &model, secs(0.1)), &model, 0.05, 0.05);
+        });
+    }
+
+    #[test]
     fn flying_is_what_predict_says_it_is() {
         let model = BallModel::default();
         // Rises, but not to 10 mm.
