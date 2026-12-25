@@ -100,10 +100,6 @@ fn trajectories_match_tyrsharp() {
         for quarter in 1..=4 {
             let t = quarter as f32 * 0.25 * end;
             let (pos, vel) = (line.vec(), line.vec());
-            // TyrSharp puts an axis that has nowhere to go at 0 (docs/divergences/nav.md).
-            let still = |axis: usize| start[axis] == target[axis] && velocity[axis] == 0.0;
-            let pos =
-                Vec2::new(if still(0) { start.x } else { pos.x }, if still(1) { start.y } else { pos.y });
             worst_pos = worst_pos.max(trajectory.pos(t).distance(pos));
             worst_vel = worst_vel.max(trajectory.vel(t).distance(vel));
         }

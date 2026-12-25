@@ -66,7 +66,8 @@ pub struct BrakeCfg {
 #[repr(u8)]
 pub enum Request {
     Move(Move),
-    /// Brake straight to rest with this deceleration, mm/s², ignoring obstacles.
+    /// Brake straight to rest with this deceleration, mm/s², ignoring obstacles. With none,
+    /// rest is commanded at once.
     Brake {
         accel: f32,
     },
@@ -232,7 +233,13 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &Jobs, out
     jobs.for_each(&mut slots, |robot, slot| {
         let id = RobotId::from_index(robot);
         if let (Some(request), Some(robot)) = (slot.request, robots.get(id)) {
-            slot.done = Some(drive(id, robot.position, request, &mut slot.nav, input, cfg, dt));
+            let mut done = drive(id, robot.position, request, &mut slot.nav, input, cfg, dt);
+            // Whatever came in, no robot is sent a velocity that is not a number, and none
+            // is kept for the next tick to start from.
+            if !done.motion.velocity.is_finite() {
+                done.motion.velocity = Vec2::ZERO;
+            }
+            slot.done = Some(done);
         }
         slot.nav.motion = slot.done.map_or(Vec2::ZERO, |done| done.motion.velocity);
     });
@@ -264,23 +271,26 @@ fn drive(
     cfg: &Config,
     dt: f32,
 ) -> Done {
-    let order = match request {
-        Request::Move(order) => order,
-        Request::Brake { accel } => {
-            let trajectory = full_stop(position, nav.motion, accel);
-            return Done {
-                motion: Motion {
-                    velocity: trajectory.vel(dt),
-                    waypoint: trajectory.pos(f32::MAX),
-                    braking: false,
-                },
-                trajectory,
-                detour: None,
-                target: position,
-                stats: planner::Stats::default(),
-                dropped_obstacles: 0,
-            };
+    let stop = |accel: f32, target: Vec2| {
+        let trajectory = full_stop(position, nav.motion, accel);
+        Done {
+            motion: Motion {
+                velocity: trajectory.vel(dt),
+                waypoint: trajectory.pos(f32::MAX),
+                braking: false,
+            },
+            trajectory,
+            detour: None,
+            target,
+            stats: planner::Stats::default(),
+            dropped_obstacles: 0,
         }
+    };
+    let order = match request {
+        Request::Move(order) if order.target.is_finite() => order,
+        // There is no way to nowhere. `show` reports it.
+        Request::Move(order) => return stop(order.profile.accel, order.target),
+        Request::Brake { accel } => return stop(accel, position),
     };
 
     let map = obstacles::build(input.world, input.team, id, &order, cfg);
@@ -329,6 +339,9 @@ fn sampled(path: &impl Path, until: f32) -> impl Iterator<Item = Vec2> {
 }
 
 fn show(robot: usize, position: Vec2, done: &Done, robot_radius: f32) {
+    if !done.target.is_finite() {
+        record::log::warn!("robot {robot}: asked to move to a target that is not a number");
+    }
     if done.dropped_obstacles > 0 {
         record::log::warn!("robot {robot}: {} obstacles did not fit in the map", done.dropped_obstacles);
     }

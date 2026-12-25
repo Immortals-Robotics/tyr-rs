@@ -37,5 +37,6 @@ down as a bug.
 - [config.md](config.md): configuration
 - [record.md](record.md): debug data and recording
 - [io.md](io.md): protocols, sockets, wire conversion
+- [nav.md](nav.md): trajectories, obstacles, path planning
 
-Module ports add `vision.md`, `referee.md`, `nav.md` and `soccer.md`.
+Module ports add `vision.md`, `referee.md` and `soccer.md`.
