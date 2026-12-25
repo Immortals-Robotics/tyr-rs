@@ -235,6 +235,12 @@ impl Rect {
             p.with_y(self.max.y)
         }
     }
+    /// What two rectangles share. `None` when that is nothing; touching sides share a line.
+    #[inline]
+    pub fn intersection(self, other: Self) -> Option<Self> {
+        let (min, max) = (max(self.min, other.min), min(self.max, other.max));
+        (min.x <= max.x && min.y <= max.y).then_some(Self { min, max })
+    }
     /// Whether any part of the segment is in the rectangle.
     #[inline]
     pub fn hits_segment(self, segment: Segment) -> bool {
@@ -417,6 +423,17 @@ mod tests {
         assert_eq!(r.expanded(1.0), Rect::from_center(Vec2::ZERO, v(22.0, 12.0)));
         assert_eq!(r.expanded(-6.0), Rect::from_center(Vec2::ZERO, v(8.0, 0.0)));
         assert_eq!(r.expanded(-60.0), Rect::default());
+    }
+
+    #[test]
+    fn rect_intersection() {
+        let r = Rect::from_corners(v(0.0, 0.0), v(100.0, 50.0));
+        let other = Rect::from_corners(v(60.0, -20.0), v(300.0, 20.0));
+        let shared = Some(Rect::from_corners(v(60.0, 0.0), v(100.0, 20.0)));
+        assert_eq!((r.intersection(other), other.intersection(r)), (shared, shared));
+        assert_eq!(r.intersection(r.expanded(-10.0)), Some(r.expanded(-10.0)));
+        assert_eq!(r.intersection(Rect::from_corners(v(101.0, 0.0), v(200.0, 50.0))), None);
+        assert_eq!(r.intersection(Rect::from_corners(v(0.0, 51.0), v(100.0, 90.0))), None);
     }
 
     #[test]

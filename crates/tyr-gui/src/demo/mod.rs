@@ -345,10 +345,14 @@ impl Demo {
 
     fn world(&self, seconds: f32, time: Timestamp, id: u64) -> WorldFrame {
         let mut world = WorldFrame { id, time, field: FieldGeometry::DIVISION_B, ..Default::default() };
+        let roi = self.stack.store.value().vision.roi;
         for team in TeamColor::BOTH {
             for (robot, pose) in self.poses[team.index()].iter().enumerate() {
                 // One robot leaves the field for a while.
                 if robot == 4 && team == TeamColor::Blue && (18.0..24.0).contains(&(seconds % CYCLE)) {
+                    continue;
+                }
+                if !roi.contains(pose.position) {
                     continue;
                 }
                 let state = RobotState {
@@ -364,7 +368,9 @@ impl Demo {
         }
         let ball = ball_at(seconds);
         let velocity = (ball_at(seconds + 0.01) - ball) * 100.0;
-        world.ball = Some(BallState { position: ball, velocity, last_seen: time, ..Default::default() });
+        let seen = roi.contains(ball.truncate());
+        world.ball =
+            seen.then(|| BallState { position: ball, velocity, last_seen: time, ..Default::default() });
         let game = game_at(seconds);
         let since = time - Duration::from_secs_f32(seconds % 1.0);
         world.referee.set_game(game, since);

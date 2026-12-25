@@ -26,7 +26,7 @@ use format::{count, display};
 use tree::Row;
 
 mod changes;
-mod echo;
+pub(super) mod echo;
 mod editors;
 mod format;
 mod save_dialog;
@@ -171,7 +171,7 @@ fn below(path: &str) -> Option<FixedStr<PATH>> {
 }
 
 /// The request that sets a value, or why it cannot be made.
-fn set(path: &str, text: &str) -> Result<Request, String> {
+pub(super) fn set(path: &str, text: &str) -> Result<Request, String> {
     let path = below(path).ok_or("the path is too long")?;
     let value = fixed(text)
         .ok_or_else(|| format!("the value takes {} bytes as text, and at most {VALUE} fit", text.len()))?;
@@ -411,24 +411,24 @@ mod tests {
         assert_eq!(rows[..5], ["- shell", "  tick_rate", "  teams", "  - network", "    vision"]);
         assert_eq!(rows[5..8], ["  - safety", "    manual_timeout", "    manual_ignores_halt"]);
         assert_eq!(rows[8..10], ["- soccer", "  name"], "declared after the groups of soccer");
-        assert_eq!(rows.len(), 14 + 10);
+        assert_eq!(rows.len(), 16 + 11);
 
-        state.closed.extend(["soccer".to_string(), "vision.ball".to_string()]);
+        state.closed.extend(["soccer", "vision.ball", "vision.roi"].map(str::to_string));
         rebuild(&mut state, &recorded);
         let rows = names(&state, &recorded);
-        assert_eq!(rows[8..], ["+ soccer", "- vision", "  merge_distance", "  + ball"]);
+        assert_eq!(rows[8..], ["+ soccer", "- vision", "  merge_distance", "  + ball", "  + roi"]);
         assert!(
             matches!(state.rows[8], Row::Group { inside: Counts { values: 7, modified: 0, .. }, .. }),
             "{:?}",
             state.rows[8]
         );
-        assert!(matches!(state.rows[9], Row::Group { inside: Counts { values: 2, modified: 1, .. }, .. }));
+        assert!(matches!(state.rows[9], Row::Group { inside: Counts { values: 4, modified: 1, .. }, .. }));
     }
 
     #[test]
     fn filters_leave_what_was_asked_for() {
         let (mut state, recorded) = demo("config-filter", 10.0);
-        assert_eq!((state.passing, state.modified, state.changed), (14, 2, 3));
+        assert_eq!((state.passing, state.modified, state.changed), (16, 2, 3));
         state.only_modified = true;
         rebuild(&mut state, &recorded);
         assert_eq!(
@@ -458,7 +458,7 @@ mod tests {
         let (mut state, recorded) = demo("config-parts", 1.0);
         state.opened.insert("soccer.kickoff.positions".to_string());
         rebuild(&mut state, &recorded);
-        assert_eq!(state.rows.len(), 14 + 10, "a recording is only shown");
+        assert_eq!(state.rows.len(), 16 + 11, "a recording is only shown");
         state.live = true;
         rebuild(&mut state, &recorded);
         let at = names(&state, &recorded).iter().position(|name| name.ends_with("positions")).unwrap();
@@ -468,7 +468,7 @@ mod tests {
         let one = Toml::new(&"[[1.0, 2.0]]".parse().unwrap());
         state.echoes.edit("soccer.kickoff.positions", Some(one), false, 0.0);
         rebuild(&mut state, &recorded);
-        assert_eq!(state.rows.len(), 14 + 10 + 1);
+        assert_eq!(state.rows.len(), 16 + 11 + 1);
     }
 
     #[test]

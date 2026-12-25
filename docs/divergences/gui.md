@@ -219,6 +219,21 @@ tool, config edits and call-site switches.
   `a_gamepad_does_nothing_until_it_was_let_go_once`,
   `start_stops_without_a_frame_whenever_it_goes_down`
 
+### The region that vision looks at is placed on the field
+- Kind: design
+- TyrSharp: `Vision/Vision.cs:17`
+- What C# does: a value in the config window ignores one half of the field, and the field does
+  not show it.
+- What Rust does: the ROI button of the field pane opens the controls of `vision.roi`. While it
+  is in force the rest of the field is dimmed, the button has its colour and a line says so,
+  also in a recording and with the controls closed. It is dragged by its sides, corners and
+  middle, only while the controls are open, so that moving the view cannot move it. A drag is
+  sent where it ends and not on the way, where a side can pass over robots. It is a config
+  value like any other, saved from the config pane. A side at the wall is written as one far
+  beyond it, because a ball in the air is seen past the walls. Esc stays the emergency stop
+  during a drag.
+- `panes::field::grab` does the dragging and knows nothing of regions.
+
 ### Controls act on what is shown only when that is now
 - Kind: design
 - What C# does: config edits, manual control and the bench act on the live stack while the
@@ -252,7 +267,9 @@ tool, config edits and call-site switches.
 - In the dialog that lists what a save writes, the file column goes by where a value is
   declared to belong; the stack writes a value that the per-machine file overrides to that
   file.
-- One gamepad is used at a time, the first one found. Its buttons cannot be assigned.
+- One gamepad is used at a time, the first one found. Its buttons cannot be assigned. On
+  Windows and macOS a flight stick or a wheel with ten buttons or more can be taken for one:
+  unplug it.
 - On Windows a gamepad is heard only while a window of the GUI has the focus, Start included.
   On Linux it has to be one that the kernel knows as a gamepad (`/dev/input/js*`). One that has
   no driver of its own there can have its buttons in another order, so that Start is another

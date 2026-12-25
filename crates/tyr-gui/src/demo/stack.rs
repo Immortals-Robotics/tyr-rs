@@ -9,6 +9,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 
 use base::containers::{FixedStr, FixedVec, RobotArray};
+use base::geom::Rect;
 use base::msg::control::{Reply, Request, Status};
 use base::msg::shell::{HaltCause, Operator, Stop, StopLatch, StopReason};
 use base::msg::{CommandOwner, GameState, Manual, ManualOrder};
@@ -132,9 +133,27 @@ fn measured_robots() -> RobotArray<f32> {
 #[derive(Config, Clone, Debug)]
 pub struct VisionCfg {
     pub ball: BallCfg,
+    pub roi: RoiCfg,
     /// Detections of two cameras closer than this are one object
     #[config(default = 150.0, unit = "mm", range = 0.0..=500.0, step = 5.0)]
     pub merge_distance: f32,
+}
+
+/// The region of interest: the part of the field that is looked at
+#[derive(Config, Clone, Copy, Debug)]
+pub struct RoiCfg {
+    /// Ignore every detection outside the region
+    #[config(default = false, user)]
+    pub enabled: bool,
+    /// Two opposite corners of the region
+    #[config(default = [Vec2::splat(-20000.0), Vec2::splat(20000.0)], unit = "mm", user)]
+    pub area: [Vec2; 2],
+}
+
+impl RoiCfg {
+    pub fn contains(&self, position: Vec2) -> bool {
+        !self.enabled || Rect::from_corners(self.area[0], self.area[1]).contains(position)
+    }
 }
 
 /// The ball filter
