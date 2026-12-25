@@ -38,6 +38,11 @@ pub struct ChipCfg {
     /// average over all of them or over the newest ten
     #[config(default = 100.0, unit = "mm", range = 1.0..=1000.0)]
     pub max_error: f64,
+    /// A fit that rises less than this is not taken for a chip: a hard flat kick hops too, a
+    /// chip fits a hop better than a flat kick does, and a robot stops either. A chip already
+    /// believed is followed to the ground whatever its height
+    #[config(default = 75.0, unit = "mm", range = 0.0..=1000.0)]
+    pub min_height: f32,
     /// Also estimate where the ball was kicked from while two cameras see it
     #[config(default = false)]
     pub fit_position: bool,
@@ -156,6 +161,14 @@ impl ChipEstimator {
     /// The fit to the detections so far.
     pub fn fit(&self) -> Option<&KickFit> {
         self.fit.as_ref()
+    }
+
+    /// Whether the fit rises high enough to be told from the hop of a flat kick.
+    pub fn is_high(&self, cfg: &ChipCfg) -> bool {
+        self.fit.is_some_and(|fit| {
+            let climb = fit.kick.velocity.z;
+            climb * climb >= 2.0 * GRAVITY * cfg.min_height
+        })
     }
 
     /// Whether this kick is over: the detections no longer follow it, or by now the ball has
