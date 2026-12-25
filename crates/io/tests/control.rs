@@ -585,6 +585,29 @@ fn a_stop_outlives_its_connection() {
     assert_eq!((handled, server.connections()), (0, 0));
 }
 
+/// Prevents: the GUI has replies that it has not read when it gives up, closing with them unread
+/// resets the connection, and Windows then throws away the stop that the stack had not read yet.
+#[test]
+fn a_client_that_leaves_with_unread_replies_still_delivers_its_stop() {
+    let mut server = Server::bind(0).unwrap();
+    let mut client = connect(&mut server);
+    for id in 0..8 {
+        client.send(&site(id)).unwrap();
+    }
+    poll_for(&mut server, 8);
+    // The replies are on their way or there, and nobody collects them.
+    thread::sleep(std::time::Duration::from_millis(50));
+    client.send(&Request::Stop).unwrap();
+    drop(client);
+    thread::sleep(std::time::Duration::from_millis(50));
+    let mut seen = Vec::new();
+    server.poll(NOW, |_, request| {
+        seen.push(*request);
+        answer(request)
+    });
+    assert_eq!(seen, [Request::Stop]);
+}
+
 /// The same for a tool that connects, sends a stop and exits, all before the stack has read the
 /// tool's half of the handshake. The tool has the stack's half by then, as [`Client::connect`]
 /// waits for it: one that left sooner would, on Windows, take along what it sent.
