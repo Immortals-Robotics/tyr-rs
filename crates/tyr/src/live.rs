@@ -1,1 +1,598 @@
-//! The live driver: sockets in, modules, robot link out, in real time.
+//! The live driver: real sockets, real time, real robots.
+//!
+//! | Thread | Priority | Does |
+//! |---|---|---|
+//! | the caller's | normal | orders over the control socket, configuration, counters, shutdown |
+//! | `vision`, `referee` | real-time | receive packets and stamp their arrival |
+//! | `perception` | real-time | makes a [`World`] of what has arrived and publishes it |
+//! | `yellow`, `blue` | real-time | a tick of the team at a fixed rate, from the world to its commands |
+//! | `discovery` | normal | knows which robots there are and starts the next two for each |
+//! | `robot-N` | real-time | sends to one robot, and halts it when nobody commands it |
+//! | `status-N` | normal | receives what one robot reports |
+//!
+//! Every team has a worker pool besides. The recorder and the log printer are threads of
+//! [`crate::session`] and [`crate::logging`].
+//!
+//! The threads share [`Shared`]. The real-time ones only copy out of it and try its locks, with
+//! one exception, the emergency stop, whose lock is held for one assignment. What they have to
+//! say to people they count in [`Counts`], and this thread prints it.
+//!
+//! **A team ticks only while somebody plays it**: its AI is switched on, or a person holds one of
+//! its robots. Then it halts its robots for `safety.final_halt` and says nothing more, because
+//! another program may command robots of that colour.
+//!
+//! **The end** comes with Ctrl+C, the caller's stop flag, or a thread that died. Then nobody ticks
+//! any more, and every robot that was played is told to halt for `safety.final_halt`. The threads
+//! of the robots do that for themselves, and this one does it for the simulator and the radio. So
+//! the halt goes out even when a team's thread hangs.
+
+mod control;
+mod link;
+mod perception;
+mod robots;
+mod team;
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{self, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::thread::{self, JoinHandle};
+
+use base::ids::TeamColor;
+use base::msg::Manual;
+use base::time::{Duration, Timestamp};
+use config::{ProblemKind, Snapshot, Source as Layer};
+use jobs::Jobs;
+use record::buffer::Filter;
+use record::recorder::{Producer, Recorder, Stats};
+use record::store::SegmentSize;
+
+use crate::cli::{Args, Record};
+use crate::clock::Clock;
+use crate::guard::{self, Panic};
+use crate::logging::Log;
+use crate::os::{self, Priority};
+use crate::pipeline::World;
+use crate::safety::{PanicCount, SharedLatch, StopReason, halt_all};
+use crate::session;
+use crate::shell_cfg::{Cfg, Link, Live, SafetyCfg};
+use crate::streams::{CONFIG_ROOM, PERCEPTION_ROOM, Source, TEAM_ROOM};
+use crate::sync::Slot;
+
+use control::Housekeeper;
+use link::Wire;
+use robots::RobotLinks;
+
+/// How a run ended.
+#[derive(Debug)]
+pub struct Outcome {
+    /// Where the recording is, if there is one, and what the recorder counted.
+    pub session: Option<(PathBuf, Stats)>,
+    /// What went wrong while it ran. `None` when somebody ended it and everything came to an end.
+    pub failure: Option<String>,
+}
+
+/// Why it did not start. Nothing was sent to anybody.
+#[derive(Debug)]
+pub enum Error {
+    /// A configuration file cannot be used. The log says why.
+    Config,
+    Socket(&'static str, ::io::net::Error),
+    Thread(io::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            // Playing with defaults instead of what the team has tuned is worse than not starting.
+            Self::Config => write!(f, "the configuration cannot be used"),
+            Self::Socket(what, error) => write!(f, "{what}: {error}"),
+            Self::Thread(error) => write!(f, "cannot start a thread: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// What the threads have in common.
+struct Shared {
+    clock: Clock,
+    log: Log,
+    /// Everybody stops when it is set. The caller has it too.
+    stop: Arc<AtomicBool>,
+    latch: SharedLatch,
+    cfg: Arc<config::Shared<Cfg>>,
+    world: Slot<World>,
+    /// The newest orders by hand, for whichever team they are.
+    manual: Slot<Manual>,
+    filters: Filters,
+    /// By [`TeamColor::index`].
+    teams: [TeamShared; 2],
+    counts: Counts,
+}
+
+impl Shared {
+    fn new(clock: Clock, log: Log, stop: Arc<AtomicBool>, cfg: Arc<config::Shared<Cfg>>) -> Self {
+        Self {
+            clock,
+            log,
+            stop,
+            latch: SharedLatch::default(),
+            cfg,
+            world: Slot::new(World::default()),
+            manual: Slot::new(Manual::default()),
+            filters: Filters::default(),
+            teams: Default::default(),
+            counts: Counts::default(),
+        }
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    /// Sleeps, but not past a stop.
+    fn pause(&self, time: Duration) {
+        let until = self.clock.now() + time;
+        while !self.stopping() && self.clock.now() < until {
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// After a panic in a tick of `who`.
+    fn tick_panicked(&self, who: &str, panic: &Panic, panics: &mut PanicCount, cfg: &SafetyCfg) {
+        self.log.error(format_args!("a tick of {who} panicked: {panic}"));
+        let was_set = self.latch.get().is_set();
+        self.latch.tick_panicked(panics, self.clock.now(), cfg);
+        if !was_set && self.latch.get().stop.is_some_and(|stop| stop.reason == StopReason::Panics) {
+            self.log.error(format_args!("EMERGENCY STOP: too many ticks of {who} panicked"));
+        }
+    }
+}
+
+#[derive(Default)]
+struct TeamShared {
+    /// The AI is switched on.
+    run: AtomicBool,
+    /// Somebody plays the team, so its robots get commands.
+    playing: AtomicBool,
+    /// When the team's thread last got through a tick, in nanoseconds. Shows a tick that hangs.
+    alive: AtomicI64,
+    /// Every robot that was ever sent a command, as a mask.
+    addressed: AtomicU16,
+}
+
+/// Things that go wrong many times a second when they do.
+#[derive(Clone, Copy)]
+enum Count {
+    VisionDropped,
+    RefereeDropped,
+    VisionUndecodable,
+    RefereeUndecodable,
+    VisionOverflow,
+    RefereeOverflow,
+    LateTicks,
+    NotSent,
+    BadReplies,
+    SimulatorErrors,
+    BadBeacons,
+    BadStatus,
+}
+
+const COUNTS: [(Count, &str); 12] = [
+    (Count::VisionDropped, "vision packets lost, because perception did not keep up"),
+    (Count::RefereeDropped, "referee packets lost, because perception did not keep up"),
+    (Count::VisionUndecodable, "vision packets that make no sense"),
+    (Count::RefereeUndecodable, "referee packets that make no sense"),
+    (Count::VisionOverflow, "camera frames skipped, because there were too many at once"),
+    (Count::RefereeOverflow, "referee packets skipped, because there were too many at once"),
+    (Count::LateTicks, "ticks of a team skipped, because the one before took too long"),
+    (Count::NotSent, "datagrams with commands that could not be sent"),
+    (Count::BadReplies, "replies of the simulator that make no sense"),
+    (Count::SimulatorErrors, "commands that the simulator complained about"),
+    (Count::BadBeacons, "datagrams on the discovery port that are not from a robot"),
+    (Count::BadStatus, "status messages of robots that make no sense"),
+];
+
+/// Counting neither waits nor allocates, so real-time threads can do it.
+#[derive(Default)]
+struct Counts([AtomicU64; COUNTS.len()]);
+
+impl Counts {
+    fn add(&self, what: Count, more: u64) {
+        if more > 0 {
+            self.0[what as usize].fetch_add(more, Ordering::Relaxed);
+        }
+    }
+
+    /// Prints what was counted since the last time.
+    fn report(&self, seen: &mut [u64; COUNTS.len()], log: &Log) {
+        for (what, text) in COUNTS {
+            let now = self.0[what as usize].load(Ordering::Relaxed);
+            let more = now - seen[what as usize];
+            if more > 0 {
+                log.warn(format_args!("{more} {text}"));
+            }
+            seen[what as usize] = now;
+        }
+    }
+}
+
+/// Which debug sites are switched on or off, for every thread that ticks.
+#[derive(Default)]
+struct Filters {
+    newest: Mutex<Filter>,
+    /// Written with the lock held.
+    version: AtomicU64,
+}
+
+impl Filters {
+    fn publish(&self, filter: Filter) {
+        let mut newest = self.newest.lock().unwrap_or_else(PoisonError::into_inner);
+        *newest = filter;
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// The newest if it is not the one that was `seen` last. Never waits, and does not touch the
+    /// heap as long as the publisher keeps the filters that others may still have.
+    fn refresh(&self, seen: &mut u64) -> Option<Filter> {
+        if self.version.load(Ordering::Acquire) == *seen {
+            return None;
+        }
+        let newest = match self.newest.try_lock() {
+            Ok(newest) => newest,
+            Err(TryLockError::Poisoned(newest)) => newest.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        *seen = self.version.load(Ordering::Relaxed);
+        Some(newest.clone())
+    }
+}
+
+/// The threads that this one has to wait for at the end.
+struct Threads {
+    shared: Arc<Shared>,
+    running: Vec<(String, JoinHandle<()>)>,
+}
+
+impl Threads {
+    fn spawn(
+        &mut self,
+        name: &str,
+        priority: Priority,
+        body: impl FnOnce(&Shared) + Send + 'static,
+    ) -> Result<(), Error> {
+        let shared = self.shared.clone();
+        let thread = os::spawn(name, priority, self.shared.log.clone(), move || body(&shared));
+        self.running.push((name.to_string(), thread.map_err(Error::Thread)?));
+        Ok(())
+    }
+
+    /// The first that ended. None should while the driver runs.
+    fn dead(&self) -> Option<&str> {
+        self.running.iter().find(|(_, thread)| thread.is_finished()).map(|(name, _)| name.as_str())
+    }
+
+    /// Those that do not end before `until`.
+    fn join(self, until: Timestamp) -> Vec<String> {
+        while self.shared.clock.now() < until && !self.running.iter().all(|(_, thread)| thread.is_finished())
+        {
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut hung = vec![];
+        for (name, thread) in self.running {
+            if thread.is_finished() {
+                // A panic is reported by the panic hook, and by `dead` if it was too early.
+                let _ = thread.join();
+            } else {
+                hung.push(name);
+            }
+        }
+        hung
+    }
+}
+
+/// Plays until `stop` is set, a stop signal arrives (see [`os::catch_stop_signals`]) or a thread
+/// dies. Returns after the robots got their final halt.
+pub fn run(args: &Args, clock: Clock, stop: Arc<AtomicBool>, log: &Log) -> Result<Outcome, Error> {
+    guard::install_hook();
+    let live = Live::open(&args.config, &args.user);
+    if !report_problems(&live, log) {
+        return Err(Error::Config);
+    }
+    let cfg = live.store().running();
+    let network = &cfg.shell.network;
+    // Without it nobody could press the emergency stop. It is also what a second stack on this
+    // machine fails at, before it sends anything.
+    let port = args.control_port.unwrap_or(network.control_port);
+    let server = ::io::control::Server::bind(port)
+        .map_err(|error| Error::Socket("is another tyr running? the control port", error))?;
+
+    let mut wires = [Wire::None, Wire::None];
+    let mut last_wires = [Wire::None, Wire::None];
+    for team in TeamColor::BOTH {
+        let wire = Wire::open(network, team).map_err(|error| Error::Socket("the link", error))?;
+        last_wires[team.index()] = wire.try_clone().map_err(|error| Error::Socket("the link", error))?;
+        wires[team.index()] = wire;
+    }
+
+    let (session, recorder, producers) = match start_recording(args, &cfg, &live, clock, log) {
+        Some((dir, recorder, producers)) => (Some(dir), Some(recorder), producers.map(Some)),
+        None => (None, None, [const { None }; 4]),
+    };
+    let [for_perception, for_yellow, for_blue, for_config] = producers;
+
+    let shared = Arc::new(Shared::new(clock, log.clone(), stop, live.shared()));
+    let teams = args.teams.unwrap_or(cfg.shell.teams);
+    for team in TeamColor::BOTH {
+        shared.teams[team.index()].run.store(teams.contains(team), Ordering::Relaxed);
+    }
+    log.info(format_args!(
+        "playing: teams {teams:?} at {} Hz, vision {}, referee {}, link {:?}, control port {port}",
+        cfg.shell.tick_rate, network.vision, network.referee, network.link
+    ));
+
+    let mut threads = Threads { shared: shared.clone(), running: vec![] };
+    let started = start_threads(&mut threads, &cfg, wires, for_perception, [for_yellow, for_blue]);
+    let mut failure = None;
+    if started.is_ok() {
+        let mut housekeeper = Housekeeper::new(shared.clone(), live, for_config, session.as_deref());
+        // A panic in here must not cost the robots their final halt. The hook prints it.
+        let end = catch_unwind(AssertUnwindSafe(|| {
+            keep_house(&mut housekeeper, server, &threads, &mut last_wires, recorder.as_ref())
+        }));
+        failure = end.unwrap_or_else(|_| Some("housekeeping panicked".into()));
+    }
+    if let Some(failure) = &failure {
+        log.error(format_args!("ending the run: {failure}"));
+    }
+
+    let hung = shut_down(threads, &mut last_wires);
+    if !hung.is_empty() {
+        let hung = format!("these threads did not end: {}", hung.join(", "));
+        log.error(format_args!("{hung}"));
+        failure.get_or_insert(hung);
+    }
+    let session = session.zip(recorder.map(|recorder| stop_recording(recorder, log)));
+    started?;
+    Ok(Outcome { session, failure })
+}
+
+/// Logs what is wrong with the configuration. False when a file could not be used at all.
+fn report_problems(live: &Live, log: &Log) -> bool {
+    let mut usable = true;
+    for problem in live.store().problems() {
+        if matches!(problem.kind, ProblemKind::File | ProblemKind::Syntax) {
+            usable = false;
+            log.error(format_args!("{problem}"));
+        } else {
+            log.warn(format_args!("{problem}"));
+        }
+    }
+    let user =
+        live.store().schema().iter().enumerate().filter(|(i, _)| live.store().source(*i) == Layer::User);
+    for (i, entry) in user {
+        log.info(format_args!("{} = {} on this machine", entry.path, live.store().texts()[i]));
+    }
+    usable
+}
+
+type Recording = (PathBuf, Recorder, [Producer; 4]);
+
+/// A recording that cannot start is no reason not to play.
+fn start_recording(args: &Args, cfg: &Cfg, live: &Live, clock: Clock, log: &Log) -> Option<Recording> {
+    let cfg = &cfg.shell.recording;
+    let root = match &args.record {
+        Record::To(dir) => dir.as_path(),
+        Record::AsConfigured if cfg.enabled => Path::new(cfg.dir.as_str()),
+        Record::AsConfigured | Record::Off => {
+            log.info(format_args!("not recording"));
+            return None;
+        }
+    };
+    // The GUI is told where it is, and may run in another directory.
+    let root = path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    let rooms = [PERCEPTION_ROOM, TEAM_ROOM, TEAM_ROOM, CONFIG_ROOM];
+    match session::start(&root, cfg, live, clock.now(), rooms, SegmentSize::default()) {
+        Ok(session) => {
+            log.info(format_args!("recording to {}", session.dir.display()));
+            if let Err(error) = session.pruned {
+                log.warn(format_args!("old recordings were not deleted: {error}"));
+            }
+            Some((session.dir, session.recorder, session.producers))
+        }
+        Err(error) => {
+            log.error(format_args!("NOT RECORDING, {} cannot be used: {error}", root.display()));
+            None
+        }
+    }
+}
+
+fn stop_recording(recorder: Recorder, log: &Log) -> Stats {
+    let (stats, result) = recorder.stop();
+    if let Err(error) = result {
+        log.error(format_args!("the recording ended early: {error}"));
+    }
+    let megabytes = stats.bytes_written as f64 / 1e6;
+    log.info(format_args!("recorded {} records, {megabytes:.1} MB", stats.records_written));
+    if stats.records_dropped + stats.records_too_large > 0 {
+        log.warn(format_args!(
+            "the recording has gaps: {} records did not fit in time and {} were too large",
+            stats.records_dropped, stats.records_too_large
+        ));
+    }
+    if stats.debug_dropped > 0 {
+        log.warn(format_args!("{} ticks were recorded without their debug items", stats.debug_dropped));
+    }
+    stats
+}
+
+fn start_threads(
+    threads: &mut Threads,
+    cfg: &Cfg,
+    wires: [Wire; 2],
+    for_perception: Option<Producer>,
+    for_teams: [Option<Producer>; 2],
+) -> Result<(), Error> {
+    let network = &cfg.shell.network;
+    let (inlets, packets) = perception::packets();
+    for (inlet, addr) in inlets.into_iter().zip([network.vision, network.referee]) {
+        let name = match inlet.source {
+            Source::Vision => "vision",
+            Source::Referee => "referee",
+        };
+        threads.spawn(name, Priority::Realtime, move |shared| perception::receive(shared, inlet, addr))?;
+    }
+    threads.spawn("perception", Priority::Realtime, move |shared| {
+        perception::run(shared, packets, for_perception);
+    })?;
+
+    let mut links = None;
+    if network.link == Link::Robots {
+        let new = Arc::new(RobotLinks::new(network.robots.team));
+        links = Some(new.clone());
+        threads.spawn("discovery", Priority::Normal, {
+            let shared = threads.shared.clone();
+            move |_| robots::discover(&shared, &new)
+        })?;
+    }
+    for ((team, wire), rec) in TeamColor::BOTH.into_iter().zip(wires).zip(for_teams) {
+        let links = links.clone().filter(|_| network.robots.team == team);
+        let workers = cfg.shell.workers as usize;
+        let name = team.to_string();
+        threads.spawn(&name, Priority::Realtime, move |shared| {
+            // The tick waits for its workers, so they are as urgent. Without the right to it they
+            // work all the same, and the thread of the tick has logged that already.
+            let init = |_| {
+                guard::guard_worker();
+                let _ = os::set_priority(Priority::Realtime);
+            };
+            let jobs = Jobs::new(workers, &format!("{team}-"), Some(init));
+            team::run(shared, team, wire, links, jobs, rec);
+        })?;
+    }
+    Ok(())
+}
+
+/// Everything that can wait a few milliseconds, until the end. Returns why if it is not because
+/// somebody asked for it.
+fn keep_house(
+    housekeeper: &mut Housekeeper,
+    mut server: ::io::control::Server,
+    threads: &Threads,
+    wires: &mut [Wire; 2],
+    recorder: Option<&Recorder>,
+) -> Option<String> {
+    const POLL: std::time::Duration = std::time::Duration::from_millis(5);
+    const CONFIG: Duration = Duration::from_millis(200);
+    const REPORT: Duration = Duration::from_secs(1);
+
+    let shared = threads.shared.clone();
+    let mut cfg = shared.cfg.snapshot();
+    let start = shared.clock.now();
+    let (mut config_due, mut report_due) = (start, start + REPORT);
+    let mut seen = [0; COUNTS.len()];
+    let mut recorded = Stats::default();
+    loop {
+        if os::stop_requested() || shared.stopping() {
+            shared.log.info(format_args!("asked to stop"));
+            return None;
+        }
+        if let Some(name) = threads.dead() {
+            return Some(format!("the thread {name} died"));
+        }
+        let now = shared.clock.now();
+        server.poll(now, |request| housekeeper.handle(request));
+        housekeeper.publish_filters();
+        if now >= config_due {
+            housekeeper.poll_config();
+            config_due = now + CONFIG;
+        }
+        shared.cfg.refresh(&mut cfg);
+        halt_the_hung(&shared, wires, &cfg);
+        if now >= report_due {
+            shared.counts.report(&mut seen, &shared.log);
+            if let Some(recorder) = recorder {
+                report_recorder(&recorder.stats(), &mut recorded, &shared.log);
+            }
+            report_due = now + REPORT;
+        }
+        thread::sleep(POLL);
+    }
+}
+
+fn report_recorder(now: &Stats, seen: &mut Stats, log: &Log) {
+    if now.failed && !seen.failed {
+        log.error(format_args!("the recording has failed; the game goes on without it"));
+    }
+    let lost = |stats: &Stats| stats.records_dropped + stats.records_too_large;
+    if lost(now) > lost(seen) && !now.failed {
+        log.warn(format_args!("{} records were lost to the recording", lost(now) - lost(seen)));
+    }
+    *seen = *now;
+}
+
+/// Speaks for a team's thread that is stuck in a tick, on the links that have no thread of their
+/// own. Theirs come back from the last commands they sent only when somebody tells them to.
+fn halt_the_hung(shared: &Shared, wires: &mut [Wire; 2], cfg: &Snapshot<Cfg>) {
+    for team in TeamColor::BOTH {
+        let state = &shared.teams[team.index()];
+        // In this order: the team's thread says that it is alive before it says that it plays.
+        let playing = state.playing.load(Ordering::Acquire);
+        let alive = Timestamp::from_nanos(state.alive.load(Ordering::Acquire));
+        let now = shared.clock.now();
+        if playing && now - alive > cfg.value.shell.safety.commands_timeout {
+            let commands = halt_all(team, now, shared.latch.get().is_set());
+            let robots = state.addressed.load(Ordering::Relaxed);
+            let sent = wires[team.index()].send(&commands, robots, &cfg.value.link);
+            shared.counts.add(Count::NotSent, u64::from(sent == Err(link::NotSent)));
+        }
+    }
+}
+
+/// Tells everybody to stop, gives the robots their final halt, and returns the threads that did
+/// not end.
+fn shut_down(threads: Threads, wires: &mut [Wire; 2]) -> Vec<String> {
+    /// How long the threads may take beyond the final halt: longer than any call in them blocks.
+    const PATIENCE: Duration = Duration::from_secs(2);
+
+    let shared = threads.shared.clone();
+    shared.stop.store(true, Ordering::Release);
+    let cfg = shared.cfg.snapshot().value;
+    let start = shared.clock.now();
+    let end = start + cfg.shell.safety.final_halt;
+    let halt = |wires: &mut [Wire; 2]| {
+        let now = shared.clock.now();
+        for team in TeamColor::BOTH {
+            let state = &shared.teams[team.index()];
+            if state.playing.load(Ordering::Acquire) {
+                let robots = state.addressed.load(Ordering::Relaxed);
+                // There is nobody to tell and nothing else to try.
+                let _ = wires[team.index()].send(&halt_all(team, now, true), robots, &cfg.link);
+            }
+        }
+    };
+    let period = std::time::Duration::from_nanos(cfg.shell.tick_period().as_nanos() as u64);
+    while shared.clock.now() < end {
+        halt(wires);
+        thread::sleep(period);
+    }
+    let hung = threads.join(end + PATIENCE);
+    // A tick that was about to send when the stop came may have done so at any time until now.
+    halt(wires);
+    hung
+}
+
+/// Filters that a real-time thread may still have a reference to. It would free one that nobody
+/// else has.
+const OLD_FILTERS: usize = 256;
+
+fn retire(old: &mut VecDeque<Filter>, filter: Filter) {
+    if old.len() == OLD_FILTERS {
+        old.pop_front();
+    }
+    old.push_back(filter);
+}
