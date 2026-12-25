@@ -56,6 +56,15 @@ impl RobotLinks {
 /// How long opening a connection may take. A robot on the same network answers in milliseconds.
 const CONNECT: Duration = Duration::from_millis(300);
 
+/// The least time between two sends to a robot when the team ticks faster than this. The send queue
+/// of [`Push`] (`SEND_QUEUE_BYTES` in `io::zmq`) holds 10 to 14 messages, and a send is up to two: at
+/// one send per 10 ms that is 50 to 70 ms, enough for the network to hesitate. At a tick rate of
+/// 1000 Hz it would be full after 5 to 7 ms, and the connection would close again and again.
+///
+/// A team that ticks at 100 Hz or slower sets the pace itself. With this limit on top every late
+/// wake-up would put the sends further behind the ticks, by up to a whole tick.
+const SEND_PERIOD: Duration = Duration::from_millis(10);
+
 /// The two threads of a robot.
 struct Connection {
     /// The robot is gone, so the threads have to end.
@@ -258,12 +267,17 @@ impl Pilot {
 fn command(shared: &Shared, links: &RobotLinks, id: RobotId, addr: SocketAddrV4, gone: &AtomicBool) {
     let mut cfg = shared.cfg.snapshot();
     let period = cfg.value.shell.tick_period();
+    let pace = if period < SEND_PERIOD { SEND_PERIOD } else { Duration::ZERO };
     let mut push = Push::new(addr, CONNECT, cfg.value.shell.safety.commands_timeout);
     let mut orders = Orders { playing: false, commands: Commands { team: links.team, ..Default::default() } };
     let (mut seen, mut pilot) = (0, Pilot::default());
     let mut end = None;
     let mut reachable = None;
+    let mut next_send = Timestamp::ZERO;
     loop {
+        // Before the wait below, which then returns the newest commands. Nothing else is waited for
+        // here, so a stop or a halt is at most this much later.
+        os::sleep_until(&shared.clock, next_send);
         let ending = gone.load(Ordering::Acquire) || shared.stopping();
         // Not sooner than it takes a tick that is a little late, which would send commands twice.
         // At the end there are no more ticks to wait for.
@@ -280,6 +294,7 @@ fn command(shared: &Shared, links: &RobotLinks, id: RobotId, addr: SocketAddrV4,
             }
             continue;
         };
+        next_send = now + pace;
         let result = send(&mut push, now, &commands, id, &cfg.value.link);
         let halt = commands.robots.get(id).is_none_or(|command| command.halt);
         pilot.sent(halt, result.is_ok(), now, safety);
@@ -368,6 +383,7 @@ mod tests {
     use super::super::tests::{shared, wait_until};
     use super::fake::{FakeRobot, Heard};
     use super::*;
+    use crate::shell_cfg::Cfg;
 
     const ROBOT: RobotId = RobotId::from_index(4);
     const NOW: Timestamp = Timestamp::from_nanos(1_700_000_000_000_000_000);
@@ -423,6 +439,58 @@ mod tests {
         // A command that failed to leave may still have arrived.
         pilot.sent(false, false, after(5320), &cfg);
         assert_eq!(told(&pilot, &quiet, false, after(5330)), Some((true, true)));
+    }
+
+    /// Prevents: at a tick rate of 1000 Hz a robot that answers a little late fills the send queue
+    /// within a few ticks, and its connection is closed for that.
+    #[test]
+    fn a_robot_hears_the_newest_command_at_most_100_times_a_second() {
+        let mut cfg = Cfg::default();
+        cfg.shell.tick_rate = 1000;
+        let (shared, robot) = (Arc::new(shared()), FakeRobot::start());
+        shared.cfg.publish(cfg);
+        let links = Arc::new(RobotLinks::new(TeamColor::Yellow));
+        let gone = Arc::new(AtomicBool::new(false));
+        let speeds = || -> Vec<f32> {
+            let heard = robot.heard();
+            let moves = heard.iter().filter_map(|heard| match heard {
+                Heard::Robot(command) if !command.halted => Some(command.vx),
+                _ => None,
+            });
+            moves.collect()
+        };
+        let sends = || robot.heard().iter().filter(|heard| matches!(heard, Heard::Robot(_))).count();
+        let start = std::time::Instant::now();
+        // One at the start and one at the end of the time.
+        let most = || start.elapsed().as_millis() as usize / 10 + 2;
+        let thread = std::thread::spawn({
+            let (shared, links, gone, addr) = (shared.clone(), links.clone(), gone.clone(), robot.commands);
+            move || command(&shared, &links, ROBOT, addr, &gone)
+        });
+        let mut published = 0;
+        wait_until("half a second of commands", || {
+            let mut orders = driving(shared.clock.now());
+            published += 1;
+            orders.commands.robots.get_mut(ROBOT).unwrap().velocity.x = published as f32;
+            links.orders.publish(&orders);
+            sends() >= 50
+        });
+        let heard = sends();
+        assert!(heard <= most(), "{heard} in {:?}", start.elapsed());
+        let speeds = speeds();
+        assert!(speeds.is_sorted(), "never an older one again: {speeds:?}");
+
+        // The team's thread hangs, and then the robot is gone.
+        wait_until("it halts", || robot.newest().is_some_and(|command| command.halted));
+        let halts = sends();
+        gone.store(true, Ordering::Release);
+        thread.join().unwrap();
+        wait_until("the connection is closed", || robot.heard().last() == Some(&Heard::Closed));
+        // 0.3 s of the final halt, on a machine that may be busy.
+        assert!(sends() >= halts + 10, "{} after {halts}", sends());
+        assert!(sends() <= most(), "{} in {:?}", sends(), start.elapsed());
+        let last = robot.heard();
+        assert!(last.iter().rev().take(4).any(|heard| matches!(heard, Heard::Kicker(k) if k.discharge)));
     }
 
     /// The team's thread delivers one command to move and then hangs.
