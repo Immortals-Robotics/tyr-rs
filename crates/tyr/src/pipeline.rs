@@ -161,6 +161,15 @@ impl Perception {
     }
 }
 
+/// The memory is there before a real-time thread writes to it.
+fn arena() -> Bump {
+    let mut arena = Bump::with_capacity(ARENA_BYTES);
+    // Ones, since zeros could come from the allocator untouched.
+    arena.alloc_slice_fill_copy(arena.chunk_capacity(), 1_u8);
+    arena.reset();
+    arena
+}
+
 fn debug_buffer(bytes: usize, rec: Option<&Producer>) -> Buffer {
     let mut buffer = Buffer::new(bytes);
     buffer.session = rec.map_or(0, Producer::session);
@@ -206,20 +215,25 @@ fn take_vision(p: &mut Perception, arrival: Timestamp, bytes: &[u8]) -> Result<(
     }
     if let Some(detection) = &packet.detection {
         let frame = io::convert::camera_frame(detection, arrival)?;
-        p.counts.overflow[Source::Vision as usize] += u64::from(push_newest(&mut p.frames, frame));
+        p.counts.overflow[Source::Vision as usize] +=
+            u64::from(push_newest(&mut p.frames, MAX_FRAMES, frame));
     }
     result
 }
 
 fn take_referee(p: &mut Perception, arrival: Timestamp, bytes: &[u8]) -> Result<(), proto::Error> {
     let packet = io::convert::referee(&proto::referee::decode(bytes)?, arrival)?;
-    p.counts.overflow[Source::Referee as usize] += u64::from(push_newest(&mut p.packets, packet));
+    p.counts.overflow[Source::Referee as usize] +=
+        u64::from(push_newest(&mut p.packets, MAX_REFEREE, packet));
     Ok(())
 }
 
-/// Adds to a batch and never lets it grow. Returns whether the oldest had to go.
-fn push_newest<T>(batch: &mut Vec<T>, item: T) -> bool {
-    let full = batch.len() == batch.capacity();
+/// Adds to a batch of at most `limit`. Returns whether the oldest had to go.
+///
+/// The capacity of a `Vec` is no limit: it can be more than was asked for, and replay has to drop
+/// the same packets.
+fn push_newest<T>(batch: &mut Vec<T>, limit: usize, item: T) -> bool {
+    let full = batch.len() >= limit;
     if full {
         batch.remove(0);
     }
@@ -380,7 +394,7 @@ impl Team {
             ai: modules::Ai::default(),
             fresh: true,
             run: false,
-            arena: Bump::with_capacity(ARENA_BYTES),
+            arena: arena(),
             debug: debug_buffer(TEAM_DEBUG, rec),
             view: WorldFrame::default(),
             manual: Manual::default(),
@@ -512,7 +526,6 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
             }
             Err(panic) => {
                 team.restart_ai();
-                team.arena = Bump::with_capacity(ARENA_BYTES);
                 team.record.panicked = true;
                 log_panic(&mut team.debug, &ctx, &panic);
                 out.panic = Some(panic);
@@ -648,5 +661,32 @@ mod tests {
             tick(&mut team, 10 * i, base::Vec2::ONE);
             assert_eq!(team.arena.chunk_capacity(), left);
         }
+    }
+
+    /// Prevents: a megabyte is freed and allocated on a real-time thread, for nothing, since the
+    /// next tick resets the arena anyway.
+    #[test]
+    fn the_arena_outlives_a_panic() {
+        guard::install_hook();
+        let mut team = Team::new(TeamColor::Blue, None);
+        let bytes = team.arena.allocated_bytes();
+        assert!((ARENA_BYTES..ARENA_BYTES + 4096).contains(&bytes), "{bytes}");
+        let place = |team: &mut Team| {
+            team.arena.reset();
+            std::ptr::from_ref(team.arena.alloc(0_u8)).addr()
+        };
+        let before = place(&mut team);
+        assert!(tick(&mut team, 0, base::Vec2::INFINITY).panic.is_some());
+        assert_eq!(place(&mut team), before);
+        assert!(tick(&mut team, 10, base::Vec2::ONE).panic.is_none());
+        assert_eq!(team.arena.allocated_bytes(), bytes);
+    }
+
+    /// Prevents: which packets are dropped depends on how much memory a `Vec` happened to get.
+    #[test]
+    fn a_batch_has_its_own_limit() {
+        let mut batch = Vec::with_capacity(100);
+        let dropped = [1, 2, 3, 4].map(|item| push_newest(&mut batch, 3, item));
+        assert_eq!((dropped, &batch[..]), ([false, false, false, true], &[2, 3, 4][..]));
     }
 }

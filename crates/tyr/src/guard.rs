@@ -3,10 +3,11 @@
 //! [`crate::pipeline`] runs each tick through [`run`]. On an `Err`
 //!
 //! 1. it throws away the tick's output, and the arbiter halts the robots,
-//! 2. it replaces the module's state, its scratch arena and the debug buffers of its workers'
-//!    jobs with fresh ones, since the panic may have left any of them half-written. The buffer
-//!    that is installed around the tick stays: the sink never leaves half an item in it, and
-//!    a fresh one would lose the descriptions of call sites that are not recorded yet,
+//! 2. it replaces the module's state and the debug buffers of its workers' jobs with fresh ones,
+//!    since the panic may have left any of them half-written. The scratch arena is kept: nothing
+//!    in it outlives a tick, and the next one resets it. The buffer that is installed around the
+//!    tick stays too: the sink never leaves half an item in it, and a fresh one would lose the
+//!    descriptions of call sites that are not recorded yet,
 //! 3. the driver counts the panic with [`SharedLatch::tick_panicked`](crate::safety::SharedLatch::tick_panicked), which latches the stop when it
 //!    keeps happening.
 //!
