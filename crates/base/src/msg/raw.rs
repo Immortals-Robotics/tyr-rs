@@ -182,7 +182,9 @@ pub struct Referee {
     pub arrival: Timestamp,
     /// When the game controller sent it.
     pub sent: SourceTime,
-    pub stage: Stage,
+    /// `None` for a stage this build does not know: a newer game controller must not cost us
+    /// the command.
+    pub stage: Option<Stage>,
     pub command: Command,
     /// Changes with every new command, also when it is the same as the one before. Wraps, and
     /// starts again when the game controller does.
@@ -289,7 +291,7 @@ mod tests {
         let referee = Referee {
             command: Command::BallPlacement { team: TeamColor::Blue },
             next_command: Some(Command::FreeKick { team: TeamColor::Yellow }),
-            stage: Stage::PostGame,
+            stage: Some(Stage::PostGame),
             action_time_left: Some(-Duration::from_millis(3)),
             goalkeepers: [None, RobotId::new(4)],
             ..Default::default()

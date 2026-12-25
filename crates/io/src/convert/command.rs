@@ -4,10 +4,10 @@ use config::Config;
 use proto::robot::{nrf, zmq};
 use proto::{grsim, sim};
 
-/// m/s².
-const GRAVITY: f32 = 9.81;
-
 const MM_PER_M: f32 = 1000.0;
+
+/// m/s².
+const GRAVITY: f32 = base::ball::GRAVITY / MM_PER_M;
 
 /// How commands become what each link sends.
 ///
