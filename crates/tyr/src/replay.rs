@@ -647,6 +647,7 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
                     world = recorded_worlds.read(id).map(|frame| World {
                         frame,
                         packet_arrival: tick.packet_arrival,
+                        frame_arrival: tick.frame_arrival,
                         published,
                     });
                 }

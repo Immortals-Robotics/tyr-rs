@@ -83,6 +83,8 @@ pub struct World {
     pub frame: WorldFrame,
     /// Arrival of the newest packet behind the frame.
     pub packet_arrival: Option<Timestamp>,
+    /// Arrival of the newest camera frame that vision has seen. `None` before the first.
+    pub frame_arrival: Option<Timestamp>,
     /// For the driver to set when it publishes the frame.
     pub published: Option<Timestamp>,
 }
@@ -124,6 +126,7 @@ pub struct Perception {
     /// The number of the first input of the next step.
     first_input: u64,
     packet_arrival: Option<Timestamp>,
+    frame_arrival: Option<Timestamp>,
     /// Of the last step.
     record: TickRecord,
     /// Whether vision and the referee panicked in the last step.
@@ -150,6 +153,7 @@ impl Perception {
             next_input: 0,
             first_input: 0,
             packet_arrival: None,
+            frame_arrival: None,
             record: TickRecord::default(),
             panicked: [false; 2],
         }
@@ -273,10 +277,12 @@ pub fn perception_step(
         modules::see(&mut p.vision, &input, cfg, jobs, &mut p.frame);
     });
     let geometry = p.geometry.take();
+    let newest = p.frames.iter().map(|frame| frame.arrival).max();
     p.frames.clear();
     let ball = match &seen {
         Ok(()) => {
             p.good_geometry = geometry.or(p.good_geometry);
+            p.frame_arrival = p.frame_arrival.max(newest);
             p.frame.ball
         }
         Err(panic) => {
@@ -313,6 +319,7 @@ pub fn perception_step(
         time: tick.time,
         dt: tick.dt,
         packet_arrival: p.packet_arrival,
+        frame_arrival: p.frame_arrival,
         inputs: p.first_input..p.next_input,
         config_version,
         ..TickRecord::default()
@@ -326,7 +333,12 @@ pub fn perception_step(
         // Only a step with fresh state after a panic can be behind.
         p.frame.time = p.frame.time.max(world.frame.time);
         p.record.world = Some(p.frame.id);
-        *world = World { frame: p.frame, packet_arrival: p.packet_arrival, published: None };
+        *world = World {
+            frame: p.frame,
+            packet_arrival: p.packet_arrival,
+            frame_arrival: p.frame_arrival,
+            published: None,
+        };
     }
     result
 }
@@ -456,6 +468,7 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
         time: tick.time,
         dt: tick.dt,
         packet_arrival: world.and_then(|world| world.packet_arrival),
+        frame_arrival: world.and_then(|world| world.frame_arrival),
         world_published: world.and_then(|world| world.published),
         world: world.map(|world| world.frame.id),
         config_version,
@@ -497,6 +510,7 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
             tick,
             team: color,
             world: &team.view,
+            world_arrival: world.frame_arrival,
             manual: &team.manual,
             play: operator.run,
             feedback,

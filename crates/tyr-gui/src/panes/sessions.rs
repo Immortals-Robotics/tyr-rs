@@ -24,7 +24,7 @@ const REFRESH: Duration = Duration::from_secs(2);
 
 /// The session format this build reads. The recorder keeps its own number private, so the
 /// test `a_directory_is_listed_with_its_sessions_only` fails when the two drift apart.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 fn is_readable(session: &Session) -> bool {
     session.version == Some(FORMAT)

@@ -14,6 +14,7 @@ use base::hash::Fnv;
 use base::ids::TeamColor;
 use base::msg::raw;
 use base::msg::{BallState, Commands, Feedback, Manual, RefereeState, TickInfo, WorldFrame};
+use base::time::Timestamp;
 use bumpalo::Bump;
 use jobs::Jobs;
 use record::buffer::Buffer;
@@ -160,6 +161,8 @@ pub struct AiInput<'a> {
     pub team: TeamColor,
     /// Turned so that `team` attacks +x.
     pub world: &'a WorldFrame,
+    /// [`World::frame_arrival`](crate::pipeline::World::frame_arrival) of that world.
+    pub world_arrival: Option<Timestamp>,
     /// Turned the same way.
     pub manual: &'a Manual,
     /// Whether to play. When false the AI is switched off and only carries out the orders in
@@ -180,8 +183,8 @@ pub fn think(
 ) {
     match state {
         Ai::Real(state) => {
-            let AiInput { tick, team, world, manual, play, feedback } = *input;
-            let input = soccer::Input { tick, world, team, feedback, manual, play };
+            let AiInput { tick, team, world, world_arrival, manual, play, feedback } = *input;
+            let input = soccer::Input { tick, world, world_arrival, team, feedback, manual, play };
             let mut out = soccer::Output::default();
             soccer::tick(state, &input, &cfg.soccer, jobs, &mut out);
             *commands = out.commands;

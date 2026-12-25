@@ -78,6 +78,7 @@ fn perception_makes_a_world_of_packets() {
     let world = *h.perceive(at(12)).unwrap();
     assert_eq!((world.frame.id, world.frame.time), (2, at(10)));
     assert_eq!((world.packet_arrival, world.published), (Some(at(10)), Some(at(12))));
+    assert_eq!(world.frame_arrival, Some(at(10)));
     assert_eq!(world.frame.ball.unwrap().position.truncate(), Vec2::new(5.0, 6.0));
     assert_eq!(world.frame.referee.game, GameState::Running);
     assert_eq!(world.frame.referee.positive_half, BLUE);
@@ -100,7 +101,14 @@ fn perception_makes_a_world_of_packets() {
     }
     assert_eq!(h.world.frame.referee.game, GameState::Lost);
     assert_eq!(h.world.packet_arrival, Some(at(16)));
+    assert_eq!(h.world.frame_arrival, Some(at(16)));
     assert_eq!(h.perception.counts.undecodable, [12, 12]);
+
+    // A packet without detections is no camera frame, and neither is the game controller's.
+    let packet = proto::vision::WrapperPacket { geometry: Some(geometry(9000)), ..Default::default() };
+    h.feed(Source::Vision, at(1200), &packet.encode_to_vec());
+    let world = *h.perceive(at(1200)).unwrap();
+    assert_eq!((world.packet_arrival, world.frame_arrival), (Some(at(1200)), Some(at(16))));
 }
 
 /// Prevents: one bad half of a packet costs the good one.
