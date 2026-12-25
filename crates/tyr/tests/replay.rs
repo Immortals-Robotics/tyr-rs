@@ -28,7 +28,7 @@ use record::reader::{Body, Entry, Reader, State, StreamId};
 use record::recorder::Producer;
 use record::store::{ConfigPart, TickRecord, Writer};
 use tyr::headless::{referee_packet, vision_packet};
-use tyr::modules::Modules;
+use tyr::modules::{Modules, Roles};
 use tyr::pipeline::{
     Perception, Team, TeamInput, TeamOutput, World, perception_packet, perception_record, perception_step,
     team_record, team_step,
@@ -221,6 +221,8 @@ fn copy_edited(from: &Path, to: &Path, keep: impl Fn(&Entry<'_>) -> bool, edit: 
                 if let Ok(value) = message.read::<WorldFrame>() {
                     writer.message(source, team, key, time, &value).unwrap();
                 } else if let Ok(value) = message.read::<Commands>() {
+                    writer.message(source, team, key, time, &value).unwrap();
+                } else if let Ok(value) = message.read::<Roles>() {
                     writer.message(source, team, key, time, &value).unwrap();
                 } else if let Ok(value) = message.read::<Arbitrated>() {
                     writer.message(source, team, key, time, &value).unwrap();
@@ -816,14 +818,23 @@ fn the_command_reports_and_checks() {
     };
     let (code, text) = tyr(&dir, &["--check"]);
     assert_eq!(code, Some(0), "{text}");
-    // The three that a panic cost the stand-ins are there.
-    let outputs = OUTPUTS + 3;
+    // The three that a panic cost the stand-ins are there, and roles with every set of commands.
+    let outputs = OUTPUTS + 3 + 2 * TICKS - 30;
     assert!(text.contains(&format!("all {outputs} outputs are the same")), "{text}");
     assert!(text.contains(&format!("{hash:016x}")), "{text}");
 
     let (code, text) = tyr(&dir, &["--config", config.to_str().unwrap()]);
     assert_eq!(code, Some(0), "differences are expected with another configuration: {text}");
     assert!(text.contains("outputs differ, the first is the Arbitrated of soccer yellow tick 1"), "{text}");
+
+    // Roles that are not there are missed, and in ticks that are not there nobody misses them.
+    let options = Options { modules: Modules::Real, ..OPTIONS };
+    let copy = root.0.join("roles");
+    copy_some(&dir, &copy, |entry| !(is_message(entry, "Roles") && entry.key == 130));
+    let report = replay(&copy, &options);
+    let first = report.first_missing.unwrap();
+    assert_eq!((report.missing, first.what, first.tick), (2, "Roles", 130));
+    assert_eq!((report.compared, report.mismatches), (outputs - 2, 0));
 
     let gaps = root.0.join("gaps");
     copy_some(&dir, &gaps, |entry| !matches!(entry.body, Body::Input(_)));

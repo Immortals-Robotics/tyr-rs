@@ -97,6 +97,7 @@ fn play(run: &mut Run, seed: u64) -> Truth {
         }
     }
     assert_eq!((run.now, panics(run)), (START + ms(3000), 0));
+    assert_eq!(run.roles, [None; 2], "a stand-in has none");
     truth(run)
 }
 

@@ -8,6 +8,7 @@
 //! | message `(Shell, team, Operator)` | counts up | tick time | what people told the stack, as one team's tick saw it |
 //! | message `(Shell, team, Feedback)` | counts up | tick time | what the robots reported, as one team's tick saw it |
 //! | message `(Soccer, team, Commands)` | tick index | tick time | what the AI said, in the world frame |
+//! | message `(Soccer, team, Roles)` | tick index | tick time | what the AI had each robot do, in the world frame |
 //! | message `(Shell, team, Arbitrated)` | tick index | tick time | what goes to the link, in the world frame |
 //! | message `(Shell, no team, Sites)` | counts up | when the threads were told | every debug site that is switched |
 //! | tick `(Vision, no team)` | tick index | start | perception, with vision's debug items |
@@ -27,6 +28,9 @@
 //! - **A tick that panicked** says so in its record, for vision and the referee each in its own.
 //! - **`Commands`** are missing for a tick in which the AI had no world, panicked, or was switched
 //!   off with no order of a person to carry out. `Arbitrated` is there for every tick.
+//! - **[`Roles`]** are there for the same ticks as `Commands`, unless the AI was a stand-in. No other
+//!   crate needs the type: like every message it is described in the recording, with the names of the
+//!   roles and of what is in them.
 //! - **[`Sites`]** is recorded whenever the set changes, each time in full. So the newest record at a
 //!   time says all, and none means that nothing is switched. A thread goes by it from its next tick
 //!   on. Outputs do not depend on it, so replay neither reads nor copies it: in a session that replay
@@ -38,6 +42,8 @@ use base::Record;
 use base::msg::shell::{Arbitrated, Operator, Sites};
 use base::msg::{Commands, Feedback, WorldFrame};
 use record::recorder::Room;
+
+use crate::modules::Roles;
 
 /// Which socket a packet came from. The numbers are in the recording.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,11 +74,11 @@ pub const PERCEPTION_ROOM: Room =
 
 /// For the thread of one team, 17 MB.
 ///
-/// A tick writes at most an operator, a feedback, two sets of commands and itself. At 100 Hz the
+/// A tick writes at most an operator, a feedback, two sets of commands, the roles and itself. At 100 Hz the
 /// recorder may stall for 640 ms, both for the records and for the debug items; at 1000 Hz it is
 /// a tenth of that.
 pub const TEAM_ROOM: Room =
-    Room { records: 256, record_bytes: TEAM_RECORD, debug: 64, debug_bytes: TEAM_DEBUG };
+    Room { records: 320, record_bytes: TEAM_RECORD, debug: 64, debug_bytes: TEAM_DEBUG };
 
 /// For the thread that owns the configuration. It must hold all values as text.
 pub const CONFIG_ROOM: Room = Room { records: 8, record_bytes: 512 << 10, debug: 0, debug_bytes: 0 };
@@ -91,6 +97,7 @@ const TEAM_RECORD: usize = largest([
     Operator::SIZE,
     Feedback::SIZE,
     Commands::SIZE,
+    Roles::SIZE,
     Arbitrated::SIZE,
     // Descriptions of call sites go through the same slots.
     4096,

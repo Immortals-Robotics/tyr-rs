@@ -10,14 +10,17 @@
 
 pub mod standin;
 
+use base::Record;
+use base::RobotArray;
 use base::hash::Fnv;
-use base::ids::TeamColor;
+use base::ids::{RobotId, TeamColor};
 use base::msg::raw;
 use base::msg::{BallState, Commands, Feedback, Manual, RefereeState, TickInfo, WorldFrame};
 use base::time::Timestamp;
 use bumpalo::Bump;
 use jobs::Jobs;
 use record::buffer::Buffer;
+use soccer::role::Role;
 
 use crate::shell_cfg::Cfg;
 
@@ -172,7 +175,41 @@ pub struct AiInput<'a> {
     pub feedback: &'a Feedback,
 }
 
-/// One tick. `commands` comes in empty. `arena` was reset and is only for this tick.
+/// What each robot was there for in a tick of the AI. The robots without a role are not in it.
+#[derive(Record, Clone, Copy, PartialEq, Debug, Default)]
+#[repr(C)]
+pub struct Roles {
+    pub robots: RobotArray<Role>,
+}
+
+impl Roles {
+    /// Turns the places in the roles by half a turn, as [`Commands::mirror`] does with the commands.
+    pub fn mirror(&mut self) {
+        for (_, role) in self.robots.iter_mut() {
+            // Every role is named, so that a place in a new one cannot be forgotten here.
+            match role {
+                Role::CircleBall { target, kick: _ } => *target = -*target,
+                Role::Waiter { slot: _, target, look_at } => {
+                    *target = -*target;
+                    *look_at = look_at.map(|place| -place);
+                }
+                Role::Goalie
+                | Role::Defender { slot: _ }
+                | Role::Attacker { defending: _, allow_passing: _ }
+                | Role::Supporter { zone: _, defensive: _ }
+                | Role::Mark { opponent: _ }
+                | Role::StopWall
+                | Role::DefenceWall { kickoff: _ }
+                | Role::BallPlacer { slot: _ }
+                | Role::PenaltyKicker
+                | Role::PenaltyWaiter { index: _, count: _, ours: _ } => {}
+            }
+        }
+    }
+}
+
+/// One tick. `commands` comes in empty. `arena` was reset and is only for this tick. Gives the roles
+/// behind the commands, which the stand-in does not have.
 pub fn think(
     state: &mut Ai,
     input: &AiInput<'_>,
@@ -180,7 +217,7 @@ pub fn think(
     jobs: &mut Jobs,
     arena: &Bump,
     commands: &mut Commands,
-) {
+) -> Option<Roles> {
     match state {
         Ai::Real(state) => {
             let AiInput { tick, team, world, world_arrival, manual, play, feedback } = *input;
@@ -188,7 +225,55 @@ pub fn think(
             let mut out = soccer::Output::default();
             soccer::tick(state, &input, &cfg.soccer, jobs, &mut out);
             *commands = out.commands;
+            let mut roles = Roles::default();
+            for (id, role) in RobotId::all().zip(out.roles) {
+                if let Some(role) = role {
+                    roles.robots.insert(id, role);
+                }
+            }
+            Some(roles)
         }
-        Ai::StandIn(state) => standin::think(state, input, cfg, jobs, arena, commands),
+        Ai::StandIn(state) => {
+            standin::think(state, input, cfg, jobs, arena, commands);
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base::Vec2;
+    use base::msg::Kick;
+
+    use super::*;
+
+    #[test]
+    fn the_places_in_the_roles_turn() {
+        let place = Vec2::new(1500.0, -200.0);
+        let mut before = Roles::default();
+        let kick = Kick::Chip { distance: 1000.0 };
+        for (i, role) in [
+            Role::CircleBall { target: place, kick },
+            Role::Waiter { slot: 1, target: place, look_at: Some(Vec2::Y) },
+            Role::Waiter { slot: 2, target: place, look_at: None },
+            Role::StopWall,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            before.robots.insert(RobotId::from_index(3 * i), role);
+        }
+        let mut turned = before;
+        turned.mirror();
+        let roles: Vec<_> = turned.robots.iter().map(|(_, role)| *role).collect();
+        let expected = [
+            Role::CircleBall { target: -place, kick },
+            Role::Waiter { slot: 1, target: -place, look_at: Some(-Vec2::Y) },
+            Role::Waiter { slot: 2, target: -place, look_at: None },
+            Role::StopWall,
+        ];
+        assert_eq!(roles, expected);
+        turned.mirror();
+        assert_eq!(turned, before);
     }
 }

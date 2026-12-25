@@ -38,7 +38,7 @@ use record::sink::{Context, install};
 use record::store::TickRecord;
 
 use crate::guard::{self, Panic};
-use crate::modules::{self, AiInput, Modules, PerceptionDebug, RefereeInput, VisionInput};
+use crate::modules::{self, AiInput, Modules, PerceptionDebug, RefereeInput, Roles, VisionInput};
 use crate::safety::{AiTick, Sources, arbitrate};
 use crate::shell_cfg::Cfg;
 use crate::streams::{PERCEPTION_DEBUG, Source, TEAM_DEBUG};
@@ -443,6 +443,8 @@ pub struct TeamInput<'a> {
 pub struct TeamOutput {
     /// What the AI said in this tick. `None` when it did not run or panicked.
     pub commands: Option<Commands>,
+    /// The roles behind `commands`. `None` also with a stand-in, which has none.
+    pub roles: Option<Roles>,
     /// What to send. It has a command for every robot, whatever happened to the AI.
     pub arbitrated: Arbitrated,
     pub panic: Option<Panic>,
@@ -475,6 +477,7 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
         ..TickRecord::default()
     };
     out.commands = None;
+    out.roles = None;
     out.panic = None;
 
     // Orders for the other team are none for this one, as in `arbitrate`.
@@ -522,17 +525,21 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
         }
         let result = guard::run(|| {
             let _sink = install(&mut team.debug, ctx);
-            modules::think(&mut team.ai, &input, cfg, jobs, &team.arena, &mut commands);
+            modules::think(&mut team.ai, &input, cfg, jobs, &team.arena, &mut commands)
         });
         match result {
-            Ok(()) => {
+            Ok(mut roles) => {
                 // The arbiter goes by these two, so they are not left to the AI.
                 (commands.team, commands.time) = (color, now);
                 if mirror {
                     commands.mirror();
+                    if let Some(roles) = &mut roles {
+                        roles.mirror();
+                    }
                 }
                 team.good = Some((commands, manual));
                 out.commands = Some(commands);
+                out.roles = roles;
             }
             Err(panic) => {
                 team.fresh = true;
@@ -585,6 +592,9 @@ pub fn team_record(
     tick.feedback = team.feedbacks.record(rec, color, now, input.feedback);
     if let Some(commands) = &out.commands {
         rec.message(Module::Soccer as u8, color, tick.index, now, commands);
+    }
+    if let Some(roles) = &out.roles {
+        rec.message(Module::Soccer as u8, color, tick.index, now, roles);
     }
     rec.message(shell, color, tick.index, now, &out.arbitrated);
     rec.tick(tick, &mut team.debug);

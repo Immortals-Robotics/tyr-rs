@@ -85,7 +85,7 @@ use sim_net::datagrams::{self, Datagrams};
 pub use sim::adapter::{BallTruth, Event, Truth};
 
 use crate::headless::{Headless, referee_packet};
-use crate::modules::Modules;
+use crate::modules::{Modules, Roles};
 use crate::safety::{PanicCount, SharedLatch, check_at_link};
 use crate::shell_cfg::Cfg;
 use crate::streams::Source;
@@ -201,6 +201,9 @@ pub struct Run {
     /// What each team sent after the last tick, in the world frame. It reaches the simulator in the next
     /// step.
     pub commands: [Commands; 2],
+    /// The role that each team's AI gave to each robot in the last tick, with the places in it in the
+    /// world frame. `None` when the AI did not run or panicked, and for a stand-in.
+    pub roles: [Option<Roles>; 2],
     /// The time of the last tick.
     pub now: Timestamp,
     end: Timestamp,
@@ -247,6 +250,7 @@ pub fn start(scenario: &Scenario, jobs: Jobs, mut rec: Option<Producer>) -> Run 
         latch: SharedLatch::default(),
         feedback: TeamColor::BOTH.map(|team| Feedback { team, ..Feedback::default() }),
         commands: TeamColor::BOTH.map(|team| Commands { team, ..Commands::default() }),
+        roles: [None; 2],
         now: START,
         end: START + scenario.duration,
         period: scenario.cfg.shell.tick_period(),
@@ -355,6 +359,7 @@ fn tick(run: &mut Run, team: TeamColor, cfg: &Cfg) {
     if out.panic.is_some() {
         run.latch.tick_panicked(&mut run.panics[1 + i], now, safety);
     }
+    run.roles[i] = out.roles;
     run.commands[i] = check_at_link(&out.arbitrated.commands, run.latch.get(), now, safety);
 }
 

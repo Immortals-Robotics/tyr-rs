@@ -8,6 +8,7 @@ use base::ids::TeamColor;
 use base::msg::GameState;
 use base::time::Duration;
 use jobs::Jobs;
+use soccer::role::Role;
 use tyr::simdrive::{Event, RefereeOrder, Run, Scenario, events, hash, line_up, panics, start, step, truth};
 
 const YELLOW: TeamColor = TeamColor::Yellow;
@@ -26,6 +27,27 @@ fn kickoff(seed: u64) -> Scenario {
         duration: Duration::from_secs(20),
         ..Scenario::default()
     }
+}
+
+/// Prevents: a test cannot ask what the robots are there for.
+#[test]
+fn a_run_shows_the_roles() {
+    let scenario = Scenario { play: [true, false], duration: Duration::from_secs(5), ..kickoff(1) };
+    let mut run = start(&scenario, Jobs::inline(), None);
+    assert_eq!(run.roles, [None; 2]);
+    while step(&mut run) {}
+    let [Some(yellow), None] = run.roles else { panic!("{:?}", run.roles) };
+    let of = |role: fn(&Role) -> bool| yellow.robots.iter().filter(|(_, it)| role(it)).count();
+    assert_eq!((of(|it| matches!(it, Role::CircleBall { .. })), of(|it| *it == Role::Goalie)), (1, 1));
+
+    // Without a tick of the AI there are none, also not the old ones.
+    let mut run = start(&scenario, Jobs::inline(), None);
+    while run.roles[0].is_none() {
+        assert!(step(&mut run));
+    }
+    run.ai_on[0] = false;
+    assert!(step(&mut run));
+    assert_eq!(run.roles, [None; 2]);
 }
 
 /// What a run came to, for comparing two of them.

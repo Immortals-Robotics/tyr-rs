@@ -36,7 +36,7 @@ use record::recorder::{Recorder, Stats};
 use record::store::{self, ConfigPart, SegmentSize, TickRecord};
 
 use crate::headless::{Headless, Moments};
-use crate::modules::Modules;
+use crate::modules::{Modules, Roles};
 use crate::pipeline::{PacketCounts, World};
 use crate::session;
 use crate::shell_cfg::{Cfg, Teams};
@@ -516,6 +516,7 @@ impl<'r> Configs<'r> {
 struct TeamReplay<'r> {
     ticks: Ticks<'r>,
     commands: Messages<'r>,
+    roles: Messages<'r>,
     arbitrated: Messages<'r>,
     operators: Messages<'r>,
     feedbacks: Messages<'r>,
@@ -552,6 +553,7 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
             TeamReplay {
                 ticks: Ticks::new(reader, Module::Soccer, team, &mut report),
                 commands: Messages::new::<Commands>(reader, Module::Soccer, team),
+                roles: Messages::new::<Roles>(reader, Module::Soccer, team),
                 arbitrated: Messages::new::<Arbitrated>(reader, Module::Shell, team),
                 operators: Messages::new::<Operator>(reader, Module::Shell, team),
                 feedbacks: Messages::new::<Feedback>(reader, Module::Shell, team),
@@ -667,6 +669,7 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
             report.compare_panic(tick.panicked, out.panic.is_some(), place("tick"));
             if tick.panicked == out.panic.is_some() {
                 report.compare(team.commands.get(tick.index), out.commands.as_ref(), place("Commands"));
+                report.compare(team.roles.get(tick.index), out.roles.as_ref(), place("Roles"));
             }
             report.compare(team.arbitrated.get(tick.index), Some(&out.arbitrated), place("Arbitrated"));
         }
