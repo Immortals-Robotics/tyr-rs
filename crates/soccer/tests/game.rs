@@ -302,6 +302,19 @@ fn a_world_that_was_not_turned_halts_everyone() {
 }
 
 #[test]
+fn commands_are_planned_for_when_they_take_effect() {
+    let mut sim = Sim::new(5, 6, 6);
+    sim.cfg.prediction = Duration::from_millis(125);
+    sim.game(GameState::Running);
+    // The world's time is the tick's here, so the loop is the prediction and the wait.
+    let waited = Duration::from_millis(7);
+    sim.arrival = Some(sim.world.time - waited);
+    sim.run(&mut Jobs::inline(), &mut Output::default());
+    let planned_for = sim.state.sent[1].newest().map(|sent| sent.from);
+    assert_eq!(planned_for, Some(sim.world.time + sim.cfg.prediction + waited));
+}
+
+#[test]
 fn every_robot_on_the_field_gets_one_role_and_no_role_is_given_twice() {
     let target = Vec2::new(-2000.0, 1500.0);
     let states = [

@@ -39,10 +39,12 @@ section "Open questions" at the end lists what looks doubtful in C# and was kept
 - What C# does: ticks on each vision frame and predicts to `VisionTime +
   VisionPredictionTime`.
 - What Rust does: ticks at a fixed 100 Hz on the newest world. The target time is
-  `world.time + cfg.prediction + (time this frame has waited)`, so a frame that is used for
-  a second tick is predicted further. The history of sent commands is part of
+  `world.time + cfg.prediction + (time this frame has waited)`. A frame waits from its
+  arrival (`Input::world_arrival`) to the tick, so one that arrives between two ticks or is
+  used for a second tick is predicted further. The history of sent commands is part of
   `soccer::State`.
-- Test: `soccer::predict::tests::a_frame_that_is_used_again_has_waited`
+- Test: `soccer::predict::tests::a_frame_waits_from_its_arrival_on`,
+  `the_prediction_is_where_the_robot_will_be_however_often_frames_come`
 - Parity: positions differ by what the robot moves within a tick.
 
 ### Roles are compared by what they are, not by their parameters
@@ -1128,10 +1130,6 @@ Kept as in TyrSharp, for the team to decide. None blocks the port.
   allows 6.5 m/s, so the shell's limit shortens it.
 - **Our kickoff with few robots.** The kick goes to the first receiver's place on the
   wing, also when there are too few robots for anyone to wait there.
-- **Prediction with frames that do not line up with the ticks.** A frame can arrive up to a
-  tick before the tick that first uses it, and the AI cannot tell how long, so the
-  predicted position is off by up to that much travel (20 mm at 2 m/s and 100 Hz). The
-  frame's arrival time in the tick's input would remove it.
 - **A restart with an opponent at the ball.** The kicker circles at 244 mm and waits for
   room. An opponent that stands there (against the rules) blocks it until the referee acts.
 - **Two margins to our penalty area.** `know.receive.penalty_area_margin` is 110 mm and

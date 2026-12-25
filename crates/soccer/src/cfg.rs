@@ -11,7 +11,8 @@ use crate::{know, script, skills, tactics};
 pub struct Config {
     pub nav: nav::Config,
     /// How far ahead of the newest vision frame the AI plans: the time from a camera frame to
-    /// the moment a command made from it moves the robot
+    /// the moment a command made from it moves the robot, without the time the frame waits for
+    /// a tick
     #[config(default = Duration::from_millis(125), range = Duration::ZERO..=Duration::from_millis(500))]
     pub prediction: Duration,
     /// What leaving a required role empty costs in the role assignment, per unit of the
