@@ -321,6 +321,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
+name = "nav"
+version = "0.1.0"
+dependencies = [
+ "base",
+ "config",
+ "jobs",
+ "record",
+ "testkit",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -581,6 +592,18 @@ name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
+name = "soccer"
+version = "0.1.0"
+dependencies = [
+ "base",
+ "config",
+ "jobs",
+ "nav",
+ "record",
+ "testkit",
+]
 
 [[package]]
 name = "socket2"

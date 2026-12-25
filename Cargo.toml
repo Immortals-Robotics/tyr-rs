@@ -20,6 +20,7 @@ proto = { path = "crates/proto" }
 jobs = { path = "crates/jobs" }
 testkit = { path = "crates/testkit" }
 io = { path = "crates/io" }
+nav = { path = "crates/nav" }
 sim = { path = "crates/sim" }
 sim-net = { path = "crates/sim-net" }
 
