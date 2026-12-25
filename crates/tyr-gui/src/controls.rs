@@ -110,7 +110,7 @@ pub fn bar(ui: &mut Ui, stack: &Stack<'_>, port: Option<u16>, problem: &str) {
 /// It is there, empty, also when there is nothing to say, so that what it says does not push
 /// the panes down under a pointer that was about to click.
 pub fn state_row(ui: &mut Ui, stack: &mut Stack<'_>, problem: Option<&str>) {
-    let height = ui.spacing().interact_size.y + 8.0;
+    let height = ui.spacing().interact_size.y + 6.0;
     ui.allocate_ui_with_layout(
         egui::vec2(ui.available_width(), height),
         egui::Layout::left_to_right(egui::Align::Center),
@@ -139,6 +139,11 @@ pub fn state_row(ui: &mut Ui, stack: &mut Stack<'_>, problem: Option<&str>) {
             }
             if let Some(problem) = problem {
                 ui.colored_label(ui.visuals().error_fg_color, problem);
+            } else if stack.connected
+                && stack.held.orders.is_empty()
+                && stack.status.is_some_and(|s| s.stop.is_none())
+            {
+                ui.weak("No stop is set and no robot is held by hand. Esc stops every robot.");
             }
         },
     );

@@ -20,16 +20,22 @@ cargo fmt --all
 packages are needed: no `protoc`, no C libraries, no CMake. Rust itself needs a linker: the
 MSVC Build Tools on Windows, the Xcode command line tools on macOS, `cc` on Linux.
 
-## The viewer
+## The GUI
 
 ```sh
-cargo run -p tyr-gui                # lists the sessions in ./sessions
+cargo run -p tyr-gui                # lists the sessions in ./sessions, and finds a running stack
 cargo run -p tyr-gui -- PATH        # a session, or a directory of sessions
-cargo run -p tyr-gui -- --demo      # a made-up session that keeps growing
+cargo run -p tyr-gui -- --port N    # the control port of the stack, when it is not 5680
+cargo run -p tyr-gui -- --demo      # a made-up session that keeps growing, and a made-up stack
 ```
 
 It shows what a stack recorded, while it runs or afterwards: field, timeline, plots, logs,
-configuration and messages, all at one time cursor. It needs OpenGL 3.3 or OpenGL ES 3.0.
+configuration, robots and messages, all at one time cursor. When a stack runs on the same
+machine it connects to it, opens the session it records, and offers the controls: the
+emergency stop (also Esc) and re-arm, each team's AI switch, robots taken by hand or on the
+bench, config edits that are saved only on request, and debug call sites switched on and
+off. It is a separate program: closing it or a crash in it lets go of the robots it held and
+leaves the rest playing. It needs OpenGL 3.3 or OpenGL ES 3.0.
 On Linux the window libraries are loaded at run time, as on any desktop: Wayland, or X11
 with `libxkbcommon-x11`.
 
@@ -46,7 +52,7 @@ with `libxkbcommon-x11`.
 | `io` | sockets, wire-to-internal conversion, robot link, league log reader |
 | `testkit` | allocation counter, benchmark harness, float comparison |
 | `tyr` | the stack binary: drivers, thread wiring, command line |
-| `tyr-gui` | the viewer: a separate program that reads a recording, live or finished |
+| `tyr-gui` | the GUI: a separate program that reads a recording, live or finished, and controls a running stack |
 
 The module crates (`vision`, `referee`, `nav`, `soccer`) come next. The design is in the architecture document linked from `CLAUDE.md`, and every
 difference from TyrSharp is listed in `docs/divergences/`.

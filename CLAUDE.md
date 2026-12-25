@@ -23,7 +23,7 @@ cargo test                                # all tests
 cargo test -p base angle                  # one crate, tests matching "angle"
 cargo clippy --workspace --all-targets    # CI fails on any warning
 cargo fmt --all
-cargo run -p tyr-gui -- --demo            # the viewer on a made-up live session
+cargo run -p tyr-gui -- --demo            # the GUI on a made-up live session and stack
 BLESS=1 cargo test -p proto --test drift  # regenerate the committed protobuf code
 ```
 
@@ -71,6 +71,8 @@ recording, recorded time) and the in-process simulator (virtual time).
 stack. It is not part of the deterministic stack, so it uses std maths, threads and clocks
 freely, and the no-allocation rule does not apply to it. Shared widgets are plain functions
 in `tyr_gui::widgets`; a pane is a `State` struct and `ui`, `save` and `load` functions.
+Only `tyr_gui::link` touches the control socket: a pane sends through `Cx::stack`, and a
+control that acts on what the screen shows is enabled only while `Cx::stack.live`.
 `docs/divergences/gui.md` lists how it differs from the TyrSharp GUI.
 
 ## Conventions

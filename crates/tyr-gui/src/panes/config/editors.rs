@@ -139,7 +139,7 @@ pub(super) fn editor(
                 }
             }
             let inner = with_kind(entry, item);
-            let hint = "none. Type a value and press Enter";
+            let hint = "none (type a value)";
             Some(edited.and(text(ui, "", hint, |_| Ok(()), value, |text| typed(&inner, text))))
         }
         Kind::Optional(item) => {

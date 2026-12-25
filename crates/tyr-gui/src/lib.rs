@@ -1,15 +1,20 @@
-//! The viewer of the Immortals stack.
+//! The GUI of the Immortals stack.
 //!
 //! It is to the stack what a profiler's viewer is to a game: a separate process that reads
 //! the recording the stack writes, live or finished, and shows it. It links no module crate.
 //! Everything it knows about the world it decodes from the recording by the schema stored
 //! there, so an old recording stays readable and a crash here cannot touch the robots.
 //!
+//! What it tells a running stack goes over the stack's control socket, and what the stack
+//! made of it comes back through the recording like everything else.
+//!
 //! - [`source`] opens a session and indexes it on a worker thread ([`index`]).
 //! - [`transport`] is the one time cursor; every pane shows the session at that moment.
+//! - [`link`] is the connection to the stack; [`controls`] is what the window always shows
+//!   of it: the emergency stop, the teams' switches, the robots held by hand.
 //! - [`ops`] is what the shell recorded about people and robots: owners, halts, reports.
 //! - [`panes`] are the docked views; [`widgets`] is what they share.
-//! - [`demo`] writes a made-up session, for trying the viewer without a stack.
+//! - [`demo`] writes a made-up session and plays a stack, for trying the GUI without one.
 //!
 //! Unlike the rest of the workspace this crate calls the maths functions of `f32` and `f64`
 //! directly: nothing it computes is replayed or compared across machines.

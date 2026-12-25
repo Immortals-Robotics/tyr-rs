@@ -4,10 +4,10 @@
 ported from it. All entries are design changes. The audit has the findings behind them; the
 TyrSharp paths are at commit 568d84c.
 
-This file covers the viewer: field, timeline, plots, logs, call-site filter, config view,
-message inspector and the list of sessions. The controls that act on a running stack
-(manual control, config edits, stop and re-arm, the bench tool) add their entries when they
-are built.
+The first part covers the viewer: field, timeline, plots, logs, call-site filter, config
+view, message inspector and the list of sessions. The second covers the controls that act
+on a running stack: stop and re-arm, the teams' AI switches, control by hand, the bench
+tool, config edits and call-site switches.
 
 ### A separate process that only reads
 - Kind: design
@@ -120,7 +120,63 @@ are built.
   directories the viewer removes are the made-up sessions that its own `--demo` wrote into
   the temp directory.
 
+## Controls of a running stack
+
+### A stop that latches, and wins
+- Kind: design
+- TyrSharp: `Gui/Views/RobotDebugView.cs:412-422`
+- What C# does: the halt of the bench window is undone by the next stick movement, and the
+  AI's next command replaces it. Manual mode never looks at the referee.
+- What Rust does: STOP is always on the screen and on Esc, acts on the stack that runs now
+  whatever the screen shows, and stays set until the Re-arm button names that very stop.
+  No pane can lift it. Esc that leaves a text field or a menu is not a stop. The stop, the
+  held robots and the refusals have places that are always there or lie over the panes, so
+  that none of them moves a control under a click.
+
+### One owner per robot, shown
+- Kind: design
+- TyrSharp: `Gui/Views/ManualControlView.cs`, `Gui/Views/RobotDebugView.cs`
+- What C# does: manual mode halts every other robot of the team without saying so, the
+  bench window sends to the robot beside the AI over a socket of its own, and no window
+  shows who commands a robot.
+- What Rust does: a robot is taken from the AI one at a time, by an order (the AI's skills
+  carry it out) or on the bench (a raw command, no vision needed); the rest play on. Both go
+  through the stack's arbiter. The Robots pane shows for every robot who owns it and, when
+  it halts although its owner did not ask for that, why. It reads this from the recording,
+  so a replay shows it too.
+
+### Held robots need a window that is drawn
+- Kind: design
+- TyrSharp: `Gui/Views/RobotDebugView.cs`
+- What C# does: commands are sent from the window's draw code, so hiding the tab stops them
+  with no final halt, and selecting another robot hands it the current velocity.
+- What Rust does: the window says in every frame what it holds, a thread repeats that to the
+  stack, and orders that were not renewed for 150 ms are not repeated. A window that hangs,
+  is hidden or is closed lets go, and the stack halts those robots; they do not return to
+  the AI by themselves. Orders belong to one connection: a stack that restarts is not handed
+  what the one before held. An edited order does nothing until Send. The bench command is
+  built from the input of the frame: keys and the kick button act only while they are held
+  down and the pane has the focus, and a bench robot that is not tended is halted until that
+  halt is released. Command state is per robot.
+
+### Controls act on what is shown only when that is now
+- Kind: design
+- What C# does: config edits, manual control and the bench act on the live stack while the
+  windows around them show a replay.
+- What Rust does: a control that acts on what the screen shows (a point of the field, a
+  displayed config value, a call site) is enabled only while the session on the screen is
+  the one the connected stack records and the cursor follows it. Otherwise it is greyed out
+  and says why. The stop and the teams' AI switches work whatever is shown.
+
 ## Known limits
+
+- The controls need a stack that records: without a recording the screen cannot show what
+  the stack does, and only the stop and the AI switches are offered.
+- The stack does not record which config edits wait for a save, nor which call sites were
+  switched. The config pane works the first out from the recorded changes (a reset that
+  waits for a save is not seen), and the filter pane shows what this window sent.
+- No gamepad yet, and the game controller and the simulator are not started from the GUI.
+- Not tried with real robots, a radio, real vision or a real referee.
 
 - The index of plots and logs is built by walking every tick once and is kept in memory, so
   it grows with the session: about 300 MB for an hour of the demo's four streams (1.35

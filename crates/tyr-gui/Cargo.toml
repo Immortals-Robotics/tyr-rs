@@ -1,6 +1,6 @@
 [package]
 name = "tyr-gui"
-description = "The viewer: reads a recording, live or finished, and shows field, timeline, plots, logs and config"
+description = "The GUI: shows a recording, live or finished, and controls a running stack over its control socket"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
