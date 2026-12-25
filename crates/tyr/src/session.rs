@@ -1,4 +1,4 @@
-//! Starting a recording.
+//! Starting a recording, and the configuration in it.
 
 use std::fs;
 use std::io;
@@ -12,7 +12,7 @@ use record::sessions::{Pruned, prune};
 use record::store::{ConfigPart, Error, SegmentSize, Writer};
 
 use crate::os::{self, Priority};
-use crate::shell_cfg::{Live, RecordingCfg};
+use crate::shell_cfg::{Cfg, Live, RecordingCfg};
 
 /// Written to the session as the build that made it.
 const BUILD: &str = concat!("tyr ", env!("CARGO_PKG_VERSION"));
@@ -27,11 +27,9 @@ pub struct Session<const N: usize> {
     pub pruned: io::Result<Pruned>,
 }
 
-/// Creates a session in `root`, named by its start, with the configuration in it, and starts
-/// the recorder thread. Old sessions beyond the limits of `cfg` are deleted first.
-///
-/// The recorder thread has low priority. The configuration is written under the version that
-/// `live` has now; the driver records later changes with [`changes_toml`].
+/// Starts the recording of a live run: deletes old sessions in `root` beyond the limits of `cfg`,
+/// then does what [`begin`] does, with the configuration that `live` has in force. The driver
+/// records later changes with [`record_config`].
 pub fn start<const N: usize>(
     root: &Path,
     cfg: &RecordingCfg,
@@ -44,26 +42,55 @@ pub fn start<const N: usize>(
     // Leaves room for the new one.
     let keep = cfg.max_sessions.saturating_sub(1) as usize;
     let pruned = prune(root, keep, u64::from(cfg.max_size) * 1_000_000_000);
+    let session = begin(root, &live.store().running(), live.version(), now, now, rooms, size)?;
+    Ok(Session { pruned, ..session })
+}
 
-    let mut writer = create(root, now, size)?;
-    let (store, version) = (live.store(), live.version());
-    writer.config(ConfigPart::Schema, version, now, schema_toml(store.schema()).as_bytes())?;
-    writer.config(ConfigPart::Values, version, now, store.text().as_bytes())?;
+/// Creates a session in `root`, named by its creation, with `cfg` in it as `version`, and
+/// starts the recorder thread, which has low priority. Deletes nothing.
+///
+/// `created` is the wall clock's time and `started` the first time on the clock of the run,
+/// which differ in a replay and a simulation.
+pub fn begin<const N: usize>(
+    root: &Path,
+    cfg: &Cfg,
+    version: u64,
+    created: Timestamp,
+    started: Timestamp,
+    rooms: [Room; N],
+    size: SegmentSize,
+) -> Result<Session<N>, Error> {
+    let mut writer = create(root, created, started, size)?;
+    writer.config(ConfigPart::Schema, version, started, schema_toml(&config::schema::<Cfg>()).as_bytes())?;
+    writer.config(ConfigPart::Values, version, started, config::to_text(cfg).as_bytes())?;
     let dir = writer.dir().to_path_buf();
     // A recorder at normal priority is still a recorder, and there is nobody to tell here.
     let (recorder, producers) = recorder::start(writer, rooms, || _ = os::set_priority(Priority::Low))?;
-    Ok(Session { dir, recorder, producers, pruned })
+    Ok(Session { dir, recorder, producers, pruned: Ok(Pruned::default()) })
+}
+
+/// Records that `cfg` is in force as `version` from `now` on. The thread that publishes a
+/// configuration calls it for every version, with the value it published
+/// (`Store::running`, not `Store::value`) and the [`Room`] of
+/// [`CONFIG_ROOM`](crate::streams::CONFIG_ROOM).
+///
+/// The values are written in full, for replay, and `changes` beside them, for people.
+pub fn record_config(rec: &mut Producer, version: u64, now: Timestamp, cfg: &Cfg, changes: &[Change]) {
+    rec.config(ConfigPart::Values, version, now, config::to_text(cfg).as_bytes());
+    if !changes.is_empty() {
+        rec.config(ConfigPart::Change, version, now, changes_toml(changes).as_bytes());
+    }
 }
 
 /// The most sessions that can begin in one second.
 const MAX_IN_ONE_SECOND: u32 = 100;
 
 /// The name says when the session began; a second one in the same second gets a number.
-fn create(root: &Path, now: Timestamp, size: SegmentSize) -> Result<Writer, Error> {
-    let name = dir_name(now);
+fn create(root: &Path, created: Timestamp, started: Timestamp, size: SegmentSize) -> Result<Writer, Error> {
+    let name = dir_name(created);
     for number in 1..=MAX_IN_ONE_SECOND {
         let dir = if number == 1 { root.join(&name) } else { root.join(format!("{name}-{number}")) };
-        match Writer::create(&dir, now, now, BUILD, size) {
+        match Writer::create(&dir, created, started, BUILD, size) {
             Err(Error::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {}
             result => return result,
         }

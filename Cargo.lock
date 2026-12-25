@@ -654,6 +654,7 @@ dependencies = [
  "base",
  "bumpalo",
  "config",
+ "flate2",
  "io",
  "jobs",
  "libc",
