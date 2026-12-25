@@ -41,7 +41,7 @@ pub trait Record: Sized {
     const SIZE: usize;
     const DESC: &'static TypeDesc;
     /// A hash of the size and alignment in memory. The derive folds in the `MEM` of every
-    /// field.
+    /// field, and the containers here that of their element.
     const MEM: u64 = mem_of::<Self>();
 
     /// Writes the value into `out`, which must be exactly [`Self::SIZE`] bytes.
@@ -174,6 +174,14 @@ pub const fn mem_of<T>() -> u64 {
     hash.finish()
 }
 
+/// The `MEM` of a container of `T`. A change inside `T` can leave every size around it alone.
+const fn mem_around<Container, T: Record>() -> u64 {
+    let mut hash = Fnv::new();
+    hash.write(&mem_of::<Container>().to_le_bytes());
+    hash.write(&T::MEM.to_le_bytes());
+    hash.finish()
+}
+
 /// Whether a value of `T` in memory can be used by code from another build: [`layout_hash`]
 /// and [`Record::MEM`] together.
 ///
@@ -232,6 +240,7 @@ fn slot<T: Record>(index: usize) -> core::ops::Range<usize> {
 
 impl<T: Record, const N: usize> Record for [T; N] {
     const SIZE: usize = T::SIZE * N;
+    const MEM: u64 = mem_around::<Self, T>();
     const DESC: &'static TypeDesc =
         &TypeDesc { name: "array", size: T::SIZE * N, kind: Kind::Array { elem: T::DESC, len: N } };
     fn write(&self, out: &mut [u8]) {
@@ -257,6 +266,7 @@ impl<T: Record, const N: usize> Record for [T; N] {
 
 impl<T: Record> Record for Option<T> {
     const SIZE: usize = 1 + T::SIZE;
+    const MEM: u64 = mem_around::<Self, T>();
     const DESC: &'static TypeDesc =
         &TypeDesc { name: "Option", size: 1 + T::SIZE, kind: Kind::Option(T::DESC) };
     fn write(&self, out: &mut [u8]) {
@@ -284,6 +294,7 @@ macro_rules! counted {
     ($ty:ident) => {
         impl<T: Record + Copy + Default, const N: usize> Record for $ty<T, N> {
             const SIZE: usize = 4 + T::SIZE * N;
+            const MEM: u64 = mem_around::<Self, T>();
             const DESC: &'static TypeDesc = &TypeDesc {
                 name: stringify!($ty),
                 size: 4 + T::SIZE * N,
@@ -343,6 +354,7 @@ impl<const N: usize> Record for FixedStr<N> {
 
 impl<T: Record + Copy + Default> Record for RobotArray<T> {
     const SIZE: usize = 2 + T::SIZE * MAX_ROBOTS;
+    const MEM: u64 = mem_around::<Self, T>();
     const DESC: &'static TypeDesc = &TypeDesc {
         name: "RobotArray",
         size: 2 + T::SIZE * MAX_ROBOTS,

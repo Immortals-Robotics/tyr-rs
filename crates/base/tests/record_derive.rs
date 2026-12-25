@@ -1,7 +1,9 @@
 //! `#[derive(Record)]` against the encoding that `base::schema` describes.
 
 use base::schema::{FieldDesc, Kind, TypeDesc, layout_hash, state_hash, to_bytes};
-use base::{Angle, Duration, FixedStr, FixedVec, Record, RobotArray, RobotId, TeamColor, Timestamp, Vec2};
+use base::{
+    Angle, Duration, FixedStr, FixedVec, Record, Ring, RobotArray, RobotId, TeamColor, Timestamp, Vec2,
+};
 
 /// Encodes, checks that every byte is written and that the description agrees with the
 /// size, decodes, and returns the bytes.
@@ -295,10 +297,10 @@ fn state_hash_sees_the_layout_in_memory() {
 fn state_hash_sees_a_change_that_padding_hides() {
     macro_rules! hashes_around {
         ($repr:meta) => {{
-            #[derive(Record)]
+            #[derive(Record, Clone, Copy, Default)]
             #[$repr]
             struct Inner(u8);
-            #[derive(Record)]
+            #[derive(Record, Clone, Copy, Default)]
             #[allow(dead_code)]
             #[repr(C)]
             struct InStruct {
@@ -315,13 +317,22 @@ fn state_hash_sees_a_change_that_padding_hides() {
             assert_eq!((size_of::<InStruct>(), size_of::<InEnum>()), (16, 24));
             (
                 [layout_hash(InStruct::DESC), layout_hash(InEnum::DESC)],
-                [state_hash::<InStruct>(), state_hash::<InEnum>()],
+                [
+                    state_hash::<InStruct>(),
+                    state_hash::<InEnum>(),
+                    state_hash::<[InStruct; 2]>(),
+                    state_hash::<Option<InStruct>>(),
+                    state_hash::<FixedVec<InStruct, 2>>(),
+                    state_hash::<Ring<InStruct, 2>>(),
+                    state_hash::<RobotArray<InStruct>>(),
+                ],
             )
         }};
     }
     let (layout, state) = hashes_around!(repr(C));
     let (aligned_layout, aligned_state) = hashes_around!(repr(C, align(4)));
     assert_eq!(layout, aligned_layout);
-    assert_ne!(state[0], aligned_state[0]);
-    assert_ne!(state[1], aligned_state[1]);
+    for (index, (a, b)) in state.iter().zip(&aligned_state).enumerate() {
+        assert_ne!(a, b, "type {index}");
+    }
 }
