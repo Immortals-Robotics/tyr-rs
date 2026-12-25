@@ -249,7 +249,7 @@ impl Stack {
     /// Carries out what the control socket has brought.
     pub fn poll(&mut self, now: Timestamp) {
         let Some(mut server) = self.server.take() else { return };
-        server.poll(now, |request| self.handle(request, now));
+        server.poll(now, |_, request| self.handle(request, now));
         self.server = Some(server);
     }
 
@@ -257,11 +257,18 @@ impl Stack {
         let changes = match request {
             Request::Status => return Reply::Status { status: self.status(now) },
             Request::Stop => {
-                self.stop.get_or_insert(Stop { reason: StopReason::Operator, time: now });
+                // A stop that is asked for again is a newer stop: a re-arm that was decided
+                // before it does not lift it.
+                let reason = self.stop.map_or(StopReason::Operator, |stop| stop.reason);
+                self.stop = Some(Stop { reason, time: now });
                 vec![]
             }
-            Request::Rearm => {
-                self.stop = None;
+            Request::Rearm { stop } => {
+                match self.stop {
+                    Some(set) if set.time == *stop => self.stop = None,
+                    Some(_) => return refused("the stop was set again after the one that this lifts"),
+                    None => return refused("no stop is set"),
+                }
                 vec![]
             }
             Request::Manual { manual } => {
@@ -326,7 +333,7 @@ impl Stack {
         Status {
             time: now,
             session: FixedStr::from_str_truncated(&self.session),
-            stopped: self.stop.is_some(),
+            stop: self.stop.map(|stop| stop.time),
             teams: self.run,
             config_version: self.config_version,
             config_pending: self.store.pending().len() as u32,
@@ -459,7 +466,12 @@ mod tests {
         stack.handle(&Request::Stop, NOW);
         assert_eq!(rule(&stack, blue, three, running, 10).1, Some(HaltCause::Stopped));
         assert_eq!(rule(&stack, yellow, four, running, 10).1, Some(HaltCause::Stopped));
-        stack.handle(&Request::Rearm, NOW);
+        let later = NOW + Duration::from_millis(5);
+        stack.handle(&Request::Stop, later);
+        let stale = stack.handle(&Request::Rearm { stop: NOW }, later);
+        assert!(matches!(stale, Reply::Refused { .. }), "a re-arm from before the second stop: {stale:?}");
+        assert_eq!(rule(&stack, yellow, four, running, 10).1, Some(HaltCause::Stopped));
+        assert_eq!(stack.handle(&Request::Rearm { stop: later }, later), Reply::Done);
         assert_eq!(rule(&stack, yellow, four, running, 10).1, None);
     }
 }

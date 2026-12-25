@@ -101,7 +101,7 @@ pub fn bar(ui: &mut Ui, stack: &Stack<'_>, port: Option<u16>, problem: &str) {
 
 /// The rows below the menu that are there only when something needs saying.
 pub fn banners(ui: &mut Ui, stack: &mut Stack<'_>, notices: &mut Notices) {
-    if stack.status.is_some_and(|status| status.stopped) {
+    if let Some(stop) = stack.status.and_then(|status| status.stop) {
         egui::Frame::new().fill(STOP).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("EMERGENCY STOP").strong().color(Color32::WHITE));
@@ -109,7 +109,8 @@ pub fn banners(ui: &mut Ui, stack: &mut Stack<'_>, notices: &mut Notices) {
                     RichText::new("Every robot is halted until the stop is lifted.").color(Color32::WHITE),
                 );
                 if ui.button("Re-arm").on_hover_text("Lifts the emergency stop").clicked() {
-                    stack.send(Request::Rearm);
+                    // It names the stop that is on the screen. One that was set since stays.
+                    stack.send(Request::Rearm { stop });
                 }
                 // The band goes from edge to edge.
                 ui.allocate_space(egui::vec2(ui.available_width(), 0.0));

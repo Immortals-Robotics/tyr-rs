@@ -257,7 +257,7 @@ fn kick_edit(ui: &mut Ui, kick: &mut KickDraft) {
 
 fn bench(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, robot: Robot, pane: Rect, off: Option<&str>) {
     let stopped =
-        cx.stack.status.is_some_and(|status| status.stopped) || cx.ops[robot.0.index()].stop.is_some();
+        cx.stack.status.is_some_and(|status| status.stop.is_some()) || cx.ops[robot.0.index()].stop.is_some();
     let focused = ui.input(|input| input.focused);
     // Without all of these the robot is not tended, and so halted at the end of the frame.
     let tended = off.is_none() && focused && !stopped;

@@ -93,7 +93,7 @@ impl Desk {
                 ops[1].robots[4] = RobotOps::default();
             }
             let status = Status {
-                stopped: self.stopped,
+                stop: self.stopped.then_some(base::Timestamp::from_nanos(1)),
                 session: base::containers::FixedStr::from_str_truncated("somewhere"),
                 ..Status::default()
             };

@@ -130,7 +130,7 @@ pub fn describe(request: &Request) -> String {
     match request {
         Request::Status => "status".into(),
         Request::Stop => "stop".into(),
-        Request::Rearm => "re-arm".into(),
+        Request::Rearm { .. } => "re-arm".into(),
         Request::Manual { .. } => "orders by hand".into(),
         Request::Team { team, run } => format!("switch the AI of {team} {}", if *run { "on" } else { "off" }),
         Request::ConfigSet { path, value } => format!("set {} = {}", path.as_str(), value.as_str()),
@@ -337,13 +337,13 @@ mod tests {
             let until = Instant::now() + time;
             while Instant::now() < until {
                 let (asked, refuse) = (&mut self.asked, self.refuse_config);
-                self.server.poll(Timestamp::from_nanos(0), |request| {
+                self.server.poll(Timestamp::from_nanos(0), |_, request| {
                     if !matches!(request, Request::Status) {
                         asked.push(*request);
                     }
                     match request {
                         Request::Status => {
-                            Reply::Status { status: Status { stopped: true, ..Status::default() } }
+                            Reply::Status { status: Status { config_version: 7, ..Status::default() } }
                         }
                         Request::ConfigSet { .. } if refuse => {
                             Reply::Refused { why: FixedStr::from_str_truncated("out of range") }
@@ -383,7 +383,7 @@ mod tests {
         assert!(stack.serve(LONG, |_| link.view().status.is_some()));
         let view = link.view();
         assert!(view.connected && view.problem.is_empty());
-        assert!(view.status.unwrap().stopped);
+        assert_eq!(view.status.unwrap().config_version, 7);
     }
 
     #[test]
@@ -391,11 +391,15 @@ mod tests {
         let mut stack = Stack::new();
         let link = Link::start(stack.server.local_port(), || {}).unwrap();
         assert!(stack.serve(LONG, |_| link.view().connected));
-        link.send(Request::Stop);
-        link.send(Request::Team { team: TeamColor::Yellow, run: false });
+        // Not a stop: the server hands that one over twice, ahead of its turn and in it.
+        let orders = [
+            Request::Team { team: TeamColor::Yellow, run: false },
+            Request::Rearm { stop: Timestamp::from_nanos(3) },
+        ];
+        orders.iter().for_each(|order| link.send(*order));
         assert!(stack.serve(LONG, |asked| asked.len() == 2));
         stack.serve(Duration::from_millis(100), |_| false);
-        assert_eq!(stack.asked, [Request::Stop, Request::Team { team: TeamColor::Yellow, run: false }]);
+        assert_eq!(stack.asked, orders);
         assert_eq!(link.take_refusals(), []);
     }
 
@@ -463,7 +467,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!link.view().connected);
-        link.send(Request::Rearm);
+        link.send(Request::Rearm { stop: Timestamp::from_nanos(1) });
         let mut refusals = vec![];
         while refusals.is_empty() && Instant::now() < until {
             refusals.extend(link.take_refusals());
