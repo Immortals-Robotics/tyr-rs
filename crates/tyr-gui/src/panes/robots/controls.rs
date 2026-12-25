@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use base::containers::FixedStr;
 use base::msg::ManualOrder;
-use base::msg::control::Request;
+use base::msg::control::{Holder, Request};
 use base::{Angle, Vec2};
 use egui::{Button, Color32, ComboBox, DragValue, Id, Key, Rect, RichText, Sense, Ui, UiBuilder};
 
@@ -104,13 +104,20 @@ fn ownership(
                     ui.add_enabled(why_not.is_none(), Button::new(text).selected(on)).on_hover_text(hint);
                 response.on_disabled_hover_text(why_not.unwrap_or_default()).clicked() && !closes_list
             };
-        // And taking any robot would give those back that are held elsewhere.
+        // And whoever is held elsewhere comes first.
         let elsewhere = (!cx.stack.elsewhere.is_empty()).then(|| {
-            format!(
-                "{} are held by hand, and not by this window. Take them over or give them back first, \
-                 in the top row: the stack would give them back to the AI for this robot.",
-                crate::controls::names(cx.stack.elsewhere.iter().copied())
-            )
+            let robots = crate::controls::names(cx.stack.elsewhere.iter().copied());
+            if cx.stack.holder == Some(Holder::Other) {
+                format!(
+                    "Another window commands {robots} by hand. No robot can be taken here until it gives \
+                     them back, is closed or stops answering."
+                )
+            } else {
+                format!(
+                    "Held by hand, and not by this window: {robots}. Take them over or give them back \
+                     first, in the top row."
+                )
+            }
         });
         let take = off.or(other.as_deref()).or(elsewhere.as_deref());
         let hint = "Take it from the AI. It stands still until it gets an order.";
@@ -133,8 +140,12 @@ fn ownership(
             (None, Some(cause)) => RichText::new(format!("does not move: {}", ops::halt_reason(cause)))
                 .color(ui.visuals().error_fg_color),
             (None, None) if held_elsewhere => {
-                RichText::new("held by hand, but not by this window: Take over, in the top row")
-                    .color(ui.visuals().warn_fg_color)
+                let why = if cx.stack.holder == Some(Holder::Other) {
+                    "another window commands it by hand"
+                } else {
+                    "held by hand, but not by this window: Take over, in the top row"
+                };
+                RichText::new(why).color(ui.visuals().warn_fg_color)
             }
             (None, None) => return,
         };

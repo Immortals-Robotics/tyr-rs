@@ -1,4 +1,5 @@
-//! A recorded session for a test, in a directory that is gone when the test is over.
+//! What tests share: a recorded session in a directory that is gone when the test is over, and
+//! the texts that a frame drew.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,6 +41,23 @@ impl Drop for TempDir {
         // A test may have removed it already, or never made it.
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Every text that was drawn, and where.
+pub(crate) fn texts(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+    fn note(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let rect = text.galley.rect.translate(text.pos.to_vec2());
+                out.push((text.galley.text().to_string(), rect));
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| note(shape, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    output.shapes.iter().for_each(|clipped| note(&clipped.shape, &mut out));
+    out
 }
 
 /// A recorded session, opened.

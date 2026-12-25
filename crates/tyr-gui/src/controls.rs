@@ -13,8 +13,7 @@
 
 use std::time::{Duration, Instant};
 
-use base::msg::Manual;
-use base::msg::control::Request;
+use base::msg::control::{Holder, Request};
 use base::{TeamColor, Timestamp};
 use egui::{Button, Color32, Key, Modifiers, RichText, Ui};
 
@@ -324,20 +323,27 @@ pub fn names(robots: impl Iterator<Item = Robot>) -> String {
 }
 
 /// Why the robots held elsewhere cannot be taken over, if they cannot.
-pub fn why_not_taken(held: &Manual, elsewhere: &[Robot]) -> Option<&'static str> {
-    let Some((team, _)) = elsewhere.first() else { return Some("No robot is held outside this window") };
-    if elsewhere.iter().any(|(other, _)| other != team) {
-        Some("Robots of both teams are shown as held, and only one team can be: give all back")
-    } else if !held.orders.is_empty() && held.team != *team {
+fn why_not_taken(stack: &Stack<'_>) -> Option<&'static str> {
+    let Some((team, _)) = stack.elsewhere.first() else {
+        return Some("No robot is held outside this window");
+    };
+    if stack.holder == Some(Holder::Other) {
+        Some(OTHER_HOLDS)
+    } else if !stack.held.orders.is_empty() && stack.held.team != *team {
         Some("This window holds robots of the other team: give all back")
+    } else if !stack.live {
+        Some(
+            "The screen does not show what this stack does now, so where the robots stand is not known. Open \
+             its session and press L to follow it. A stack that does not record cannot be followed, and \
+             then they can only be given back.",
+        )
     } else {
         None
     }
 }
 
-const NOT_LIVE: &str = "The recording says which robots are held elsewhere, and the screen does not show \
-                        what the stack records now. Open its session and press L to follow it. A stack that \
-                        does not record cannot be followed.";
+const OTHER_HOLDS: &str = "Another window commands them by hand. They can be taken over or given back here \
+                           once it is closed or stops answering.";
 
 /// The part for the robots held by hand. Returns the places of the button that gives them
 /// back and of the one that takes over, which are there, and first, whoever is held, and
@@ -345,33 +351,36 @@ const NOT_LIVE: &str = "The recording says which robots are held elsewhere, and 
 fn held_part(ui: &mut Ui, stack: &mut Stack<'_>) -> (egui::Rect, egui::Rect, bool) {
     let mine = !stack.held.orders.is_empty();
     let elsewhere = stack.elsewhere;
-    // Who is held elsewhere is read from the recording. Giving all back works without it.
-    let unknown = stack.connected && !stack.live;
-    let any = mine || !elsewhere.is_empty() || unknown;
-    let nobody = if stack.connected { "No robot is held by hand" } else { "No stack is connected" };
-    let give_back = ui.add_enabled(any, Button::new("Give all back to the AI"));
+    let nobody = match (stack.connected, stack.holder) {
+        (false, _) => "No stack is connected",
+        (true, None) => "The stack has not said yet who is held by hand",
+        (true, Some(_)) => "No robot is held by hand",
+    };
+    let not_given = match stack.holder {
+        _ if mine => None,
+        _ if elsewhere.is_empty() => Some(nobody),
+        Some(Holder::Other) => Some(OTHER_HOLDS),
+        _ => None,
+    };
+    let give_back = ui.add_enabled(not_given.is_none(), Button::new("Give all back to the AI"));
     let give_back = give_back
         .on_hover_text("The AI commands every robot again that is held by hand, in this window or elsewhere")
-        .on_disabled_hover_text(nobody);
+        .on_disabled_hover_text(not_given.unwrap_or_default());
     if give_back.clicked() {
         stack.held.orders.clear();
-        if unknown || !elsewhere.is_empty() {
+        if !elsewhere.is_empty() {
             // Robots this window does not hold are not let go by its silence.
             stack.send(Request::Release);
         }
     }
-    let why_not = match (stack.connected, unknown) {
-        (false, _) => Some(nobody),
-        (true, true) => Some(NOT_LIVE),
-        (true, false) => why_not_taken(stack.held, elsewhere),
-    };
-    let take_over = ui.add_enabled(why_not.is_none(), Button::new("Take over"));
+    let not_taken = if elsewhere.is_empty() && !mine { Some(nobody) } else { why_not_taken(stack) };
+    let take_over = ui.add_enabled(not_taken.is_none(), Button::new("Take over"));
     let take_over = take_over
         .on_hover_text(
             "Hold the robots that are held elsewhere from this window. Each stands still, and one \
              that is on the bench stays there, halted.",
         )
-        .on_disabled_hover_text(why_not.unwrap_or_default());
+        .on_disabled_hover_text(not_taken.unwrap_or_default());
     if mine {
         let team = stack.held.team;
         let text = format!("HELD BY HAND  {}", names(stack.held.orders.ids().map(|id| (team, id))));
@@ -381,18 +390,22 @@ fn held_part(ui: &mut Ui, stack: &mut Stack<'_>) -> (egui::Rect, egui::Rect, boo
         );
     }
     if !elsewhere.is_empty() {
-        let text = format!("HELD ELSEWHERE  {}", names(elsewhere.iter().copied()));
-        ui.label(RichText::new(text).strong().color(HELD)).on_hover_text(
-            "The stack has these robots as held by hand, and not by this window. Another window \
-             holds them, or one that is gone left them, and then they halt.\nTake them over to \
-             command them from here, or give all back to the AI. Until then no other robot can \
-             be taken by hand: the stack would give these back to the AI for it.",
-        );
+        let robots = names(elsewhere.iter().copied());
+        let (text, why) = if stack.holder == Some(Holder::Other) {
+            let why = "Another window commands these robots by hand. No robot can be taken here until it gives \
+                       them back, is closed or stops answering.";
+            (format!("HELD BY ANOTHER WINDOW  {robots}"), why)
+        } else {
+            let why = "The stack has these robots as held by hand, and nobody commands them, so they halt. \
+                       The window that held them is gone, or was not drawn for a while.\nTake them over to \
+                       command them from here, or give all back to the AI. Until then no other robot \
+                       can be taken by hand.";
+            (format!("LEFT BY HAND  {robots}"), why)
+        };
+        ui.label(RichText::new(text).strong().color(HELD)).on_hover_text(why);
     }
-    if !mine && unknown {
-        ui.weak("Who is held by hand is not known: the view is not live.").on_hover_text(NOT_LIVE);
-    } else if !mine && elsewhere.is_empty() && stack.connected {
-        ui.weak("No robot is held by hand.");
+    if !mine && elsewhere.is_empty() && stack.connected {
+        ui.weak(format!("{nobody}."));
     }
     (give_back.rect, take_over.rect, take_over.clicked())
 }
@@ -435,8 +448,8 @@ mod tests {
     use super::*;
 
     use base::RobotId;
-    use base::msg::ManualOrder;
     use base::msg::control::Status;
+    use base::msg::{Manual, ManualOrder};
 
     fn refusal(what: &str) -> Refusal {
         Refusal { what: what.into(), why: "no".into() }
@@ -472,12 +485,12 @@ mod tests {
         elsewhere: usize,
         unanswered: bool,
         demo: bool,
-        /// The screen does not show what happens now.
-        behind: bool,
+        /// Another window commands the ones held elsewhere.
+        other: bool,
     }
 
-    /// Draws the row once and returns where its buttons are.
-    fn row(ctx: &egui::Context, row: &mut Row, case: Case, held: &mut Manual) -> Placed {
+    /// Draws the row once. Returns where its buttons are, and its texts.
+    fn row(ctx: &egui::Context, row: &mut Row, case: Case, held: &mut Manual) -> (Placed, Vec<String>) {
         held.orders.clear();
         for id in 0..case.held {
             held.orders.insert(RobotId::from_index(id), ManualOrder::Hold);
@@ -493,10 +506,11 @@ mod tests {
         let mut output = ctx.run_ui(input, |ui| {
             let mut stack = Stack {
                 connected: case.connected,
-                live: case.connected && !case.behind,
+                live: case.connected,
                 status: case.connected.then_some(status),
                 demo: case.demo,
                 elsewhere: &elsewhere,
+                holder: case.connected.then_some(if case.other { Holder::Other } else { Holder::Gone }),
                 ..Stack::none(held)
             };
             let told = Told {
@@ -508,7 +522,27 @@ mod tests {
             placed = Some(state_row(ui, row, &mut stack, &told).0);
         });
         output.textures_delta.clear();
-        placed.unwrap()
+        let texts = crate::testing::texts(&output).into_iter().map(|(text, _)| text);
+        (placed.unwrap(), texts.collect())
+    }
+
+    #[test]
+    fn whoever_is_held_is_named_with_the_one_who_holds_them() {
+        let (ctx, mut state, mut held) = (egui::Context::default(), Row::default(), Manual::default());
+        let mut shown = |case| -> Vec<String> {
+            row(&ctx, &mut state, case, &mut held);
+            let texts = row(&ctx, &mut state, case, &mut held).1;
+            texts.into_iter().filter(|text| text.contains("HAND") || text.contains("ANOTHER")).collect()
+        };
+        let nobody = Case { connected: true, ..Case::default() };
+        assert_eq!(shown(nobody), Vec::<String>::new());
+        assert_eq!(shown(Case { elsewhere: 2, ..nobody }), ["LEFT BY HAND  yellow 0, yellow 1"]);
+        let other = Case { elsewhere: 2, other: true, ..nobody };
+        assert_eq!(shown(other), ["HELD BY ANOTHER WINDOW  yellow 0, yellow 1"]);
+        assert_eq!(
+            shown(Case { held: 1, elsewhere: 1, ..nobody }),
+            ["HELD BY HAND  yellow 0", "LEFT BY HAND  yellow 0"]
+        );
     }
 
     #[test]
@@ -516,21 +550,21 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut state, mut held) = (Row::default(), Manual::default());
         let calm = Case { connected: true, ..Case::default() };
-        let first = row(&ctx, &mut state, calm, &mut held);
+        let first = row(&ctx, &mut state, calm, &mut held).0;
         assert!(first.rearm.is_positive() && first.give_back.is_positive() && first.take_over.is_positive());
         assert!(!first.rearm.intersects(first.give_back), "{first:?}");
         assert!(!first.give_back.intersects(first.take_over), "{first:?}");
         for (stop, demo) in [(false, false), (true, false), (true, true)] {
             for held_robots in [0, 1, 16] {
-                for (elsewhere, behind) in [(0, false), (3, false), (0, true)] {
+                for (elsewhere, other) in [(0, false), (3, false), (3, true)] {
                     for (connected, unanswered) in
                         [(true, false), (true, true), (false, true), (false, false)]
                     {
                         let case =
-                            Case { connected, stop, held: held_robots, elsewhere, unanswered, demo, behind };
+                            Case { connected, stop, held: held_robots, elsewhere, unanswered, demo, other };
                         // Twice: a text that came new may move what follows it one frame later.
                         row(&ctx, &mut state, case, &mut held);
-                        let placed = row(&ctx, &mut state, case, &mut held);
+                        let placed = row(&ctx, &mut state, case, &mut held).0;
                         let what =
                             format!("stop {stop}, {held_robots} held, {elsewhere} elsewhere, {connected}");
                         assert_eq!(placed, first, "{what}");
@@ -547,33 +581,43 @@ mod tests {
         const LONG: Duration = Duration::from_secs(5);
         let mut server = io::control::Server::bind(0).unwrap();
         let link = crate::link::Link::start(server.local_port(), || {}).unwrap();
-        let mut asked = Vec::new();
+        // Returns what was asked.
         let mut serve = |done: &mut dyn FnMut(&[Request]) -> bool| {
-            let until = Instant::now() + LONG;
-            while !done(&asked) && Instant::now() < until {
+            let (mut asked, until) = (Vec::new(), Instant::now() + LONG);
+            while !done(&asked) {
+                assert!(Instant::now() < until, "only {asked:?} came");
                 server.poll(Timestamp::from_nanos(0), |_, request| {
                     asked.push(*request);
                     base::msg::control::Reply::Done
                 });
                 std::thread::sleep(Duration::from_millis(1));
             }
-            done(&asked)
+            asked
         };
-        assert!(serve(&mut |_| link.view().connected));
+        serve(&mut |_| link.view().connected);
 
-        // Robots that the screen shows, and a screen that cannot say whether there are any.
-        for (n, (live, elsewhere)) in
-            [(true, &[(TeamColor::Blue, RobotId::from_index(2))][..]), (false, &[])].into_iter().enumerate()
-        {
-            let (ctx, mut state, mut held) = (egui::Context::default(), Row::default(), Manual::default());
+        // Also when the screen shows something else than what happens now, but not while another
+        // window commands them: the stack would refuse it.
+        let elsewhere = &[(TeamColor::Blue, RobotId::from_index(2))];
+        let mut also_here = Manual { team: TeamColor::Blue, ..Manual::default() };
+        also_here.orders.insert(RobotId::from_index(3), ManualOrder::Hold);
+        let cases = [
+            (Manual::default(), true, Holder::Gone, true),
+            (Manual::default(), false, Holder::Gone, true),
+            (also_here, true, Holder::You, true),
+            (Manual::default(), true, Holder::Other, false),
+        ];
+        for (mut held, live, holder, released) in cases {
+            let (ctx, mut state) = (egui::Context::default(), Row::default());
             let mut frame = |events| {
                 let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 200.0));
                 let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
                 let mut placed = None;
                 let mut output = ctx.run_ui(input, |ui| {
                     let link = Some(&link);
+                    let holder = Some(holder);
                     let mut stack =
-                        Stack { link, connected: true, live, elsewhere, ..Stack::none(&mut held) };
+                        Stack { link, connected: true, live, elsewhere, holder, ..Stack::none(&mut held) };
                     let told =
                         Told { problem: None, esc: Esc::Stops, ignores_halt: false, stop_unanswered: false };
                     placed = Some(state_row(ui, &mut state, &mut stack, &told).0);
@@ -592,22 +636,33 @@ mod tests {
             frame(vec![egui::Event::PointerMoved(pos)]);
             frame(vec![button(true)]);
             frame(vec![button(false)]);
-            let released = |asked: &[Request]| asked.iter().filter(|r| **r == Request::Release).count();
-            assert!(serve(&mut |asked| released(asked) == n + 1), "live {live}");
+            // Requests come in order, so with this one all that the click sent is there.
+            let last = Request::Team { team: TeamColor::Blue, run: true };
+            link.send(last);
+            let asked = serve(&mut |asked| asked.contains(&last));
+            assert_eq!(asked.contains(&Request::Release), released, "live {live}, {holder:?}: {asked:?}");
+            assert!(held.orders.is_empty());
         }
     }
 
     #[test]
-    fn robots_held_elsewhere_are_taken_over_only_as_one_team() {
+    fn robots_held_elsewhere_are_taken_over_only_where_that_can_work() {
         let robot = |team, id| (team, RobotId::from_index(id));
         let (blue, yellow) = (TeamColor::Blue, TeamColor::Yellow);
+        let why = |held: &mut Manual, elsewhere: &[Robot], live, holder| {
+            why_not_taken(&Stack { live, elsewhere, holder: Some(holder), ..Stack::none(held) })
+        };
         let mut held = Manual { team: blue, ..Manual::default() };
-        assert!(why_not_taken(&held, &[]).is_some(), "nobody to take");
-        assert_eq!(why_not_taken(&held, &[robot(yellow, 1), robot(yellow, 4)]), None);
-        assert!(why_not_taken(&held, &[robot(yellow, 1), robot(blue, 4)]).is_some(), "two teams");
+        let left = [robot(yellow, 1), robot(yellow, 4)];
+        assert!(why(&mut held, &[], true, Holder::Nobody).is_some(), "nobody to take");
+        assert_eq!(why(&mut held, &left, true, Holder::Gone), None);
+        // As after this window was hidden for a moment: the stack may not have missed it yet.
+        assert_eq!(why(&mut held, &left, true, Holder::You), None);
+        assert_eq!(why(&mut held, &left, true, Holder::Other), Some(OTHER_HOLDS));
+        assert!(why(&mut held, &left, false, Holder::Gone).is_some(), "their places are not known");
         held.orders.insert(RobotId::from_index(0), ManualOrder::Hold);
-        assert_eq!(why_not_taken(&held, &[robot(blue, 4)]), None);
-        assert!(why_not_taken(&held, &[robot(yellow, 4)]).is_some(), "this window holds the other team");
+        assert_eq!(why(&mut held, &[robot(blue, 4)], true, Holder::Gone), None);
+        assert!(why(&mut held, &left, true, Holder::Gone).is_some(), "this window holds the other team");
     }
 
     #[test]
