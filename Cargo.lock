@@ -317,6 +317,7 @@ version = "0.1.0"
 dependencies = [
  "base",
  "macros",
+ "testkit",
  "toml_edit",
 ]
 
@@ -2681,6 +2682,7 @@ dependencies = [
  "base",
  "bumpalo",
  "config",
+ "flate2",
  "io",
  "jobs",
  "libc",
@@ -2688,7 +2690,6 @@ dependencies = [
  "proto",
  "record",
  "testkit",
- "toml_edit",
  "windows-sys 0.61.2",
 ]
 

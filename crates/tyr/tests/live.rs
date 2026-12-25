@@ -1,0 +1,992 @@
+//! The live driver against fake peers on loopback: cameras, a game controller, a simulator, a
+//! robot and a GUI. Every port is free and every test has its own stop flag, so they run side by
+//! side.
+// clippy.toml allows it inside `#[test]` functions, but not in the helpers beside them.
+#![allow(clippy::unwrap_used, clippy::print_stderr)]
+
+mod common;
+#[path = "common/robot.rs"]
+mod robot;
+
+use std::collections::HashSet;
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use base::containers::FixedStr;
+use base::ids::{Module, TeamColor};
+use base::msg::control::{Reply, Request, Status};
+use base::msg::{Facing, Feedback, Manual, ManualOrder, RobotCommand};
+use base::time::{Duration, Timestamp};
+use base::{Angle, Vec2};
+use io::control::Client;
+use jobs::Jobs;
+use proto::Message as _;
+use proto::referee::{Command, Stage};
+use proto::robot::Beacon;
+use proto::sim::{MoveCommand, MoveLocalVelocity, RobotControl, RobotControlResponse, RobotFeedback};
+use record::log::Level;
+use record::reader::{Body, Reader, State, StreamId};
+use record::store::ConfigPart;
+use tyr::cli::{Args, Record};
+use tyr::clock::Clock;
+use tyr::headless::{referee_packet, vision_packet};
+use tyr::live::{self, Outcome};
+use tyr::shell_cfg::{Cfg, Teams};
+use tyr::{logging, replay};
+
+use common::{BLUE, Dir, YELLOW, id};
+use robot::{BATTERY, FakeRobot, Heard};
+
+/// Long enough that only a fault reaches it, on a machine that is busy with other things.
+const HANG: std::time::Duration = std::time::Duration::from_secs(30);
+const REPLY: Duration = Duration::from_secs(20);
+
+fn sleep(ms: u64) {
+    thread::sleep(std::time::Duration::from_millis(ms));
+}
+
+/// Waits until `check` gives something.
+fn wait_for<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(start.elapsed() < HANG, "waited in vain: {what}");
+        sleep(1);
+    }
+}
+
+fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
+    wait_for(what, || check().then_some(()));
+}
+
+/// A port of this machine that is free now, and that no other test here gets.
+fn free_port() -> u16 {
+    static GIVEN: Mutex<Option<HashSet<u16>>> = Mutex::new(None);
+    loop {
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = udp.local_addr().unwrap().port();
+        let both = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok();
+        if both && GIVEN.lock().unwrap().get_or_insert_default().insert(port) {
+            return port;
+        }
+    }
+}
+
+/// A thread of a fake peer. It ends with the test.
+struct Peer {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Peer {
+    fn start(body: impl FnOnce(&AtomicBool) + Send + 'static) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = thread::spawn({
+            let stop = stop.clone();
+            move || body(&stop)
+        });
+        Self { stop, thread: Some(thread) }
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let result = thread.join();
+            assert!(result.is_ok() || thread::panicking(), "a fake peer panicked");
+        }
+    }
+}
+
+/// Where robot `i` of either team stands.
+fn position(team: TeamColor, i: usize) -> Vec2 {
+    let side = if team == YELLOW { 1.0 } else { -1.0 };
+    Vec2::new(side * (500.0 + 500.0 * i as f32), 300.0 * i as f32)
+}
+
+/// Cameras and the game controller. Robots 0 to 3 of both teams stand still.
+struct Field {
+    vision: Arc<AtomicBool>,
+    /// What the referee says, or nothing for a negative number.
+    command: Arc<AtomicU32>,
+    _peer: Peer,
+}
+
+impl Field {
+    fn start(vision_to: SocketAddrV4, referee_to: SocketAddrV4) -> Self {
+        let vision = Arc::new(AtomicBool::new(true));
+        let command = Arc::new(AtomicU32::new(Command::ForceStart as u32));
+        let peer = Peer::start({
+            let (vision, command) = (vision.clone(), command.clone());
+            move |stop| {
+                let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                io::udp::set_multicast_interface(&socket, Ipv4Addr::LOCALHOST).unwrap();
+                let clock = Clock::start();
+                let start = clock.now();
+                let robots: Vec<_> = TeamColor::BOTH
+                    .into_iter()
+                    .flat_map(|team| (0..4).map(move |i| (team, id(i), position(team, i), Angle::ZERO)))
+                    .collect();
+                let (mut number, mut counter, mut since, mut last) = (0, 0, start, 0);
+                while !stop.load(Ordering::Relaxed) {
+                    let now = clock.now();
+                    if vision.load(Ordering::Relaxed) {
+                        let packet = vision_packet(number % 2, number, now, &[Vec2::ZERO], &robots);
+                        let _ = socket.send_to(&packet.encode_to_vec(), vision_to);
+                    }
+                    if number % 5 == 0 {
+                        let command = command.load(Ordering::Relaxed);
+                        if command != last {
+                            (counter, since, last) = (counter + 1, now, command);
+                        }
+                        let command = Command::try_from(command as i32).unwrap();
+                        let packet = referee_packet(command, Stage::NormalFirstHalf, counter, since, now);
+                        let _ = socket.send_to(&packet.encode_to_vec(), referee_to);
+                    }
+                    number += 1;
+                    sleep(8);
+                }
+            }
+        });
+        Self { vision, command, _peer: peer }
+    }
+
+    fn see(&self, on: bool) {
+        self.vision.store(on, Ordering::Relaxed);
+    }
+
+    fn referee(&self, command: Command) {
+        self.command.store(command as u32, Ordering::Relaxed);
+    }
+}
+
+/// One team's port of a simulator. Answers that every robot it hears about has the ball.
+struct Simulator {
+    port: u16,
+    heard: Arc<Mutex<Vec<RobotControl>>>,
+    _peer: Peer,
+}
+
+impl Simulator {
+    fn start() -> Self {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let heard = Arc::new(Mutex::new(vec![]));
+        let peer = Peer::start({
+            let heard = heard.clone();
+            move |stop| {
+                let mut buf = [0; 4096];
+                while !stop.load(Ordering::Relaxed) {
+                    let Ok((len, from)) = socket.recv_from(&mut buf) else { continue };
+                    let packet = RobotControl::decode(&buf[..len]).unwrap();
+                    let contact = |id| RobotFeedback { id, dribbler_ball_contact: Some(true), custom: None };
+                    let feedback = packet.robot_commands.iter().map(|command| contact(command.id));
+                    let reply = RobotControlResponse { errors: vec![], feedback: feedback.collect() };
+                    heard.lock().unwrap().push(packet);
+                    let _ = socket.send_to(&reply.encode_to_vec(), from);
+                }
+            }
+        });
+        Self { port, heard, _peer: peer }
+    }
+
+    /// How many packets there were.
+    fn count(&self) -> usize {
+        self.heard.lock().unwrap().len()
+    }
+
+    /// What the newest packet tells robot `i`.
+    fn newest(&self, i: u32) -> Option<MoveLocalVelocity> {
+        velocity(self.heard.lock().unwrap().last()?, i)
+    }
+
+    fn wait_moving(&self, i: u32) -> MoveLocalVelocity {
+        wait_for("the robot moves", || self.newest(i).filter(|velocity| !is_halt(velocity)))
+    }
+
+    /// Waits until a new packet halts every robot in it.
+    fn wait_halted(&self) {
+        let before = self.count();
+        wait_until("every robot halts", || {
+            let heard = self.heard.lock().unwrap();
+            heard.len() > before && heard.last().is_some_and(halts_all)
+        });
+    }
+
+    /// Waits until it hears nothing more for `ms`, and returns the last packet.
+    fn wait_quiet(&self, ms: u128) -> RobotControl {
+        let (mut count, mut since) = (self.count(), Instant::now());
+        wait_until("the link goes quiet", || {
+            let now = self.count();
+            if now != count {
+                (count, since) = (now, Instant::now());
+            }
+            since.elapsed().as_millis() >= ms
+        });
+        self.heard.lock().unwrap().last().unwrap().clone()
+    }
+}
+
+fn velocity(packet: &RobotControl, i: u32) -> Option<MoveLocalVelocity> {
+    let command = packet.robot_commands.iter().find(|command| command.id == i)?;
+    match command.move_command.as_ref()?.command.unwrap() {
+        MoveCommand::LocalVelocity(velocity) => Some(velocity),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn is_halt(velocity: &MoveLocalVelocity) -> bool {
+    *velocity == MoveLocalVelocity::default()
+}
+
+fn halts_all(packet: &RobotControl) -> bool {
+    let ids = packet.robot_commands.iter().map(|command| command.id);
+    !packet.robot_commands.is_empty()
+        && ids.into_iter().all(|id| velocity(packet, id).as_ref().is_some_and(is_halt))
+}
+
+/// Everything around one run of the driver.
+struct Rig {
+    field: Field,
+    yellow: Simulator,
+    blue: Simulator,
+    control_port: u16,
+    stop: Arc<AtomicBool>,
+    run: Option<JoinHandle<Outcome>>,
+    log: Page,
+    dir: Dir,
+}
+
+/// What the driver logs.
+#[derive(Clone, Default)]
+struct Page(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Page {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Page {
+    fn has(&self, text: &str) -> bool {
+        self.text().contains(text)
+    }
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+struct Setup {
+    teams: Teams,
+    record: bool,
+    /// More lines for the configuration file.
+    more: String,
+    /// The groups of vision and referee instead of unicast.
+    groups: Option<[Ipv4Addr; 2]>,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self { teams: Teams::Yellow, record: false, more: String::new(), groups: None }
+    }
+}
+
+impl Rig {
+    fn start(name: &str, setup: Setup) -> Self {
+        let dir = Dir::new(name);
+        let [vision_ip, referee_ip] = setup.groups.unwrap_or([Ipv4Addr::LOCALHOST; 2]);
+        let vision = SocketAddrV4::new(vision_ip, free_port());
+        let referee = SocketAddrV4::new(referee_ip, free_port());
+        let (yellow, blue) = (Simulator::start(), Simulator::start());
+        let mut text = format!(
+            "shell.network.vision = '{vision}'\n\
+             shell.network.referee = '{referee}'\n\
+             shell.network.simulator.yellow = '127.0.0.1:{}'\n\
+             shell.network.simulator.blue = '127.0.0.1:{}'\n",
+            yellow.port, blue.port
+        );
+        text.push_str(&setup.more);
+        fs::write(dir.0.join("config.toml"), text).unwrap();
+        let control_port = free_port();
+        let args = Args {
+            config: dir.0.join("config.toml"),
+            user: dir.0.join("user.toml"),
+            teams: Some(setup.teams),
+            record: if setup.record { Record::To(dir.0.join("sessions")) } else { Record::Off },
+            control_port: Some(control_port),
+        };
+        let field = Field::start(vision, referee);
+        let (stop, log) = (Arc::new(AtomicBool::new(false)), Page::default());
+        let run = thread::spawn({
+            let (stop, page) = (stop.clone(), log.clone());
+            move || {
+                let clock = Clock::start();
+                let (log, printer) = logging::start_to(clock, Level::Info, page).unwrap();
+                let outcome = live::run(&args, clock, stop, &log);
+                printer.finish();
+                outcome.unwrap()
+            }
+        });
+        Self { field, yellow, blue, control_port, stop, run: Some(run), log, dir }
+    }
+
+    fn client(&self) -> Client {
+        wait_for("the control socket opens", || Client::connect(self.control_port, REPLY).ok())
+    }
+
+    /// Ends the run and checks that nothing went wrong in it.
+    fn finish(&mut self) -> Outcome {
+        self.stop.store(true, Ordering::Relaxed);
+        let run = self.run.take().unwrap();
+        wait_until("the driver returns", || run.is_finished());
+        let outcome = run.join().unwrap();
+        assert_eq!(outcome.failure, None, "{}", self.log.text());
+        outcome
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(run) = self.run.take() {
+            let _ = run.join();
+        }
+        if thread::panicking() {
+            eprintln!("the driver's log:\n{}", self.log.text());
+        }
+    }
+}
+
+fn ask(client: &mut Client, request: Request) -> Reply {
+    client.request(&request, REPLY).unwrap()
+}
+
+fn order(client: &mut Client, request: Request) {
+    assert_eq!(ask(client, request), Reply::Done);
+}
+
+fn status(client: &mut Client) -> Status {
+    match ask(client, Request::Status) {
+        Reply::Status { status } => status,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn holding(team: TeamColor, robot: usize, order: ManualOrder) -> Manual {
+    let mut manual = Manual { team, ..Manual::default() };
+    manual.orders.insert(id(robot), order);
+    manual
+}
+
+/// To a place 2 m further along +x than robot `i` stands, looking along +x.
+fn go_ahead(team: TeamColor, i: usize) -> ManualOrder {
+    let target = position(team, i) + Vec2::new(2000.0, 0.0);
+    ManualOrder::GoTo { target, facing: Facing::Angle { angle: Angle::ZERO } }
+}
+
+/// A person at the GUI, who sends the same order again and again until this is dropped.
+fn hold(rig: &Rig, manual: Manual) -> Peer {
+    let mut client = rig.client();
+    Peer::start(move |stop| {
+        while !stop.load(Ordering::Relaxed) {
+            match client.request(&Request::Manual { manual }, REPLY) {
+                Ok(reply) => assert_eq!(reply, Reply::Done),
+                // The run has ended, which is for the test to judge.
+                Err(_) => return,
+            }
+            sleep(15);
+        }
+    })
+}
+
+fn set(path: &str, value: &str) -> Request {
+    Request::ConfigSet { path: path.into(), value: value.into() }
+}
+
+/// From the cameras to the wheels.
+#[test]
+fn an_order_becomes_a_command_for_the_right_robot() {
+    let mut rig = Rig::start("live-loop", Setup::default());
+    let _hand = hold(&rig, holding(YELLOW, 1, go_ahead(YELLOW, 1)));
+    let velocity = rig.yellow.wait_moving(1);
+    // The robot looks along +x, and so forward is towards the target.
+    assert!(velocity.forward > 0.5 && velocity.left.abs() < 0.01, "{velocity:?}");
+    let packet = rig.yellow.heard.lock().unwrap().last().unwrap().clone();
+    let ids: Vec<_> = packet.robot_commands.iter().map(|command| command.id).collect();
+    assert_eq!(ids, [0, 1, 2, 3], "every robot on the field and no other");
+    for i in [0, 2, 3] {
+        assert!(velocity_is_halt(&packet, i), "nobody told robot {i} to go");
+    }
+    rig.finish();
+    assert_eq!(rig.blue.count(), 0, "nobody plays blue");
+}
+
+fn velocity_is_halt(packet: &RobotControl, i: u32) -> bool {
+    velocity(packet, i).as_ref().is_some_and(is_halt)
+}
+
+#[test]
+fn the_emergency_stop_holds_until_it_is_lifted() {
+    let mut rig = Rig::start("live-stop", Setup::default());
+    let _hand = hold(&rig, holding(YELLOW, 0, go_ahead(YELLOW, 0)));
+    rig.yellow.wait_moving(0);
+    let mut client = rig.client();
+    assert!(!status(&mut client).stopped);
+
+    order(&mut client, Request::Stop);
+    // A tick may have been on its way to the simulator when the reply came.
+    rig.yellow.wait_halted();
+    let halted = rig.yellow.count();
+    assert!(status(&mut client).stopped);
+    // The order to go keeps coming, and does not lift it.
+    wait_until("20 more ticks", || rig.yellow.count() > halted + 20);
+    assert!(rig.yellow.heard.lock().unwrap()[halted..].iter().all(halts_all));
+
+    order(&mut client, Request::Rearm);
+    rig.yellow.wait_moving(0);
+    let now = status(&mut client);
+    assert_eq!((now.stopped, now.teams), (false, [true, false]));
+    assert!(now.time > Timestamp::ZERO && now.session.is_empty());
+    rig.finish();
+}
+
+#[test]
+fn robots_halt_without_vision_and_without_a_referee_that_lets_them_play() {
+    let mut rig = Rig::start("live-vision", Setup::default());
+    let _hand = hold(&rig, holding(YELLOW, 0, go_ahead(YELLOW, 0)));
+    rig.yellow.wait_moving(0);
+    rig.field.see(false);
+    rig.yellow.wait_halted();
+    let halted = rig.yellow.count();
+    wait_until("20 more ticks", || rig.yellow.count() > halted + 20);
+    assert!(rig.yellow.heard.lock().unwrap()[halted..].iter().all(halts_all));
+    rig.field.see(true);
+    rig.yellow.wait_moving(0);
+
+    rig.field.referee(Command::Halt);
+    rig.yellow.wait_halted();
+    rig.field.referee(Command::ForceStart);
+    rig.yellow.wait_moving(0);
+    rig.finish();
+}
+
+/// A GUI that crashes while it drives a robot.
+#[test]
+fn a_robot_halts_when_the_person_who_holds_it_is_gone() {
+    let mut rig = Rig::start("live-dead-man", Setup::default());
+    let hand = hold(&rig, holding(YELLOW, 2, go_ahead(YELLOW, 2)));
+    rig.yellow.wait_moving(2);
+    drop(hand);
+    rig.yellow.wait_halted();
+    let halted = rig.yellow.count();
+    wait_until("30 more ticks", || rig.yellow.count() > halted + 30);
+    assert!(rig.yellow.heard.lock().unwrap()[halted..].iter().all(halts_all), "it stays halted");
+    // And moves again for the next person.
+    let _hand = hold(&rig, holding(YELLOW, 2, go_ahead(YELLOW, 2)));
+    rig.yellow.wait_moving(2);
+    rig.finish();
+}
+
+#[test]
+fn a_team_that_is_switched_off_halts_and_goes_quiet() {
+    let mut rig = Rig::start("live-team", Setup { teams: Teams::None, ..Setup::default() });
+    let mut client = rig.client();
+    // Something else plays here, and we must not disturb it.
+    wait_until("both sockets are open", || {
+        rig.log.has("vision: listening") && rig.log.has("referee: listening")
+    });
+    sleep(200);
+    assert_eq!((rig.yellow.count(), rig.blue.count()), (0, 0));
+
+    let hand = hold(&rig, holding(BLUE, 1, go_ahead(BLUE, 1)));
+    order(&mut client, Request::Team { team: BLUE, run: true });
+    let velocity = rig.blue.wait_moving(1);
+    assert!(velocity.forward > 0.5, "{velocity:?}");
+    assert_eq!(status(&mut client).teams, [false, true]);
+
+    order(&mut client, Request::Team { team: BLUE, run: false });
+    assert_eq!(status(&mut client).teams, [false, false]);
+    // Still held, so the order is still carried out.
+    let ticks = rig.blue.count() + 1;
+    wait_until("20 more ticks", || rig.blue.count() > ticks + 20);
+    let heard = rig.blue.heard.lock().unwrap()[ticks..].to_vec();
+    assert!(heard.iter().any(|packet| !velocity_is_halt(packet, 1)));
+    assert!(heard.iter().all(|packet| [0, 2, 3].iter().all(|&i| velocity_is_halt(packet, i))));
+    drop(hand);
+    // Orders for nobody give the robot back.
+    order(&mut client, Request::Manual { manual: Manual { team: BLUE, ..Manual::default() } });
+    assert!(halts_all(&rig.blue.wait_quiet(1000)), "a halt is the last thing it hears");
+
+    order(&mut client, Request::Team { team: BLUE, run: true });
+    let quiet = rig.blue.count();
+    wait_until("it plays again", || rig.blue.count() > quiet);
+    assert_eq!(rig.yellow.count(), 0);
+    rig.finish();
+}
+
+/// On the bench, with neither vision nor a referee nor an AI.
+#[test]
+fn a_robot_on_the_bench_moves_without_anything_else() {
+    let mut rig = Rig::start("live-bench", Setup { teams: Teams::None, ..Setup::default() });
+    let halt = holding(BLUE, 9, ManualOrder::Bench { command: RobotCommand::HALT });
+    let mut turning = halt;
+    let command = RobotCommand { halt: false, velocity: Vec2::new(300.0, 0.0), ..RobotCommand::HALT };
+    turning.orders.insert(id(9), ManualOrder::Bench { command });
+    let hand = hold(&rig, turning);
+    // The cameras do not see it, so it is addressed only because somebody holds it.
+    let velocity = rig.blue.wait_moving(9);
+    assert!((velocity.forward - 0.3).abs() < 1e-3, "{velocity:?}");
+    // Let go in full motion.
+    drop(hand);
+    order(&mut rig.client(), Request::Manual { manual: Manual { team: BLUE, ..Manual::default() } });
+    let last = rig.blue.wait_quiet(1000);
+    assert!(velocity_is_halt(&last, 9), "it is not forgotten: {last:?}");
+    rig.finish();
+}
+
+#[test]
+fn a_value_that_is_set_takes_effect_and_is_recorded() {
+    let mut rig = Rig::start("live-config", Setup { record: true, ..Setup::default() });
+    let mut client = rig.client();
+    let before = status(&mut client);
+    assert_eq!(before.config_pending, 0);
+    let session = before.session.to_string();
+    assert!(session.starts_with(rig.dir.0.to_str().unwrap()), "{session}");
+
+    // With the referee's halt overruled, a person can drive on.
+    rig.field.referee(Command::Halt);
+    let _hand = hold(&rig, holding(YELLOW, 0, go_ahead(YELLOW, 0)));
+    rig.yellow.wait_halted();
+    order(&mut client, set("shell.safety.manual_ignores_halt", "true"));
+    rig.yellow.wait_moving(0);
+    let after = status(&mut client);
+    assert_eq!((after.config_version, after.config_pending), (before.config_version + 1, 1));
+
+    for (path, value) in [
+        ("shell.safety.no_such_value", "1"),
+        ("shell.safety.final_halt", "\"1h\""),
+        ("shell.safety.final_halt", "= ="),
+    ] {
+        let reply = ask(&mut client, set(path, value));
+        assert!(matches!(&reply, Reply::Refused { why } if !why.is_empty()), "{path} {value}: {reply:?}");
+    }
+    assert_eq!(status(&mut client).config_version, after.config_version);
+
+    // Saved for the next start.
+    order(&mut client, set("shell.tick_rate", "200"));
+    order(&mut client, Request::ConfigSave { path: "shell.tick_rate".into(), per_machine: false });
+    assert!(fs::read_to_string(rig.dir.0.join("config.toml")).unwrap().contains("tick_rate = 200"));
+    assert_eq!(status(&mut client).config_pending, 1);
+    order(&mut client, Request::ConfigRevert { path: FixedStr::new() });
+    rig.yellow.wait_halted();
+    order(&mut client, Request::ConfigReset { path: "shell.tick_rate".into(), to_default: true });
+    assert_eq!(status(&mut client).config_pending, 1);
+    let last = status(&mut client).config_version;
+
+    // A file that somebody edits.
+    let file = rig.dir.0.join("config.toml");
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, format!("{text}\n[shell.safety]\npanic_limit = 5\n")).unwrap();
+    wait_until("the file is read", || status(&mut client).config_version > last);
+    // And one that they break. The values stay.
+    let last = status(&mut client).config_version;
+    let warnings = || rig.log.text().matches(" WARN ").count();
+    let before = warnings();
+    fs::write(&file, "[[[").unwrap();
+    wait_until("the mistake is reported", || warnings() > before);
+    assert_eq!(status(&mut client).config_version, last);
+
+    let (dir, stats) = rig.finish().session.unwrap();
+    assert_eq!(dir.display().to_string(), session);
+    assert_eq!(stats.records_dropped, 0);
+    let reader = Reader::open(&dir).unwrap();
+    assert_eq!(reader.state(), State::Closed);
+    let versions = |part| -> Vec<u64> {
+        reader.stream(StreamId::config(part)).iter().map(|&n| reader.get(n).unwrap().key).collect()
+    };
+    assert_eq!(versions(ConfigPart::Values), (1..=last).collect::<Vec<_>>(), "every version is there");
+    let changes: String = reader
+        .stream(StreamId::config(ConfigPart::Change))
+        .iter()
+        .map(|&number| match reader.get(number).unwrap().body {
+            Body::Config(_, bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            _ => panic!(),
+        })
+        .collect();
+    assert!(changes.contains("manual_ignores_halt") && changes.contains("panic_limit"), "{changes}");
+}
+
+#[test]
+fn a_debug_site_can_be_switched() {
+    let mut rig = Rig::start("live-sites", Setup { record: true, ..Setup::default() });
+    let mut client = rig.client();
+    let dir = PathBuf::from(status(&mut client).session.as_str());
+    // As the GUI does: it learns the sites from the recording while that is written.
+    let mut reader = wait_for("a session", || Reader::open(&dir).ok());
+    let ticks = StreamId::tick(Module::Soccer as u8, Some(YELLOW));
+    let debug = |reader: &Reader, number| match reader.get(number).unwrap().body {
+        Body::Tick(tick) => tick.debug.len(),
+        _ => panic!(),
+    };
+    let newest = |reader: &mut Reader| {
+        reader.poll().unwrap();
+        reader.stream(ticks).last().map(|&number| (debug(reader, number), number))
+    };
+    let (full, _) = wait_for("a tick", || newest(&mut reader).filter(|(len, _)| *len > 0));
+    // Every site there is, also those whose description comes late.
+    let mut sites = HashSet::new();
+    wait_until("silence", || {
+        let (len, _) = newest(&mut reader).unwrap();
+        for (id, _) in reader.sites().iter().filter(|(id, _)| sites.insert(*id)) {
+            order(&mut client, Request::Site { id, on: Some(false) });
+        }
+        len == 0
+    });
+    for &id in &sites {
+        order(&mut client, Request::Site { id, on: None });
+    }
+    wait_until("it talks again", || newest(&mut reader).is_some_and(|(len, _)| len >= full / 2));
+    drop(reader);
+    rig.finish();
+}
+
+#[test]
+fn the_last_thing_the_robots_hear_is_a_halt() {
+    let mut rig = Rig::start("live-end", Setup { teams: Teams::Both, record: true, ..Setup::default() });
+    let _hand = hold(&rig, holding(YELLOW, 0, go_ahead(YELLOW, 0)));
+    rig.yellow.wait_moving(0);
+    wait_until("blue plays", || rig.blue.count() > 0);
+    let before = rig.yellow.count();
+    let start = Instant::now();
+    let (dir, _) = rig.finish().session.unwrap();
+    let took = start.elapsed();
+    // The final halt is 0.3 s. Loaded or not, it must end in good time.
+    assert!(took >= std::time::Duration::from_millis(300), "{took:?}");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    for sim in [&rig.yellow, &rig.blue] {
+        sim.wait_quiet(100);
+        let heard = sim.heard.lock().unwrap();
+        let halts = heard.iter().rev().take_while(|packet| halts_all(packet)).count();
+        assert!(halts >= 10, "{halts} halts at the end");
+    }
+    assert!(rig.yellow.count() > before + 10);
+    assert_eq!(Reader::open(&dir).unwrap().state(), State::Closed);
+}
+
+/// Runs a session again and checks that everything is there and comes out the same.
+fn replays(dir: &Path) -> replay::Report {
+    let options = replay::Options { cfg: None, teams: None, record: None, created: Timestamp::ZERO };
+    let report = replay::run(dir, &options, Jobs::inline()).unwrap();
+    assert_eq!((report.mismatches, report.missing), (0, 0), "{report}");
+    assert!(report.passed(), "{report}");
+    report
+}
+
+/// What proves that the live driver feeds the pipeline in the way that replay assumes.
+#[test]
+fn a_run_replays_without_a_difference() {
+    let setup = Setup { teams: Teams::Both, record: true, more: "shell.workers = 1\n".into(), groups: None };
+    let mut rig = Rig::start("live-replay", setup);
+    let mut client = rig.client();
+    let hand = hold(&rig, holding(YELLOW, 0, go_ahead(YELLOW, 0)));
+    rig.yellow.wait_moving(0);
+    order(&mut client, Request::Stop);
+    rig.yellow.wait_halted();
+    order(&mut client, Request::Rearm);
+    rig.yellow.wait_moving(0);
+    order(&mut client, set("shell.safety.manual_timeout", "'60ms'"));
+    rig.field.see(false);
+    rig.yellow.wait_halted();
+    rig.field.see(true);
+    drop(hand);
+    // The stand-in for the AI panics on this one.
+    let nowhere = ManualOrder::GoTo { target: Vec2::INFINITY, facing: Facing::Angle { angle: Angle::ZERO } };
+    order(&mut client, Request::Manual { manual: holding(BLUE, 0, nowhere) });
+    wait_until("the panic is reported", || rig.log.has("a tick of blue panicked"));
+    wait_until("too many of them", || status(&mut client).stopped);
+    order(&mut client, Request::Manual { manual: Manual::default() });
+    // One more panic after it is lifted would set it again.
+    let ticks = rig.blue.count();
+    wait_until("the order is gone", || rig.blue.count() > ticks + 3);
+    order(&mut client, Request::Rearm);
+    order(&mut client, Request::Team { team: BLUE, run: false });
+    // The ticks go on where they were.
+    rig.blue.wait_quiet(500);
+    // By hand first, and then with the AI, which starts afresh while the order goes on.
+    let _hand = hold(&rig, holding(BLUE, 3, go_ahead(BLUE, 3)));
+    rig.blue.wait_moving(3);
+    order(&mut client, Request::Team { team: BLUE, run: true });
+    let ticks = rig.blue.count();
+    wait_until("it plays", || rig.blue.count() > ticks + 20);
+    rig.blue.wait_moving(3);
+
+    let (dir, stats) = rig.finish().session.unwrap();
+    assert_eq!((stats.records_dropped, stats.records_too_large), (0, 0));
+    let report = replays(&dir);
+    assert!(report.panics >= 3 && report.team_ticks.iter().all(|&ticks| ticks > 50), "{report}");
+
+    // The robots' reports came back into the ticks.
+    let reader = Reader::open(&dir).unwrap();
+    let ty = reader.type_of::<Feedback>().unwrap().number;
+    let feedbacks = reader.stream(StreamId::message(Module::Shell as u8, Some(YELLOW), ty));
+    let had_ball = feedbacks.iter().any(|&number| match reader.get(number).unwrap().body {
+        Body::Message(message) => {
+            message.read::<Feedback>().unwrap().robots.get(id(0)).is_some_and(|robot| robot.ball_contact)
+        }
+        _ => false,
+    });
+    assert!(had_ball);
+}
+
+/// A robot that announces itself, plays, falls silent, comes back, and hears the final halt.
+#[test]
+fn a_real_robot() {
+    let robot = FakeRobot::start();
+    let discovery = free_port();
+    let more = format!(
+        "shell.network.link = 'Robots'\n\
+         [shell.network.robots]\n\
+         team = 'Yellow'\n\
+         discovery_port = {discovery}\n\
+         command_port = {}\n\
+         status_port = {}\n",
+        robot.commands.port(),
+        robot.status.port()
+    );
+    let mut rig = Rig::start("live-robot", Setup { teams: Teams::Both, record: true, more, groups: None });
+    let beacon = || {
+        Peer::start(move |stop| {
+            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let mut datagram = [0; Beacon::MAX_LEN];
+            let len = Beacon { robot: 1 }.encode(&mut datagram);
+            while !stop.load(Ordering::Relaxed) {
+                let _ = socket.send_to(&datagram[..len], (Ipv4Addr::LOCALHOST, discovery));
+                sleep(100);
+            }
+        })
+    };
+    let moves = || robot.newest().is_some_and(|command| !command.halted && command.vx > 0.5);
+    let halts = |heard: &Heard| !matches!(heard, Heard::Robot(command) if !command.halted);
+    let mut client = rig.client();
+    // Blue plays too and halts its robot 1, since nobody holds that. Any of it at our robot would
+    // show below.
+    let hand = hold(&rig, holding(YELLOW, 1, go_ahead(YELLOW, 1)));
+    let announced = beacon();
+    wait_until("it moves", moves);
+    let from = robot.heard().len();
+    wait_until("it goes on", || robot.heard().len() > from + 80);
+    let commands: Vec<_> =
+        robot.heard()[from..].iter().filter(|heard| matches!(heard, Heard::Robot(_))).copied().collect();
+    let halted = commands.iter().filter(|heard| halts(heard)).count();
+    assert!(halted < commands.len() / 3, "{halted} halts of {}", commands.len());
+
+    order(&mut client, Request::Stop);
+    wait_until("it halts", || robot.newest().is_some_and(|command| command.halted));
+    order(&mut client, Request::Rearm);
+    wait_until("it moves again", moves);
+
+    drop(announced);
+    wait_until("it is gone", || robot.heard().last() == Some(&Heard::Closed));
+    assert!(rig.log.has("robot 1 is gone"));
+    let heard = robot.heard();
+    let last = heard.iter().rev().skip(1).take_while(|heard| halts(heard)).count();
+    assert!(last >= 10, "{last} messages of the halt before the connection closed");
+    let announced = beacon();
+    wait_until("it moves after it came back", moves);
+    assert_eq!(robot.heard().iter().filter(|heard| **heard == Heard::Connected).count(), 2);
+
+    let (dir, _) = rig.finish().session.unwrap();
+    drop((hand, announced));
+    wait_until("the connection is closed", || robot.heard().last() == Some(&Heard::Closed));
+    let heard = robot.heard();
+    let last: Vec<_> = heard.iter().rev().skip(1).take_while(|heard| halts(heard)).collect();
+    assert!(last.len() >= 10, "{last:?}");
+    assert!(last.iter().any(|heard| matches!(heard, Heard::Kicker(kicker) if kicker.discharge)), "{last:?}");
+    assert_eq!((rig.yellow.count(), rig.blue.count()), (0, 0), "nothing for a simulator");
+
+    // What it reports reaches the ticks of its team, and of no other.
+    let reader = Reader::open(&dir).unwrap();
+    let ty = reader.type_of::<Feedback>().unwrap().number;
+    let battery = |team| {
+        let feedbacks = reader.stream(StreamId::message(Module::Shell as u8, Some(team), ty));
+        feedbacks.iter().find_map(|&number| match reader.get(number).unwrap().body {
+            Body::Message(message) => message.read::<Feedback>().unwrap().robots.get(id(1))?.battery,
+            _ => None,
+        })
+    };
+    assert_eq!((battery(YELLOW), battery(BLUE)), (Some(BATTERY), None));
+    replays(&dir);
+}
+
+/// The same over multicast, as on a real field.
+#[test]
+fn vision_and_referee_over_multicast() {
+    let groups = [Ipv4Addr::new(239, 83, 2, 1), Ipv4Addr::new(239, 83, 2, 2)];
+    let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    probe.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+    let group = Ipv4Addr::new(239, 83, 2, 250);
+    let works = probe.join_multicast_v4(&group, &Ipv4Addr::LOCALHOST).is_ok() && {
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        io::udp::set_multicast_interface(&sender, Ipv4Addr::LOCALHOST).unwrap();
+        sender.send_to(b"probe", (group, probe.local_addr().unwrap().port())).is_ok()
+            && probe.recv_from(&mut [0; 8]).is_ok()
+    };
+    assert!(works || !cfg!(target_os = "linux"), "Linux lost a multicast datagram on loopback");
+    if !works {
+        eprintln!("skipped: this machine does not deliver multicast on loopback");
+        return;
+    }
+    let mut rig = Rig::start("live-multicast", Setup { groups: Some(groups), ..Setup::default() });
+    let _hand = hold(&rig, holding(YELLOW, 1, go_ahead(YELLOW, 1)));
+    rig.yellow.wait_moving(1);
+    rig.finish();
+}
+
+#[test]
+fn what_cannot_start_says_so() {
+    let dir = Dir::new("live-errors");
+    let (log, printer) = logging::start_to(Clock::start(), Level::Info, std::io::sink()).unwrap();
+    let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut args = Args {
+        config: dir.0.join("config.toml"),
+        user: dir.0.join("user.toml"),
+        teams: None,
+        record: Record::Off,
+        control_port: Some(taken.local_addr().unwrap().port()),
+    };
+    let run = |args: &Args| live::run(args, Clock::start(), Arc::default(), &log);
+    assert!(matches!(run(&args), Err(live::Error::Config)), "there is no file");
+    fs::write(&args.config, "[shell").unwrap();
+    assert!(matches!(run(&args), Err(live::Error::Config)), "the file is broken");
+    fs::write(&args.config, "").unwrap();
+    assert!(matches!(run(&args), Err(live::Error::Socket(..))), "another one is running");
+
+    // One that is told to stop before it begins still starts and ends in order.
+    args.control_port = Some(free_port());
+    fs::write(&args.config, "shell.network.link = 'None'").unwrap();
+    let stopped = Arc::new(AtomicBool::new(true));
+    let outcome = live::run(&args, Clock::start(), stopped, &log).unwrap();
+    assert_eq!(outcome.failure, None);
+    printer.finish();
+}
+
+/// The configuration file the project is run with, in full and with what each value is for.
+///
+/// Its values are the defaults until the team tunes them: a value that is meant to differ is changed
+/// in both places. `BLESS=1 cargo test -p tyr --test live` writes it again.
+#[test]
+fn the_projects_configuration_is_the_default() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/config.toml");
+    if std::env::var_os("BLESS").is_some() {
+        fs::write(&path, documented()).unwrap();
+    }
+    let text = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+    let (cfg, problems) = config::from_text::<Cfg>(&text);
+    assert_eq!((cfg, problems), (Cfg::default(), vec![]));
+    assert!(text == documented(), "the values are right, but the text is old");
+}
+
+/// Every default with its description above it.
+fn documented() -> String {
+    let schema = config::schema::<Cfg>();
+    let mut text = "# The configuration of the project. A value that belongs to one machine goes into\n\
+                    # user.toml instead, which wins over this file.\n"
+        .to_string();
+    let mut table = String::new();
+    for line in config::to_text(&Cfg::default()).lines() {
+        if let Some(name) = line.strip_prefix('[').and_then(|line| line.strip_suffix(']')) {
+            table = format!("{name}.");
+        } else if let Some((key, _)) = line.split_once(" = ") {
+            let path = format!("{table}{key}");
+            let entry = schema.iter().find(|entry| entry.path == path).unwrap();
+            let mut about = entry.doc.replace('\n', " ");
+            if !entry.unit.is_empty() {
+                about.push_str(&format!(". In {}", entry.unit));
+            }
+            if entry.kind == config::Kind::Angle {
+                about.push_str(". In degrees");
+            }
+            if let Some((min, max)) = &entry.range {
+                about.push_str(&format!(". From {min} to {max}"));
+            }
+            text.push('\n');
+            let mut width = 0;
+            for word in about.split_whitespace() {
+                if width + 1 + word.len() > 98 {
+                    text.push('\n');
+                    width = 0;
+                }
+                if width == 0 {
+                    text.push('#');
+                    width = 1;
+                }
+                text.push(' ');
+                text.push_str(word);
+                width += 1 + word.len();
+            }
+            text.push('\n');
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    text
+}
+
+/// How punctual the driver is on this machine: both teams and a recording for some seconds.
+/// `cargo test --release -p tyr --test live timing -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement"]
+fn timing() {
+    let mut rig = Rig::start("live-timing", Setup { teams: Teams::Both, record: true, ..Setup::default() });
+    let _hand = hold(&rig, holding(YELLOW, 0, go_ahead(YELLOW, 0)));
+    wait_until("20 s of play", || rig.yellow.count() >= 2000);
+    let (dir, stats) = rig.finish().session.unwrap();
+    let reader = Reader::open(&dir).unwrap();
+    let print = |what: &str, mut times: Vec<Duration>| {
+        times.sort();
+        let at = |share: f64| times[((times.len() - 1) as f64 * share) as usize].as_nanos() as f64 / 1e3;
+        let [low, median, high, most] = [0.0, 0.5, 0.99, 1.0].map(at);
+        eprintln!("{what:34} min {low:8.1}  median {median:8.1}  99% {high:8.1}  max {most:8.1} us");
+    };
+    for (name, module, team) in [
+        ("perception", Module::Vision, None),
+        ("yellow", Module::Soccer, Some(YELLOW)),
+        ("blue", Module::Soccer, Some(BLUE)),
+    ] {
+        let ticks: Vec<_> = reader
+            .stream(StreamId::tick(module as u8, team))
+            .iter()
+            .map(|&number| match reader.get(number).unwrap().body {
+                Body::Tick(tick) => tick.record,
+                _ => panic!(),
+            })
+            .collect();
+        eprintln!("{name}: {} ticks", ticks.len());
+        print("  duration", ticks.iter().map(|tick| tick.end - tick.start).collect());
+        if team.is_some() {
+            let period = Duration::from_millis(10);
+            let late = ticks.windows(2).map(|pair| (pair[1].start - pair[0].start - period).abs());
+            print("  period, off by", late.collect());
+            let sent = |tick: &record::store::TickRecord| tick.commands_sent;
+            print(
+                "  start to commands sent",
+                ticks.iter().filter_map(|t| Some(sent(t)? - t.start)).collect(),
+            );
+            let from_packet = |tick: &record::store::TickRecord| Some(sent(tick)? - tick.packet_arrival?);
+            print("  newest packet to commands sent", ticks.iter().filter_map(from_packet).collect());
+        }
+    }
+    eprintln!("{stats:?}");
+}

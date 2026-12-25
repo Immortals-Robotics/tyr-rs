@@ -6,10 +6,16 @@
 pub mod cli;
 pub mod clock;
 pub mod guard;
+pub mod headless;
+pub mod live;
 pub mod logging;
+pub mod modules;
 pub mod os;
+pub mod pipeline;
+pub mod replay;
 pub mod safety;
 pub mod session;
 pub mod shell_cfg;
+pub mod streams;
 pub mod sync;
 pub mod ticker;

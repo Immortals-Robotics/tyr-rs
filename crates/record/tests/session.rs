@@ -65,6 +65,7 @@ fn tick(module: u8, team: Option<TeamColor>, index: u64, start: Timestamp) -> Ti
         dt: Duration::from_millis(10),
         packet_arrival: Some(start - Duration::from_millis(2)),
         world: Some(index * 4),
+        inputs: index * 3..index * 3 + 3,
         feedback: index..index + 2,
         config_version: 1,
         ..TickRecord::default()
@@ -535,6 +536,37 @@ fn back_pressure_drops_debug_first_and_counts_it() {
         })
         .collect();
     assert_eq!(lost, [false, false, false, false, true, true, true, true, true, true]);
+}
+
+/// A replay runs much faster than the recorder writes, and must not lose anything.
+#[test]
+fn a_producer_that_waits_for_room_loses_nothing() {
+    let temp = TempDir::new();
+    let (recorder, [mut producer]) = recorder::start(create(&temp.join("a"), SMALL), [ROOM], || {}).unwrap();
+    for i in 0..2000 {
+        producer.wait_for_room();
+        // The rings have 64 and 4 slots.
+        for part in 0..16 {
+            assert!(producer.message(1, None, i * 16 + part, at(i as i64), &(i as u32)));
+        }
+        producer.tick(&tick(1, None, i, at(i as i64)), &mut debug_items(100));
+    }
+    let (stats, result) = recorder.stop();
+    result.unwrap();
+    assert_eq!((stats.records_dropped, stats.debug_dropped), (0, 0));
+    assert_eq!(stats.records_written, 2000 * 17);
+
+    // Nobody empties the slots any more.
+    for i in 0..100 {
+        producer.wait_for_room();
+        producer.message(1, None, i, at(0), &1_u32);
+    }
+    let start = |name| recorder::start(create(&temp.join(name), SMALL), [ROOM], || {}).unwrap();
+    let ((b, [in_b]), (c, [in_c])) = (start("b"), start("c"));
+    assert!(producer.session() > 0 && producer.session() < in_b.session());
+    assert!(in_b.session() < in_c.session());
+    b.stop().1.unwrap();
+    c.stop().1.unwrap();
 }
 
 /// Gives `producer` ticks from `index` on until it has taken everything there is to say about

@@ -434,16 +434,35 @@ pub(crate) fn raw_items(bytes: &[u8]) -> impl Iterator<Item = RawItem<'_>> {
 /// Decodes a buffer's bytes. Items of an unknown kind or with a malformed payload are
 /// skipped, and a truncated tail ends the iteration; no input makes it panic.
 pub fn decode(bytes: &[u8]) -> impl Iterator<Item = Item<'_>> {
-    raw_items(bytes).filter_map(|raw| {
-        let (&[kind, aux, _, _, site @ ..], payload) = raw.bytes.split_first_chunk::<HEADER>()?;
-        let body = match kind {
-            KIND_SITE => Body::Site(read_site(aux, payload)?),
-            KIND_PLOT => read_plot(aux, payload)?,
-            KIND_LOG => Body::Log { level: Level::from_byte(aux)?, text: str::from_utf8(payload).ok()? },
-            _ => read_draw(kind, aux, payload)?,
-        };
-        Some(Item { site: u32::from_le_bytes(site), body })
-    })
+    decode_with_offsets(bytes).map(|(_, item)| item)
+}
+
+/// Like [`decode`], and tells for each item the offset in `bytes` where it starts, which
+/// [`decode_at`] takes.
+pub fn decode_with_offsets(bytes: &[u8]) -> impl Iterator<Item = (usize, Item<'_>)> {
+    raw_items(bytes).filter_map(|raw| Some((raw.start, decode_item(raw.bytes)?)))
+}
+
+/// Decodes the one item that starts at `offset` in a buffer's bytes. `None` when no item starts
+/// there, or one that [`decode`] skips.
+///
+/// Steps over the headers of the items before it, because bytes inside an item can look like
+/// an item. To visit many items of one buffer, use [`decode_with_offsets`].
+pub fn decode_at(bytes: &[u8], offset: usize) -> Option<Item<'_>> {
+    let raw = raw_items(bytes).find(|raw| raw.start >= offset)?;
+    if raw.start == offset { decode_item(raw.bytes) } else { None }
+}
+
+/// `bytes` is one item, header and payload.
+fn decode_item(bytes: &[u8]) -> Option<Item<'_>> {
+    let (&[kind, aux, _, _, site @ ..], payload) = bytes.split_first_chunk::<HEADER>()?;
+    let body = match kind {
+        KIND_SITE => Body::Site(read_site(aux, payload)?),
+        KIND_PLOT => read_plot(aux, payload)?,
+        KIND_LOG => Body::Log { level: Level::from_byte(aux)?, text: str::from_utf8(payload).ok()? },
+        _ => read_draw(kind, aux, payload)?,
+    };
+    Some(Item { site: u32::from_le_bytes(site), body })
 }
 
 /// The call sites known so far, by id.
@@ -454,7 +473,7 @@ impl Sites {
     /// Takes in a run of descriptions. Allocates, but only if there are any.
     pub fn add(&mut self, bytes: &[u8]) {
         for raw in raw_items(bytes) {
-            if let Some(Item { site, body: Body::Site(_) }) = decode(raw.bytes).next() {
+            if let Some(Item { site, body: Body::Site(_) }) = decode_item(raw.bytes) {
                 self.0.insert(site, raw.bytes.into());
             }
         }
@@ -472,7 +491,7 @@ impl Sites {
 }
 
 fn described(item: &[u8]) -> Option<Site<'_>> {
-    match decode(item).next()?.body {
+    match decode_item(item)?.body {
         Body::Site(site) => Some(site),
         _ => None,
     }

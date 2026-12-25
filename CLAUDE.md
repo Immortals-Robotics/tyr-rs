@@ -24,7 +24,7 @@ cargo test -p base angle                  # one crate, tests matching "angle"
 cargo clippy --workspace --all-targets    # CI fails on any warning
 cargo fmt --all
 cargo run -p tyr-gui -- --demo            # the viewer on a made-up live session
-BLESS=1 cargo test -p proto               # regenerate the committed protobuf code
+BLESS=1 cargo test -p proto --test drift  # regenerate the committed protobuf code
 ```
 
 CI runs fmt and `cargo deny check` on Linux, and clippy with `-D warnings` and the tests on
@@ -58,20 +58,20 @@ recording, recorded time) and the in-process simulator (virtual time).
 | `base` | time, ids, `Angle`, geometry, containers, messages, record schema, maths | `macros`, glam |
 | `macros` | `#[derive(Config)]`, `#[derive(Record)]` | syn, quote |
 | `config` | `Config` trait, TOML storage, reload, schema | base, macros, toml_edit |
-| `record` | draw, plot, log, per-thread buffers, the recording store and reader | base, memmap2 |
+| `record` | draw, plot, log, per-thread buffers, the recording store and reader | base, memmap2, libc |
 | `proto` | league protobuf types, robot link protocol | prost |
 | `jobs` | parallel-for over a fixed worker pool | nothing |
 | `testkit` | allocation counter, bench harness, float compare | nothing |
 | `io` | sockets, wire-to-internal conversion, robot link, log reader | base, proto, config, record |
 | `tyr` | drivers, thread wiring, CLI | all of the above |
 | module crates | `vision`, `referee`, `nav`, `soccer` | base, config, record, jobs (soccer also nav) |
-| `tyr-gui` | the viewer: panes, timeline, field renderer | base, config, record, the egui crates; proto and io once it talks to a running stack |
+| `tyr-gui` | the viewer and the controls of a running stack | base, config, record, proto, io, the egui crates |
 
-`tyr-gui` never links a module crate or `tyr`. It is not part of the deterministic stack, so
-it uses std maths, threads and clocks freely, and the no-allocation rule does not apply to
-it. Shared widgets are plain functions in `tyr_gui::widgets`; a pane is a `State` struct and
-`ui`, `save` and `load` functions. `docs/divergences/gui.md` lists how it differs from the
-TyrSharp GUI.
+`tyr-gui` never links a module crate or `tyr`; `io` is for `io::control`, its socket to the
+stack. It is not part of the deterministic stack, so it uses std maths, threads and clocks
+freely, and the no-allocation rule does not apply to it. Shared widgets are plain functions
+in `tyr_gui::widgets`; a pane is a `State` struct and `ui`, `save` and `load` functions.
+`docs/divergences/gui.md` lists how it differs from the TyrSharp GUI.
 
 ## Conventions
 

@@ -9,6 +9,7 @@
 //! mirrored so that it always attacks +x; see [`WorldFrame::mirror`].
 
 mod command;
+pub mod control;
 mod feedback;
 mod manual;
 mod mirror;

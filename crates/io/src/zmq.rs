@@ -35,8 +35,9 @@ const MAX_BUFFERED: usize = 1 << 20;
 const FIRST_BUFFER: usize = 16 * 1024;
 
 /// What the OS may hold of our commands when a robot stops answering. Linux counts its own overhead,
-/// so this is 10 to 14 commands of 45 bytes: 50 to 70 ms at two per tick of 10 ms. At that rate it is
-/// enough for a round trip of 40 ms and too little for one of 60 ms.
+/// so this is 10 to 14 commands of 45 bytes: 50 to 70 ms at two every 10 ms, which is the most that
+/// `tyr::live` sends whatever its tick rate. At that rate it is enough for a round trip of 40 ms and
+/// too little for one of 60 ms.
 const SEND_QUEUE_BYTES: usize = 4096;
 
 /// Sends messages to a peer's PULL socket.
