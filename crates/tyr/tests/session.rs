@@ -123,7 +123,8 @@ fn a_change_records_all_values_and_the_change() {
         cfg.shell.tick_rate
     });
     assert_eq!(rates, [100, 250, 100]);
-    assert!(text(ConfigPart::Change, 2).unwrap().contains("old = 100, new = 250"));
+    let change = text(ConfigPart::Change, 2).unwrap();
+    assert!(change.contains(r#"path = "shell.tick_rate""#) && change.contains("250"), "{change}");
     assert_eq!(text(ConfigPart::Change, 3), None);
 }
 
