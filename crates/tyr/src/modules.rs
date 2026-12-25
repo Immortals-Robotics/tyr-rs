@@ -192,8 +192,9 @@ pub fn think(
     let robots: &RobotArray<RobotState> = input.world.team(input.team);
     let ours = robots.iter().filter(|(id, _)| input.play || input.manual.orders.get(*id).is_some());
     let plans = ours.map(|(id, &robot)| Plan { id, robot, command: RobotCommand::HALT });
-    let mut plans = bumpalo::collections::Vec::from_iter_in(plans, arena);
-    jobs.for_each(&mut plans, |_, plan| {
+    // A `Vec` that is dropped gives its memory back. Most of what a real tick puts here does not.
+    let plans = bumpalo::collections::Vec::from_iter_in(plans, arena).into_bump_slice_mut();
+    jobs.for_each(plans, |_, plan| {
         if let Some(ManualOrder::GoTo { target, facing }) = input.manual.orders.get(plan.id) {
             assert!(target.is_finite(), "robot {} was sent to {target}", plan.id);
             plan.command = go_to(&plan.robot, *target, *facing);
@@ -205,7 +206,7 @@ pub fn think(
             force: f32::from(u8::from(contact)) + 0.5 * f32::from(u8::from(odd)),
         });
     });
-    for plan in &plans {
+    for plan in &*plans {
         commands.robots.insert(plan.id, plan.command);
         if let Some(ManualOrder::GoTo { target, .. }) = input.manual.orders.get(plan.id) {
             draw::arrow(plan.robot.position, *target, Color::GREEN);

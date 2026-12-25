@@ -107,22 +107,14 @@ fn perception_makes_a_world_of_packets() {
 fn detections_survive_an_unusable_geometry() {
     let mut h = headless();
     let mut packet = vision_packet(0, 1, at(0), &[Vec2::ONE], &[]);
-    let field = |field_length| proto::vision::GeometryFieldSize {
-        field_length,
-        field_width: 6000,
-        goal_width: 1000,
-        goal_depth: 180,
-        boundary_width: 300,
-        ..Default::default()
-    };
-    packet.geometry = Some(proto::vision::GeometryData { field: field(-1), ..Default::default() });
+    packet.geometry = Some(geometry(-1));
     h.feed(Source::Vision, at(0), &packet.encode_to_vec());
     let world = h.perceive(at(0)).unwrap().frame;
     assert!(world.ball.is_some());
     assert_eq!(world.field.length, 12_000.0, "the default");
     assert_eq!(h.perception.counts.undecodable, [1, 0]);
 
-    packet.geometry.as_mut().unwrap().field = field(9000);
+    packet.geometry = Some(geometry(9000));
     h.feed(Source::Vision, at(5), &packet.encode_to_vec());
     let world = h.perceive(at(5)).unwrap().frame;
     assert_eq!((world.field.length, world.field.penalty_area_depth), (9000.0, 1000.0), "division B");
@@ -261,11 +253,15 @@ fn an_order_is_carried_out_while_the_ai_is_off() {
     }
     assert!(!playing.halt);
 
-    // Orders for the other team do not start it.
+    // Orders for the other team do not start it, and when it plays it does not carry them out.
     operator.manual.team = YELLOW;
     let out = h.tick_team(BLUE, at(30), &operator, &feedback);
     assert!(out.commands.is_none());
     assert_eq!(out.arbitrated.overruled, [Some(HaltCause::Off); MAX_ROBOTS]);
+    operator.run = true;
+    let out = h.tick_team(BLUE, at(40), &operator, &feedback);
+    assert_eq!(out.commands.unwrap().robots.len(), 6);
+    assert!(out.arbitrated.commands.robots.iter().all(|(_, command)| command.halt));
 }
 
 #[test]
@@ -365,11 +361,14 @@ fn a_panic_in_vision_keeps_the_last_world_and_the_referee() {
     guard::install_hook();
     let mut h = headless();
     show(&mut h, 0, BLUE);
-    h.feed(Source::Vision, at(0), &geometry_packet());
+    let packet = proto::vision::WrapperPacket { geometry: Some(geometry(9000)), ..Default::default() };
+    h.feed(Source::Vision, at(0), &packet.encode_to_vec());
     let before = *h.perceive(at(0)).unwrap();
     assert_eq!(before.frame.field.length, 9000.0);
 
-    let packet = vision_packet(PANIC_CAMERA, 1, at(10), &[Vec2::ONE], &[]);
+    let mut packet = vision_packet(PANIC_CAMERA, 1, at(10), &[Vec2::ONE], &[]);
+    // It may be this that the module cannot stand, so it must not get it again.
+    packet.geometry = Some(geometry(12_000));
     h.feed(Source::Vision, at(10), &packet.encode_to_vec());
     h.feed(Source::Referee, at(10), &referee(Command::Halt, 2, 10));
     let panic = h.perceive(at(10)).err().unwrap();
@@ -439,15 +438,14 @@ fn logged(buffer: &Buffer) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
-fn geometry_packet() -> Vec<u8> {
+fn geometry(field_length: i32) -> proto::vision::GeometryData {
     let field = proto::vision::GeometryFieldSize {
-        field_length: 9000,
+        field_length,
         field_width: 6000,
         goal_width: 1000,
         goal_depth: 180,
         boundary_width: 300,
         ..Default::default()
     };
-    let geometry = Some(proto::vision::GeometryData { field, ..Default::default() });
-    proto::vision::WrapperPacket { geometry, ..Default::default() }.encode_to_vec()
+    proto::vision::GeometryData { field, ..Default::default() }
 }

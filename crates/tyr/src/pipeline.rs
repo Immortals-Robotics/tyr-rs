@@ -603,3 +603,50 @@ impl Latest {
         self.next - 1..self.next
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use base::ids::RobotId;
+
+    use super::*;
+
+    /// Ticks `team` at `ms` on a world with all its robots, of which robot 0 is sent to `target`.
+    fn tick(team: &mut Team, ms: i64, target: base::Vec2) -> TeamOutput {
+        let now = Timestamp::ZERO + Duration::from_millis(ms);
+        let mut world = World::default();
+        world.frame.id = 1;
+        for id in RobotId::all() {
+            world.frame.robots[team.color.index()].insert(id, base::msg::RobotState::default());
+        }
+        let mut operator = Operator::playing(team.color);
+        let facing = base::msg::Facing::Point { point: base::Vec2::ZERO };
+        let order = base::msg::ManualOrder::GoTo { target, facing };
+        operator.manual.orders.insert(RobotId::from_index(0), order);
+        let input = TeamInput {
+            start: now,
+            now,
+            world: Some(&world),
+            operator: &operator,
+            feedback: &Feedback::default(),
+            cfg: &Cfg::default(),
+            config_version: 1,
+        };
+        let mut out = TeamOutput::default();
+        team_step(team, &input, &mut Jobs::inline(), &mut out);
+        out
+    }
+
+    /// Prevents: the arena grows with every tick until the memory is full.
+    #[test]
+    fn a_tick_starts_with_an_empty_arena() {
+        let mut team = Team::new(TeamColor::Blue, None);
+        let empty = team.arena.chunk_capacity();
+        tick(&mut team, 0, base::Vec2::ONE);
+        let left = team.arena.chunk_capacity();
+        assert!(left < empty, "the tick used it");
+        for i in 1..10 {
+            tick(&mut team, 10 * i, base::Vec2::ONE);
+            assert_eq!(team.arena.chunk_capacity(), left);
+        }
+    }
+}

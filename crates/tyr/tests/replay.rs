@@ -373,6 +373,13 @@ fn a_session_with_gaps_replays_the_rest() {
     // A robot of each team had the ball then and not before.
     assert_eq!(report.mismatches, 2 * 10);
 
+    let report = gap("arbitrated", &|entry| {
+        is_message(entry, "Arbitrated") && entry.team == Some(YELLOW) && entry.key == 130
+    });
+    let first = report.first_missing.unwrap();
+    assert_eq!((report.missing, first.what, first.team, first.tick), (1, "Arbitrated", Some(YELLOW), 130));
+    assert_eq!((report.compared, report.mismatches), (OUTPUTS - 1, 0));
+
     // The second configuration. The first is used instead.
     let report = gap("config", &|entry| matches!(entry.body, Body::Config(..)) && entry.key == 2);
     assert_eq!((report.missing, report.first_missing.unwrap().what), (1, "config"));
@@ -506,6 +513,69 @@ fn a_team_that_stalled_does_not_hold_up_the_other() {
         let report = replay(&started.dir, &OPTIONS);
         assert!(report.passed(), "{stall} steps: {report}");
         assert_eq!((report.perception_ticks, report.team_ticks), (200, [1, 29]));
+    }
+}
+
+/// Prevents: a second recording by the same threads refers to call sites, orders and feedback that
+/// only the first one has.
+#[test]
+fn a_new_recording_has_everything_again() {
+    let root = Dir::new("replay-second");
+    let cfg = Cfg::default();
+    let mut perception = Perception::new(None);
+    let mut team = Team::new(YELLOW, None);
+    let mut world = World::default();
+    let mut out = TeamOutput::default();
+    let mut jobs = Jobs::inline();
+    let operator = Operator::playing(YELLOW);
+    for number in 0..3 {
+        // The first one stays empty, as if the recording was switched on later.
+        let started = session::begin(&root.0, &cfg, 1, START, START, [HEADLESS_ROOM; 2], SIZE).unwrap();
+        let [mut for_perception, mut for_team] = started.producers;
+        for i in 0..5 {
+            let now = at(100 * number + 10 * i);
+            let recording = number > 0;
+            let packet = vision_packet(0, 1, now, &[Vec2::ONE], &detections(0)).encode_to_vec();
+            let rec = recording.then_some(&mut for_perception);
+            perception_packet(&mut perception, Source::Vision, now, &packet, rec);
+            perception_step(&mut perception, now, now, &cfg, 1, &mut jobs, &mut world).unwrap();
+            perception_record(&mut perception, now, recording.then_some(&mut for_perception));
+            let input = TeamInput {
+                start: now,
+                now,
+                world: world.seen(),
+                operator: &operator,
+                feedback: &Feedback::default(),
+                cfg: &cfg,
+                config_version: 1,
+            };
+            team_step(&mut team, &input, &mut jobs, &mut out);
+            team_record(&mut team, &input, &out, now, None, recording.then_some(&mut for_team));
+        }
+        started.recorder.stop().1.unwrap();
+        if number == 0 {
+            continue;
+        }
+        let reader = Reader::open(&started.dir).unwrap();
+        for (module, color) in
+            [(Module::Vision, None), (Module::Referee, None), (Module::Soccer, Some(YELLOW))]
+        {
+            let ticks = reader.stream(StreamId::tick(module as u8, color));
+            assert_eq!(ticks.len(), 5);
+            for &tick in ticks {
+                let Body::Tick(tick) = reader.get(tick).unwrap().body else { panic!() };
+                assert!(decode(tick.debug).count() > 0);
+                assert!(decode(tick.debug).all(|item| reader.sites().get(item.site).is_some()), "{module}");
+                if module == Module::Soccer {
+                    let ty = reader.type_of::<Operator>().expect("the orders are there").number;
+                    let id = StreamId::message(Module::Shell as u8, color, ty);
+                    assert!(reader.with_key(id, tick.record.manual.start).is_some());
+                    let ty = reader.type_of::<Feedback>().expect("the feedback is there").number;
+                    let id = StreamId::message(Module::Shell as u8, color, ty);
+                    assert!(reader.with_key(id, tick.record.feedback.start).is_some());
+                }
+            }
+        }
     }
 }
 
