@@ -5,7 +5,7 @@ use base::containers::FixedStr;
 use base::msg::ManualOrder;
 use base::msg::control::Request;
 use base::{Angle, Vec2};
-use egui::{Button, Color32, ComboBox, DragValue, Id, Key, Rect, RichText, Ui, UiBuilder};
+use egui::{Button, Color32, ComboBox, DragValue, Id, Key, Rect, RichText, Sense, Ui, UiBuilder};
 
 use super::orders::{self, Bench, Draft, Input, Keys, KickDraft, KickKind, Kind, MAX_KICK};
 use super::{BENCH, HAND, State, why_not};
@@ -362,7 +362,10 @@ fn keys_row(ui: &mut Ui, robot: Robot, controls: &mut Bench, driving: &mut bool)
 
 /// A button that does something for as long as it is held down with the left mouse button.
 fn hold_button(ui: &mut Ui, text: &str, hint: &str) -> bool {
-    let response = ui.add(Button::new(RichText::new(text).strong())).on_hover_text(hint);
+    // A widget that senses clicks alone loses the press once it is too long, or has moved too far,
+    // to be a click.
+    let button = Button::new(RichText::new(text).strong()).sense(Sense::click_and_drag());
+    let response = ui.add(button).on_hover_text(hint);
     response.is_pointer_button_down_on() && ui.input(|input| input.pointer.primary_down())
 }
 

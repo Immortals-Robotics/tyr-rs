@@ -282,6 +282,30 @@ fn drive_and_kick_act_only_while_the_button_is_down() {
 }
 
 #[test]
+fn drive_and_kick_go_on_for_as_long_as_the_button_is_down() {
+    let mut desk = Desk::on_bench("desk-long-hold");
+    // Two seconds, far more than a click, and then a hand that is not still.
+    let hold = |desk: &mut Desk, name: &str| {
+        let at = desk.find(name);
+        desk.button(at, true);
+        let command = desk.command(THREE);
+        assert_ne!(command, RobotCommand { halt: false, ..RobotCommand::HALT }, "{name}");
+        for frame in 0..120 {
+            desk.frame(&[]);
+            assert_eq!(desk.command(THREE), command, "{name}, frame {frame}");
+        }
+        for moved in 1..20 {
+            desk.frame(&[Event::PointerMoved(at + vec2(moved as f32, 0.0))]);
+            assert_eq!(desk.command(THREE), command, "{name}, moved by {moved}");
+        }
+        desk.button(at, false);
+        assert_eq!(desk.command(THREE), RobotCommand { halt: false, ..RobotCommand::HALT }, "{name}");
+    };
+    hold(&mut desk, "Drive");
+    hold(&mut desk, "Kick");
+}
+
+#[test]
 fn a_robot_is_held_sent_somewhere_and_given_back() {
     let mut desk = Desk::new("desk-hold-order");
     assert!(desk.held.orders.is_empty());
@@ -363,6 +387,18 @@ fn a_robot_that_disappears_in_a_live_view_leaves_everything_in_its_place() {
     desk.live = false;
     desk.frame(&[]);
     assert!(!desk.shows("not seen and not heard"));
+}
+
+#[test]
+fn a_robot_that_nothing_is_known_of_can_be_put_on_the_bench() {
+    let mut desk = Desk::new("desk-blind");
+    desk.click("any id");
+    desk.click("12");
+    let twelve = (TeamColor::Blue, RobotId::from_index(12));
+    assert_eq!(desk.selected, Some(twelve));
+    assert!(desk.shows("not seen and not heard"));
+    desk.click("Bench");
+    assert_eq!(desk.command(twelve), RobotCommand::HALT);
 }
 
 #[test]

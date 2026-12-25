@@ -115,6 +115,9 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     }
     let rows = &mut state.rows[state.team.index()];
     *rows |= there;
+    if let Some((_, id)) = cx.selected.filter(|(team, _)| cx.stack.live && *team == state.team) {
+        *rows |= 1 << id.index();
+    }
     let robots: Vec<RobotId> = RobotId::all().filter(|id| *rows & 1 << id.index() != 0).collect();
     if robots.is_empty() {
         ui.weak(format!("There is no {} robot at this moment.", state.team));
@@ -229,6 +232,19 @@ fn heading(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
             let low = egui::DragValue::new(&mut state.low_battery).range(LOW_BATTERY).speed(0.05);
             ui.add(low.fixed_decimals(1).suffix(" V")).on_hover_text("A battery below this is shown in red");
             ui.weak("low battery");
+            ui.separator();
+            let team = state.team;
+            let list = egui::ComboBox::from_id_salt("any robot").selected_text("any id").width(60.0);
+            let list = list.height(400.0).show_ui(ui, |ui| {
+                for id in RobotId::all() {
+                    if ui.selectable_label(*cx.selected == Some((team, id)), id.to_string()).clicked() {
+                        *cx.selected = Some((team, id));
+                    }
+                }
+            });
+            list.response.on_hover_text(
+                "Choose a robot that is not in the table, to put it on the bench without vision",
+            );
         });
     });
 }
@@ -238,10 +254,10 @@ const LOW_BATTERY: std::ops::RangeInclusive<f32> = 5.0..=60.0;
 const COLUMNS: [Column; 9] = [
     Column { title: "Id", width: 26.0 },
     Column { title: "By", width: 48.0 },
-    Column { title: "State", width: 172.0 },
+    Column { title: "State", width: 168.0 },
     Column { title: "Order", width: 100.0 },
     Column { title: "Battery", width: 54.0 },
-    Column { title: "Kicker", width: 90.0 },
+    Column { title: "Kicker", width: 94.0 },
     Column { title: "Ball", width: 34.0 },
     Column { title: "Temp", width: 44.0 },
     Column { title: "Heard", width: 60.0 },
