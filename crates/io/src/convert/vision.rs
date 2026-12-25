@@ -1,3 +1,5 @@
+use core::f32::consts::TAU;
+
 use base::field::{Division, FieldGeometry};
 use base::msg::raw::{
     BallDetection, BallHints, CameraCalibration, CameraFrame, ChipModel, Geometry, RobotDetection,
@@ -53,20 +55,24 @@ fn seconds(s: f64) -> Option<SourceTime> {
 
 fn ball(packet: &DetectionBall) -> Option<BallDetection> {
     let position = position(packet.x, packet.y)?;
-    packet.confidence.is_finite().then_some(BallDetection { position, confidence: packet.confidence })
+    Some(BallDetection { position, confidence: confidence(packet.confidence)? })
+}
+
+fn confidence(value: f32) -> Option<f32> {
+    (0.0..=1.0).contains(&value).then_some(value)
 }
 
 fn robot(id: u32, packet: &DetectionRobot) -> Option<RobotDetection> {
-    // `Angle` turns NaN into zero, which would look like a robot facing +x.
-    let finite = packet.confidence.is_finite() && packet.orientation.is_none_or(f32::is_finite);
-    if !finite {
+    // Vision sends what `atan2` returns. `Angle` would wrap anything, and turn NaN into zero,
+    // which would look like a robot facing +x.
+    if !packet.orientation.is_none_or(|rad| rad.abs() <= 2.0 * TAU) {
         return None;
     }
     Some(RobotDetection {
         id: RobotId::new(id)?,
         position: position(packet.x, packet.y)?,
         angle: packet.orientation.map(Angle::from_rad),
-        confidence: packet.confidence,
+        confidence: confidence(packet.confidence)?,
     })
 }
 
@@ -237,13 +243,37 @@ mod tests {
             packet.robots_blue.push(DetectionRobot { confidence: bad, ..a_robot(1) });
         }
         packet.balls.push(DetectionBall { x: 1e9, ..a_ball() });
+        for bad in [-3.0, -0.01, 1.01, 1e30] {
+            packet.balls.push(DetectionBall { confidence: bad, ..a_ball() });
+            packet.robots_blue.push(DetectionRobot { confidence: bad, ..a_robot(1) });
+        }
+        for bad in [12.6, -12.6, 1e30, -1e30] {
+            packet.robots_yellow.push(DetectionRobot { orientation: Some(bad), ..a_robot(1) });
+        }
         packet.robots_blue.push(a_robot(16));
         packet.robots_blue.push(a_robot(u32::MAX));
         packet.robots_blue.push(DetectionRobot { robot_id: None, ..a_robot(0) });
         let frame = camera_frame(&packet, ARRIVAL).unwrap();
-        assert_eq!(frame.dropped, Dropped { invalid: 24, unidentified: 1, overflow: 0 });
+        assert_eq!(frame.dropped, Dropped { invalid: 36, unidentified: 1, overflow: 0 });
         let good = camera_frame(&a_frame(), ARRIVAL).unwrap();
         assert_eq!((frame.balls, frame.robots), (good.balls, good.robots));
+    }
+
+    #[test]
+    fn detections_at_the_limits_are_kept() {
+        for confidence in [0.0, 1.0] {
+            let packet = DetectionFrame {
+                balls: vec![DetectionBall { confidence, ..a_ball() }],
+                // Two turns less a bit, which is just below zero.
+                robots_yellow: vec![DetectionRobot { confidence, orientation: Some(12.5), ..a_robot(1) }],
+                ..a_frame()
+            };
+            let frame = camera_frame(&packet, ARRIVAL).unwrap();
+            assert_eq!(frame.dropped, Dropped::default());
+            assert_eq!((frame.balls[0].confidence, frame.robots[0][0].confidence), (confidence, confidence));
+            // 12.5 - 4π
+            assert_close!(frame.robots[0][0].angle.unwrap().rad(), -0.066_37, 1e-5);
+        }
     }
 
     #[test]

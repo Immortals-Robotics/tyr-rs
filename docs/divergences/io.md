@@ -164,8 +164,9 @@
 - Kind: design
 - TyrSharp: `Vision/Camera.cs:152` at 568d84c
 - What C# does: passes on NaN and infinite coordinates, ids above 15, and robots without an id, which
-  share one tracker per team.
-- What Rust does: leaves them out and counts them in `CameraFrame::dropped`.
+  share one tracker per team. It takes any confidence and any orientation too.
+- What Rust does: leaves them out and counts them in `CameraFrame::dropped`, together with
+  detections with a confidence outside 0 to 1 or an orientation of more than two turns.
 - Test: `io::convert::vision::tests::{bad_detections_are_left_out_and_counted,
   too_many_detections_are_counted}`
 - Parity: mask robots without an id.

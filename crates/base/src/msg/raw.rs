@@ -112,7 +112,8 @@ pub struct RobotDetection {
 #[derive(Record, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct Dropped {
-    /// A number that is not finite or is far outside any field, or a robot id above 15.
+    /// A number that is not finite, a position far outside any field, an orientation beyond two
+    /// turns, a confidence outside 0 to 1, or a robot id above 15.
     pub invalid: u32,
     /// Robots whose id vision could not read.
     pub unidentified: u32,
