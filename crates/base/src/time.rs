@@ -89,22 +89,26 @@ impl Duration {
     }
 
     /// Parses `"300ms"`, `"0.3s"`, `"50us"`, `"10ns"`, `"2min"`. A unit is required, so a
-    /// config value can never be read in the wrong one.
+    /// config value can never be read in the wrong one. A number without a decimal point is
+    /// read exactly; one with it goes through `f64` and is rounded to a nanosecond.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
         let split = text.find(|c: char| c.is_ascii_alphabetic())?;
         let (number, unit) = text.split_at(split);
-        let number: f64 = number.trim().parse().ok()?;
-        let nanos_per_unit = match unit {
-            "ns" => 1.0,
-            "us" => 1e3,
-            "ms" => 1e6,
-            "s" => 1e9,
-            "min" => 60e9,
+        let number = number.trim();
+        let nanos_per_unit: i64 = match unit {
+            "ns" => 1,
+            "us" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "min" => 60_000_000_000,
             _ => return None,
         };
-        let nanos = number * nanos_per_unit;
-        (nanos.is_finite() && nanos.abs() < i64::MAX as f64).then(|| Self(nanos.round() as i64))
+        if !number.contains('.') {
+            return number.parse::<i64>().ok()?.checked_mul(nanos_per_unit).map(Self);
+        }
+        let nanos = number.parse::<f64>().ok()? * nanos_per_unit as f64;
+        (nanos.abs() < i64::MAX as f64).then(|| Self(nanos.round() as i64))
     }
 }
 
@@ -310,7 +314,15 @@ mod tests {
         assert_eq!(Duration::parse(" 1.5 ms "), Some(Duration::from_micros(1500)));
         assert_eq!(Duration::parse("2min"), Some(Duration::from_secs(120)));
         assert_eq!(Duration::parse("-20ms"), Some(-Duration::from_millis(20)));
-        for bad in ["", "12", "ms", "3 parsecs", "1e400s", "nans"] {
+        // Above 2^53 ns an `f64` cannot hold every value.
+        for ns in [(1 << 53) + 1, i64::MAX, i64::MIN] {
+            let d = Duration::from_nanos(ns);
+            assert_eq!(Duration::parse(&d.to_string()), Some(d));
+        }
+        let huge = "9".repeat(400);
+        let too_long = [format!("{huge}s"), format!("{huge}.0s"), format!("-{huge}.0s")];
+        let bad = ["", "12", "ms", ".s", "3 parsecs", "1e400s", "nans", "9223372037s", "9223372037.0s"];
+        for bad in bad.into_iter().chain(too_long.iter().map(String::as_str)) {
             assert_eq!(Duration::parse(bad), None, "{bad:?}");
         }
     }
