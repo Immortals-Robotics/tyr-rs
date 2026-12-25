@@ -10,6 +10,7 @@
 extern crate self as base;
 
 pub mod angle;
+pub mod ball;
 pub mod containers;
 pub mod field;
 pub mod geom;
