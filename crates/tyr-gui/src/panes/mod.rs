@@ -84,6 +84,9 @@ pub struct Panes {
 /// The open session, as a pane sees it for one frame.
 #[derive(Clone, Copy)]
 pub struct Session<'a> {
+    /// Another number for every session that is opened, the same directory again included.
+    /// A pane that keeps something it worked out from a session keeps this beside it.
+    pub serial: u64,
     pub reader: &'a Reader,
     pub index: &'a Index,
     pub name: &'a str,

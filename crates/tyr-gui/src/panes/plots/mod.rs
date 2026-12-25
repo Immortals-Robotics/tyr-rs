@@ -14,7 +14,6 @@ mod chart;
 mod line;
 mod window;
 
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use base::TeamColor;
@@ -142,7 +141,7 @@ pub struct State {
 /// The state of the session that the browser and the open plots were last matched with.
 #[derive(Default, PartialEq)]
 struct Seen {
-    dir: PathBuf,
+    session: u64,
     series: usize,
     index_generation: u64,
     sites_generation: u64,
@@ -212,7 +211,7 @@ fn split(ui: &Ui, rect: &mut Rect, width: &mut f32) -> Rect {
 fn match_session(state: &mut State, cx: &Cx<'_>, session: &Session<'_>) {
     let index = session.index;
     let seen = &state.seen;
-    let same_session = seen.dir == session.dir && index.generation >= seen.index_generation;
+    let same_session = seen.session == session.serial;
     let grown = !same_session || seen.series != index.series.len();
     let named = state.browser.model.unnamed && seen.index_generation != index.generation;
     let sites = session.reader.sites();
@@ -232,7 +231,7 @@ fn match_session(state: &mut State, cx: &Cx<'_>, session: &Session<'_>) {
         }
     }
     if !same_session {
-        state.seen.dir = session.dir.to_path_buf();
+        state.seen.session = session.serial;
     }
     state.seen.series = index.series.len();
     state.seen.index_generation = index.generation;

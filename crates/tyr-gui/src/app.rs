@@ -71,7 +71,7 @@ impl App {
                 inspector: panes::inspector::load(&table(Pane::Inspector.key())),
                 sessions: panes::sessions::load(&table(Pane::Sessions.key())),
             },
-            timeline: timeline::load(&table("timeline")),
+            timeline: timeline::State::default(),
             actions: Vec::new(),
             root: settings::get_str(&app_table, "root")
                 .map_or_else(|| PathBuf::from("sessions"), PathBuf::from),
@@ -188,6 +188,7 @@ impl eframe::App for App {
             // The index is locked for the frame; the worker waits with its next batch.
             let index = self.source.as_ref().map(Source::index);
             let session = self.source.as_ref().zip(index.as_deref()).map(|(source, index)| Session {
+                serial: source.serial,
                 reader: &source.reader,
                 index,
                 name: &source.name,
@@ -242,25 +243,20 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let mut doc = DocumentMut::new();
-        let mut put = |name: &str, fill: &dyn Fn(&mut Table)| {
-            let mut table = Table::new();
-            fill(&mut table);
-            doc[name] = Item::Table(table);
-        };
-        put("app", &|table| {
+        put(&mut doc, "app", |table| {
             table["root"] = toml_edit::value(self.root.display().to_string());
             table["speed"] = toml_edit::value(f64::from(self.transport.speed));
         });
-        put("layout", &|table| layout::save(&self.tree, table));
-        put("sites", &|table| self.sites.save(table));
-        put("timeline", &|table| timeline::save(&self.timeline, table));
-        put(Pane::Field.key(), &|table| panes::field::save(&self.panes.field, table));
-        put(Pane::Plots.key(), &|table| panes::plots::save(&self.panes.plots, table));
-        put(Pane::Logs.key(), &|table| panes::logs::save(&self.panes.logs, table));
-        put(Pane::Filter.key(), &|table| panes::filter::save(&self.panes.filter, table));
-        put(Pane::Config.key(), &|table| panes::config::save(&self.panes.config, table));
-        put(Pane::Inspector.key(), &|table| panes::inspector::save(&self.panes.inspector, table));
-        put(Pane::Sessions.key(), &|table| panes::sessions::save(&self.panes.sessions, table));
+        put(&mut doc, "layout", |table| layout::save(&self.tree, table));
+        put(&mut doc, "sites", |table| self.sites.save(table));
+        let panes = &self.panes;
+        put(&mut doc, Pane::Field.key(), |table| panes::field::save(&panes.field, table));
+        put(&mut doc, Pane::Plots.key(), |table| panes::plots::save(&panes.plots, table));
+        put(&mut doc, Pane::Logs.key(), |table| panes::logs::save(&panes.logs, table));
+        put(&mut doc, Pane::Filter.key(), |table| panes::filter::save(&panes.filter, table));
+        put(&mut doc, Pane::Config.key(), |table| panes::config::save(&panes.config, table));
+        put(&mut doc, Pane::Inspector.key(), |table| panes::inspector::save(&panes.inspector, table));
+        put(&mut doc, Pane::Sessions.key(), |table| panes::sessions::save(&panes.sessions, table));
         storage.set_string(settings::KEY, doc.to_string());
     }
 
@@ -269,6 +265,13 @@ impl eframe::App for App {
             panes::field::destroy(&mut self.panes.field, gl);
         }
     }
+}
+
+/// Adds the table `name` to the settings, filled by `fill`.
+fn put(doc: &mut DocumentMut, name: &str, fill: impl FnOnce(&mut Table)) {
+    let mut table = Table::new();
+    fill(&mut table);
+    doc[name] = Item::Table(table);
 }
 
 /// What was chosen in the menu or by a key this frame. Acted on after the frame, when

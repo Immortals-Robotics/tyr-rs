@@ -12,7 +12,7 @@ use toml_edit::{Array, Item, Table, Value, value};
 use super::{Cx, Session};
 use crate::cfg::{Change, Recorded, ValueChange};
 use crate::widgets::search::{self, Query};
-use crate::widgets::table::{self, Column, Row as TableRow, TableState};
+use crate::widgets::table::{self, Column, Row as TableRow, Spec, TableState};
 use crate::widgets::tree_cell;
 use crate::{settings, timefmt};
 
@@ -64,7 +64,7 @@ const PENDING: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);
 
 pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     let Some(session) = cx.session else { return super::no_session(ui) };
-    if state.recorded.update(session.reader, session.dir, cx.transport.cursor) {
+    if state.recorded.update(session.reader, session.serial, cx.transport.cursor) {
         ui.ctx().request_repaint();
     }
     if state.recorded.entries.is_empty() && state.recorded.changes.is_empty() {
@@ -305,7 +305,16 @@ fn values_table(ui: &mut Ui, session: &Session<'_>, state: &mut State) {
     let mut toggled = None;
     let height = row_height(ui);
     let id = ui.scope_id().with("values");
-    table::show(ui, id, &VALUE_COLUMNS, values_table, rows.len(), height, None, false, |row, at| {
+    // The order is the tree's.
+    let spec = Spec {
+        id,
+        columns: &VALUE_COLUMNS,
+        rows: rows.len(),
+        row_height: height,
+        sortable: false,
+        scroll_to: None,
+    };
+    table::show(ui, spec, values_table, |row, at| {
         let font = TextStyle::Body.resolve(row.response.ctx.global_style().as_ref());
         match &rows[at] {
             Row::Group { path, doc, depth, open, values, modified } => {
@@ -338,8 +347,6 @@ fn values_table(ui: &mut Ui, session: &Session<'_>, state: &mut State) {
             Row::Entry { index, depth } => entry_row(row, session, recorded, *index, *depth, &font),
         }
     });
-    // The tree has one order, so a click on a title means nothing here.
-    values_table.sort = None;
     if let Some(path) = toggled {
         if !closed.remove(&path) {
             closed.insert(path);
@@ -518,42 +525,49 @@ fn changes_table(ui: &mut Ui, cx: &mut Cx<'_>, session: &Session<'_>, state: &mu
     let height = row_height(ui);
     let id = ui.scope_id().with("changes");
     let mut seek = None;
-    let shown =
-        table::show(ui, id, &CHANGE_COLUMNS, changes_table, changes.len(), height, None, false, |row, at| {
-            let position = changes[at];
-            let Change { time, version, value, .. } = &recorded.changes[position];
-            let entry = recorded.find(&value.path);
-            let ctx = row.response.ctx.clone();
-            let style = ctx.global_style();
-            let font = TextStyle::Body.resolve(&style);
-            let (color, new_color) = if recorded.is_applied(position) {
-                (style.visuals.text_color(), CHANGED)
-            } else {
-                (style.visuals.weak_text_color(), style.visuals.weak_text_color())
-            };
-            let show = |raw: &str| entry.map_or_else(|| raw.to_string(), |entry| display(entry, raw));
-            row.text(&timefmt::session(*time, session.range.0), font.clone(), color);
-            row.text(&value.path, font.clone(), color);
-            row.text(&show(&value.old), font.clone(), color);
-            row.text(&show(&value.new), font.clone(), new_color);
-            row.text(&value.source, font, color);
-            if row.response.clicked() {
-                seek = Some(*time);
+    let spec = Spec {
+        id,
+        columns: &CHANGE_COLUMNS,
+        rows: changes.len(),
+        row_height: height,
+        sortable: true,
+        scroll_to: None,
+    };
+    let shown = table::show(ui, spec, changes_table, |row, at| {
+        let position = changes[at];
+        let Change { time, version, value, .. } = &recorded.changes[position];
+        let entry = recorded.find(&value.path);
+        let ctx = row.response.ctx.clone();
+        let style = ctx.global_style();
+        let font = TextStyle::Body.resolve(&style);
+        let (color, new_color) = if recorded.is_applied(position) {
+            (style.visuals.text_color(), CHANGED)
+        } else {
+            (style.visuals.weak_text_color(), style.visuals.weak_text_color())
+        };
+        let show = |raw: &str| entry.map_or_else(|| raw.to_string(), |entry| display(entry, raw));
+        row.text(&timefmt::session(*time, session.range.0), font.clone(), color);
+        row.text(&value.path, font.clone(), color);
+        row.text(&show(&value.old), font.clone(), color);
+        row.text(&show(&value.new), font.clone(), new_color);
+        row.text(&value.source, font, color);
+        if row.response.clicked() {
+            seek = Some(*time);
+        }
+        row.response.clone().on_hover_ui_at_pointer(|ui| {
+            ui.strong(&value.path);
+            if let Some(entry) = entry {
+                ui.label(&entry.doc);
             }
-            row.response.clone().on_hover_ui_at_pointer(|ui| {
-                ui.strong(&value.path);
-                if let Some(entry) = entry {
-                    ui.label(&entry.doc);
-                }
-                ui.label(format!("{} to {}", show(&value.old), show(&value.new)));
-                ui.weak(format!("Led to version {version}. Click to go there."));
-            });
-            row.response.context_menu(|ui| {
-                copy_button(ui, "Copy new value", &value.new);
-                copy_button(ui, "Copy old value", &value.old);
-                copy_button(ui, "Copy path", &value.path);
-            });
+            ui.label(format!("{} to {}", show(&value.old), show(&value.new)));
+            ui.weak(format!("Led to version {version}. Click to go there."));
         });
+        row.response.context_menu(|ui| {
+            copy_button(ui, "Copy new value", &value.new);
+            copy_button(ui, "Copy old value", &value.old);
+            copy_button(ui, "Copy path", &value.path);
+        });
+    });
     state.stale |= shown.sort_changed;
     if let Some(time) = seek {
         cx.transport.seek(time);
@@ -731,7 +745,7 @@ mod tests {
     fn demo(name: &str, seconds: f64) -> State {
         let (reader, dir) = demo_session(name, 30.0);
         let mut state = State::default();
-        state.recorded.update(&reader, &dir, at(seconds));
+        state.recorded.update(&reader, 1, at(seconds));
         drop(reader);
         std::fs::remove_dir_all(dir).unwrap();
         rebuild(&mut state);

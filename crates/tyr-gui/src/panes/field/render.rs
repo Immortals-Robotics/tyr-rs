@@ -32,6 +32,9 @@ pub struct Instance {
     pub kind: InstanceKind,
 }
 
+// The upload hands the instances to the GPU as bytes, which needs them free of padding.
+const _: () = assert!(size_of::<Instance>() == 48);
+
 /// What the shader draws in the quad of an instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -168,10 +171,10 @@ float to_triangle(vec2 p, vec2 a, vec2 b, vec2 c) {
     return inside ? -outline : outline;
 }
 
-// How much of the pixel is on the inner side of an edge at `distance`. All distances here
+// How much of the pixel is on the inner side of an edge at the distance `d`. All distances here
 // change by one mm per mm, so their screen-space derivative is the size of a pixel.
-float coverage(float distance) {
-    return clamp(0.5 - distance / u_mm_per_px, 0.0, 1.0);
+float coverage(float d) {
+    return clamp(0.5 - d / u_mm_per_px, 0.0, 1.0);
 }
 
 void main() {

@@ -28,7 +28,7 @@ fn demo(name: &str, seconds: f64) -> (Reader, Index, PathBuf) {
 fn show(state: &mut State, sites: &mut SiteFilter, reader: &Reader, index: &Index, dir: &std::path::Path) {
     let ctx = egui::Context::default();
     let range = reader.time_range();
-    let session = Session { reader, index, name: "test", dir, state: SessionState::Closed, range };
+    let session = Session { serial: 1, reader, index, name: "test", dir, state: SessionState::Closed, range };
     let mut transport = Transport { cursor: range.1, ..Default::default() };
     for _ in 0..3 {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {

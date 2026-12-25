@@ -6,8 +6,6 @@
 //! - `render` draws the shapes with a shader of its own; `camera` says where.
 //! - This file is the pane: input, texts, hover, the menu and the toolbar.
 
-use std::path::PathBuf;
-
 use base::field::FieldGeometry;
 use base::{Angle, RobotId, TeamColor, Timestamp, Vec2};
 use eframe::{egui_glow, glow};
@@ -27,7 +25,7 @@ pub mod scene;
 pub mod world;
 
 use camera::Camera;
-use render::Renderer;
+use render::{Instance, Renderer};
 use scene::{Freshness, Origin, Scene, Shape, TextView, TickLayer, WorldLayer};
 use world::World;
 
@@ -57,6 +55,8 @@ pub struct State {
     menu: MenuAt,
     shown: Option<Shown>,
     scene: Scene,
+    /// The scene as the GPU gets it, kept for its allocation.
+    instances: Vec<Instance>,
     field: FieldGeometry,
     world: Option<World>,
     gpu: Gpu,
@@ -75,6 +75,7 @@ impl Default for State {
             menu: MenuAt::default(),
             shown: None,
             scene: Scene::default(),
+            instances: Vec::new(),
             field: FieldGeometry::DIVISION_A,
             world: None,
             gpu: Gpu::Missing,
@@ -98,7 +99,7 @@ struct MenuAt {
 /// Everything the scene was built from. It is rebuilt when one of these changes.
 #[derive(PartialEq)]
 struct Shown {
-    session: PathBuf,
+    session: u64,
     /// The world frame that the geometry is from.
     geometry: Option<u64>,
     world: Option<(u64, Freshness)>,
@@ -138,9 +139,8 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     if state.shown.as_ref() != Some(&shown) {
         rebuild(&session, cx, state, shown);
         if let Gpu::Ready(renderer) = &mut state.gpu {
-            let mut instances = Vec::new();
-            state.scene.instances(&mut instances);
-            renderer.upload(gl, &instances);
+            state.scene.instances(&mut state.instances);
+            renderer.upload(gl, &state.instances);
         }
     }
     move_camera(ui, &response, state);
@@ -275,7 +275,7 @@ fn gather(session: &Session<'_>, cx: &Cx<'_>, state: &State) -> (Shown, Vec<Noti
         notices.insert(0, Notice { text, severe: false });
     }
     let shown = Shown {
-        session: session.dir.to_path_buf(),
+        session: session.serial,
         geometry,
         world,
         ticks,

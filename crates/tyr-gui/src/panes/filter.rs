@@ -6,7 +6,6 @@
 //! there, so the layers, which are switches of the stack, are listed but cannot be changed.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 
 use base::Timestamp;
 use egui::{Align2, Checkbox, Color32, FontId, RichText, Sense, TextStyle, Ui, vec2};
@@ -20,7 +19,7 @@ use crate::settings;
 use crate::sites::{SiteFilter, split_file};
 use crate::timefmt;
 use crate::widgets::search::{self, Query};
-use crate::widgets::table::{self, Column, Row, TableState};
+use crate::widgets::table::{self, Column, Row, Spec, TableState};
 use crate::widgets::{icons, level_color, level_name};
 
 /// The least time between two rebuilds of the tree, in seconds. A live session has new
@@ -43,7 +42,8 @@ pub struct State {
     /// The revealed site, and when its highlight ends.
     flash: Option<(u32, f64)>,
 
-    dir: PathBuf,
+    /// The serial number of the session the tree is of.
+    session: u64,
     tree: Tree,
     /// [`Index::generation`] when the tree was built, and when that was.
     built: Option<(u64, f64)>,
@@ -69,7 +69,7 @@ pub fn load(table: &Table) -> State {
         open_files: set("open_files"),
         reveal: None,
         flash: None,
-        dir: PathBuf::new(),
+        session: 0,
         tree: Tree::default(),
         built: None,
     }
@@ -381,31 +381,17 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let height = ui.spacing().interact_size.y + 1.0;
-        table::show(
-            ui,
-            id,
-            &COLUMNS,
-            &mut table_state,
-            lines.len(),
-            height,
-            scroll_to,
-            false,
-            |row, number| {
-                let line = &lines[number];
-                if flash.is_some_and(|(site, _)| is_site(line, site)) {
-                    let response = &row.response;
-                    let painter = response.ctx.layer_painter(response.layer_id);
-                    painter.with_clip_rect(response.interact_rect).rect_filled(
-                        response.rect,
-                        0.0,
-                        Color32::from_rgb(0xf5, 0x9e, 0x0b).gamma_multiply(0.35),
-                    );
-                }
-                if let Some(clicked) = tree_row(row, line, cx.sites, &session) {
-                    click = Some(clicked);
-                }
-            },
-        );
+        let spec =
+            Spec { id, columns: &COLUMNS, rows: lines.len(), row_height: height, sortable: false, scroll_to };
+        table::show(ui, spec, &mut table_state, |row, number| {
+            let line = &lines[number];
+            if flash.is_some_and(|(site, _)| is_site(line, site)) {
+                row.mark(Color32::from_rgb(0xf5, 0x9e, 0x0b).gamma_multiply(0.35));
+            }
+            if let Some(clicked) = tree_row(row, line, cx.sites, &session) {
+                click = Some(clicked);
+            }
+        });
     });
 
     match click {
@@ -433,8 +419,8 @@ fn toggle(set: &mut BTreeSet<String>, key: String) {
 /// Builds the tree again when the session has more to show, but not every frame.
 fn rebuild(ui: &Ui, state: &mut State, session: &Session<'_>, now: f64) {
     let generation = session.index.generation;
-    if state.dir != session.dir {
-        state.dir = session.dir.to_path_buf();
+    if state.session != session.serial {
+        state.session = session.serial;
         state.built = None;
     }
     if let Some((built, at)) = state.built {

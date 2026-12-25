@@ -6,15 +6,12 @@
 //! worked out per column of the strip by binary search, so its cost follows the width of the
 //! window and not the length of the session.
 
-use std::path::PathBuf;
-
 use base::{Duration, TeamColor, Timestamp};
 use egui::{
     Align2, Button, Color32, ComboBox, CursorIcon, FontId, Painter, PointerButton, Pos2, Rect, RectAlign,
     Response, RichText, Role, Sense, Shape, Stroke, StrokeKind, Tooltip, Ui, WidgetInfo, pos2, vec2,
 };
 use record::item::Level;
-use toml_edit::Table;
 
 use crate::app::step_stream;
 use crate::index::{Index, MarkerKind, TickStream, log_text};
@@ -50,8 +47,8 @@ const MODULE_COLOR: Color32 = Color32::from_rgb(0x64, 0x74, 0x8b);
 /// Nothing here outlives the open session, so nothing is saved.
 #[derive(Default)]
 pub struct State {
-    /// The session the rest is about.
-    dir: PathBuf,
+    /// The serial number of the session the rest is about.
+    session: u64,
     /// The stretch of time in view. `None` shows the whole session.
     zoom: Option<View>,
     /// The cursor, the mode and the newest time of the last frame.
@@ -71,8 +68,8 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, "No session open", font, color);
         return;
     };
-    if state.dir != session.dir || session.index.generation < state.columns.key.generation {
-        *state = State { dir: session.dir.to_path_buf(), ..State::default() };
+    if state.session != session.serial {
+        *state = State { session: session.serial, ..State::default() };
     }
     follow_time(state, cx.transport, session.range);
     if !state.errors.update(session.index) {
@@ -86,12 +83,6 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(layout));
     controls(&mut row_ui, cx, state, &session);
     strip(ui, cx.transport, state, &session);
-}
-
-pub fn save(_state: &State, _out: &mut Table) {}
-
-pub fn load(_table: &Table) -> State {
-    State::default()
 }
 
 /// Lets the view grow with a live session and keeps the cursor in it.
@@ -830,7 +821,8 @@ fn paint_markers(painter: &Painter, view: View, rows: &Rows, index: &Index, know
         (current, left) = (Some(marker), x);
     }
     if let Some(current) = current {
-        paint(&current.label, left, view.x(rows.all, known_until).clamp(left, rows.all.right()));
+        // Not `clamp`: rounding can put `left` a hair right of the edge, and `clamp` panics then.
+        paint(&current.label, left, view.x(rows.all, known_until).min(rows.all.right()).max(left));
     }
 
     let mut last_x = f32::NEG_INFINITY;

@@ -16,7 +16,7 @@ use toml_edit::Table;
 
 use super::{Action, Cx};
 use crate::widgets::search::{self, Query};
-use crate::widgets::table::{self, Column, TableState};
+use crate::widgets::table::{self, Column, Spec, TableState};
 use crate::{settings, timefmt};
 
 const REFRESH: Duration = Duration::from_secs(2);
@@ -116,19 +116,26 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     let (selection, open_mark) = (ui.visuals().selection.bg_fill, ui.visuals().selection.stroke.color);
     let painter = ui.painter().clone();
     let mut select = None;
-    let (id, count) = (ui.scope_id().with("table"), shown.len());
-    table::show(ui, id, &COLUMNS, &mut state.table, count, height, None, false, |row, at| {
+    let spec = Spec {
+        id: ui.scope_id().with("table"),
+        columns: &COLUMNS,
+        rows: shown.len(),
+        row_height: height,
+        sortable: true,
+        scroll_to: None,
+    };
+    table::show(ui, spec, &mut state.table, |row, at| {
         let session = &sessions[shown[at]];
         let is_open = open.as_ref() == Some(&session.path);
         let response = row.response.clone();
-        let painter = painter.with_clip_rect(response.interact_rect);
         let is_selected = state.selected.as_ref() == Some(&session.path);
         if is_selected {
-            painter.rect_filled(response.rect, 0.0, selection);
+            row.mark(selection);
         } else if is_open {
-            painter.rect_filled(response.rect, 0.0, selection.gamma_multiply(0.4));
+            row.mark(selection.gamma_multiply(0.4));
         }
         if is_open {
+            let painter = painter.with_clip_rect(response.interact_rect);
             painter.rect_filled(response.rect.with_max_x(response.rect.left() + 3.0), 0.0, open_mark);
         }
         let color = match (is_readable(session), is_open || is_selected) {
@@ -151,7 +158,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     if select.is_some() {
         state.selected = select;
     }
-    if count == 0 {
+    if shown.is_empty() {
         let rect = ui.min_rect();
         let text = "No session matches the search.";
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, font, weak);

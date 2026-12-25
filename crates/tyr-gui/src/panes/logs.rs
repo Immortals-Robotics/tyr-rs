@@ -11,7 +11,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use base::Timestamp;
@@ -26,7 +25,7 @@ use crate::settings;
 use crate::sites::{SiteFilter, split_file, stream_name};
 use crate::timefmt;
 use crate::widgets::search::{self, Query};
-use crate::widgets::table::{self, Column, Row, TableState};
+use crate::widgets::table::{self, Column, Row, Spec, TableState};
 use crate::widgets::{LEVELS, level_color, level_name};
 
 /// Time per frame for filtering lines that were not looked at yet.
@@ -46,8 +45,8 @@ pub struct State {
     history_table: TableState,
     group_table: TableState,
 
-    /// The session that everything below was worked out for.
-    dir: PathBuf,
+    /// The serial number of the session that everything below was worked out for.
+    session: u64,
     lines: Lines,
     /// The lines of the ticks at the cursor, while `at_cursor` is on.
     tick: Vec<LogRef>,
@@ -98,7 +97,7 @@ pub fn load(table: &Table) -> State {
         group: settings::get_bool(table, "group").unwrap_or(false),
         history_table: part("history").unwrap_or_default(),
         group_table: part("groups").unwrap_or_default(),
-        dir: PathBuf::new(),
+        session: 0,
         lines: Lines::default(),
         tick: Vec::new(),
         tick_for: None,
@@ -412,8 +411,8 @@ struct GroupKey {
 
 pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     let Some(session) = cx.session else { return super::no_session(ui) };
-    if state.dir != session.dir || state.lines.done().max(state.lines.shown.done) > session.index.logs.len() {
-        state.dir = session.dir.to_path_buf();
+    if state.session != session.serial {
+        state.session = session.serial;
         state.lines = Lines::default();
         (state.tick_for, state.grouped_for) = (None, None);
         (state.picked, state.menu) = (None, None);
@@ -502,7 +501,9 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
             start: session.range.0,
         };
         let row_height = ui.text_style_height(&TextStyle::Monospace) + 4.0;
-        table::show(ui, id, columns, table_state, rows, row_height, scroll_to, false, |row, number| {
+        // The history is in time order, and only in time order.
+        let spec = Spec { id, columns, rows, row_height, sortable: state.group, scroll_to };
+        table::show(ui, spec, table_state, |row, number| {
             let (log, count) = if state.group {
                 let group = &state.grouped[number];
                 (group.last, Some(group.count))
@@ -524,8 +525,6 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
             }
         });
     });
-    // The history is in time order, and only in time order.
-    state.history_table.sort = None;
     if rows == 0 {
         let text = if state.at_cursor {
             "No line passes in the ticks at the cursor."
@@ -669,11 +668,10 @@ fn line(
     marked: bool,
     future: bool,
 ) {
-    let response = row.response.clone();
     if marked {
-        let painter = response.ctx.layer_painter(response.layer_id);
-        painter.with_clip_rect(response.interact_rect).rect_filled(response.rect, 0.0, style.mark);
+        row.mark(style.mark);
     }
+    let response = row.response.clone();
     let dim = |color: Color32| if future { color.gamma_multiply(0.45) } else { color };
     let level = level_color(log.level);
     let text = log_text(data.reader, log).unwrap_or_default();
@@ -771,6 +769,8 @@ fn menu(ui: &Ui, cx: &mut Cx<'_>, state: &mut State, session: &Session<'_>) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use crate::demo;
     use crate::index::Ingest;
@@ -809,6 +809,7 @@ mod tests {
 
         fn session(&self) -> Session<'_> {
             Session {
+                serial: 1,
                 reader: &self.reader,
                 index: &self.index,
                 name: "demo",

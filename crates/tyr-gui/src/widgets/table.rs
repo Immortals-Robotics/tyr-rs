@@ -68,6 +68,12 @@ impl Row<'_> {
         rect.shrink2(vec2(PADDING, 0.0))
     }
 
+    /// Paints the whole row's background, behind the cells that were and will be added.
+    pub fn mark(&self, color: Color32) {
+        let painter = self.response.ctx.layer_painter(self.response.layer_id);
+        painter.with_clip_rect(self.response.interact_rect).rect_filled(self.rect, 0.0, color);
+    }
+
     /// A cell of plain text on one line, clipped to its column. This is the cheap path, for
     /// tables with many rows in view.
     pub fn text(&mut self, text: &str, font: FontId, color: Color32) {
@@ -99,32 +105,63 @@ pub struct Shown {
     pub sort_changed: bool,
 }
 
-/// Shows a table of `rows` rows, each `row_height` high. `add_row` is called for the rows in
-/// view with the row to fill and its number. `scroll_to` brings a row into view, and
-/// `stick_to_bottom` keeps the view at the end while it is there, as a log tail does.
-#[expect(clippy::too_many_arguments, reason = "a table has this many independent things")]
+/// What a table shows in this frame.
+pub struct Spec<'a> {
+    pub id: Id,
+    pub columns: &'a [Column],
+    pub rows: usize,
+    pub row_height: f32,
+    /// A click on a title sorts by its column. Off for a table whose order is its meaning.
+    pub sortable: bool,
+    /// A row to bring into the middle of the view.
+    pub scroll_to: Option<usize>,
+}
+
+/// A row the view is on its way to, and how many rows there were when it was last asked for.
+#[derive(Clone, Copy)]
+struct Target {
+    row: usize,
+    rows: usize,
+}
+
+/// Shows a table. `add_row` is called for the rows in view with the row to fill and its
+/// number.
 pub fn show(
     ui: &mut Ui,
-    id: Id,
-    columns: &[Column],
+    spec: Spec<'_>,
     state: &mut TableState,
-    rows: usize,
-    row_height: f32,
-    scroll_to: Option<usize>,
-    stick_to_bottom: bool,
     mut add_row: impl FnMut(&mut Row<'_>, usize),
 ) -> Shown {
+    let Spec { id, columns, rows, row_height, sortable, scroll_to } = spec;
     if state.widths.len() != columns.len() {
         state.widths = columns.iter().map(|column| column.width).collect();
     }
-    let sort_changed = header(ui, id, columns, state);
+    if !sortable {
+        state.sort = None;
+    }
+    let sort_changed = header(ui, id, columns, state, sortable);
     let widths = &state.widths;
-    let mut area = ScrollArea::vertical().id_salt(id).auto_shrink(false).stick_to_bottom(stick_to_bottom);
-    if let Some(row) = scroll_to {
+
+    // With rubber-banding, the scroll area takes an offset past the end it knew in the last
+    // frame as overscroll: it springs back and then coasts on, away from the row that was
+    // asked for. That is every jump in a frame that also added rows. A table has no use
+    // for the effect, and the offset is also given again until a frame in which the table
+    // did not grow, unless the user takes over.
+    let rubber_band = std::mem::replace(&mut ui.spacing_mut().scroll.kinetic.rubber_band, false);
+    let target_id = id.with("scroll target");
+    let view = ui.available_rect_before_wrap();
+    let took_over = ui.rect_contains_pointer(view)
+        && ui.input(|input| input.smooth_scroll_delta.y != 0.0 || input.pointer.any_down());
+    let target = match scroll_to {
+        Some(row) => Some(Target { row, rows: usize::MAX }),
+        None if took_over => None,
+        None => ui.data(|data| data.get_temp::<Target>(target_id)),
+    };
+    let mut area = ScrollArea::vertical().id_salt(id).auto_shrink(false);
+    if let Some(target) = target {
         let spacing = ui.spacing().item_spacing.y;
-        let middle = (row as f32 + 0.5) * (row_height + spacing) - ui.available_height() / 2.0;
-        // The scroll area accepts an offset past the end for a frame and shows a gap there.
-        let end = rows as f32 * (row_height + spacing) - spacing - ui.available_height();
+        let middle = (target.row as f32 + 0.5) * (row_height + spacing) - view.height() / 2.0;
+        let end = rows as f32 * (row_height + spacing) - spacing - view.height();
         area = area.vertical_scroll_offset(middle.min(end).max(0.0));
     }
     area.show_rows(ui, row_height, rows, |ui, range| {
@@ -138,12 +175,20 @@ pub fn show(
             add_row(&mut row, index);
         }
     });
+    ui.spacing_mut().scroll.kinetic.rubber_band = rubber_band;
+    match target {
+        Some(target) if target.rows != rows => {
+            ui.data_mut(|data| data.insert_temp(target_id, Target { rows, ..target }));
+            ui.ctx().request_repaint();
+        }
+        _ => ui.data_mut(|data| data.remove::<Target>(target_id)),
+    }
     Shown { sort_changed }
 }
 
 /// The titles, with a handle between two columns to resize the left one. Returns whether a
 /// click changed the sort order.
-fn header(ui: &mut Ui, id: Id, columns: &[Column], state: &mut TableState) -> bool {
+fn header(ui: &mut Ui, id: Id, columns: &[Column], state: &mut TableState, sortable: bool) -> bool {
     let height = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     ui.painter().rect_filled(rect, 0.0, ui.visuals().faint_bg_color);
@@ -155,7 +200,7 @@ fn header(ui: &mut Ui, id: Id, columns: &[Column], state: &mut TableState) -> bo
         let right = if last { rect.right() } else { x + state.widths[index] };
         let cell = Rect::from_min_max(pos2(x, rect.top()), pos2(right, rect.bottom()));
         let title = ui.interact(cell.shrink2(vec2(PADDING, 0.0)), id.with(("title", index)), Sense::click());
-        if title.clicked() {
+        if sortable && title.clicked() {
             // Ascending, descending, then back to the order of the data.
             state.sort = match state.sort {
                 Some((sorted, false)) if sorted == index => Some((index, true)),
@@ -164,8 +209,8 @@ fn header(ui: &mut Ui, id: Id, columns: &[Column], state: &mut TableState) -> bo
             };
             sort_changed = true;
         }
-        let color =
-            if title.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
+        let lit = sortable && title.hovered();
+        let color = if lit { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
         let clip = cell.shrink2(vec2(PADDING, 0.0));
         let painter = ui.painter().with_clip_rect(clip);
         let text = painter.text(clip.left_center(), Align2::LEFT_CENTER, column.title, font.clone(), color);

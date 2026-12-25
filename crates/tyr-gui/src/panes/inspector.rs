@@ -4,7 +4,6 @@
 
 use std::collections::BTreeSet;
 use std::ops::Range;
-use std::path::PathBuf;
 
 use base::{Duration, TeamColor, Timestamp};
 use egui::{TextStyle, Ui};
@@ -15,7 +14,7 @@ use toml_edit::{Array, Item, Table, value};
 
 use super::{Cx, STALE};
 use crate::widgets::search::{self, Query};
-use crate::widgets::table::{self, Column, TableState};
+use crate::widgets::table::{self, Column, Spec, TableState};
 use crate::widgets::{team_color, tree_cell};
 use crate::{settings, sites, timefmt};
 
@@ -39,7 +38,7 @@ pub struct State {
 
 #[derive(PartialEq)]
 struct Shown {
-    dir: PathBuf,
+    session: u64,
     /// The streams shown and their records at the cursor.
     records: Vec<(StreamId, Option<u64>)>,
 }
@@ -115,7 +114,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     }
     let labels: Vec<&str> = chosen.iter().map(|(_, label)| label.as_str()).collect();
     let records = chosen.iter().map(|(id, _)| (*id, reader.at(*id, cursor))).collect();
-    let shown = Shown { dir: session.dir.to_path_buf(), records };
+    let shown = Shown { session: session.serial, records };
     if changed || searched || state.shown.as_ref() != Some(&shown) {
         rebuild(state, reader, &shown, &labels, start);
         state.shown = Some(shown);
@@ -511,7 +510,16 @@ fn fields_table(
     let height = ui.text_style_height(&TextStyle::Body) + 2.0;
     let id = ui.scope_id().with("fields");
     let mut toggled = None;
-    table::show(ui, id, &COLUMNS, table, rows.len(), height, None, false, |row, at| {
+    // The order is the message's.
+    let spec = Spec {
+        id,
+        columns: &COLUMNS,
+        rows: rows.len(),
+        row_height: height,
+        sortable: false,
+        scroll_to: None,
+    };
+    table::show(ui, spec, table, |row, at| {
         let style = row.response.ctx.global_style();
         let font = TextStyle::Body.resolve(&style);
         let visuals = &style.visuals;
@@ -565,8 +573,6 @@ fn fields_table(
             }
         }
     });
-    // The fields have one order, so a click on a title means nothing here.
-    table.sort = None;
     if let Some(key) = toggled {
         if !opened.remove(&key) {
             opened.insert(key);

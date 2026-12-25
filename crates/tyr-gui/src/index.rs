@@ -222,30 +222,36 @@ impl Index {
     /// `logs` is in order. Nearly always all of it belongs at the end.
     fn take_logs(&mut self, logs: Vec<LogRef>) {
         let key = |log: &LogRef| (log.time, log.record, log.offset);
-        let mut reordered = false;
-        for log in logs {
-            let at = match self.logs.last() {
-                Some(last) if key(last) > key(&log) => {
-                    self.logs.partition_point(|other| key(other) <= key(&log))
-                }
-                _ => self.logs.len(),
-            };
-            if at == self.logs.len() {
-                if !reordered && is_alert(log.level) {
-                    self.alerts.push(at as u32);
-                }
-                self.logs.push(log);
-            } else {
-                self.logs.insert(at, log);
-                reordered = true;
+        let Some(first) = logs.first() else { return };
+        // Lines of a tick that came late go among those that are there: one merge from
+        // where the first of them belongs.
+        let from = match self.logs.last() {
+            Some(last) if key(last) > key(first) => {
+                self.logs.partition_point(|other| key(other) <= key(first))
             }
-        }
-        if reordered {
+            _ => self.logs.len(),
+        };
+        if from < self.logs.len() {
+            let mut there = self.logs.split_off(from).into_iter().peekable();
+            let mut new = logs.into_iter().peekable();
+            self.logs.reserve(there.len() + new.len());
+            loop {
+                let next = match (there.peek(), new.peek()) {
+                    (Some(a), Some(b)) if key(a) <= key(b) => there.next(),
+                    (_, Some(_)) => new.next(),
+                    (Some(_), None) => there.next(),
+                    (None, None) => break,
+                };
+                self.logs.extend(next);
+            }
             self.logs_epoch += 1;
-            self.alerts.clear();
-            let alerts = self.logs.iter().enumerate().filter(|(_, log)| is_alert(log.level));
-            self.alerts.extend(alerts.map(|(at, _)| at as u32));
+            let kept = self.alerts.partition_point(|at| (*at as usize) < from);
+            self.alerts.truncate(kept);
+        } else {
+            self.logs.extend(logs);
         }
+        let alerts = self.logs.iter().enumerate().skip(from).filter(|(_, log)| is_alert(log.level));
+        self.alerts.extend(alerts.map(|(at, _)| at as u32));
     }
 }
 

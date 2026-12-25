@@ -7,7 +7,6 @@
 //! still shows what this build does understand.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 
 use base::Timestamp;
 use config::{Entry, Kind, Restart};
@@ -228,7 +227,7 @@ pub struct Recorded {
     /// The config version in force at the cursor. `None` before the first values.
     pub version: Option<u64>,
 
-    session: Option<(PathBuf, Timestamp)>,
+    session: u64,
     schema_record: Option<u64>,
     schema_problems: Vec<String>,
     values_record: Option<u64>,
@@ -242,14 +241,13 @@ pub struct Recorded {
 }
 
 impl Recorded {
-    /// Brings everything up to date with the session in `dir` at `cursor`. Returns whether
-    /// there is more to read, which the next call goes on with.
-    pub fn update(&mut self, reader: &Reader, dir: &Path, cursor: Timestamp) -> bool {
-        let started = reader.time_range().0;
-        let same = self.session.as_ref().is_some_and(|(open, start)| open == dir && *start == started);
-        if !same {
+    /// Brings everything up to date with the session `reader` reads, which has the serial
+    /// number `session`, at `cursor`. Returns whether there is more to read, which the next
+    /// call goes on with.
+    pub fn update(&mut self, reader: &Reader, session: u64, cursor: Timestamp) -> bool {
+        if self.session != session {
             let generation = self.generation + 1;
-            *self = Self { generation, session: Some((dir.to_path_buf(), started)), ..Self::default() };
+            *self = Self { generation, session, ..Self::default() };
         }
 
         let records = reader.stream(StreamId::config(ConfigPart::Change));
@@ -385,6 +383,8 @@ fn config_text(reader: &Reader, record: u64) -> Result<(u64, &str), String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use crate::demo;
     use base::containers::FixedVec;
@@ -420,7 +420,7 @@ pub(crate) mod tests {
     fn the_demo_configuration_is_read_back_at_every_moment() {
         let (reader, dir) = demo_session("demo", 30.0);
         let mut recorded = Recorded::default();
-        assert!(!recorded.update(&reader, &dir, at(1.0)));
+        assert!(!recorded.update(&reader, 1, at(1.0)));
         assert_eq!(recorded.problems().count(), 0, "{:?}", recorded.problems().collect::<Vec<_>>());
         assert_eq!(recorded.entries.len(), 12);
         assert!(recorded.values.iter().all(Option::is_some));
@@ -448,16 +448,16 @@ pub(crate) mod tests {
 
         assert_eq!(recorded.changes.len(), 3, "also those after the cursor");
         let generation = recorded.generation;
-        recorded.update(&reader, &dir, at(7.9));
+        recorded.update(&reader, 1, at(7.9));
         assert_eq!(recorded.generation, generation, "no change was crossed");
-        recorded.update(&reader, &dir, at(8.0));
+        recorded.update(&reader, 1, at(8.0));
         assert_eq!(value(&recorded, "soccer.goalie.box_notch"), "900.0");
         assert_eq!((recorded.version, recorded.generation), (Some(2), generation + 1));
-        recorded.update(&reader, &dir, at(29.0));
+        recorded.update(&reader, 1, at(29.0));
         assert_eq!(value(&recorded, "soccer.attack.aggressive"), "true");
         assert_eq!(value(&recorded, "soccer.attack.shot_cone"), "30.0");
         assert_eq!(recorded.version, Some(3));
-        recorded.update(&reader, &dir, at(1.0));
+        recorded.update(&reader, 1, at(1.0));
         assert_eq!(value(&recorded, "soccer.goalie.box_notch"), "600.0", "back in time");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -482,7 +482,7 @@ pub(crate) mod tests {
         for (seconds, now, version, pending) in
             [(0.5, "1", 1, false), (1.5, "2", 2, true), (2.5, "3", 3, false), (3.5, "4", 4, true)]
         {
-            recorded.update(&reader, &dir, at(seconds));
+            recorded.update(&reader, 1, at(seconds));
             assert_eq!((value(&recorded, "a"), recorded.version), (now, Some(version)));
             assert_eq!(recorded.is_pending(0), pending, "{seconds}");
         }
@@ -496,7 +496,7 @@ pub(crate) mod tests {
         Writer::create(&dir, START, START, "test", SIZE).unwrap().close();
         let reader = Reader::open(&dir).unwrap();
         let mut recorded = Recorded::default();
-        recorded.update(&reader, &dir, at(0.0));
+        recorded.update(&reader, 1, at(0.0));
         assert!(recorded.entries.is_empty() && recorded.changes.is_empty());
         assert_eq!((recorded.version, recorded.problems().count()), (None, 0));
         std::fs::remove_dir_all(dir).unwrap();

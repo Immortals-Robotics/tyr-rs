@@ -1,7 +1,7 @@
 //! The session the viewer has open, and the worker thread that indexes it.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -20,7 +20,13 @@ const IDLE: Duration = Duration::from_millis(4);
 /// The least time between two repaints that the worker asks for.
 const REPAINT: Duration = Duration::from_millis(15);
 
+/// The serial number of the next session to be opened.
+static OPENED: AtomicU64 = AtomicU64::new(1);
+
 pub struct Source {
+    /// Another number for every session that is opened, also when it is the same directory
+    /// again. What was worked out from one session is thrown away when this changes.
+    pub serial: u64,
     pub dir: PathBuf,
     /// The name of the session directory.
     pub name: String,
@@ -53,6 +59,7 @@ impl Source {
             dir.file_name().map_or_else(|| dir.display().to_string(), |name| name.display().to_string());
         let state = reader.state();
         Ok(Self {
+            serial: OPENED.fetch_add(1, Ordering::Relaxed),
             dir: dir.to_path_buf(),
             name,
             reader,
@@ -102,6 +109,7 @@ impl Drop for Source {
 fn ingest(mut reader: Reader, index: &Mutex<Index>, stop: &AtomicBool, repaint: impl Fn()) {
     let mut ingest = Ingest::default();
     let mut last_repaint = Instant::now();
+    let mut applied = None;
     while !stop.load(Ordering::Relaxed) {
         // A damaged session keeps what was read before the damage; the UI thread reports it.
         let _ = reader.poll();
@@ -111,10 +119,15 @@ fn ingest(mut reader: Reader, index: &Mutex<Index>, stop: &AtomicBool, repaint: 
         let batch = ingest.run(&reader, BATCH, ended);
         let (done, complete) = (batch.records_done, batch.complete);
         let caught_up = done == before;
-        index.lock().unwrap_or_else(PoisonError::into_inner).apply(batch);
-        if complete || caught_up || last_repaint.elapsed() >= REPAINT {
-            repaint();
-            last_repaint = Instant::now();
+        // A quiet live session brings nothing, and then nothing is told to redraw.
+        let progress = Some((done, batch.records_seen, complete));
+        if progress != applied {
+            applied = progress;
+            index.lock().unwrap_or_else(PoisonError::into_inner).apply(batch);
+            if complete || caught_up || last_repaint.elapsed() >= REPAINT {
+                repaint();
+                last_repaint = Instant::now();
+            }
         }
         if complete {
             return;
