@@ -32,9 +32,9 @@ use tyr::pipeline::{
     team_record, team_step,
 };
 use tyr::replay::{self, Options};
+use tyr::session;
 use tyr::shell_cfg::Cfg;
 use tyr::streams::{PERCEPTION_ROOM, Source, TEAM_ROOM};
-use tyr::{guard, session};
 
 use common::{BLUE, Dir, START, YELLOW, at, id, recording};
 

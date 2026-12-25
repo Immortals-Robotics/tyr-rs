@@ -24,6 +24,8 @@ cargo test -p base angle                  # one crate, tests matching "angle"
 cargo clippy --workspace --all-targets    # CI fails on any warning
 cargo fmt --all
 cargo run -p tyr-gui -- --demo            # the GUI on a made-up live session and stack
+cargo run -p tyr --features hot-reload    # a stack that takes over the AI when it is built again:
+cargo build -p soccer-hot                 #   this builds it
 BLESS=1 cargo test -p proto --test drift  # regenerate the committed protobuf code
 ```
 
@@ -61,9 +63,11 @@ recording, recorded time) and the in-process simulator (virtual time).
 | `record` | draw, plot, log, per-thread buffers, the recording store and reader | base, memmap2, libc |
 | `proto` | league protobuf types, robot link protocol | prost |
 | `jobs` | parallel-for over a fixed worker pool | nothing |
+| `guard` | a panic in a tick or a planner job as a value | nothing |
 | `testkit` | allocation counter, bench harness, float compare | nothing |
 | `io` | sockets, wire-to-internal conversion, robot link, log reader | base, proto, config, record |
 | `tyr` | drivers, thread wiring, CLI | all of the above |
+| `hot`, `soccer-hot` | the AI behind a table of functions, and the library that a `hot-reload` build of `tyr` loads | soccer, base, config, record, jobs, guard |
 | module crates | `vision`, `referee`, `nav`, `soccer` | base, config, record, jobs (soccer also nav) |
 | `sim` | the simulator: robots, ball and cameras in SI units and `f64`, and `sim::adapter`, its face in the stack's units | base, config |
 | `sim-net`, `sim-cli`, `sim-logtool` | the simulator's league protocols over UDP, its binary, and the tool that fits it to recorded games | sim, proto, io, base, config |
@@ -112,13 +116,23 @@ field, and a step that allocates. `docs/sim/README.md` lists what is left to cha
 - **Panics.** `unwrap` is a clippy warning outside tests. Use `expect` with the reason it
   cannot fail, or handle the case. Wire data and files are never trusted.
 - **Unsafe.** Denied workspace-wide. A crate that needs it (`jobs`, `testkit`, `record`, `io`,
-  `tyr`, and `tyr-gui` for its OpenGL calls) allows it on the smallest module with a
+  `tyr`, `hot`, and `tyr-gui` for its OpenGL calls) allows it on the smallest module with a
   `// SAFETY:` comment per block. `base` and every module crate forbid it.
 - **Comments** say why, or what is not obvious from the code. Doc comments on public items.
   No history ("was moved from"), no restating the code.
 - **Tests.** Seeded loops instead of a property-test crate; print the seed on failure.
   Compare floats with `testkit`. Soccer tests assert rules and safety, never tuned
   behaviour.
+
+## Hot reload
+
+With the feature `hot-reload`, which match builds never have, `tyr` goes on with a new AI between two
+ticks when `cargo build -p soccer-hot` has built one. `tyr replay <recording> --watch` replays with it
+from the start. The AI keeps its state if `soccer::State` has the same layout, and starts afresh
+otherwise. It is refused, and the stack has to be restarted, when something changed that both sides
+use: the messages, `soccer::Input`, `Output` or `Role`, the entries of `soccer::Config`, the job pool or
+the debug buffer. The stack keeps the configuration it has, so a new *default* is seen only after a
+restart, or not at all if a file sets the value. The crate `hot` has the details.
 
 ## Dependencies
 

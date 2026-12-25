@@ -58,7 +58,6 @@ use record::store::SegmentSize;
 
 use crate::cli::{Args, Record};
 use crate::clock::Clock;
-use crate::guard::{self, Panic};
 use crate::logging::Log;
 use crate::modules::Modules;
 use crate::os::{self, Priority};
@@ -68,6 +67,7 @@ use crate::session;
 use crate::shell_cfg::{Cfg, Link, Live, SafetyCfg};
 use crate::streams::{CONFIG_ROOM, PERCEPTION_ROOM, SITES_ROOM, Source, TEAM_ROOM};
 use crate::sync::{Slot, queue};
+use guard::{self, Panic};
 
 use control::Housekeeper;
 use link::Wire;
@@ -115,6 +115,8 @@ struct Shared {
     housekeeping: AtomicI64,
     cfg: Arc<config::Shared<Cfg>>,
     modules: Modules,
+    #[cfg(feature = "hot-reload")]
+    code: crate::reload::Newest,
     world: Slot<World>,
     /// The newest orders by hand, for whichever team they are.
     manual: Slot<Manual>,
@@ -143,6 +145,8 @@ impl Shared {
             housekeeping: AtomicI64::new(0),
             cfg,
             modules,
+            #[cfg(feature = "hot-reload")]
+            code: Default::default(),
             world: Slot::new(World::default()),
             manual: Slot::new(Manual::default()),
             filters: Newest::default(),
@@ -412,6 +416,11 @@ fn run_with(
     let mut threads = Threads { shared: shared.clone(), running: vec![] };
     shared.keep_alive(shared.clock.now());
     let started = start_threads(&mut threads, &cfg, wires, addresses, for_perception, [for_yellow, for_blue]);
+    #[cfg(feature = "hot-reload")]
+    let started = started.and_then(|()| match &args.library {
+        Some(library) => watch_library(&mut threads, library),
+        None => Ok(()),
+    });
     let mut failure = None;
     let mut config_thread = None;
     if started.is_ok() {
@@ -565,6 +574,28 @@ fn start_threads(
         })?;
     }
     Ok(())
+}
+
+/// Lets the teams go on with the AI in `library` each time that it is built again.
+#[cfg(feature = "hot-reload")]
+fn watch_library(threads: &mut Threads, library: &Path) -> Result<(), Error> {
+    let mut watcher = crate::reload::Watcher::new(library);
+    threads.spawn("reload", Priority::Normal, move |shared| {
+        shared.log.info(format_args!("the AI is reloaded when {} is built", watcher.library().display()));
+        while !shared.stopping() {
+            match watcher.poll() {
+                Some(Ok(code)) => {
+                    shared.log.info(format_args!("the AI was built again: the teams go on with the new one"));
+                    shared.code.publish(code);
+                }
+                Some(Err(error)) => {
+                    shared.log.error(format_args!("the teams keep the AI they have: {error}"));
+                }
+                None => {}
+            }
+            shared.pause(Duration::from_millis(100));
+        }
+    })
 }
 
 /// Everything that can wait a few milliseconds, until the end. Returns why if it is not because
@@ -1018,6 +1049,7 @@ mod tests {
                 record: Record::To(dir.join("sessions")),
                 control_port: Some(port),
                 modules: Modules::StandIn,
+                library: None,
             };
             let (page, stop) = (Page::default(), Arc::new(AtomicBool::new(false)));
             let run = thread::spawn({

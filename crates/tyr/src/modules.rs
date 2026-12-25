@@ -6,8 +6,11 @@
 //! runs the real ones. The stand-ins are there for the tests of the shell, which need modules
 //! that show every input in their output and that panic when asked to.
 //!
-//! (With hot reload, `think` becomes the call through the function table.)
+//! With the `hot-reload` feature soccer is called through a table of functions, so that a team can go
+//! on with a newly built one; see the crate `hot`. Without it the call is a plain one.
 
+#[cfg(not(feature = "hot-reload"))]
+mod linked;
 pub mod standin;
 
 use base::Record;
@@ -18,8 +21,11 @@ use base::msg::raw;
 use base::msg::{Commands, RefereeState, TickInfo, WorldFrame};
 use jobs::Jobs;
 use record::buffer::Buffer;
+use record::sink::{Context, install};
 use soccer::role::Role;
 
+#[cfg(feature = "hot-reload")]
+use crate::reload::Code;
 use crate::shell_cfg::Cfg;
 
 /// Which modules a pipeline runs.
@@ -29,6 +35,9 @@ pub enum Modules {
     Real,
     /// See [`standin`].
     StandIn,
+    /// The same as [`Real`](Self::Real) but for soccer and nav, which come from a library.
+    #[cfg(feature = "hot-reload")]
+    Loaded(Code),
 }
 
 /// The state of vision.
@@ -41,8 +50,8 @@ impl Vision {
     /// One that has seen nothing.
     pub fn new(modules: Modules) -> Self {
         match modules {
-            Modules::Real => Self::Real(Box::default()),
             Modules::StandIn => Self::StandIn(Box::default()),
+            _ => Self::Real(Box::default()),
         }
     }
 
@@ -100,8 +109,8 @@ impl Referee {
     /// One that has heard nothing.
     pub fn new(modules: Modules) -> Self {
         match modules {
-            Modules::Real => Self::Real(referee::State::default()),
             Modules::StandIn => Self::StandIn(standin::Referee::default()),
+            _ => Self::Real(referee::State::default()),
         }
     }
 
@@ -124,7 +133,11 @@ pub fn obey(state: &mut Referee, input: &referee::Input<'_>, cfg: &Cfg, out: &mu
 
 /// The state of soccer and nav for one team.
 pub enum Ai {
-    Real(Box<soccer::State>),
+    #[cfg(not(feature = "hot-reload"))]
+    Real(linked::Ai),
+    /// And the code that goes with it.
+    #[cfg(feature = "hot-reload")]
+    Real(hot::Ai),
     StandIn(standin::Ai),
 }
 
@@ -132,7 +145,12 @@ impl Ai {
     /// [`reset`](Self::reset) it before its first tick, which needs a seed.
     pub fn new(modules: Modules) -> Self {
         match modules {
-            Modules::Real => Self::Real(Box::new(soccer::State::new(0))),
+            #[cfg(not(feature = "hot-reload"))]
+            Modules::Real => Self::Real(linked::Ai::new()),
+            #[cfg(feature = "hot-reload")]
+            Modules::Real => Self::Real(hot::Ai::new(hot::linked())),
+            #[cfg(feature = "hot-reload")]
+            Modules::Loaded(code) => Self::Real(hot::Ai::new(code.table())),
             Modules::StandIn => Self::StandIn(standin::Ai::default()),
         }
     }
@@ -140,7 +158,7 @@ impl Ai {
     /// Forgets everything, whatever a panic left of it, and draws its random numbers from `seed`.
     pub fn reset(&mut self, seed: u64) {
         match self {
-            Self::Real(state) => **state = soccer::State::new(seed),
+            Self::Real(ai) => ai.start(seed),
             Self::StandIn(state) => *state = standin::Ai::default(),
         }
     }
@@ -195,17 +213,21 @@ impl Roles {
 ///
 /// `world` and `manual` are turned so that the team attacks +x. Without `play` there is an order to carry
 /// out; the arbiter halts the robots that have none, whatever the AI says about them.
+///
+/// The debug items go to `debug`. Loaded code has to install it on its own side.
 pub fn think(
     state: &mut Ai,
     input: &soccer::Input<'_>,
     cfg: &Cfg,
     jobs: &mut Jobs,
+    debug: &mut Buffer,
+    ctx: Context,
     commands: &mut Commands,
 ) -> Option<Roles> {
     match state {
-        Ai::Real(state) => {
+        Ai::Real(ai) => {
             let mut out = soccer::Output::default();
-            soccer::tick(state, input, &cfg.soccer, jobs, &mut out);
+            ai.tick(input, &cfg.soccer, jobs, debug, ctx, &mut out);
             *commands = out.commands;
             let mut roles = Roles::default();
             for (id, role) in RobotId::all().zip(out.roles) {
@@ -216,6 +238,7 @@ pub fn think(
             Some(roles)
         }
         Ai::StandIn(state) => {
+            let _sink = install(debug, ctx);
             standin::think(state, input, cfg, jobs, commands);
             None
         }

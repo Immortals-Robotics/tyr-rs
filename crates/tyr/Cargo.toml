@@ -20,9 +20,40 @@ harness = false
 name = "simdrive"
 harness = false
 
+[[test]]
+name = "hot"
+required-features = ["hot-reload"]
+
+# Libraries for that test.
+[[example]]
+name = "hot_same"
+crate-type = ["cdylib"]
+required-features = ["hot-reload"]
+
+[[example]]
+name = "hot_other"
+crate-type = ["cdylib"]
+required-features = ["hot-reload"]
+
+[[example]]
+name = "hot_new_state"
+crate-type = ["cdylib"]
+required-features = ["hot-reload"]
+
+[[example]]
+name = "hot_panics"
+crate-type = ["cdylib"]
+required-features = ["hot-reload"]
+
+[[example]]
+name = "hot_interface"
+crate-type = ["cdylib"]
+required-features = ["hot-reload"]
+
 [dependencies]
 base.workspace = true
 config.workspace = true
+guard.workspace = true
 record.workspace = true
 proto.workspace = true
 io.workspace = true
@@ -44,8 +75,12 @@ flate2.workspace = true
 testkit.workspace = true
 
 [features]
-# Loads soccer and nav from a dynamic library and swaps them at a tick boundary. Dev builds only.
-hot-reload = ["dep:libloading"]
+# Plays on with soccer and nav from a dynamic library whenever that is built. Dev builds only.
+hot-reload = ["dep:hot", "dep:libloading"]
+
+[dependencies.hot]
+workspace = true
+optional = true
 
 [dependencies.libloading]
 workspace = true
