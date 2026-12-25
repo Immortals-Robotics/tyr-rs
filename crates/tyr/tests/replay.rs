@@ -22,13 +22,14 @@ use proto::Message as _;
 use proto::referee::{Command, Stage};
 use record::item::decode;
 use record::reader::{Body, Entry, Reader, State, StreamId};
-use record::store::{ConfigPart, Writer};
+use record::recorder::Producer;
+use record::store::{ConfigPart, TickRecord, Writer};
 use tyr::headless::{referee_packet, vision_packet};
 use tyr::pipeline::{
     Perception, Team, TeamInput, TeamOutput, World, perception_packet, perception_record, perception_step,
     team_record, team_step,
 };
-use tyr::replay::{Error, Options, Report, run};
+use tyr::replay::{Error, Options, Place, Report, run};
 use tyr::safety::{Arbitrated, HaltCause};
 use tyr::shell_cfg::{Cfg, Teams};
 use tyr::streams::{HEADLESS_ROOM, Operator, Source};
@@ -40,9 +41,9 @@ fn replay(path: &Path, options: &Options) -> Report {
     run(path, options, Jobs::inline()).unwrap()
 }
 
-/// World, commands and arbitrated commands. Perception panics once; the AI of yellow panics
+/// World, commands and arbitrated commands. Vision and the referee panic once each; the AI of yellow panics
 /// once, and that of blue is off for 300 ms.
-const OUTPUTS: u64 = (STEPS - 1) + (TICKS - 1) + (TICKS - 30) + 2 * TICKS;
+const OUTPUTS: u64 = (STEPS - 2) + (TICKS - 1) + (TICKS - 30) + 2 * TICKS;
 
 #[test]
 fn a_recorded_game_comes_out_the_same() {
@@ -55,7 +56,7 @@ fn a_recorded_game_comes_out_the_same() {
     assert_eq!((report.perception_ticks, report.team_ticks), (STEPS, [TICKS; 2]));
     assert_eq!((report.compared, report.mismatches), (OUTPUTS, 0));
     assert_eq!(report.hash, hash);
-    assert_eq!(report.panics, 2);
+    assert_eq!(report.panics, 3);
     assert_eq!(report.packets.undecodable, [10; 2]);
     assert_eq!((report.state, report.damage.as_deref()), (Some(State::Closed), None));
     assert_eq!(report.config_problems, Vec::<String>::new());
@@ -88,7 +89,7 @@ fn the_recorded_game_has_everything_in_it() {
         }
     }
     use GameState::{Halt, Lost, Running, Stop, Unknown};
-    // Perception forgets nothing in its panic, or there would be an `Unknown` at the end.
+    // The referee forgets nothing in a panic, its own or that of vision, or there would be an `Unknown` at the end.
     assert_eq!(games, [Unknown, Stop, Running, Halt, Running, Lost, Running]);
     assert_eq!(halves.len(), 2);
 
@@ -122,13 +123,18 @@ fn the_recorded_game_has_everything_in_it() {
             let Body::Tick(tick) = entry.body else { panic!() };
             assert_eq!(tick.record.index, index);
             assert!(!tick.debug_lost && !tick.debug_cut);
+            let panics = match (module, team) {
+                (Module::Vision, _) => index == 1140,
+                (Module::Referee, _) => index == 1120,
+                (_, team) => team == Some(YELLOW) && index == 610,
+            };
+            assert_eq!(tick.record.panicked, panics, "{module} {index}");
             for item in decode(tick.debug) {
                 let site = reader.sites().get(item.site);
                 assert!(site.is_some_and(|site| site.file.contains("tyr/src/")), "{module} {index}");
             }
             // The rest of the ticks has something to say.
-            let silent = (team == Some(TeamColor::Blue) && (450..480).contains(&index))
-                || (module == Module::Referee && index == 1140);
+            let silent = team == Some(TeamColor::Blue) && (450..480).contains(&index);
             assert_eq!(tick.debug.is_empty(), silent, "{module} {index}");
             versions.insert(tick.record.config_version);
             index += 1;
@@ -178,13 +184,18 @@ fn another_configuration_gives_other_results() {
     let first = report.first_mismatch.unwrap();
     // The person holds a robot of yellow, and the timeout got shorter 3.2 s after the start.
     assert_eq!((first.what, first.module, first.team), ("Arbitrated", Module::Soccer, Some(YELLOW)));
-    assert_eq!((first.tick, first.time), (320, at(3200)));
+    assert_eq!((first.tick, first.time), (320, Some(at(3200))));
     assert_ne!(report.hash, hash);
     assert!(!report.passed());
 }
 
 /// Copies a session record by record, leaving out some, and does not close it.
 fn copy_some(from: &Path, to: &Path, keep: impl Fn(&Entry<'_>) -> bool) {
+    copy_edited(from, to, keep, |_| {});
+}
+
+/// The same, with a chance to change the ticks.
+fn copy_edited(from: &Path, to: &Path, keep: impl Fn(&Entry<'_>) -> bool, edit: impl Fn(&mut TickRecord)) {
     let reader = Reader::open(from).unwrap();
     let mut writer = Writer::create(to, START, START, "tyr test", SIZE).unwrap();
     for number in 1..reader.records() {
@@ -197,7 +208,10 @@ fn copy_some(from: &Path, to: &Path, keep: impl Fn(&Entry<'_>) -> bool) {
             Body::Session(_) | Body::Type(_) => {}
             Body::Config(part, bytes) => writer.config(part, key, time, bytes).unwrap(),
             Body::Input(bytes) => writer.input(source, key, time, bytes).unwrap(),
-            Body::Tick(tick) => writer.tick(&tick.record, tick.debug).unwrap(),
+            Body::Tick(mut tick) => {
+                edit(&mut tick.record);
+                writer.tick(&tick.record, tick.debug).unwrap();
+            }
             Body::Sites(_) => {}
             Body::Message(message) => {
                 if let Ok(value) = message.read::<WorldFrame>() {
@@ -216,6 +230,74 @@ fn copy_some(from: &Path, to: &Path, keep: impl Fn(&Entry<'_>) -> bool) {
     }
 }
 
+fn is_message(entry: &Entry<'_>, name: &str) -> bool {
+    matches!(&entry.body, Body::Message(m) if m.ty.schema.name == name)
+}
+
+/// A main use of replay: a panic of the original does not come again after its cause was fixed.
+/// Here the recording is edited instead, since the code is the same.
+#[test]
+fn a_panic_on_one_side_only_is_no_gap() {
+    let root = Dir::new("replay-panics");
+    let (dir, ..) = record_scenario(&root.0);
+    let replay_edited =
+        |name: &str, lost: &dyn Fn(&Entry<'_>) -> bool, edit: &dyn Fn(&mut TickRecord)| -> Report {
+            let copy = root.0.join(name);
+            copy_edited(&dir, &copy, |entry| !lost(entry), edit);
+            let report = replay(&copy, &OPTIONS);
+            assert!(!report.passed(), "{name}");
+            assert_eq!((report.missing, report.mismatches), (0, 0), "{name}: {report}");
+            report
+        };
+    let is = |tick: &TickRecord, module: Module, index| tick.module == module as u8 && tick.index == index;
+    let place = |module, team, tick, ms| Some(Place { what: "tick", module, team, tick, time: Some(at(ms)) });
+
+    let yellow = Some(YELLOW);
+    let report = replay_edited(
+        "ai-gone",
+        &|entry| is_message(entry, "Commands") && entry.team == yellow && entry.key == 130,
+        &|tick| tick.panicked |= is(tick, Module::Soccer, 130) && tick.team == yellow,
+    );
+    assert_eq!((report.panics_gone, report.panics_new, report.compared), (1, 0, OUTPUTS - 1));
+    assert_eq!(report.first_panic_gone, place(Module::Soccer, yellow, 130, 1300));
+    let text =
+        "1 ticks panicked in the original and not in the replay, the first is the tick of soccer yellow";
+    assert!(report.to_string().contains(text), "{report}");
+
+    let report = replay_edited("ai-new", &|_| false, &|tick| {
+        tick.panicked &= !is(tick, Module::Soccer, 610);
+    });
+    assert_eq!((report.panics_gone, report.panics_new, report.compared), (0, 1, OUTPUTS));
+    assert_eq!(report.first_panic_new, place(Module::Soccer, yellow, 610, 6100));
+    assert!(
+        report.to_string().contains("1 ticks panicked in the replay and not in the original"),
+        "{report}"
+    );
+
+    // No team ever sees the world of an odd step, because the next one is there by then.
+    let of_perception = |tick: &TickRecord, index| tick.team.is_none() && tick.index == index;
+    let report = replay_edited(
+        "vision-gone",
+        &|entry| is_message(entry, "WorldFrame") && entry.time == at(705),
+        &|tick| {
+            if of_perception(tick, 141) {
+                tick.world = None;
+                tick.panicked = is(tick, Module::Vision, 141);
+            }
+        },
+    );
+    assert_eq!((report.panics_gone, report.panics_new, report.compared), (1, 0, OUTPUTS - 1));
+    assert_eq!(report.first_panic_gone, place(Module::Vision, None, 141, 705));
+
+    for (module, index, ms) in [(Module::Vision, 1140, 5700), (Module::Referee, 1120, 5600)] {
+        let report = replay_edited(&format!("{module}-new"), &|_| false, &|tick| {
+            tick.panicked &= !is(tick, module, index);
+        });
+        assert_eq!((report.panics_gone, report.panics_new, report.compared), (0, 1, OUTPUTS));
+        assert_eq!(report.first_panic_new, place(module, None, index, ms));
+    }
+}
+
 #[test]
 fn a_session_with_gaps_replays_the_rest() {
     let root = Dir::new("replay-gaps");
@@ -231,9 +313,6 @@ fn a_session_with_gaps_replays_the_rest() {
     let report = gap("none", &|_| false);
     assert_eq!((report.hash, report.compared), (hash, OUTPUTS));
 
-    let is_message =
-        |entry: &Entry<'_>, name: &str| matches!(&entry.body, Body::Message(m) if m.ty.schema.name == name);
-
     // The packets of steps 140 and 141. The robots stay for these where they were, and after
     // that everything is as it was, because the stand-ins have no memory of it.
     let report = gap("inputs", &|entry| {
@@ -241,6 +320,7 @@ fn a_session_with_gaps_replays_the_rest() {
     });
     let first = report.first_missing.unwrap();
     assert_eq!((report.missing, first.what, first.tick), (3, "input", 140));
+    assert_eq!(first.time, Some(at(700)));
     assert_eq!(
         (report.first_mismatch.unwrap().what, report.first_mismatch.unwrap().tick),
         ("WorldFrame", 140)
@@ -254,10 +334,25 @@ fn a_session_with_gaps_replays_the_rest() {
     });
     let first = report.first_missing.unwrap();
     assert_eq!((report.missing, first.what, first.tick), (3, "tick", 210));
+    assert_eq!(first.time, None, "nobody knows");
+    assert!(report.to_string().contains("the first is the tick of vision tick 210\n"), "{report}");
     assert_eq!((report.perception_ticks, report.team_ticks), (STEPS - 1, [TICKS; 2]));
-    assert_eq!((report.compared, report.mismatches), (OUTPUTS - 1, 0));
+    // The robots seem faster in the next step, since replay does not know where they were in between.
+    assert_eq!((report.compared, report.mismatches), (OUTPUTS - 1, 1));
+    assert_eq!(
+        (report.first_mismatch.unwrap().what, report.first_mismatch.unwrap().tick),
+        ("WorldFrame", 211)
+    );
 
-    // A tick of a team.
+    // Half a step of perception: the referee's, which has no output of its own.
+    let report = gap("referee", &|entry| {
+        matches!(entry.body, Body::Tick(_)) && entry.source == Module::Referee as u8 && entry.key == 210
+    });
+    let first = report.first_missing.unwrap();
+    assert_eq!((report.missing, first.what, first.module, first.tick), (1, "tick", Module::Referee, 210));
+    assert_eq!((report.compared, report.mismatches), (OUTPUTS, 0));
+
+    // A tick of a team. The next one takes its number and its step from its own record.
     let report = gap("tick", &|entry| {
         matches!(entry.body, Body::Tick(_)) && entry.team == Some(YELLOW) && entry.key == 130
     });
@@ -278,6 +373,15 @@ fn a_session_with_gaps_replays_the_rest() {
         (10, "Feedback"),
         "used by 5 ticks each"
     );
+    // A robot of each team had the ball then and not before.
+    assert_eq!(report.mismatches, 2 * 10);
+
+    let report = gap("arbitrated", &|entry| {
+        is_message(entry, "Arbitrated") && entry.team == Some(YELLOW) && entry.key == 130
+    });
+    let first = report.first_missing.unwrap();
+    assert_eq!((report.missing, first.what, first.team, first.tick), (1, "Arbitrated", Some(YELLOW), 130));
+    assert_eq!((report.compared, report.mismatches), (OUTPUTS - 1, 0));
 
     // The second configuration. The first is used instead.
     let report = gap("config", &|entry| matches!(entry.body, Body::Config(..)) && entry.key == 2);
@@ -345,7 +449,9 @@ fn ticks_that_overlapped_come_out_the_same() {
             };
             rec.wait_for_room();
             team_step(team, &input, &mut jobs, &mut out);
-            team_record(team, &input, &out, at(begin + 2), None, Some(rec));
+            // Every third one did not get out.
+            let sent = (i % 3 != 0).then_some(at(begin + 2));
+            team_record(team, &input, &out, at(begin + 3), sent, Some(rec));
         }
         for_perception.wait_for_room();
     }
@@ -354,6 +460,149 @@ fn ticks_that_overlapped_come_out_the_same() {
     assert!(report.passed(), "{report}");
     // Blue had no world in its first tick, and so no commands.
     assert_eq!(report.compared, 5 * 100 - 1);
+
+    // A copy has the same ticks, also when each began and ended, and that nothing was sent.
+    let copy = replay(&started.dir, &Options { record: Some(root.0.join("copy")), ..OPTIONS });
+    let [old, new] = [&started.dir, &copy.recorded.unwrap().0].map(|dir| Reader::open(dir).unwrap());
+    for (module, team) in [
+        (Module::Vision, None),
+        (Module::Referee, None),
+        (Module::Soccer, Some(YELLOW)),
+        (Module::Soccer, Some(TeamColor::Blue)),
+    ] {
+        let [old, new] = [&old, &new].map(|reader| -> Vec<TickRecord> {
+            let ticks = reader.stream(StreamId::tick(module as u8, team)).iter();
+            let record = |&number| match reader.get(number).unwrap().body {
+                Body::Tick(tick) => tick.record,
+                _ => panic!(),
+            };
+            ticks.map(record).collect()
+        });
+        assert_eq!(old.len(), 100);
+        assert_eq!(new, old, "{module} {team:?}");
+    }
+}
+
+/// Prevents: replay blames the recorder for gaps, because a team's thread that stalled between the
+/// start of its tick and taking the world made perception run far ahead of the other team.
+#[test]
+fn a_team_that_stalled_does_not_hold_up_the_other() {
+    for stall in [60, 70, 100] {
+        let root = Dir::new(&format!("replay-stall-{stall}"));
+        let cfg = Cfg::default();
+        let started = session::begin(&root.0, &cfg, 1, START, START, [HEADLESS_ROOM; 3], SIZE).unwrap();
+        let [mut for_perception, mut for_yellow, mut for_blue] = started.producers;
+        let mut perception = Perception::new(Some(&for_perception));
+        let mut yellow = Team::new(YELLOW, Some(&for_yellow));
+        let mut blue = Team::new(TeamColor::Blue, Some(&for_blue));
+        let mut jobs = Jobs::inline();
+        let mut world = World::default();
+        let time = |step: i64| START + Duration::from_micros(1400 * step);
+        let tick = |team: &mut Team, rec: &mut Producer, start, now, world: &World| {
+            let mut operator = Operator::playing(team.color);
+            operator.manual.time = now;
+            let facing = Facing::Point { point: Vec2::ZERO };
+            operator.manual.orders.insert(common::id(1), ManualOrder::GoTo { target: Vec2::ZERO, facing });
+            let input = TeamInput {
+                start,
+                now,
+                world: world.seen(),
+                operator: &operator,
+                feedback: &Feedback::default(),
+                cfg: &cfg,
+                config_version: 1,
+            };
+            let mut out = TeamOutput::default();
+            rec.wait_for_room();
+            team_step(team, &input, &mut Jobs::inline(), &mut out);
+            team_record(team, &input, &out, now, None, Some(rec));
+        };
+        for step in 0..200 {
+            let now = time(step);
+            let ball = [Vec2::splat(step as f32)];
+            let packet = vision_packet(0, step as u32, now, &ball, &detections(step)).encode_to_vec();
+            for_perception.wait_for_room();
+            perception_packet(&mut perception, Source::Vision, now, &packet, Some(&mut for_perception));
+            perception_step(&mut perception, now, now, &cfg, 1, &mut jobs, &mut world).unwrap();
+            perception_record(&mut perception, now, Some(&mut for_perception));
+            // Yellow began right after step 20 and got no further until now.
+            if step == 20 + stall {
+                tick(&mut yellow, &mut for_yellow, time(20), now, &world);
+            }
+            if step % 7 == 0 {
+                tick(&mut blue, &mut for_blue, now, now, &world);
+            }
+        }
+        let (stats, result) = started.recorder.stop();
+        result.unwrap();
+        assert_eq!(stats.records_dropped, 0);
+        let report = replay(&started.dir, &OPTIONS);
+        assert!(report.passed(), "{stall} steps: {report}");
+        assert_eq!((report.perception_ticks, report.team_ticks), (200, [1, 29]));
+    }
+}
+
+/// Prevents: a second recording by the same threads refers to call sites, orders and feedback that
+/// only the first one has.
+#[test]
+fn a_new_recording_has_everything_again() {
+    let root = Dir::new("replay-second");
+    let cfg = Cfg::default();
+    let mut perception = Perception::new(None);
+    let mut team = Team::new(YELLOW, None);
+    let mut world = World::default();
+    let mut out = TeamOutput::default();
+    let mut jobs = Jobs::inline();
+    let operator = Operator::playing(YELLOW);
+    for number in 0..3 {
+        // The first one stays empty, as if the recording was switched on later.
+        let started = session::begin(&root.0, &cfg, 1, START, START, [HEADLESS_ROOM; 2], SIZE).unwrap();
+        let [mut for_perception, mut for_team] = started.producers;
+        for i in 0..5 {
+            let now = at(100 * number + 10 * i);
+            let recording = number > 0;
+            let packet = vision_packet(0, 1, now, &[Vec2::ONE], &detections(0)).encode_to_vec();
+            let rec = recording.then_some(&mut for_perception);
+            perception_packet(&mut perception, Source::Vision, now, &packet, rec);
+            perception_step(&mut perception, now, now, &cfg, 1, &mut jobs, &mut world).unwrap();
+            perception_record(&mut perception, now, recording.then_some(&mut for_perception));
+            let input = TeamInput {
+                start: now,
+                now,
+                world: world.seen(),
+                operator: &operator,
+                feedback: &Feedback::default(),
+                cfg: &cfg,
+                config_version: 1,
+            };
+            team_step(&mut team, &input, &mut jobs, &mut out);
+            team_record(&mut team, &input, &out, now, None, recording.then_some(&mut for_team));
+        }
+        started.recorder.stop().1.unwrap();
+        if number == 0 {
+            continue;
+        }
+        let reader = Reader::open(&started.dir).unwrap();
+        for (module, color) in
+            [(Module::Vision, None), (Module::Referee, None), (Module::Soccer, Some(YELLOW))]
+        {
+            let ticks = reader.stream(StreamId::tick(module as u8, color));
+            assert_eq!(ticks.len(), 5);
+            for &tick in ticks {
+                let Body::Tick(tick) = reader.get(tick).unwrap().body else { panic!() };
+                assert!(decode(tick.debug).count() > 0);
+                assert!(decode(tick.debug).all(|item| reader.sites().get(item.site).is_some()), "{module}");
+                if module == Module::Soccer {
+                    let ty = reader.type_of::<Operator>().expect("the orders are there").number;
+                    let id = StreamId::message(Module::Shell as u8, color, ty);
+                    assert!(reader.with_key(id, tick.record.manual.start).is_some());
+                    let ty = reader.type_of::<Feedback>().expect("the feedback is there").number;
+                    let id = StreamId::message(Module::Shell as u8, color, ty);
+                    assert!(reader.with_key(id, tick.record.feedback.start).is_some());
+                }
+            }
+        }
+    }
 }
 
 fn copy_files(from: &Path, to: &Path) -> Vec<PathBuf> {

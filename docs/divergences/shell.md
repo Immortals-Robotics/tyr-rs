@@ -9,8 +9,9 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
   next movement of a stick clears it. The halt goes to the selected robot only, and the AI's
   next command for that robot replaces it.
 - What Rust does: the stop is a latch. It halts every robot of every source and stays until an
-  explicit re-arm.
-- Test: `tyr::safety::tests::a_stop_outlasts_every_input`
+  explicit re-arm, which names the stop it lifts.
+- Test: `tyr::safety::tests::a_stop_outlasts_every_input`,
+  `tyr::safety::tests::a_rearm_lifts_only_the_stop_it_names`
 - Parity: none.
 
 ### A robot has one owner
@@ -45,7 +46,8 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
 - What C# does: the last order is carried out for as long as the AI ticks, also when the window
   it came from hangs.
 - What Rust does: the robots a person holds halt when nothing is heard for
-  `shell.safety.manual_timeout`. They do not go back to the AI.
+  `shell.safety.manual_timeout`. They do not go back to the AI. Orders that waited in the socket while
+  the stack hung count from when they can have arrived.
 - Test: `tyr::safety::tests::a_silent_operator_halts_the_robots_they_hold`
 - Parity: none.
 
@@ -71,6 +73,19 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
   `tyr::safety::tests::robots_halt_when_the_ai_stops_ticking`,
   `tyr::live::tests::a_team_whose_thread_hangs_is_halted`,
   `tyr::live::tests::a_robot_whose_team_hangs_is_halted`
+- Parity: none.
+
+### Robots halt when nobody could stop them
+- Kind: design
+- TyrSharp: `Gui/Views/RobotDebugView.cs:419`
+- What C# does: the stop button is handled by the thread that draws the window. While that hangs
+  nothing can stop the robots, and nothing notices.
+- What Rust does: one thread takes the orders of the GUI and looks after the others. The threads that
+  send commands watch it, and halt every robot that would move when it has not run for
+  `shell.safety.housekeeping_timeout`. They keep the kicker's charge. It ends by itself.
+- Test: `tyr::live::tests::robots_halt_while_housekeeping_hangs`,
+  `tyr::safety::tests::a_robot_that_nobody_could_stop_halts`,
+  `tyr/tests/live.rs::orders_that_waited_while_the_driver_hung_move_nothing`
 - Parity: none.
 
 ### A robot without a command is told to halt

@@ -32,7 +32,8 @@
 //!   25  u8       source: the module, or the socket of an input
 //!   26  u8       team: 0 yellow, 1 blue, 255 none
 //!   27  u8       flags of a tick: bit 0, its debug bytes were dropped; bit 1, some of its
-//!                debug items did not fit in the buffer they were emitted into
+//!                debug items did not fit in the buffer they were emitted into; bit 2, it
+//!                panicked
 //!   28  u32      type number of a message
 //!
 //! payloads, back to back, padded to 8 bytes
@@ -216,9 +217,12 @@ pub struct TickRecord {
     pub feedback: Range<u64>,
     pub manual: Range<u64>,
     pub config_version: u64,
+    /// The module panicked in this tick, so what it would have made is not there.
+    pub panicked: bool,
 }
 
-/// Bytes of a [`TickRecord`] in a payload. Module, team, index and start are in the row.
+/// Bytes of a [`TickRecord`] in a payload. Module, team, index, start and `panicked` are in the
+/// row.
 pub(crate) const TICK_BYTES: usize = 3 * 8 + 4 * 9 + 7 * 8;
 
 impl TickRecord {
@@ -272,6 +276,7 @@ impl TickRecord {
             feedback: take(rest)?..take(rest)?,
             manual: take(rest)?..take(rest)?,
             config_version: take(rest)?,
+            panicked: row.flags & FLAG_PANICKED != 0,
         })
     }
 }
@@ -291,6 +296,8 @@ pub(crate) struct Head {
 pub(crate) const FLAG_DEBUG_LOST: u8 = 1;
 /// A tick that emitted more than its buffer holds.
 pub(crate) const FLAG_DEBUG_CUT: u8 = 2;
+/// [`TickRecord::panicked`].
+pub(crate) const FLAG_PANICKED: u8 = 4;
 pub(crate) const NO_TEAM: u8 = 255;
 
 impl Head {
@@ -298,9 +305,15 @@ impl Head {
         Self { kind, source: 0, team: None, time, key, flags: 0 }
     }
 
-    /// For the record of a tick or the sites it described.
-    pub(crate) fn of_tick(kind: Kind, tick: &TickRecord, flags: u8) -> Self {
-        Self { source: tick.module, team: tick.team, flags, ..Self::new(kind, tick.start, tick.index) }
+    /// For the record of a tick. `flags` are those that `tick` does not say.
+    pub(crate) fn of_tick(tick: &TickRecord, flags: u8) -> Self {
+        let flags = if tick.panicked { flags | FLAG_PANICKED } else { flags };
+        Self { kind: Kind::Tick, flags, ..Self::of_sites(tick) }
+    }
+
+    /// For the sites that a tick described.
+    pub(crate) fn of_sites(tick: &TickRecord) -> Self {
+        Self { source: tick.module, team: tick.team, ..Self::new(Kind::Sites, tick.start, tick.index) }
     }
 }
 
@@ -431,12 +444,12 @@ impl Writer {
     /// `debug` is the tick's items, [`crate::buffer::Buffer::as_bytes`]. What describes their
     /// call sites goes to [`Self::sites`].
     pub fn tick(&mut self, tick: &TickRecord, debug: &[u8]) -> Result<(), Error> {
-        self.append(Head::of_tick(Kind::Tick, tick, 0), 0, &[&tick.encode(), debug])
+        self.append(Head::of_tick(tick, 0), 0, &[&tick.encode(), debug])
     }
 
     /// The call sites described during `tick`, [`crate::buffer::Buffer::sites`].
     pub fn sites(&mut self, tick: &TickRecord, sites: &[u8]) -> Result<(), Error> {
-        self.append(Head::of_tick(Kind::Sites, tick, 0), 0, &[sites])
+        self.append(Head::of_sites(tick), 0, &[sites])
     }
 
     /// A message that is already encoded. The first one of a type writes the type before it.
@@ -547,10 +560,18 @@ mod tests {
             feedback: 5..9,
             manual: 2..2,
             config_version: 6,
+            panicked: true,
         };
-        let row =
-            Row { time: 1_000, key: 77, offset: 0, len: 0, kind: 8, source: 3, team: 1, flags: 0, ty: 0 };
+        let flags = Head::of_tick(&tick, FLAG_DEBUG_CUT).flags;
+        assert_eq!(flags, 0b110, "as documented");
+        assert_eq!(Head::of_sites(&tick).flags, 0, "they are flags of a tick");
+        let row = Row { time: 1_000, key: 77, offset: 0, len: 0, kind: 8, source: 3, team: 1, flags, ty: 0 };
         let bytes = tick.encode();
+        let fine = Row { flags: flags & !FLAG_PANICKED, ..row };
+        assert_eq!(
+            TickRecord::decode(&fine, tick.team, &bytes),
+            Some(TickRecord { panicked: false, ..tick.clone() })
+        );
         assert_eq!(TickRecord::decode(&row, tick.team, &bytes), Some(tick));
         assert_eq!(TickRecord::decode(&row, None, &bytes[..TICK_BYTES - 1]), None);
         let mut bad = bytes;

@@ -20,6 +20,10 @@ use base::{Duration, Record, Timestamp};
 use crate::net::{Error, is_timeout, os, wait};
 
 /// The most clients at once. One more is closed as soon as it is accepted.
+///
+/// A client keeps its place for as long as its connection is open, also when it says nothing: to the
+/// server an idle GUI and a forgotten one are the same. When eight of those are left, nobody else gets
+/// in, not even to stop the robots, until one of them ends.
 pub const MAX_CONNECTIONS: usize = 8;
 
 /// The most requests one [`Server::poll`] handles per connection. The rest wait for the next.
@@ -32,8 +36,8 @@ pub const MAX_QUEUED_REPLIES: usize = 64;
 /// The most requests a [`Client`] may have outstanding: sent, and the reply not collected yet. About
 /// a second of a GUI that sends one in every frame at 60 Hz.
 ///
-/// A stack that hangs and comes back carries out what waits on an open connection and takes it for
-/// new, orders by hand included. So this is also how old such an order can be, in requests.
+/// A stack that hangs and comes back carries out what waits on an open connection. [`Arrived::time`]
+/// tells it how old that can be.
 pub const MAX_UNANSWERED: usize = 64;
 
 /// How long a new connection may take to send its magic and version.
@@ -41,11 +45,27 @@ pub const HANDSHAKE_LIMIT: Duration = Duration::from_secs(1);
 
 const HELLO: usize = 8;
 
+/// Where a request came from, and since when it can have waited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arrived {
+    /// Another number for each connection, never used again.
+    pub connection: u64,
+    /// The request cannot have arrived before this. It is the time of the last poll that left nothing
+    /// unread on the connection, on the clock of [`Server::poll`]'s `now`: usually the poll before
+    /// this one, but long ago when the owner has not polled for long. So something that must not be
+    /// carried out late goes by this time and not by when it is handled.
+    pub time: Timestamp,
+}
+
 /// The stack's end. It has no thread and never blocks; the owner polls it.
 pub struct Server {
     listener: TcpListener,
     port: u16,
     conns: Vec<Conn>,
+    /// The number of the next connection.
+    next: u64,
+    /// When there was last no client waiting to be accepted.
+    no_queue: Timestamp,
 }
 
 impl Server {
@@ -55,7 +75,8 @@ impl Server {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(&set)?;
         listener.set_nonblocking(true).map_err(&set)?;
         let port = listener.local_addr().map_err(&set)?.port();
-        Ok(Self { listener, port, conns: Vec::with_capacity(MAX_CONNECTIONS) })
+        let conns = Vec::with_capacity(MAX_CONNECTIONS);
+        Ok(Self { listener, port, conns, next: 0, no_queue: Timestamp::ZERO })
     }
 
     pub fn local_port(&self) -> u16 {
@@ -71,6 +92,11 @@ impl Server {
     /// returns. Then accepts new clients, whose first requests are read by the next poll. Returns
     /// how many requests were handled.
     ///
+    /// Everything is read before anything is handled. If there is a [`Request::Stop`] anywhere in it,
+    /// `handle` gets that first, and once more in its turn, whose reply is the one that is sent. So a
+    /// stop does not wait for other requests, some of which write files, and **`handle` has to take a
+    /// second stop well**.
+    ///
     /// Requests of a client that has closed its connection are dropped, not handled: nobody waits
     /// for them, and they can be old. The poll looks for the end of the connection before it handles
     /// anything, but not again until the next poll, so at worst [`REQUESTS_PER_POLL`] are handled
@@ -78,16 +104,22 @@ impl Server {
     /// outstanding, which [`Client`] never has, can hide its end behind them. Then as many are
     /// handled as it is over that.
     ///
-    /// Only accepting and closing a connection use the heap. `now` limits the time for a
-    /// handshake and may come from any clock that moves forward.
-    pub fn poll(&mut self, now: Timestamp, mut handle: impl FnMut(&Request) -> Reply) -> usize {
+    /// Only accepting and closing a connection use the heap. `now` is for [`Arrived::time`] and
+    /// limits the time for a handshake. It may come from any clock that moves forward, and must not be
+    /// later than the call.
+    pub fn poll(&mut self, now: Timestamp, mut handle: impl FnMut(Arrived, &Request) -> Reply) -> usize {
+        // An error is the end of the connection, and whatever came before it is dropped with it.
+        self.conns.retain_mut(|conn| conn.receive(now).is_ok());
+        if let Some(conn) = self.conns.iter().find(|conn| conn.has_stop()) {
+            handle(conn.arrived, &Request::Stop);
+        }
         let mut handled = 0;
-        let mut count = |request: &Request| {
+        let mut count = |arrived: Arrived, request: &Request| {
             handled += 1;
-            handle(request)
+            handle(arrived, request)
         };
         // Before accepting, so that a client which left makes room for its successor.
-        self.conns.retain_mut(|conn| conn.serve(now, &mut count).is_ok());
+        self.conns.retain_mut(|conn| conn.serve(&mut count).is_ok());
         self.accept(now);
         handled
     }
@@ -97,13 +129,19 @@ impl Server {
         for _ in 0..MAX_CONNECTIONS {
             match self.listener.accept() {
                 Ok((stream, _)) => {
+                    // It may have connected, and sent, long ago.
+                    let arrived = Arrived { connection: self.next, time: self.no_queue };
                     if self.conns.len() < MAX_CONNECTIONS
-                        && let Ok(conn) = Conn::open(stream, now)
+                        && let Ok(conn) = Conn::open(stream, now, arrived)
                     {
+                        self.next += 1;
                         self.conns.push(conn);
                     }
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.no_queue = now;
+                    return;
+                }
                 // One client gave up while it waited, or the process is out of sockets. Others may
                 // still be accepted, now or at the next poll.
                 Err(_) => {}
@@ -117,13 +155,18 @@ struct Conn {
     stream: TcpStream,
     opened: Timestamp,
     greeted: bool,
+    /// The last poll that left nothing unread in the OS.
+    emptied: Timestamp,
+    /// Of the oldest byte in the inbox. Those that came later count as just as old, which errs on the
+    /// safe side and passes when the inbox is empty.
+    arrived: Arrived,
     inbox: Inbox,
     /// Encoded replies that the OS has not taken yet.
     outbox: Vec<u8>,
 }
 
 impl Conn {
-    fn open(stream: TcpStream, now: Timestamp) -> Result<Self, Error> {
+    fn open(stream: TcpStream, now: Timestamp, arrived: Arrived) -> Result<Self, Error> {
         let set = os("set up the connection");
         // Windows and macOS pass this on from the listener, Linux does not.
         stream.set_nonblocking(true).map_err(&set)?;
@@ -133,16 +176,25 @@ impl Conn {
             stream,
             opened: now,
             greeted: false,
+            emptied: arrived.time,
+            arrived,
             // Room for one more, so that behind all of them there is still a read that finds the end.
             inbox: Inbox::new((MAX_UNANSWERED + 1) * Request::SIZE),
             outbox: Vec::with_capacity((MAX_QUEUED_REPLIES + REQUESTS_PER_POLL) * Reply::SIZE),
         })
     }
 
-    fn serve(&mut self, now: Timestamp, handle: &mut impl FnMut(&Request) -> Reply) -> Result<(), Error> {
-        // All there is, up to the size of the inbox. An error is the end of the connection, and
-        // whatever came before it is dropped with it.
-        while !self.inbox.is_full() && self.inbox.fill(&self.stream)? {}
+    /// Reads all there is, up to the size of the inbox, and the handshake.
+    fn receive(&mut self, now: Timestamp) -> Result<(), Error> {
+        if self.inbox.unread().is_empty() {
+            self.arrived.time = self.emptied;
+        }
+        while !self.inbox.is_full() {
+            if !self.inbox.fill(&self.stream)? {
+                self.emptied = now;
+                break;
+            }
+        }
         if !self.greeted {
             match self.inbox.take(HELLO) {
                 Some(hello) => check_hello(hello)?,
@@ -153,10 +205,22 @@ impl Conn {
             }
             self.greeted = true;
         }
+        Ok(())
+    }
+
+    fn has_stop(&self) -> bool {
+        let (frames, _) = self.inbox.unread().as_chunks::<{ Request::SIZE }>();
+        self.greeted && frames.iter().any(|frame| Request::read(frame) == Some(Request::Stop))
+    }
+
+    fn serve(&mut self, handle: &mut impl FnMut(Arrived, &Request) -> Reply) -> Result<(), Error> {
+        if !self.greeted {
+            return Ok(());
+        }
         for _ in 0..REQUESTS_PER_POLL {
             let Some(frame) = self.inbox.take(Request::SIZE) else { break };
             let reply = match Request::read(frame) {
-                Some(request) => handle(&request),
+                Some(request) => handle(self.arrived, &request),
                 None => Reply::Refused { why: FixedStr::from_str_truncated("not a valid request") },
             };
             let start = self.outbox.len();
@@ -205,7 +269,16 @@ impl Client {
         let until = Instant::now() + timeout;
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let stream = TcpStream::connect_timeout(&addr, timeout).map_err(os("connect"))?;
+        Self::greet(stream, until)
+    }
+
+    fn greet(stream: TcpStream, until: Instant) -> Result<Self, Error> {
         let set = os("set up the connection");
+        // When nobody listens, the OS may pick the very port we connect to as our own, and TCP then
+        // connects the socket with itself. It would echo a perfect handshake.
+        if stream.local_addr().map_err(&set)? == stream.peer_addr().map_err(&set)? {
+            return Err(Error::Os("connect", io::ErrorKind::ConnectionRefused.into()));
+        }
         stream.set_nodelay(true).map_err(&set)?;
         write_whole(&stream, &hello())?;
         let mut inbox = Inbox::new(MAX_QUEUED_REPLIES * Reply::SIZE);
@@ -320,8 +393,12 @@ impl Inbox {
         Self { buf: vec![0; size].into(), start: 0, end: 0 }
     }
 
+    fn unread(&self) -> &[u8] {
+        &self.buf[self.start..self.end]
+    }
+
     fn is_full(&self) -> bool {
-        self.end - self.start == self.buf.len()
+        self.unread().len() == self.buf.len()
     }
 
     /// Reads once. `false` when nothing came. The end of the stream is an error.
@@ -398,6 +475,21 @@ mod tests {
 
     use super::*;
 
+    /// Prevents: a GUI that waits for a stack to start connects to itself and shows a stack that never
+    /// answers. It also keeps the port from the stack.
+    // Whether a program can force it differs elsewhere.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_client_does_not_connect_to_itself() {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into()).unwrap();
+        // What the OS does by chance when it picks the port.
+        socket.connect(&socket.local_addr().unwrap()).unwrap();
+        let until = Instant::now() + std::time::Duration::from_secs(10);
+        let error = Client::greet(socket.into(), until).err().unwrap();
+        assert!(matches!(&error, Error::Os("connect", os) if os.kind() == io::ErrorKind::ConnectionRefused));
+    }
+
     #[test]
     fn a_client_that_reads_late_gets_every_reply() {
         const COUNT: u32 = 2000;
@@ -426,7 +518,7 @@ mod tests {
             // New requests only when the queue is empty, or it reaches the limit: with buffers this
             // small the client reads less per turn than a poll answers.
             if server.conns[0].outbox.is_empty() {
-                server.poll(Timestamp::ZERO, |request| {
+                server.poll(Timestamp::ZERO, |_, request| {
                     let Request::Site { id, .. } = request else { unreachable!() };
                     let status = base::msg::control::Status { config_pending: *id, ..Default::default() };
                     Reply::Status { status }

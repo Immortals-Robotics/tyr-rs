@@ -5,6 +5,7 @@ use base::ids::{Module, TeamColor};
 use base::msg::{Commands, Facing, Feedback, Manual, ManualOrder, WorldFrame};
 use base::time::{Duration, Timestamp};
 use proto::Message as _;
+use proto::referee::{Command, Stage};
 use record::buffer::Buffer;
 use record::item::Sites;
 use record::log::Level;
@@ -25,6 +26,8 @@ static ALLOC: testkit::CountingAlloc = testkit::CountingAlloc;
 
 #[test]
 fn a_tick_of_the_shell_does_not_allocate() {
+    // As `main` does. It also takes the hook's lock once: macOS allocates at a mutex's first lock.
+    tyr::guard::install_hook();
     let clock = Clock::start();
     let mut ticker = Ticker::new(Duration::from_millis(10), clock.now());
     let slot = Slot::new(WorldFrame::default());
@@ -60,8 +63,23 @@ fn a_tick_of_the_shell_does_not_allocate() {
     assert!(world.time > Timestamp::ZERO);
 }
 
+/// Both colours, each with the world as it is and turned, and with and without workers. Only the
+/// calling thread is counted, so what a job allocates shows in the runs without workers.
 #[test]
 fn a_tick_of_the_pipeline_does_not_allocate() {
+    // As every driver with threads does. It also makes the first use of a lock.
+    guard::install_hook();
+    for color in TeamColor::BOTH {
+        for positive in TeamColor::BOTH {
+            for workers in [0, 2] {
+                tick_without_allocating(color, positive, workers);
+            }
+        }
+    }
+}
+
+/// Ticks `color` while `positive` has its goal on the +x side.
+fn tick_without_allocating(color: TeamColor, positive: TeamColor, workers: usize) {
     let dir = std::env::temp_dir().join(format!("tyr-pipeline-alloc-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let cfg = Cfg::default();
@@ -78,29 +96,28 @@ fn a_tick_of_the_pipeline_does_not_allocate() {
     .expect("a recording in the temporary directory");
     let [mut for_perception, mut for_team] = started.producers;
     let mut perception = Perception::new(Some(&for_perception));
-    let mut team = Team::new(TeamColor::Blue, Some(&for_team));
+    let mut team = Team::new(color, Some(&for_team));
     let (mut world, mut out) = (World::default(), TeamOutput::default());
-    let mut jobs = jobs::Jobs::inline();
+    let mut jobs = jobs::Jobs::new(workers, "worker", None);
     let robots: Vec<_> = (0..11)
-        .map(|i| (TeamColor::Blue, RobotId::from_index(i), base::Vec2::splat(i as f32), base::Angle::ZERO))
+        .map(|i| (color, RobotId::from_index(i), base::Vec2::splat(i as f32), base::Angle::ZERO))
         .collect();
-    let mut operator = Operator::playing(TeamColor::Blue);
-    let feedback = Feedback { team: TeamColor::Blue, ..Feedback::default() };
+    let mut operator = Operator::playing(color);
+    let feedback = Feedback { team: color, ..Feedback::default() };
 
     // With a recording, and then without one.
     for tick in 0..400 {
         let now = zero + Duration::from_millis(10 * tick);
         let frame = headless::vision_packet(0, tick as u32, now, &[base::Vec2::ONE], &robots).encode_to_vec();
+        let mut referee = headless::referee_packet(Command::ForceStart, Stage::NormalFirstHalf, 1, zero, now);
+        referee.blue_team_on_positive_half = Some(positive == TeamColor::Blue);
         let recording = tick < 200;
         for_perception.wait_for_room();
         for_team.wait_for_room();
-        perception_packet(
-            &mut perception,
-            Source::Vision,
-            now,
-            &frame,
-            recording.then_some(&mut for_perception),
-        );
+        for (source, bytes) in [(Source::Vision, frame), (Source::Referee, referee.encode_to_vec())] {
+            let rec = recording.then_some(&mut for_perception);
+            perception_packet(&mut perception, source, now, &bytes, rec);
+        }
         // An order that changes with every tick is recorded with every tick.
         operator.manual.time = now;
         let facing = Facing::Point { point: base::Vec2::ZERO };
@@ -122,19 +139,21 @@ fn a_tick_of_the_pipeline_does_not_allocate() {
             team_step(&mut team, &input, &mut jobs, &mut out);
             team_record(&mut team, &input, &out, now, Some(now), recording.then_some(&mut for_team));
         };
-        if tick % 200 < 2 {
-            step()
+        // Some systems set up locks and thread-locals at their first use. Linux needs no such tick.
+        if tick == 0 {
+            step();
         } else {
-            testkit::assert_no_alloc(step)
+            testkit::assert_no_alloc(step);
         }
         assert!(out.commands.is_some_and(|commands| commands.robots.len() == 11));
+        assert_eq!(world.frame.referee.defends_positive_x(color), color == positive);
     }
     let (stats, result) = started.recorder.stop();
     assert!(result.is_ok());
     assert_eq!((stats.records_dropped, stats.debug_dropped), (0, 0));
-    // Input, world, two ticks of perception; operator, two sets of commands and a tick of the
+    // Two inputs, world, two ticks of perception; operator, two sets of commands and a tick of the
     // team; one feedback, since it never changed; and the sites of the first tick.
-    assert_eq!(stats.records_written, 200 * 8 + 1 + 3);
+    assert_eq!(stats.records_written, 200 * 9 + 1 + 3);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

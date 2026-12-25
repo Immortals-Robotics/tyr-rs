@@ -3,17 +3,19 @@
 use std::sync::atomic::Ordering;
 
 use ::io::convert::expire;
-use base::ids::{MAX_ROBOTS, TeamColor};
+use base::ids::{MAX_ROBOTS, Module, TeamColor};
 use base::msg::{Feedback, Manual};
 use base::time::{Duration, Timestamp};
 use config::Snapshot;
 use jobs::Jobs;
+use record::log;
 use record::recorder::Producer;
+use record::sink::{Context, install};
 
 use super::link::{NotSent, Wire};
 use super::{Count, Shared};
 use crate::pipeline::{Team, TeamInput, TeamOutput, World, team_record, team_step};
-use crate::safety::{PanicCount, check_at_link};
+use crate::safety::{PanicCount, check_at_link, hold_still, is_stale};
 use crate::shell_cfg::Cfg;
 use crate::streams::Operator;
 use crate::ticker::{self, Ticker};
@@ -45,6 +47,8 @@ struct Player {
     wire: Wire,
     cfg: Snapshot<Cfg>,
     out: TeamOutput,
+    /// Ticks so far, which is the index of the next one.
+    ticks: u64,
     panics: PanicCount,
     // The inputs, and which version of each was seen last.
     world: World,
@@ -70,6 +74,7 @@ impl Player {
             wire,
             cfg: shared.cfg.snapshot(),
             out: TeamOutput::default(),
+            ticks: 0,
             panics: PanicCount::default(),
             world: World::default(),
             world_seen: 0,
@@ -100,8 +105,11 @@ impl Player {
         let operator = Operator { manual, latch: shared.latch.get(), run: state.run.load(Ordering::Relaxed) };
         // After the inputs, so that none of them is from the future.
         let now = shared.clock.now();
-        let final_halt = cfg.shell.safety.final_halt;
-        if operator.run || !manual.orders.is_empty() {
+        let safety = &cfg.shell.safety;
+        let final_halt = safety.final_halt;
+        // A person who fell silent does not play any more. Their robots have halted for that already.
+        let held = !manual.orders.is_empty() && !is_stale(manual.time, now, safety.manual_timeout);
+        if operator.run || held {
             self.quiet_from = now + final_halt;
         }
         if now >= self.quiet_from {
@@ -121,8 +129,19 @@ impl Player {
         team_step(&mut self.team, &input, &mut self.jobs, &mut self.out);
         if let Some(panic) = &self.out.panic {
             let who = if self.color == TeamColor::Yellow { "yellow" } else { "blue" };
-            shared.tick_panicked(who, panic, &mut self.panics, &cfg.shell.safety);
+            shared.tick_panicked(who, panic, &mut self.panics, safety);
         }
+        let alone = shared.housekeeping_hangs(now, safety);
+        if alone {
+            // What is recorded as arbitrated has to be what replay makes of the inputs, so this is
+            // where the recording says why the robots stand still all the same.
+            let team = Some(self.color);
+            let ctx =
+                Context { module: Module::Soccer as u8, team, tick: self.ticks, time: now, mirror: false };
+            let _sink = install(&mut self.team.debug, ctx);
+            log::error!("the housekeeping thread hangs: no robot moves");
+        }
+        self.ticks += 1;
 
         // A robot that is not seen any more, or was let go, is told to halt for a while, since it
         // would go on with the last thing it heard.
@@ -140,8 +159,9 @@ impl Player {
         // From the stop on the final halt is the last word.
         if !shared.stopping() {
             let commands = &self.out.arbitrated.commands;
+            let commands = if alone { hold_still(commands) } else { *commands };
             let now = shared.clock.now();
-            let checked = check_at_link(commands, shared.latch.get(), now, &cfg.shell.safety);
+            let checked = check_at_link(&commands, shared.latch.get(), now, safety);
             match self.wire.send(&checked, addressed, now, &cfg.link) {
                 Ok(true) => sent = Some(shared.clock.now()),
                 Ok(false) => {}

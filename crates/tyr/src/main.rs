@@ -97,7 +97,8 @@ fn run_replay(args: &ReplayArgs, now: Timestamp, log: &Log) -> bool {
             if args.check && !passed {
                 log.error(format_args!("the check failed"));
             }
-            passed || !args.check
+            // The report says it, and somebody asked for the recording.
+            report.record_error.is_none() && (passed || !args.check)
         }
         Err(error) => {
             log.error(format_args!("cannot replay {}: {error}", args.recording.display()));

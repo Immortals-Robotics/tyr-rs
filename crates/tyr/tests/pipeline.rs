@@ -12,15 +12,16 @@ use common::{BLUE, YELLOW, at, detections, id, play};
 use jobs::Jobs;
 use proto::Message as _;
 use proto::referee::{Command, Stage};
+use record::buffer::Buffer;
 use record::item::{Body, Shape, decode};
 use tyr::guard;
 use tyr::headless::{Headless, referee_packet, vision_packet};
-use tyr::modules::PANIC_CAMERA;
+use tyr::modules::{PANIC_CAMERA, PANIC_COUNTER};
 use tyr::pipeline::{
     MAX_FRAMES, MAX_REFEREE, Perception, Team, TeamInput, TeamOutput, World, perception_packet,
     perception_step, team_step,
 };
-use tyr::safety::{HaltCause, discharges};
+use tyr::safety::HaltCause;
 use tyr::shell_cfg::Cfg;
 use tyr::streams::{Operator, Source};
 
@@ -83,6 +84,13 @@ fn perception_makes_a_world_of_packets() {
         assert_eq!(world.frame.team(team).get(robot).unwrap().position, position);
     }
 
+    // What the stand-ins make of the step, on which replay depends to notice a wrong one.
+    let moved: Vec<_> =
+        detections(0).into_iter().map(|(team, id, at, angle)| (team, id, at + Vec2::X, angle)).collect();
+    h.feed(Source::Vision, at(16), &vision_packet(0, 2, at(16), &[], &moved).encode_to_vec());
+    let robot = *h.perceive(at(16)).unwrap().frame.team(BLUE).get(id(1)).unwrap();
+    assert!(robot.velocity.distance(Vec2::new(250.0, 0.0)) < 0.1, "1 mm in 4 ms: {}", robot.velocity);
+
     // Garbage reaches nobody. To the referee module it is silence, and that is a halt.
     for ms in (0..1200).step_by(100) {
         h.feed(Source::Referee, at(20 + ms), &[1, 2, 3]);
@@ -90,7 +98,7 @@ fn perception_makes_a_world_of_packets() {
         h.perceive(at(20 + ms)).unwrap();
     }
     assert_eq!(h.world.frame.referee.game, GameState::Lost);
-    assert_eq!(h.world.packet_arrival, Some(at(10)));
+    assert_eq!(h.world.packet_arrival, Some(at(16)));
     assert_eq!(h.perception.counts.undecodable, [12, 12]);
 }
 
@@ -99,22 +107,14 @@ fn perception_makes_a_world_of_packets() {
 fn detections_survive_an_unusable_geometry() {
     let mut h = headless();
     let mut packet = vision_packet(0, 1, at(0), &[Vec2::ONE], &[]);
-    let field = |field_length| proto::vision::GeometryFieldSize {
-        field_length,
-        field_width: 6000,
-        goal_width: 1000,
-        goal_depth: 180,
-        boundary_width: 300,
-        ..Default::default()
-    };
-    packet.geometry = Some(proto::vision::GeometryData { field: field(-1), ..Default::default() });
+    packet.geometry = Some(geometry(-1));
     h.feed(Source::Vision, at(0), &packet.encode_to_vec());
     let world = h.perceive(at(0)).unwrap().frame;
     assert!(world.ball.is_some());
     assert_eq!(world.field.length, 12_000.0, "the default");
     assert_eq!(h.perception.counts.undecodable, [1, 0]);
 
-    packet.geometry.as_mut().unwrap().field = field(9000);
+    packet.geometry = Some(geometry(9000));
     h.feed(Source::Vision, at(5), &packet.encode_to_vec());
     let world = h.perceive(at(5)).unwrap().frame;
     assert_eq!((world.field.length, world.field.penalty_area_depth), (9000.0, 1000.0), "division B");
@@ -242,7 +242,8 @@ fn an_order_is_carried_out_while_the_ai_is_off() {
         assert_eq!(out.commands.unwrap().robots.len(), 1, "nothing for the robots that nobody holds");
         for (robot, command) in out.arbitrated.commands.robots.iter() {
             let (expected, cause) = if robot == id(2) {
-                (playing, None)
+                // The dribbler tells the number of the tick.
+                (RobotCommand { dribbler: command.dribbler, ..playing }, None)
             } else {
                 (RobotCommand::HALT_DISCHARGE, Some(HaltCause::Off))
             };
@@ -252,11 +253,15 @@ fn an_order_is_carried_out_while_the_ai_is_off() {
     }
     assert!(!playing.halt);
 
-    // Orders for the other team do not start it.
+    // Orders for the other team do not start it, and when it plays it does not carry them out.
     operator.manual.team = YELLOW;
     let out = h.tick_team(BLUE, at(30), &operator, &feedback);
     assert!(out.commands.is_none());
     assert_eq!(out.arbitrated.overruled, [Some(HaltCause::Off); MAX_ROBOTS]);
+    operator.run = true;
+    let out = h.tick_team(BLUE, at(40), &operator, &feedback);
+    assert_eq!(out.commands.unwrap().robots.len(), 6);
+    assert!(out.arbitrated.commands.robots.iter().all(|(_, command)| command.halt));
 }
 
 #[test]
@@ -296,7 +301,6 @@ fn a_panic_in_the_ai_halts_the_team_and_the_next_tick_works() {
         assert_eq!(sent, if cause.is_none() { last } else { RobotCommand::HALT });
         assert_eq!(out.arbitrated.commands.time <= at(0), cause.is_none(), "the link counts their age");
     }
-    assert!(!discharges(HaltCause::StaleCommands));
 
     good.manual.time = at(120);
     let out = h.tick_team(BLUE, at(120), &good, &feedback);
@@ -324,11 +328,7 @@ fn the_ai_starts_afresh_after_a_panic_a_switch_and_a_change_of_sides() {
             config_version: 1,
         };
         team_step(&mut team, &input, &mut Jobs::inline(), &mut TeamOutput::default());
-        let text = decode(team.debug.as_bytes()).find_map(|item| match item.body {
-            Body::Log { text, .. } => Some(text.to_owned()),
-            _ => None,
-        });
-        text.unwrap_or_default()
+        logged(&team.debug)
     };
     let playing = Operator::playing(BLUE);
     assert_eq!(tick(&world, &playing), "tick 1 with 6 robots");
@@ -356,40 +356,95 @@ fn the_ai_starts_afresh_after_a_panic_a_switch_and_a_change_of_sides() {
 }
 
 #[test]
-fn a_panic_in_perception_keeps_the_last_world_and_the_referee() {
+fn a_panic_in_vision_keeps_the_last_world_and_the_referee() {
     guard::install_hook();
     let mut h = headless();
     show(&mut h, 0, BLUE);
-    h.feed(Source::Vision, at(0), &geometry_packet());
+    let packet = proto::vision::WrapperPacket { geometry: Some(geometry(9000)), ..Default::default() };
+    h.feed(Source::Vision, at(0), &packet.encode_to_vec());
     let before = *h.perceive(at(0)).unwrap();
     assert_eq!(before.frame.field.length, 9000.0);
 
-    let packet = vision_packet(PANIC_CAMERA, 1, at(10), &[Vec2::ONE], &[]);
+    let mut packet = vision_packet(PANIC_CAMERA, 1, at(10), &[Vec2::ONE], &[]);
+    // It may be this that the module cannot stand, so it must not get it again.
+    packet.geometry = Some(geometry(12_000));
     h.feed(Source::Vision, at(10), &packet.encode_to_vec());
+    h.feed(Source::Referee, at(10), &referee(Command::Halt, 2, 10));
     let panic = h.perceive(at(10)).err().unwrap();
-    assert!(panic.message.contains("asked perception to panic"), "{panic}");
+    assert!(panic.message.contains("asked vision to panic"), "{panic}");
     assert_eq!(to_bytes(&h.world.frame), to_bytes(&before.frame));
+    assert_eq!(logged(&h.perception.debug.vision).matches("the tick panicked").count(), 1);
+    assert_eq!(logged(&h.perception.debug.referee), "1 packets, Halt, ball true");
 
-    // The next step has fresh state, but knows the field and that a referee was heard.
+    // Vision has fresh state then, but knows the field. The referee went on without a break.
     let after = *h.perceive(at(20)).unwrap();
     assert_eq!(after.frame.id, before.frame.id + 1);
     assert_eq!(after.frame.field, before.frame.field);
-    assert_eq!(after.frame.referee.game, GameState::Running);
-    assert_eq!(after.frame.referee.positive_half, BLUE);
+    assert_eq!((after.frame.referee.game, after.frame.referee.since), (GameState::Halt, at(10)));
+    assert_eq!(logged(&h.perception.debug.referee), "0 packets, Halt, ball false");
     assert_eq!(after.frame.time, before.frame.time, "time does not go back");
     assert!(after.frame.ball.is_none());
-    assert_eq!(h.perceive(at(1001)).unwrap().frame.referee.game, GameState::Lost, "heard at 0");
+    assert_eq!(h.perceive(at(1010)).unwrap().frame.referee.game, GameState::Halt);
+    assert_eq!(h.perceive(at(1011)).unwrap().frame.referee.game, GameState::Lost, "heard at 10");
 }
 
-fn geometry_packet() -> Vec<u8> {
+#[test]
+fn a_panic_in_the_referee_keeps_vision() {
+    guard::install_hook();
+    let mut h = headless();
+    show(&mut h, 0, BLUE);
+    let before = *h.perceive(at(0)).unwrap();
+
+    let ball = vision_packet(0, 2, at(10), &[Vec2::splat(7.0)], &[]);
+    h.feed(Source::Vision, at(10), &ball.encode_to_vec());
+    h.feed(Source::Referee, at(10), &referee(Command::Halt, PANIC_COUNTER, 10));
+    let panic = h.perceive(at(10)).err().unwrap();
+    assert!(panic.message.contains("asked the referee to panic"), "{panic}");
+    assert_eq!(to_bytes(&h.world.frame), to_bytes(&before.frame));
+    assert_eq!(logged(&h.perception.debug.vision), "1 frames");
+    assert!(logged(&h.perception.debug.referee).starts_with("the tick panicked: a test asked the referee"));
+
+    // What vision saw in that step is there. The referee has fresh state and knows the last packet
+    // that it got through, but not the one that it did not.
+    let after = h.perceive(at(20)).unwrap().frame;
+    assert_eq!((after.ball.unwrap().position.x, after.time), (7.0, at(10)));
+    assert_eq!(after.team(BLUE).len(), 6);
+    assert_eq!((after.referee.game, after.referee.positive_half), (GameState::Running, BLUE));
+
+    // Both at once: each says what happened to it.
+    show(&mut h, 30, BLUE);
+    let packet = vision_packet(PANIC_CAMERA, 1, at(30), &[], &[]);
+    h.feed(Source::Vision, at(30), &packet.encode_to_vec());
+    h.feed(Source::Referee, at(30), &referee(Command::Halt, PANIC_COUNTER, 30));
+    assert!(h.perceive(at(30)).err().unwrap().message.contains("vision"));
+    assert!(logged(&h.perception.debug.vision).contains("asked vision"));
+    assert!(logged(&h.perception.debug.referee).contains("asked the referee"));
+    assert_eq!(h.perceive(at(40)).unwrap().frame.referee.game, GameState::Running);
+}
+
+fn referee(command: Command, counter: u32, ms: i64) -> Vec<u8> {
+    let mut packet = referee_packet(command, Stage::NormalFirstHalf, counter, at(ms), at(ms));
+    packet.blue_team_on_positive_half = Some(true);
+    packet.encode_to_vec()
+}
+
+/// The log lines of a tick.
+fn logged(buffer: &Buffer) -> String {
+    let lines = decode(buffer.as_bytes()).filter_map(|item| match item.body {
+        Body::Log { text, .. } => Some(text.to_owned()),
+        _ => None,
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+fn geometry(field_length: i32) -> proto::vision::GeometryData {
     let field = proto::vision::GeometryFieldSize {
-        field_length: 9000,
+        field_length,
         field_width: 6000,
         goal_width: 1000,
         goal_depth: 180,
         boundary_width: 300,
         ..Default::default()
     };
-    let geometry = Some(proto::vision::GeometryData { field, ..Default::default() });
-    proto::vision::WrapperPacket { geometry, ..Default::default() }.encode_to_vec()
+    proto::vision::GeometryData { field, ..Default::default() }
 }

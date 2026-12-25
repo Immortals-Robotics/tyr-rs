@@ -1,0 +1,586 @@
+diff --git a/NavTap/NavTap.csproj b/NavTap/NavTap.csproj
+new file mode 100644
+index 0000000..6855c5d
+--- /dev/null
++++ b/NavTap/NavTap.csproj
+@@ -0,0 +1,17 @@
++<Project Sdk="Microsoft.NET.Sdk">
++
++    <PropertyGroup>
++        <OutputType>Exe</OutputType>
++        <TargetFramework>net10.0</TargetFramework>
++        <ImplicitUsings>enable</ImplicitUsings>
++        <Nullable>enable</Nullable>
++        <LangVersion>14</LangVersion>
++        <InvariantGlobalization>true</InvariantGlobalization>
++    </PropertyGroup>
++
++    <ItemGroup>
++        <ProjectReference Include="..\Common\Common.csproj" />
++        <ProjectReference Include="..\Soccer\Soccer.csproj" />
++    </ItemGroup>
++
++</Project>
+diff --git a/NavTap/Program.cs b/NavTap/Program.cs
+new file mode 100644
+index 0000000..f29c32a
+--- /dev/null
++++ b/NavTap/Program.cs
+@@ -0,0 +1,426 @@
++// navtap: runs TyrSharp's own trajectory, obstacle-map and planner code on generated inputs and
++// writes inputs and outputs as text. Usage: NavTap <config.toml> <output directory>
++using System.Globalization;
++using System.Numerics;
++using System.Runtime.CompilerServices;
++using System.Text;
++using Tomlet;
++using Tyr.Common.Config;
++using Tyr.Common.Data;
++using Tyr.Common.Data.Ssl.Vision.Geometry;
++using Tyr.Common.Extensions;
++using Tyr.Common.Math.Shapes;
++using Tyr.Common.Referee.Data;
++using Tyr.Common.Time;
++using Tyr.Common.Vision.Data;
++using Tyr.Soccer;
++using Tyr.Soccer.Knowledge;
++using Tyr.Soccer.Navigation.Obstacle;
++using Tyr.Soccer.Navigation.Planner;
++using Tyr.Soccer.Navigation.Trajectory;
++using Tyr.Soccer.RoleAssignment;
++using Tyr.Soccer.Robot;
++
++const string Commit = "568d84c";
++const int TrajRandom = 3000, TrajHard = 200, Maps = 300, Plans = 3000;
++const float StepT = 0.1f;
++
++CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
++
++// Same parse and apply path as Config.Storage, without its file watcher and write-back.
++RuntimeHelpers.RunModuleConstructor(typeof(Map).Module.ModuleHandle);
++Registry.ReadToml(TomlParser.ParseFile(args[0]), StorageType.Project);
++
++var field = FieldSize.DivisionA;
++field.BoundaryWidth = 700;
++field.BoundaryWidthGoalLine = 700;
++field.MaxRobotRadius = 90f;
++Context.Data.Value = new ContextData
++{
++    Color = TeamColor.Blue,
++    VisionTime = Timestamp.Zero,
++    Ball = new FilteredBall
++    {
++        Timestamp = Timestamp.Zero,
++        LastVisibleTimestamp = Timestamp.Zero,
++        State = new BallState { Position3D = Vector3.Zero },
++    },
++    OppRobots = [],
++    OwnRobots = [],
++    Referee = new State
++    {
++        Color = TeamColor.Blue,
++        Gc = new Tyr.Common.Data.Ssl.Gc.Referee { BlueTeamOnPositiveHalf = true },
++    },
++    Field = field,
++    Timer = new Tyr.Common.Time.Timer(),
++    Knowledge = new Knowledge(),
++    RoleAssignment = RoleAssignmentResult.Empty,
++};
++
++var a = new TapRng(1234567);
++Console.WriteLine($"new(1234567): {a.NextU64()} {a.NextU64()} {a.NextU64()} {a.NextU64()}");
++a = new TapRng(42);
++Console.WriteLine($"new(42): {F(a.NextSingle())} {F(a.NextSingle())} {F(a.NextSingle())} {F(a.NextSingle())}");
++a = TapRng.Stream(7, 3);
++Console.WriteLine($"stream(7, 3): {F(U(a, -1, 1))} {F(U(a, -1, 1))} {F(U(a, -1, 1))} {F(U(a, -1, 1))}");
++
++Directory.CreateDirectory(args[1]);
++WriteTraj(Path.Combine(args[1], "traj.txt"));
++WriteMap(Path.Combine(args[1], "map.txt"));
++WritePlan(Path.Combine(args[1], "plan.txt"));
++return;
++
++// ---- traj.txt
++void WriteTraj(string path)
++{
++    using var w = Open(path,
++        "traj.txt: TrajectoryBangBang.Make2D(s0, v0, s1, profile). One record per line, 27 columns:",
++        "kind s0x s0y v0x v0y s1x s1y speed acc durx dury | then 4 groups of: px py vx vy",
++        "(no '|' in the data). The groups are at t = 0.25, 0.5, 0.75, 1.0 * max(durx, dury).",
++        "Positions and velocities come from Trajectory2D.GetPosition/GetVelocity(t), which clamp t per axis.",
++        "kind: r random, x same x and zero vx, y same y and zero vy, e target equals start, f start faster than the profile.");
++    var rng = TapRng.Stream(2000, 1);
++    int zeroMin = 0, late = 0;
++    for (var i = 0; i < TrajRandom + TrajHard; i++)
++    {
++        var s0 = InField(rng);
++        var s1 = InField(rng);
++        var v0 = RandomVelocity(rng, 0.2f, 3500);
++        var profile = new VelocityProfile { Speed = U(rng, 300, 4500), Acceleration = U(rng, 1000, 6000) };
++        var kind = "r";
++        if (i >= TrajRandom)
++        {
++            switch ((i - TrajRandom) % 4)
++            {
++                case 0: kind = "x"; s1.X = s0.X; v0.X = 0; break;
++                case 1: kind = "y"; s1.Y = s0.Y; v0.Y = 0; break;
++                case 2: kind = "e"; s1 = s0; break;
++                default:
++                    kind = "f";
++                    var angle = U(rng, 0, 2 * MathF.PI);
++                    v0 = new Vector2(MathF.Cos(angle), MathF.Sin(angle)) * (profile.Speed * U(rng, 1.05f, 3));
++                    break;
++            }
++        }
++
++        var t = TrajectoryBangBang.Make2D(s0, v0, s1, profile);
++        float dx = t.TrajectoryX.Duration, dy = t.TrajectoryY.Duration, max = MathF.Max(dx, dy);
++        if (t.Duration == 0 && max > 0) zeroMin++;
++        if (max - t.Duration > 0.01f) late++;
++        w.Write($"{kind} {V(s0)} {V(v0)} {V(s1)} {F(profile.Speed)} {F(profile.Acceleration)} {F(dx)} {F(dy)}");
++        foreach (var k in (float[])[0.25f, 0.5f, 0.75f, 1f])
++            w.Write($" {V(t.GetPosition(k * max))} {V(t.GetVelocity(k * max))}");
++        w.Write('\n');
++    }
++
++    Console.WriteLine($"traj: Trajectory2D.Duration is 0 while an axis still moves: {zeroMin}; axes differ by more than 10 ms: {late}");
++}
++
++// ---- map.txt
++void WriteMap(string path)
++{
++    using var w = Open(path,
++        "map.txt: 300 maps, each followed by its queries. One item per line, first token is the type:",
++        "M margin count                          a new map: BaseMargin and the number of obstacle lines that follow",
++        "c x y r kind                            circle; kind P physical, V virtual",
++        "r minx miny maxx maxy kind              rectangle",
++        "I px py margin mask -> hit              Map.Inside(point, margin, mask)",
++        "S ax ay bx by mask -> hit               Map.CollisionDetect(segment, mask)",
++        "T s0x s0y v0x v0y s1x s1y speed acc look mask -> tend hc hct rf rft",
++        "    trajectory Make2D(s0, v0, s1); HasCollision(traj, look, 0.1, mask) = hc hct, ReachFree(...) = rf rft",
++        "C s0x s0y v0x v0y p1x p1y cut s2x s2y speed acc look mask -> tend hc hct rf rft",
++        "    chained: First = Make2D(s0, v0, p1), CutTime = cut, Second = Make2D(First.pos(cut), First.vel(cut), s2), one profile",
++        "There is no '->' in the data. mask: A All, P Physical. hit, hc, rf: 1 or 0. Times are inf when the bool is 0.",
++        "tend: EndTime of the (chained) trajectory in C#, the MIN of the two axes (of Second, plus cut, when chained).",
++        "Per map: 40 I, 40 S, 20 T, 10 C, in that order. Map.Physicality stays All.");
++    var rng = TapRng.Stream(2000, 2);
++    int insideHits = 0, segHits = 0, hcHits = 0, rfHits = 0, startInside = 0, chcHits = 0, crfHits = 0;
++    for (var m = 0; m < Maps; m++)
++    {
++        var margin = U(rng, 90, 200);
++        if (rng.NextSingle() < 0.1f) margin = 0;
++        var obstacles = new List<Obs>();
++        var count = Below(rng, 46);
++        for (var i = 0; i < count; i++)
++        {
++            var center = InField(rng);
++            if (rng.NextSingle() < 0.5f)
++                obstacles.Add(Obs.Circle(center, U(rng, 20, 600), RandomKind(rng)));
++            else
++            {
++                var half = new Vector2(U(rng, 20, 3000), U(rng, 20, 3000)) / 2;
++                obstacles.Add(Obs.Rect(center - half, center + half, RandomKind(rng)));
++            }
++        }
++
++        var map = Build(margin, obstacles);
++        w.Write($"M {F(margin)} {count}\n");
++        foreach (var o in obstacles) w.Write(o + "\n");
++
++        for (var i = 0; i < 40; i++)
++        {
++            // a tenth of the points can land outside the field limits (6620, 5120)
++            var p = rng.NextSingle() < 0.1f ? In(rng, 7500, 6000) : InField(rng);
++            var extra = Below(rng, 3) switch { 0 => 0f, 1 => 100f, _ => U(rng, 0, 300) };
++            var mask = RandomMask(rng);
++            var hit = map.Inside(p, extra, mask);
++            if (hit) insideHits++;
++            w.Write($"I {V(p)} {F(extra)} {M(mask)} {B(hit)}\n");
++        }
++
++        for (var i = 0; i < 40; i++)
++        {
++            // half of the segments are short, or nearly all of them would collide
++            var p = rng.NextSingle() < 0.05f ? In(rng, 7500, 6000) : InField(rng);
++            var q = rng.NextSingle() < 0.5f ? InField(rng) : p + In(rng, 800, 800);
++            var mask = RandomMask(rng);
++            var hit = map.CollisionDetect(new LineSegment { Start = p, End = q }, mask);
++            if (hit) segHits++;
++            w.Write($"S {V(p)} {V(q)} {M(mask)} {B(hit)}\n");
++        }
++
++        for (var i = 0; i < 20; i++)
++        {
++            Vector2 s0 = InField(rng), v0 = RandomVelocity(rng, 0.2f, 3500), s1 = InField(rng);
++            var profile = MapProfile(rng);
++            var look = rng.NextSingle() < 0.5f ? 3f : U(rng, 0.1f, 4);
++            var mask = RandomMask(rng);
++            var t = TrajectoryBangBang.Make2D(s0, v0, s1, profile);
++            var hc = map.HasCollision(t, look, StepT, mask);
++            var rf = map.ReachFree(t, look, StepT, mask);
++            if (hc.collided) hcHits++;
++            if (hc is { collided: true, time: 0 }) startInside++;
++            if (rf.reachedFree) rfHits++;
++            w.Write($"T {V(s0)} {V(v0)} {V(s1)} {F(profile.Speed)} {F(profile.Acceleration)} {F(look)} {M(mask)} {F(t.EndTime)} {Hit(hc)} {Hit(rf)}\n");
++        }
++
++        for (var i = 0; i < 10; i++)
++        {
++            Vector2 s0 = InField(rng), v0 = RandomVelocity(rng, 0.2f, 3500), p1 = InField(rng), s2 = InField(rng);
++            var profile = MapProfile(rng);
++            var look = rng.NextSingle() < 0.5f ? 3f : U(rng, 0.1f, 4);
++            var mask = RandomMask(rng);
++            var first = TrajectoryBangBang.Make2D(s0, v0, p1, profile);
++            var cut = U(rng, 0, MathF.Min(3, first.Duration));
++            var t = new Trajectory2DChained
++            {
++                First = first,
++                Second = TrajectoryBangBang.Make2D(first.GetPosition(cut), first.GetVelocity(cut), s2, profile),
++                CutTime = cut,
++            };
++            var hc = map.HasCollision(t, look, StepT, mask);
++            var rf = map.ReachFree(t, look, StepT, mask);
++            if (hc.collided) chcHits++;
++            if (rf.reachedFree) crfHits++;
++            w.Write($"C {V(s0)} {V(v0)} {V(p1)} {F(cut)} {V(s2)} {F(profile.Speed)} {F(profile.Acceleration)} {F(look)} {M(mask)} {F(t.EndTime)} {Hit(hc)} {Hit(rf)}\n");
++        }
++    }
++
++    Console.WriteLine($"map: inside {insideHits}/{Maps * 40}, segment {segHits}/{Maps * 40}, " +
++                      $"T collided {hcHits}/{Maps * 20} (at time 0: {startInside}), T reached free {rfHits}/{Maps * 20}, " +
++                      $"C collided {chcHits}/{Maps * 10}, C reached free {crfHits}/{Maps * 10}");
++}
++
++// ---- plan.txt
++void WritePlan(string path)
++{
++    using var w = Open(path,
++        "plan.txt: independent Planner.Plan queries. Each is one Q line, `count` obstacle lines and one R line:",
++        "Q index margin sx sy vx vy tx ty speed acc itx ity lfx lfy count",
++        "    start, initialVel, target, profile, then _intermediateTarget and _lastNearestFree before the call; a null point is '- -'",
++        "c x y r kind   or   r minx miny maxx maxy kind        kind P physical, V virtual",
++        "R outx outy itx ity lfx lfy s0 s1 s2 s3 branch startin targetin",
++        "    returned point, _intermediateTarget and _lastNearestFree after the call, generator state after the call,",
++        "    branch: direct | detour | failed; startin, targetin: Map.Inside(start), Map.Inside(target) before the call, 1 or 0",
++        "The planner's generator before the call is Rng::stream(1000, index). Fresh Map and Planner for every query.");
++    var rng = TapRng.Stream(2000, 3);
++    var branches = new SortedDictionary<string, int>();
++    int startIn = 0, startInPhysical = 0, targetIn = 0, startOut = 0;
++    (float speed, float acc)[] profiles = [(3300, 4000), (4000, 4500), (1000, 2400), (900, 4000)];
++    var clock = System.Diagnostics.Stopwatch.StartNew();
++    for (var q = 0; q < Plans; q++)
++    {
++        var margin = U(rng, 90, 110);
++        Vector2 start = InField(rng), target = InField(rng);
++        var obstacles = new List<Obs>();
++
++        // robots: the first few lie roughly between start and target
++        var robots = 6 + Below(rng, 25);
++        var between = 2 + Below(rng, 4);
++        for (var i = 0; i < robots; i++)
++        {
++            var center = i < between
++                ? Vector2.Clamp(start + (target - start) * U(rng, 0.15f, 0.85f) + In(rng, 400, 400),
++                    new Vector2(-6000, -4500), new Vector2(6000, 4500))
++                : InField(rng);
++            obstacles.Add(Obs.Circle(center, U(rng, 90, 240), Physicality.Physical));
++        }
++
++        if (Below(rng, 3) == 0)
++        {
++            var ball = InField(rng);
++            obstacles.Add(Obs.Circle(ball, 21.5f, Physicality.Physical));
++            obstacles.Add(Obs.Circle(ball, 550, Physicality.Virtual));
++        }
++
++        var right = Obs.Rect(new Vector2(4200, -1800), new Vector2(6300, 1800), Physicality.Virtual);
++        var left = Obs.Rect(new Vector2(-6300, -1800), new Vector2(-4200, 1800), Physicality.Virtual);
++        var halfField = Obs.Rect(new Vector2(0, -5200), new Vector2(6700, 5200), Physicality.Virtual);
++        if (rng.NextSingle() < 0.5f)
++        {
++            switch (Below(rng, 8))
++            {
++                case 0 or 1: obstacles.Add(right); break;
++                case 2 or 3: obstacles.Add(left); break;
++                case 4: obstacles.Add(halfField); break;
++                case 5 or 6: obstacles.Add(right); obstacles.Add(left); break;
++                default: obstacles.Add(left); obstacles.Add(halfField); break;
++            }
++        }
++
++        var where = rng.NextSingle();
++        if (where < 0.1f)
++        {
++            var virtuals = obstacles.FindAll(o => o.Kind == Physicality.Virtual);
++            if (virtuals.Count == 0)
++            {
++                obstacles.Add(right);
++                virtuals.Add(right);
++            }
++
++            start = virtuals[Below(rng, virtuals.Count)].PointIn(rng, 0);
++        }
++        else if (where < 0.15f)
++            start = obstacles[Below(rng, robots)].PointIn(rng, margin);
++
++        if (rng.NextSingle() < 0.1f)
++            target = obstacles[Below(rng, obstacles.Count)].PointIn(rng, 0);
++
++        var velocity = RandomVelocity(rng, 0.25f, 3300);
++        var (speed, acc) = profiles[Below(rng, 4)];
++
++        Vector2? intermediate = null, nearestFree = null;
++        if (rng.NextSingle() < 0.5f) intermediate = Near(rng, start, 1500);
++        if (rng.NextSingle() < 0.25f) nearestFree = Near(rng, rng.NextSingle() < 0.5f ? start : target, 500);
++
++        var probe = Build(margin, obstacles);
++        bool startInside = probe.Inside(start), targetInside = probe.Inside(target);
++        if (startInside) startIn++;
++        if (probe.Inside(start, 0, Physicality.Physical)) startInPhysical++;
++        if (targetInside) targetIn++;
++
++        w.Write($"Q {q} {F(margin)} {V(start)} {V(velocity)} {V(target)} {F(speed)} {F(acc)} {N(intermediate)} {N(nearestFree)} {obstacles.Count}\n");
++        foreach (var o in obstacles) w.Write(o + "\n");
++
++        var planner = new Planner
++        {
++            Map = Build(margin, obstacles),
++            Profile = new VelocityProfile { Speed = speed, Acceleration = acc },
++            _random = TapRng.Stream(1000, (ulong)q),
++            _intermediateTarget = intermediate,
++            _lastNearestFree = nearestFree,
++        };
++        var output = planner.Plan(start, velocity, target);
++        var s = planner._random;
++        w.Write($"R {V(output)} {N(planner._intermediateTarget)} {N(planner._lastNearestFree)} {s.S0} {s.S1} {s.S2} {s.S3} {planner.LastBranch} {B(startInside)} {B(targetInside)}\n");
++
++        var key = planner.LastBranch + (startInside ? " (start inside)" : "");
++        branches[key] = branches.GetValueOrDefault(key) + 1;
++        if (planner.LastBranch == "detour" && probe.Inside(output)) startOut++;
++    }
++
++    Console.WriteLine($"plan: {string.Join(", ", branches.Select(b => $"{b.Key} {b.Value}"))}; start inside {startIn} " +
++                      $"(of a physical obstacle {startInPhysical}), target inside {targetIn}, detour point inside an obstacle {startOut}; {clock.Elapsed.TotalSeconds:F1} s");
++}
++
++// ---- inputs
++static float U(TapRng rng, float lo, float hi) => rng.Get(lo, hi);
++static int Below(TapRng rng, int n) => (int)(rng.NextSingle() * n);
++
++static Vector2 In(TapRng rng, float x, float y)
++{
++    var px = U(rng, -x, x);
++    return new Vector2(px, U(rng, -y, y));
++}
++
++static Vector2 InField(TapRng rng) => In(rng, 6000, 4500);
++static Vector2 RandomVelocity(TapRng rng, float zeroShare, float max) =>
++    rng.NextSingle() < zeroShare ? Vector2.Zero : In(rng, max, max);
++static Physicality RandomKind(TapRng rng) => rng.NextSingle() < 0.5f ? Physicality.Physical : Physicality.Virtual;
++static Physicality RandomMask(TapRng rng) => rng.NextSingle() < 0.5f ? Physicality.All : Physicality.Physical;
++
++static VelocityProfile MapProfile(TapRng rng) => rng.NextSingle() < 0.8f
++    ? new VelocityProfile { Speed = 3300, Acceleration = 4000 }
++    : new VelocityProfile { Speed = U(rng, 300, 4500), Acceleration = U(rng, 1000, 6000) };
++
++static Vector2 Near(TapRng rng, Vector2 center, float radius)
++{
++    var angle = U(rng, 0, 2 * MathF.PI);
++    return center + new Vector2(MathF.Cos(angle), MathF.Sin(angle)) * U(rng, 0, radius);
++}
++
++static Map Build(float margin, List<Obs> obstacles)
++{
++    var map = new Map();
++    map.Reset();
++    map.BaseMargin = margin;
++    foreach (var o in obstacles) o.AddTo(map);
++    return map;
++}
++
++// ---- output
++static string F(float v) => float.IsNaN(v) ? "nan"
++    : float.IsPositiveInfinity(v) ? "inf"
++    : float.IsNegativeInfinity(v) ? "-inf"
++    : v.ToString("R", CultureInfo.InvariantCulture);
++static string V(Vector2 v) => $"{F(v.X)} {F(v.Y)}";
++static string N(Vector2? v) => v is { } p ? V(p) : "- -";
++static string B(bool v) => v ? "1" : "0";
++static string M(Physicality mask) => mask == Physicality.All ? "A" : "P";
++static string Hit((bool hit, float time) r) => $"{B(r.hit)} {(r is { hit: false, time: float.MaxValue } ? "inf" : F(r.time))}";
++
++StreamWriter Open(string path, params string[] columns)
++{
++    var w = new StreamWriter(path, false, new UTF8Encoding(false)) { NewLine = "\n" };
++    foreach (var line in columns) w.WriteLine("# " + line);
++    w.WriteLine($"# TyrSharp commit {Commit} plus tap.patch. Units mm, mm/s, mm/s^2, s. Floats are f32, shortest round-trip form.");
++    w.WriteLine($"# field: half_length {field.Width} half_width {field.Height} boundary_width {field.BoundaryWidth} " +
++                $"boundary_width_goal_line {field.BoundaryWidthGoalLine} robot_radius {F(field.RobotRadius)}");
++    foreach (var type in (Type[])[typeof(Map), typeof(Planner)])
++    {
++        var configurable = Registry.Get(type);
++        var values = configurable.Entries.Select(e =>
++            $"{e.Name} {(e.Value is float f ? F(f) : Convert.ToString(e.Value, CultureInfo.InvariantCulture))}");
++        w.WriteLine($"# config {Registry.TomlPath(configurable)}: {string.Join(' ', values)}");
++    }
++
++    return w;
++}
++
++internal readonly record struct Obs(bool IsCircle, Vector2 A, Vector2 Bb, float R, Physicality Kind)
++{
++    public static Obs Circle(Vector2 center, float radius, Physicality kind) => new(true, center, default, radius, kind);
++    public static Obs Rect(Vector2 min, Vector2 max, Physicality kind) => new(false, min, max, 0, kind);
++
++    public void AddTo(Map map)
++    {
++        if (IsCircle) map.Add(new Circle { Center = A, Radius = R }, Kind);
++        else map.Add(new Rectangle(A, Bb), Kind);
++    }
++
++    public Vector2 PointIn(TapRng rng, float margin)
++    {
++        if (!IsCircle) return new Vector2(rng.Get(A.X, Bb.X), rng.Get(A.Y, Bb.Y));
++        var angle = rng.Get(0f, 2 * MathF.PI);
++        return A + new Vector2(MathF.Cos(angle), MathF.Sin(angle)) * rng.Get(0f, R + margin);
++    }
++
++    public override string ToString()
++    {
++        var k = Kind == Physicality.Physical ? "P" : "V";
++        return IsCircle
++            ? FormattableString.Invariant($"c {A.X:R} {A.Y:R} {R:R} {k}")
++            : FormattableString.Invariant($"r {A.X:R} {A.Y:R} {Bb.X:R} {Bb.Y:R} {k}");
++    }
++}
+diff --git a/Soccer/Navigation/Planner/Planner.cs b/Soccer/Navigation/Planner/Planner.cs
+index eb633c0..9c41dfa 100644
+--- a/Soccer/Navigation/Planner/Planner.cs
++++ b/Soccer/Navigation/Planner/Planner.cs
+@@ -15,10 +15,12 @@ public partial class Planner
+     public Map Map { get; set; } = null!;
+     public VelocityProfile Profile { get; set; }
+ 
+-    private readonly Random _random = new();
++    // navtap: seedable generator, and state opened up so the tap can set and read it per query
++    internal TapRng _random = new(0);
++    internal string LastBranch = "";
+ 
+-    private Vector2? _intermediateTarget;
+-    private Vector2? _lastNearestFree;
++    internal Vector2? _intermediateTarget;
++    internal Vector2? _lastNearestFree;
+ 
+     private Vector2 _target;
+ 
+@@ -41,6 +43,7 @@ public partial class Planner
+         if (!Map.HasCollision(directTrajectory).collided)
+         {
+             _intermediateTarget = null;
++            LastBranch = "direct";
+             return target;
+         }
+ 
+@@ -83,6 +86,7 @@ public partial class Planner
+ 
+         if (bestTrajectory == null)
+         {
++            LastBranch = "failed";
+             Log.ZLogWarning($"Failed to  find trajectory for {initialPos}");
+             return target;
+         }
+@@ -95,6 +99,7 @@ public partial class Planner
+         Draw.DrawCircle(intermediateTarget, 40f, Color.Red400, Options.Filled);
+ 
+         _intermediateTarget = intermediateTarget;
++        LastBranch = "detour";
+         return intermediateTarget;
+     }
+ }
+diff --git a/Soccer/Navigation/Planner/TapRng.cs b/Soccer/Navigation/Planner/TapRng.cs
+new file mode 100644
+index 0000000..4b667c8
+--- /dev/null
++++ b/Soccer/Navigation/Planner/TapRng.cs
+@@ -0,0 +1,59 @@
++using System.Numerics;
++
++namespace Tyr.Soccer.Navigation.Planner;
++
++/// <summary>
++/// navtap: port of tyr-rs crates/base/src/rng.rs (xoshiro256++ seeded through SplitMix64).
++/// Derives from Random only so that the unchanged RandomExtensions.Get(min, max),
++/// NextSingle() * (max - min) + min, draws from it. Do not use the other Random members.
++/// </summary>
++internal sealed class TapRng : Random
++{
++    internal ulong S0, S1, S2, S3;
++
++    internal TapRng(ulong seed)
++    {
++        const ulong gamma = 0x9e3779b97f4a7c15;
++        unchecked
++        {
++            S0 = Mix(seed + gamma);
++            S1 = Mix(seed + gamma * 2);
++            S2 = Mix(seed + gamma * 3);
++            S3 = Mix(seed + gamma * 4);
++        }
++    }
++
++    internal static TapRng Stream(ulong seed, ulong stream) => new(Mix(unchecked(Mix(seed) + stream)));
++
++    private static ulong Mix(ulong z)
++    {
++        unchecked
++        {
++            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
++            z = (z ^ (z >> 27)) * 0x94d049bb133111eb;
++            return z ^ (z >> 31);
++        }
++    }
++
++    internal ulong NextU64()
++    {
++        unchecked
++        {
++            var result = BitOperations.RotateLeft(S0 + S3, 23) + S0;
++            var t = S1 << 17;
++            S2 ^= S0;
++            S3 ^= S1;
++            S1 ^= S2;
++            S0 ^= S3;
++            S2 ^= t;
++            S3 = BitOperations.RotateLeft(S3, 45);
++            return result;
++        }
++    }
++
++    public override float NextSingle() => (float)(NextU64() >> 40) * (1.0f / (1u << 24));
++
++    protected override double Sample() => throw new NotSupportedException();
++    public override int Next() => throw new NotSupportedException();
++    public override int Next(int minValue, int maxValue) => throw new NotSupportedException();
++}
+diff --git a/Soccer/Properties/AssemblyInfo.cs b/Soccer/Properties/AssemblyInfo.cs
+index dc10d8f..40239eb 100644
+--- a/Soccer/Properties/AssemblyInfo.cs
++++ b/Soccer/Properties/AssemblyInfo.cs
+@@ -2,3 +2,4 @@ using System.Runtime.CompilerServices;
+ 
+ [assembly: InternalsVisibleTo("Tyr.Tests")]
+ [assembly: InternalsVisibleTo("Benchmarks")]
++[assembly: InternalsVisibleTo("NavTap")]
+diff --git a/SourceGen/SourceGen.csproj b/SourceGen/SourceGen.csproj
+index 402c6c0..f2c9d12 100644
+--- a/SourceGen/SourceGen.csproj
++++ b/SourceGen/SourceGen.csproj
+@@ -20,7 +20,7 @@
+             <PrivateAssets>all</PrivateAssets>
+             <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+         </PackageReference>
+-        <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.3.0" />
++        <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.0.0" />
+     </ItemGroup>
+ 
+     <!-- Release tracking for the TYR* diagnostics reported by ConfigurableGenerator (RS2008). -->

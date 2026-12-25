@@ -81,6 +81,9 @@ pub struct SafetyCfg {
     /// tick periods
     #[config(default = Duration::from_millis(100), range = Duration::from_millis(50)..=Duration::from_secs(1))]
     pub commands_timeout: Duration,
+    /// Robots halt when the thread that hears the stop button has not run for this long
+    #[config(default = Duration::from_millis(250), range = Duration::from_millis(50)..=Duration::from_secs(2))]
+    pub housekeeping_timeout: Duration,
     /// Lets manual and bench control move robots while the referee says halt, or went silent.
     /// For the lab only. When no referee was heard since the start they can move robots anyway
     #[config(default = false, user)]

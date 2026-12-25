@@ -78,8 +78,8 @@
 - What C# does: joins the multicast group on the interfaces that are up when the socket is opened.
   The watchdog that opens it again only runs after a first packet has arrived, so a stream that was
   not there at the start stays silent until a restart. Found by reading.
-- What Rust does: `Receiver::rejoin` follows the interfaces and joins on new ones. The shell calls it
-  periodically.
+- What Rust does: `Receiver::follow` joins on new interfaces. The shell looks at the interfaces every
+  second and calls it when they changed.
 - Test: `io::udp::tests::an_interface_that_appears_later_is_joined`
 - Parity: none.
 
@@ -165,8 +165,16 @@
 - What Rust does: the GUI is another process and sends each order over TCP on 127.0.0.1, which the
   stack polls. Every order gets a reply. A client that does not read its replies is dropped, and so is
   a connection from a build with another protocol version. Any program on the machine can connect.
+  A socket can hold orders back while the stack hangs, which a call in the same process cannot. So a
+  client gives up when 64 of its orders have no reply (`MAX_UNANSWERED`), each order by hand counts
+  from the earliest time at which it can have arrived, and a stop is handled before everything else.
+  Several clients can connect, but only one at a time holds robots by hand, and lifting a stop has to
+  name it, so that it cannot undo one that another person sets meanwhile.
 - Test: `control::{every_request_is_answered, a_client_that_does_not_read_is_dropped,
-  a_client_with_the_wrong_magic_or_version_is_closed}` in `crates/io/tests`
+  a_client_with_the_wrong_magic_or_version_is_closed, a_stack_that_hangs_gets_no_backlog,
+  a_request_is_as_old_as_the_last_time_nothing_waited, a_stop_is_handled_before_everything_else}` in
+  `crates/io/tests`, `one_client_at_a_time_holds_robots` in `crates/tyr/tests/live.rs`,
+  `tyr::safety::tests::a_rearm_lifts_only_the_stop_it_names`
 - Parity: none.
 
 ## Conversion in (`io::convert`)
@@ -339,14 +347,18 @@ whose defaults send what TyrSharp sent.
   as they are, or discharge. `robot_command` sends `charge` for a robot that plays, `discharge` for a halt
   with the flag `RobotCommand::discharge`, and neither for any other halt and for an absent robot. The
   shell sets the flag when people may handle the robots: the referee's halt (also a referee that went
-  silent or was never heard), the emergency stop, a team that is switched off (its robots that nobody
-  holds), and the final halt at the end of a run. Every other halt (the robot or the whole picture lost, a
-  person's controller silent, a broken command, the AI telling a robot to stand still) leaves them. The
-  rule is one function, `tyr::safety::discharges`. A robot that hears no command for 1 s discharges by
-  itself.
+  silent, and for robots of the AI one that was never heard), the emergency stop, a team that is
+  switched off (its robots that nobody holds), and the final halt at the end of a run. It looks at each
+  of these and not at the one cause that the recording gives for a halt, so a referee's halt discharges
+  also when vision or a person's controller is silent at the same time. Every other halt (the robot or
+  the whole picture lost, a person's controller silent, a broken command, a thread that hangs, the AI
+  telling a robot to stand still) leaves them. The rule is one function, `people_may_come` in
+  `tyr::safety`. Leaving them lasts a second: a robot that has not been told to charge for 1 s discharges
+  by itself, whether it hears halts or nothing at all.
 - Test: `io::convert::command::tests::only_a_halt_that_says_so_discharges`,
   `proto::robot::udp::tests::a_robot_stops_when_the_commands_do`,
-  `tyr::safety::tests::only_people_on_the_field_discharge`
+  `proto::robot::udp::tests::a_robot_that_is_only_halted_does_not_stay_charged`,
+  `tyr::safety::tests::{only_people_on_the_field_discharge, a_halt_discharges_whatever_else_is_wrong}`
 - Parity: mask what halted robots are told about their capacitors.
 
 ### Flat and chip are crossed over ZeroMQ

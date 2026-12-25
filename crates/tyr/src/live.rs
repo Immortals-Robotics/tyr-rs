@@ -2,23 +2,29 @@
 //!
 //! | Thread | Priority | Does |
 //! |---|---|---|
-//! | the caller's | normal | orders over the control socket, configuration, counters, shutdown |
+//! | the caller's | real-time | orders over the control socket, configuration, counters, shutdown |
 //! | `vision`, `referee` | real-time | receive packets and stamp their arrival |
 //! | `perception` | real-time | makes a [`World`] of what has arrived and publishes it |
 //! | `yellow`, `blue` | real-time | a tick of the team at a fixed rate, from the world to its commands |
 //! | `discovery` | normal | knows which of our own robots there are, and where |
+//! | `config` | normal | waits for the recorder to take each version of the configuration |
 //!
 //! A team's thread also sends its commands and receives what its robots report. No call on those
 //! sockets blocks. Every team has a worker pool besides. The recorder and the log printer are threads of
 //! [`crate::session`] and [`crate::logging`].
 //!
-//! The threads share [`Shared`]. The real-time ones only copy out of it and try its locks, with
-//! one exception, the emergency stop, whose lock is held for one assignment. What they have to
-//! say to people they count in [`Counts`], and this thread prints it.
+//! The threads share `Shared`. The real-time ones only copy out of it and try its locks. What they
+//! have to say to people they count in `Counts`, and this thread prints it.
+//!
+//! **Everything that stops robots from outside runs on the caller's thread**: the stop button, the halt
+//! for a team that hangs, the end of the run. It also reads and writes files. So it is as urgent as the
+//! threads that move the robots, it never waits for another thread, and it leaves a sign of life at
+//! every turn. When that is older than `safety.housekeeping_timeout`, the threads that send let no
+//! robot move until the next one.
 //!
 //! **A team ticks only while somebody plays it**: its AI is switched on, or a person holds one of
-//! its robots. Then it halts its robots for `safety.final_halt` and says nothing more, because
-//! another program may command robots of that colour.
+//! its robots and is still heard. Then it halts its robots for `safety.final_halt` and says nothing
+//! more, because another program may command robots of that colour.
 //!
 //! **The end** comes with Ctrl+C, the caller's stop flag, or a thread that died. Then nobody ticks
 //! any more, and this thread tells every robot that was played to halt for `safety.final_halt`. So
@@ -39,6 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::thread::{self, JoinHandle};
 
+use ::io::netif::{self, Interface};
 use base::ids::TeamColor;
 use base::msg::Manual;
 use base::time::{Duration, Timestamp};
@@ -54,11 +61,11 @@ use crate::guard::{self, Panic};
 use crate::logging::Log;
 use crate::os::{self, Priority};
 use crate::pipeline::World;
-use crate::safety::{PanicCount, SharedLatch, StopReason, halt_all};
+use crate::safety::{PanicCount, SharedLatch, StopReason, halt_all, is_stale};
 use crate::session;
 use crate::shell_cfg::{Cfg, Link, Live, SafetyCfg};
 use crate::streams::{CONFIG_ROOM, PERCEPTION_ROOM, Source, TEAM_ROOM};
-use crate::sync::Slot;
+use crate::sync::{Slot, queue};
 
 use control::Housekeeper;
 use link::Wire;
@@ -102,11 +109,16 @@ struct Shared {
     /// Everybody stops when it is set. The caller has it too.
     stop: Arc<AtomicBool>,
     latch: SharedLatch,
+    /// When the housekeeping thread last began a turn, in nanoseconds.
+    housekeeping: AtomicI64,
     cfg: Arc<config::Shared<Cfg>>,
     world: Slot<World>,
     /// The newest orders by hand, for whichever team they are.
     manual: Slot<Manual>,
-    filters: Filters,
+    /// Which debug sites are switched on or off, for every thread that ticks.
+    filters: Newest<Filter>,
+    /// The network interfaces of this machine, for the threads that receive.
+    interfaces: Newest<Vec<Interface>>,
     /// By [`TeamColor::index`].
     teams: [TeamShared; 2],
     counts: Counts,
@@ -119,10 +131,12 @@ impl Shared {
             log,
             stop,
             latch: SharedLatch::default(),
+            housekeeping: AtomicI64::new(0),
             cfg,
             world: Slot::new(World::default()),
             manual: Slot::new(Manual::default()),
-            filters: Filters::default(),
+            filters: Newest::default(),
+            interfaces: Newest::default(),
             teams: Default::default(),
             counts: Counts::default(),
         }
@@ -130,6 +144,17 @@ impl Shared {
 
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
+    }
+
+    /// The housekeeping thread is alive.
+    fn keep_alive(&self) {
+        self.housekeeping.store(self.clock.now().as_nanos(), Ordering::Release);
+    }
+
+    /// Whether the housekeeping thread is stuck, so that nobody could stop the robots.
+    fn housekeeping_hangs(&self, now: Timestamp, cfg: &SafetyCfg) -> bool {
+        let alive = Timestamp::from_nanos(self.housekeeping.load(Ordering::Acquire));
+        is_stale(alive, now, cfg.housekeeping_timeout)
     }
 
     /// Sleeps, but not past a stop.
@@ -178,9 +203,10 @@ enum Count {
     SimulatorErrors,
     BadBeacons,
     BadStatus,
+    ConfigNotRecorded,
 }
 
-const COUNTS: [(Count, &str); 12] = [
+const COUNTS: [(Count, &str); 13] = [
     (Count::VisionDropped, "vision packets lost, because perception did not keep up"),
     (Count::RefereeDropped, "referee packets lost, because perception did not keep up"),
     (Count::VisionUndecodable, "vision packets that make no sense"),
@@ -193,6 +219,7 @@ const COUNTS: [(Count, &str); 12] = [
     (Count::SimulatorErrors, "commands that the simulator complained about"),
     (Count::BadBeacons, "datagrams on the discovery port that are not from a robot"),
     (Count::BadStatus, "datagrams to the robots' link that are not a status of the robot they name"),
+    (Count::ConfigNotRecorded, "changes of the configuration missing in the recording, whose disk hangs"),
 ];
 
 /// Counting neither waits nor allocates, so real-time threads can do it.
@@ -219,24 +246,25 @@ impl Counts {
     }
 }
 
-/// Which debug sites are switched on or off, for every thread that ticks.
+/// The newest of something that owns memory and changes rarely.
 #[derive(Default)]
-struct Filters {
-    newest: Mutex<Filter>,
+struct Newest<T> {
+    newest: Mutex<T>,
     /// Written with the lock held.
     version: AtomicU64,
 }
 
-impl Filters {
-    fn publish(&self, filter: Filter) {
+impl<T: Clone> Newest<T> {
+    fn publish(&self, value: T) {
         let mut newest = self.newest.lock().unwrap_or_else(PoisonError::into_inner);
-        *newest = filter;
+        *newest = value;
         self.version.fetch_add(1, Ordering::Release);
     }
 
-    /// The newest if it is not the one that was `seen` last. Never waits, and does not touch the
-    /// heap as long as the publisher keeps the filters that others may still have.
-    fn refresh(&self, seen: &mut u64) -> Option<Filter> {
+    /// The newest if it is not the one that was `seen` last, which starts at 0. Never waits. A
+    /// [`Filter`] does not touch the heap as long as the publisher keeps those that others may still
+    /// have.
+    fn refresh(&self, seen: &mut u64) -> Option<T> {
         if self.version.load(Ordering::Acquire) == *seen {
             return None;
         }
@@ -293,9 +321,30 @@ impl Threads {
     }
 }
 
+/// Where [`run_with`] is. Its caller can do there what goes wrong in tests.
+#[cfg_attr(not(test), expect(dead_code, reason = "only tests look inside"))]
+enum Moment<'a> {
+    /// The recording is about to start, which can take long.
+    Recording,
+    /// A turn of the housekeeping begins.
+    Turn(&'a mut Threads),
+}
+
 /// Plays until `stop` is set, a stop signal arrives (see [`os::catch_stop_signals`]) or a thread
 /// dies. Returns after the robots got their final halt.
+///
+/// The calling thread becomes a real-time thread meanwhile, and has normal priority afterwards.
 pub fn run(args: &Args, clock: Clock, stop: Arc<AtomicBool>, log: &Log) -> Result<Outcome, Error> {
+    run_with(args, clock, stop, log, |_| {})
+}
+
+fn run_with(
+    args: &Args,
+    clock: Clock,
+    stop: Arc<AtomicBool>,
+    log: &Log,
+    mut at: impl FnMut(Moment<'_>),
+) -> Result<Outcome, Error> {
     guard::install_hook();
     let live = Live::open(&args.config, &args.user);
     if !report_problems(&live, log) {
@@ -306,8 +355,13 @@ pub fn run(args: &Args, clock: Clock, stop: Arc<AtomicBool>, log: &Log) -> Resul
     // Without it nobody could press the emergency stop. It is also what a second stack on this
     // machine fails at, before it sends anything.
     let port = args.control_port.unwrap_or(network.control_port);
-    let server = ::io::control::Server::bind(port)
-        .map_err(|error| Error::Socket("is another tyr running? the control port", error))?;
+    let bind = || {
+        ::io::control::Server::bind(port)
+            .map_err(|error| Error::Socket("is another tyr running? the control port", error))
+    };
+    // Only to see that it can be had, before the start deletes the oldest recording for a run that
+    // cannot begin. A client that connected now would wait until the start is done.
+    drop(bind()?);
 
     let addresses = Arc::new(Addresses::default());
     let mut wires = [Wire::None, Wire::None];
@@ -319,11 +373,20 @@ pub fn run(args: &Args, clock: Clock, stop: Arc<AtomicBool>, log: &Log) -> Resul
         wires[team.index()] = wire;
     }
 
+    at(Moment::Recording);
     let (session, recorder, producers) = match start_recording(args, &cfg, &live, clock, log) {
         Some((dir, recorder, producers)) => (Some(dir), Some(recorder), producers.map(Some)),
         None => (None, None, [const { None }; 4]),
     };
     let [for_perception, for_yellow, for_blue, for_config] = producers;
+    let server = match bind() {
+        Ok(server) => server,
+        Err(error) => {
+            // Somebody took it just now.
+            recorder.map(|recorder| stop_recording(recorder, log));
+            return Err(error);
+        }
+    };
 
     let shared = Arc::new(Shared::new(clock, log.clone(), stop, live.shared()));
     let teams = args.teams.unwrap_or(cfg.shell.teams);
@@ -336,13 +399,30 @@ pub fn run(args: &Args, clock: Clock, stop: Arc<AtomicBool>, log: &Log) -> Resul
     ));
 
     let mut threads = Threads { shared: shared.clone(), running: vec![] };
+    shared.keep_alive();
     let started = start_threads(&mut threads, &cfg, wires, addresses, for_perception, [for_yellow, for_blue]);
     let mut failure = None;
+    let mut config_thread = None;
     if started.is_ok() {
-        let mut housekeeper = Housekeeper::new(shared.clone(), live, for_config, session.as_deref());
+        // It sleeps between its turns, so it takes nothing from the others.
+        if let Err(error) = os::set_priority(Priority::Realtime) {
+            log.warn(format_args!("housekeeping runs without Realtime priority: {error}"));
+        }
+        let rec = for_config.and_then(|rec| {
+            let (sender, versions) = queue(control::VERSIONS);
+            let body = move || control::record_versions(&versions, rec);
+            let thread = os::spawn("config", Priority::Normal, log.clone(), body)
+                .inspect_err(|error| {
+                    log.error(format_args!("changes of the configuration are not recorded: {error}"));
+                })
+                .ok()?;
+            config_thread = Some(thread);
+            Some(sender)
+        });
+        let mut housekeeper = Housekeeper::new(shared.clone(), live, rec, session.as_deref());
         // A panic in here must not cost the robots their final halt. The hook prints it.
         let end = catch_unwind(AssertUnwindSafe(|| {
-            keep_house(&mut housekeeper, server, &threads, &mut last_wires, recorder.as_ref())
+            keep_house(&mut housekeeper, server, &mut threads, &mut last_wires, recorder.as_ref(), &mut at)
         }));
         failure = end.unwrap_or_else(|_| Some("housekeeping panicked".into()));
     }
@@ -355,6 +435,11 @@ pub fn run(args: &Args, clock: Clock, stop: Arc<AtomicBool>, log: &Log) -> Resul
         let hung = format!("these threads did not end: {}", hung.join(", "));
         log.error(format_args!("{hung}"));
         failure.get_or_insert(hung);
+    }
+    let _ = os::set_priority(Priority::Normal);
+    if let Some(thread) = config_thread {
+        // It ends when it has handed over the last version, now that the housekeeper is gone.
+        let _ = thread.join();
     }
     let session = session.zip(recorder.map(|recorder| stop_recording(recorder, log)));
     started?;
@@ -476,21 +561,32 @@ fn start_threads(
 fn keep_house(
     housekeeper: &mut Housekeeper,
     mut server: ::io::control::Server,
-    threads: &Threads,
+    threads: &mut Threads,
     wires: &mut [Wire; 2],
     recorder: Option<&Recorder>,
+    at: &mut impl FnMut(Moment<'_>),
 ) -> Option<String> {
     const POLL: std::time::Duration = std::time::Duration::from_millis(5);
     const CONFIG: Duration = Duration::from_millis(200);
     const REPORT: Duration = Duration::from_secs(1);
+    const INTERFACES: Duration = Duration::from_secs(1);
 
     let shared = threads.shared.clone();
     let mut cfg = shared.cfg.snapshot();
     let start = shared.clock.now();
-    let (mut config_due, mut report_due) = (start, start + REPORT);
+    let (mut config_due, mut report_due, mut interfaces_due) = (start, start + REPORT, start);
+    let mut interfaces = Interfaces::default();
+    let mut last = start;
     let mut seen = [0; COUNTS.len()];
     let mut recorded = Stats::default();
     loop {
+        shared.keep_alive();
+        let took = shared.clock.now() - last;
+        if took > cfg.value.shell.safety.housekeeping_timeout {
+            shared.log.warn(format_args!("housekeeping hung for {took}; no robot moved meanwhile"));
+        }
+        last += took;
+        at(Moment::Turn(threads));
         if os::stop_requested() || shared.stopping() {
             shared.log.info(format_args!("asked to stop"));
             return None;
@@ -499,11 +595,15 @@ fn keep_house(
             return Some(format!("the thread {name} died"));
         }
         let now = shared.clock.now();
-        server.poll(now, |request| housekeeper.handle(request));
+        server.poll(now, |arrived, request| housekeeper.handle(arrived, request));
         housekeeper.publish_filters();
         if now >= config_due {
             housekeeper.poll_config();
             config_due = now + CONFIG;
+        }
+        if now >= interfaces_due {
+            interfaces.watch(&shared);
+            interfaces_due = now + INTERFACES;
         }
         shared.cfg.refresh(&mut cfg);
         halt_the_hung(&shared, wires, &cfg);
@@ -515,6 +615,34 @@ fn keep_house(
             report_due = now + REPORT;
         }
         thread::sleep(POLL);
+    }
+}
+
+/// Watches the network interfaces of the machine for the threads that receive.
+#[derive(Default)]
+struct Interfaces {
+    newest: Option<Vec<Interface>>,
+    failing: bool,
+}
+
+impl Interfaces {
+    fn watch(&mut self, shared: &Shared) {
+        match netif::interfaces() {
+            Ok(now) => {
+                self.failing = false;
+                if self.newest.as_ref() != Some(&now) {
+                    shared.interfaces.publish(now.clone());
+                    self.newest = Some(now);
+                }
+            }
+            // The next look may work, and what is joined stays joined.
+            Err(error) => {
+                if !self.failing {
+                    shared.log.warn(format_args!("{error}"));
+                }
+                self.failing = true;
+            }
+        }
     }
 }
 
@@ -598,28 +726,65 @@ fn retire(old: &mut VecDeque<Filter>, filter: Filter) {
 mod fake;
 
 #[cfg(test)]
+#[path = "../tests/common/ports.rs"]
+mod ports;
+
+#[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
     use std::net::UdpSocket;
     use std::time::Instant;
 
+    use ::io::control::Client;
     use base::Vec2;
-    use base::ids::RobotId;
-    use base::msg::{Commands, RobotCommand};
+    use base::ids::{Module, RobotId};
+    use base::msg::control::{Reply, Request};
+    use base::msg::{Commands, ManualOrder, RobotCommand};
     use proto::Message as _;
     use proto::robot::udp::Capacitors;
     use proto::sim::RobotControl;
     use record::log::Level;
+    use record::reader::{Body, Reader, State, StreamId};
 
     use super::fake::{Accepted, FakeRobot};
     use super::*;
     use crate::logging;
 
     pub(super) fn shared() -> Shared {
+        shared_with_log(io::sink())
+    }
+
+    pub(super) fn shared_with_log(out: impl io::Write + Send + 'static) -> Shared {
         let clock = Clock::start();
-        // Nobody reads the log, and the thread that prints it lives as long as this.
-        let (log, _) = logging::start_to(clock, Level::Info, io::sink()).unwrap();
-        Shared::new(clock, log, Arc::default(), Arc::new(config::Shared::new(Cfg::default())))
+        // The thread that prints it lives as long as this.
+        let (log, _) = logging::start_to(clock, Level::Info, out).unwrap();
+        Shared::new(clock, log, Arc::default(), Arc::new(config::Shared::new(test_cfg())))
+    }
+
+    /// The defaults, for a test in which nobody keeps house.
+    pub(super) fn test_cfg() -> Cfg {
+        let mut cfg = Cfg::default();
+        cfg.shell.safety.housekeeping_timeout = Duration::MAX;
+        cfg
+    }
+
+    /// A log that a test can read.
+    #[derive(Clone, Default)]
+    pub(super) struct Page(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Page {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Page {
+        pub(super) fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
     }
 
     pub(super) fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
@@ -810,6 +975,221 @@ mod tests {
         assert_eq!((robot.driven(), robot.capacitors()), (None, Capacitors::Discharge));
         let halts = robot.accepted().iter().filter(|accepted| accepted.command.halt).count();
         assert!(halts >= 5, "{halts}");
+    }
+
+    /// A run of the whole driver with a robot on the bench of yellow, which needs neither vision nor a
+    /// referee, and a person who keeps it moving.
+    struct Bench {
+        simulator: UdpSocket,
+        page: Page,
+        port: u16,
+        stop: Arc<AtomicBool>,
+        run: JoinHandle<Outcome>,
+        dir: PathBuf,
+    }
+
+    impl Bench {
+        fn start(name: &str, more: &str, at: impl FnMut(Moment<'_>) + Send + 'static) -> Self {
+            let dir = std::env::temp_dir().join(format!("tyr-live-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let simulator = UdpSocket::bind("127.0.0.1:0").unwrap();
+            simulator.set_nonblocking(true).unwrap();
+            let [vision, referee, port] = [(); 3].map(|()| ports::free_port());
+            let text = format!(
+                "shell.network.vision = '127.0.0.1:{vision}'\n\
+                 shell.network.referee = '127.0.0.1:{referee}'\n\
+                 shell.network.simulator.yellow = '{}'\n\
+                 {more}\n",
+                simulator.local_addr().unwrap()
+            );
+            std::fs::write(dir.join("config.toml"), text).unwrap();
+            let args = Args {
+                config: dir.join("config.toml"),
+                user: dir.join("user.toml"),
+                teams: None,
+                record: Record::To(dir.join("sessions")),
+                control_port: Some(port),
+            };
+            let (page, stop) = (Page::default(), Arc::new(AtomicBool::new(false)));
+            let run = thread::spawn({
+                let (page, stop) = (page.clone(), stop.clone());
+                move || {
+                    let clock = Clock::start();
+                    let (log, printer) = logging::start_to(clock, Level::Info, page).unwrap();
+                    let outcome = run_with(&args, clock, stop, &log, at);
+                    printer.finish();
+                    outcome.unwrap()
+                }
+            });
+            Self { simulator, page, port, stop, run, dir }
+        }
+
+        /// Sends the order until `done` says so.
+        fn drive_until(&self, what: &str, client: &mut Client, mut done: impl FnMut(&Self) -> bool) {
+            wait_until(what, || {
+                // Neither waits, so that this goes on while the driver hangs.
+                client.send(&Request::Manual { manual: driving() }).unwrap();
+                client.replies(|reply| assert_eq!(reply, Reply::Done)).unwrap();
+                thread::sleep(std::time::Duration::from_millis(15));
+                done(self)
+            });
+        }
+
+        fn client(&self) -> Client {
+            let mut client = None;
+            wait_until("the control socket opens", || {
+                client = Client::connect(self.port, Duration::from_secs(10)).ok();
+                client.is_some()
+            });
+            client.unwrap()
+        }
+
+        /// Whether the robot moves, by the newest packet since the last call.
+        fn newest(&self) -> Option<bool> {
+            std::iter::from_fn(|| self.packet()).last().map(|packet| !is_halt(&packet))
+        }
+
+        fn moves(&self) -> bool {
+            self.newest() == Some(true)
+        }
+
+        fn packet(&self) -> Option<RobotControl> {
+            let mut buf = [0; 2048];
+            let len = self.simulator.recv(&mut buf).ok()?;
+            Some(RobotControl::decode(&buf[..len]).unwrap())
+        }
+
+        /// The end of a run that failed: why, and how many halts were the last thing the robot heard.
+        fn end(self) -> (Option<String>, usize) {
+            wait_until("the driver returns", || self.run.is_finished());
+            let heard: Vec<_> = std::iter::from_fn(|| self.packet()).collect();
+            let halts = heard.iter().rev().take_while(|packet| is_halt(packet)).count();
+            let outcome = self.run.join().unwrap();
+            let (session, _) = outcome.session.unwrap();
+            assert_eq!(Reader::open(&session).unwrap().state(), State::Closed);
+            std::fs::remove_dir_all(&self.dir).unwrap();
+            (outcome.failure, halts)
+        }
+    }
+
+    fn driving() -> Manual {
+        let mut manual = Manual { team: TeamColor::Yellow, ..Manual::default() };
+        let command = RobotCommand { halt: false, velocity: Vec2::new(300.0, 0.0), ..RobotCommand::HALT };
+        manual.orders.insert(RobotId::from_index(9), ManualOrder::Bench { command });
+        manual
+    }
+
+    fn is_halt(packet: &RobotControl) -> bool {
+        assert!(!packet.robot_commands.is_empty());
+        packet.robot_commands.iter().all(|command| {
+            let Some(proto::sim::MoveCommand::LocalVelocity(velocity)) =
+                command.move_command.unwrap().command
+            else {
+                panic!()
+            };
+            velocity == Default::default()
+        })
+    }
+
+    /// From the test into the driver's own thread.
+    fn signal() -> (Arc<AtomicBool>, impl Fn() -> bool + Send + 'static) {
+        let flag = Arc::new(AtomicBool::new(false));
+        (flag.clone(), move || flag.swap(false, Ordering::AcqRel))
+    }
+
+    #[test]
+    fn a_thread_that_dies_ends_the_run_with_a_halt() {
+        let (now, is_now) = signal();
+        let bench = Bench::start("dead-thread", "", move |moment| {
+            if let Moment::Turn(threads) = moment
+                && is_now()
+            {
+                threads.spawn("doomed", Priority::Normal, |_| panic!("expected by this test")).unwrap();
+            }
+        });
+        let mut client = bench.client();
+        bench.drive_until("it moves", &mut client, Bench::moves);
+        now.store(true, Ordering::Release);
+        let page = bench.page.clone();
+        let (failure, halts) = bench.end();
+        assert_eq!(failure.as_deref(), Some("the thread doomed died"), "{}", page.text());
+        assert!(halts >= 10, "{halts}");
+    }
+
+    #[test]
+    fn a_panic_in_housekeeping_ends_the_run_with_a_halt() {
+        let (now, is_now) = signal();
+        let bench = Bench::start("dead-house", "", move |moment| {
+            assert!(!matches!(moment, Moment::Turn(_)) || !is_now(), "expected by this test");
+        });
+        let mut client = bench.client();
+        bench.drive_until("it moves", &mut client, Bench::moves);
+        now.store(true, Ordering::Release);
+        let page = bench.page.clone();
+        let (failure, halts) = bench.end();
+        assert_eq!(failure.as_deref(), Some("housekeeping panicked"), "{}", page.text());
+        assert!(halts >= 10, "{halts}");
+    }
+
+    /// Prevents: the thread that hears the stop button hangs, and the robots drive on.
+    #[test]
+    fn robots_halt_while_housekeeping_hangs() {
+        let (now, is_now) = signal();
+        let (go_on, hang) = std::sync::mpsc::channel::<()>();
+        // The person would be missed after two seconds, which must not be what halts the robot.
+        let more = "shell.safety.manual_timeout = '2s'";
+        let bench = Bench::start("hung-house", more, move |moment| {
+            if matches!(moment, Moment::Turn(_)) && is_now() {
+                let _ = hang.recv();
+            }
+        });
+        let mut client = bench.client();
+        bench.drive_until("it moves", &mut client, Bench::moves);
+        now.store(true, Ordering::Release);
+        let start = Instant::now();
+        wait_until("it halts", || bench.newest() == Some(false));
+        let took = start.elapsed();
+        assert!(took.as_millis() < 1500, "{took:?}");
+        go_on.send(()).unwrap();
+        bench.drive_until("it moves again", &mut client, Bench::moves);
+        assert!(bench.page.text().contains("housekeeping hung for"), "{}", bench.page.text());
+
+        // The recording says so too, in the ticks of the team.
+        let sessions = std::fs::read_dir(bench.dir.join("sessions")).unwrap();
+        let session = sessions.last().unwrap().unwrap().path();
+        bench.stop.store(true, Ordering::Release);
+        wait_until("the driver returns", || bench.run.is_finished());
+        let reader = Reader::open(&session).unwrap();
+        let says = |number: &u64| match reader.get(*number).unwrap().body {
+            Body::Tick(tick) => tick.debug.windows(13).any(|bytes| bytes == b"thread hangs:"),
+            _ => false,
+        };
+        let ticks = reader.stream(StreamId::tick(Module::Soccer as u8, Some(TeamColor::Yellow)));
+        let hung = ticks.iter().filter(|number| says(number)).count();
+        assert!(hung > 0 && hung < ticks.len(), "{hung} of {}", ticks.len());
+        drop(reader);
+        assert_eq!(bench.end().0, None);
+    }
+
+    /// Prevents: a client connects while old recordings are being deleted, and what it asks for waits.
+    #[test]
+    fn nobody_connects_before_the_driver_is_ready() {
+        let (go_on, starting) = std::sync::mpsc::channel::<()>();
+        let (reached, is_reached) = std::sync::mpsc::channel::<()>();
+        let bench = Bench::start("early", "", move |moment| {
+            if matches!(moment, Moment::Recording) {
+                reached.send(()).unwrap();
+                let _ = starting.recv();
+            }
+        });
+        is_reached.recv().unwrap();
+        let early = std::net::TcpStream::connect(("127.0.0.1", bench.port));
+        assert!(early.is_err(), "refused, and not kept waiting");
+        go_on.send(()).unwrap();
+        bench.client().request(&Request::Status, Duration::from_secs(10)).unwrap();
+        bench.stop.store(true, Ordering::Release);
+        assert_eq!(bench.end().0, None);
     }
 
     #[test]

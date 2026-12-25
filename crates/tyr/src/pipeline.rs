@@ -37,7 +37,7 @@ use record::sink::{Context, install};
 use record::store::TickRecord;
 
 use crate::guard::{self, Panic};
-use crate::modules::{self, AiInput, PerceptionDebug, PerceptionInput};
+use crate::modules::{self, AiInput, PerceptionDebug, RefereeInput, VisionInput};
 use crate::safety::{AiTick, Arbitrated, Sources, arbitrate};
 use crate::shell_cfg::Cfg;
 use crate::streams::{Operator, PERCEPTION_DEBUG, Source, TEAM_DEBUG};
@@ -103,14 +103,16 @@ pub struct PacketCounts {
 }
 
 pub struct Perception {
-    state: modules::Perception,
+    vision: modules::Vision,
+    referee: modules::Referee,
+    // The inputs of the next step.
     frames: Vec<CameraFrame>,
     geometry: Option<Geometry>,
-    referee: Vec<Referee>,
-    /// The newest of each that a step got through without a panic.
+    packets: Vec<Referee>,
+    /// The newest of each that its module got through without a panic.
     good_geometry: Option<Geometry>,
-    good_referee: Option<Referee>,
-    /// Where the module writes, so that a panic cannot leave half a frame in the caller's world.
+    good_packet: Option<Referee>,
+    /// Where the modules write, so that a panic cannot leave half a frame in the caller's world.
     frame: WorldFrame,
     /// Of the last step. The driver may set the filters and read the items before it records.
     pub debug: PerceptionDebug,
@@ -123,6 +125,8 @@ pub struct Perception {
     packet_arrival: Option<Timestamp>,
     /// Of the last step.
     record: TickRecord,
+    /// Whether vision and the referee panicked in the last step.
+    pub(crate) panicked: [bool; 2],
 }
 
 impl Perception {
@@ -130,12 +134,13 @@ impl Perception {
     pub fn new(rec: Option<&Producer>) -> Self {
         let buffer = || debug_buffer(PERCEPTION_DEBUG, rec);
         Self {
-            state: modules::Perception::default(),
+            vision: modules::Vision::default(),
+            referee: modules::Referee::default(),
             frames: Vec::with_capacity(MAX_FRAMES),
             geometry: None,
-            referee: Vec::with_capacity(MAX_REFEREE),
+            packets: Vec::with_capacity(MAX_REFEREE),
             good_geometry: None,
-            good_referee: None,
+            good_packet: None,
             frame: WorldFrame::default(),
             debug: PerceptionDebug { vision: buffer(), referee: buffer() },
             counts: PacketCounts::default(),
@@ -145,6 +150,7 @@ impl Perception {
             first_input: 0,
             packet_arrival: None,
             record: TickRecord::default(),
+            panicked: [false; 2],
         }
     }
 
@@ -153,6 +159,15 @@ impl Perception {
         self.ticks.resume(tick);
         self.next_world = tick.world.unwrap_or(self.next_world);
     }
+}
+
+/// The memory is there before a real-time thread writes to it.
+fn arena() -> Bump {
+    let mut arena = Bump::with_capacity(ARENA_BYTES);
+    // Ones, since zeros could come from the allocator untouched.
+    arena.alloc_slice_fill_copy(arena.chunk_capacity(), 1_u8);
+    arena.reset();
+    arena
 }
 
 fn debug_buffer(bytes: usize, rec: Option<&Producer>) -> Buffer {
@@ -200,20 +215,25 @@ fn take_vision(p: &mut Perception, arrival: Timestamp, bytes: &[u8]) -> Result<(
     }
     if let Some(detection) = &packet.detection {
         let frame = io::convert::camera_frame(detection, arrival)?;
-        p.counts.overflow[Source::Vision as usize] += u64::from(push_newest(&mut p.frames, frame));
+        p.counts.overflow[Source::Vision as usize] +=
+            u64::from(push_newest(&mut p.frames, MAX_FRAMES, frame));
     }
     result
 }
 
 fn take_referee(p: &mut Perception, arrival: Timestamp, bytes: &[u8]) -> Result<(), proto::Error> {
     let packet = io::convert::referee(&proto::referee::decode(bytes)?, arrival)?;
-    p.counts.overflow[Source::Referee as usize] += u64::from(push_newest(&mut p.referee, packet));
+    p.counts.overflow[Source::Referee as usize] +=
+        u64::from(push_newest(&mut p.packets, MAX_REFEREE, packet));
     Ok(())
 }
 
-/// Adds to a batch and never lets it grow. Returns whether the oldest had to go.
-fn push_newest<T>(batch: &mut Vec<T>, item: T) -> bool {
-    let full = batch.len() == batch.capacity();
+/// Adds to a batch of at most `limit`. Returns whether the oldest had to go.
+///
+/// The capacity of a `Vec` is no limit: it can be more than was asked for, and replay has to drop
+/// the same packets.
+fn push_newest<T>(batch: &mut Vec<T>, limit: usize, item: T) -> bool {
+    let full = batch.len() >= limit;
     if full {
         batch.remove(0);
     }
@@ -224,7 +244,13 @@ fn push_newest<T>(batch: &mut Vec<T>, item: T) -> bool {
 /// Runs vision and referee on the packets since the last step, of which there may be none.
 ///
 /// `now` is the time the modules see, and `start` is when the step began on the stack's clock;
-/// they are the same without a real clock. After a panic `world` is what it was.
+/// they are the same without a real clock.
+///
+/// A panic of one module costs the other nothing: that one keeps its state and what it made of its
+/// packets, which the next step shows. But no world comes out of this step, since half of it would
+/// be old and claim to be new: `world` is what it was. So when a module panics in every step, the
+/// robots halt because the world gets old. When both panic, the error is vision's, and the debug
+/// items of each have its own.
 pub fn perception_step(
     p: &mut Perception,
     start: Timestamp,
@@ -237,11 +263,49 @@ pub fn perception_step(
     let tick = p.ticks.advance(now);
     p.debug.vision.clear();
     p.debug.referee.clear();
-    let input =
-        PerceptionInput { tick, frames: &p.frames, geometry: p.geometry.as_ref(), referee: &p.referee };
     p.frame = WorldFrame::default();
-    let result =
-        guard::run(|| modules::perceive(&mut p.state, &input, cfg, jobs, &mut p.debug, &mut p.frame));
+
+    let ctx = context(Module::Vision, None, &tick, false);
+    let input = VisionInput { tick, frames: &p.frames, geometry: p.geometry.as_ref() };
+    let seen = guard::run(|| {
+        let _sink = install(&mut p.debug.vision, ctx);
+        modules::see(&mut p.vision, &input, cfg, jobs, &mut p.frame);
+    });
+    let geometry = p.geometry.take();
+    p.frames.clear();
+    let ball = match &seen {
+        Ok(()) => {
+            p.good_geometry = geometry.or(p.good_geometry);
+            p.frame.ball
+        }
+        Err(panic) => {
+            // The fresh state must not forget the field and the cameras. It gets them the way it
+            // always does, as input of the next step.
+            p.vision = modules::Vision::default();
+            p.geometry = p.good_geometry;
+            log_panic(&mut p.debug.vision, &ctx, panic);
+            world.frame.ball
+        }
+    };
+
+    let ctx = context(Module::Referee, None, &tick, false);
+    let input = RefereeInput { tick, packets: &p.packets, ball };
+    let obeyed = guard::run(|| {
+        let _sink = install(&mut p.debug.referee, ctx);
+        modules::obey(&mut p.referee, &input, cfg, &mut p.frame.referee);
+    });
+    let packet = p.packets.last().copied();
+    p.packets.clear();
+    match &obeyed {
+        Ok(()) => p.good_packet = packet.or(p.good_packet),
+        Err(panic) => {
+            // Nor a halt.
+            p.referee = modules::Referee::default();
+            p.packets.extend(p.good_packet);
+            log_panic(&mut p.debug.referee, &ctx, panic);
+        }
+    }
+
     p.record = TickRecord {
         index: tick.index,
         start,
@@ -253,30 +317,15 @@ pub fn perception_step(
         ..TickRecord::default()
     };
     p.first_input = p.next_input;
-
-    let geometry = p.geometry.take();
-    let referee = p.referee.last().copied();
-    p.frames.clear();
-    p.referee.clear();
-    match &result {
-        Ok(()) => {
-            p.good_geometry = geometry.or(p.good_geometry);
-            p.good_referee = referee.or(p.good_referee);
-            p.frame.id = p.next_world;
-            p.next_world = p.next_world.saturating_add(1);
-            // Only a step with fresh state after a panic can be behind.
-            p.frame.time = p.frame.time.max(world.frame.time);
-            p.record.world = Some(p.frame.id);
-            *world = World { frame: p.frame, packet_arrival: p.packet_arrival, published: None };
-        }
-        Err(panic) => {
-            // The fresh state must not forget the field, the cameras or a halt. It gets them the
-            // way it always does, as input of the next step.
-            p.state = modules::Perception::default();
-            p.geometry = p.good_geometry;
-            p.referee.extend(p.good_referee);
-            log_panic(&mut p.debug.vision, &context(Module::Vision, None, &tick, false), panic);
-        }
+    p.panicked = [seen.is_err(), obeyed.is_err()];
+    let result = seen.and(obeyed);
+    if result.is_ok() {
+        p.frame.id = p.next_world;
+        p.next_world = p.next_world.saturating_add(1);
+        // Only a step with fresh state after a panic can be behind.
+        p.frame.time = p.frame.time.max(world.frame.time);
+        p.record.world = Some(p.frame.id);
+        *world = World { frame: p.frame, packet_arrival: p.packet_arrival, published: None };
     }
     result
 }
@@ -289,10 +338,12 @@ pub fn perception_record(p: &mut Perception, end: Timestamp, rec: Option<&mut Pr
         if p.record.world.is_some() {
             rec.message(Module::Vision as u8, None, p.frame.id, p.record.time, &p.frame);
         }
-        p.record.module = Module::Vision as u8;
-        rec.tick(&p.record, &mut p.debug.vision);
-        p.record.module = Module::Referee as u8;
-        rec.tick(&p.record, &mut p.debug.referee);
+        let modules = [(Module::Vision, &mut p.debug.vision), (Module::Referee, &mut p.debug.referee)];
+        for ((module, debug), panicked) in modules.into_iter().zip(p.panicked) {
+            p.record.module = module as u8;
+            p.record.panicked = panicked;
+            rec.tick(&p.record, debug);
+        }
     } else {
         p.debug.vision.forget_sites();
         p.debug.referee.forget_sites();
@@ -343,7 +394,7 @@ impl Team {
             ai: modules::Ai::default(),
             fresh: true,
             run: false,
-            arena: Bump::with_capacity(ARENA_BYTES),
+            arena: arena(),
             debug: debug_buffer(TEAM_DEBUG, rec),
             view: WorldFrame::default(),
             manual: Manual::default(),
@@ -475,7 +526,7 @@ pub fn team_step(team: &mut Team, input: &TeamInput<'_>, jobs: &mut Jobs, out: &
             }
             Err(panic) => {
                 team.restart_ai();
-                team.arena = Bump::with_capacity(ARENA_BYTES);
+                team.record.panicked = true;
                 log_panic(&mut team.debug, &ctx, &panic);
                 out.panic = Some(panic);
             }
@@ -563,5 +614,79 @@ impl Latest {
             self.next += 1;
         }
         self.next - 1..self.next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base::ids::RobotId;
+
+    use super::*;
+
+    /// Ticks `team` at `ms` on a world with all its robots, of which robot 0 is sent to `target`.
+    fn tick(team: &mut Team, ms: i64, target: base::Vec2) -> TeamOutput {
+        let now = Timestamp::ZERO + Duration::from_millis(ms);
+        let mut world = World::default();
+        world.frame.id = 1;
+        for id in RobotId::all() {
+            world.frame.robots[team.color.index()].insert(id, base::msg::RobotState::default());
+        }
+        let mut operator = Operator::playing(team.color);
+        let facing = base::msg::Facing::Point { point: base::Vec2::ZERO };
+        let order = base::msg::ManualOrder::GoTo { target, facing };
+        operator.manual.orders.insert(RobotId::from_index(0), order);
+        let input = TeamInput {
+            start: now,
+            now,
+            world: Some(&world),
+            operator: &operator,
+            feedback: &Feedback::default(),
+            cfg: &Cfg::default(),
+            config_version: 1,
+        };
+        let mut out = TeamOutput::default();
+        team_step(team, &input, &mut Jobs::inline(), &mut out);
+        out
+    }
+
+    /// Prevents: the arena grows with every tick until the memory is full.
+    #[test]
+    fn a_tick_starts_with_an_empty_arena() {
+        let mut team = Team::new(TeamColor::Blue, None);
+        let empty = team.arena.chunk_capacity();
+        tick(&mut team, 0, base::Vec2::ONE);
+        let left = team.arena.chunk_capacity();
+        assert!(left < empty, "the tick used it");
+        for i in 1..10 {
+            tick(&mut team, 10 * i, base::Vec2::ONE);
+            assert_eq!(team.arena.chunk_capacity(), left);
+        }
+    }
+
+    /// Prevents: a megabyte is freed and allocated on a real-time thread, for nothing, since the
+    /// next tick resets the arena anyway.
+    #[test]
+    fn the_arena_outlives_a_panic() {
+        guard::install_hook();
+        let mut team = Team::new(TeamColor::Blue, None);
+        let bytes = team.arena.allocated_bytes();
+        assert!((ARENA_BYTES..ARENA_BYTES + 4096).contains(&bytes), "{bytes}");
+        let place = |team: &mut Team| {
+            team.arena.reset();
+            std::ptr::from_ref(team.arena.alloc(0_u8)).addr()
+        };
+        let before = place(&mut team);
+        assert!(tick(&mut team, 0, base::Vec2::INFINITY).panic.is_some());
+        assert_eq!(place(&mut team), before);
+        assert!(tick(&mut team, 10, base::Vec2::ONE).panic.is_none());
+        assert_eq!(team.arena.allocated_bytes(), bytes);
+    }
+
+    /// Prevents: which packets are dropped depends on how much memory a `Vec` happened to get.
+    #[test]
+    fn a_batch_has_its_own_limit() {
+        let mut batch = Vec::with_capacity(100);
+        let dropped = [1, 2, 3, 4].map(|item| push_newest(&mut batch, 3, item));
+        assert_eq!((dropped, &batch[..]), ([false, false, false, true], &[2, 3, 4][..]));
     }
 }
