@@ -6,14 +6,13 @@
 //! - `controls` draws the controls and reads the keys.
 //! - This file is the pane and its table.
 
-use base::msg::Manual;
 use base::{RobotId, TeamColor};
 use egui::{Color32, RichText, Ui, vec2};
 use toml_edit::{Table, value};
 
 use super::field::scene::Freshness;
 use super::field::world::{self, World, age};
-use super::{Cx, Robot, Session};
+use super::{Cx, Robot, Session, Stack};
 use crate::ops::{self, Feedback, Owner, RobotOps, TeamOps};
 use crate::widgets::table::{self, Column, Row, Spec, TableState};
 use crate::widgets::team_color;
@@ -106,7 +105,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     heading(ui, cx, state);
     controls::halt_override(ui, cx);
     let team = &cx.ops[state.team.index()];
-    let there = listed(team, state.world.as_ref(), state.team, cx.stack.held);
+    let there = listed(team, state.world.as_ref(), state.team, &cx.stack);
     let serial = cx.session.map(|session| session.serial);
     if !cx.stack.live || state.rows_from != serial {
         state.rows = [0; 2];
@@ -184,14 +183,15 @@ fn read_world(state: &mut State, session: &Session<'_>, cx: &Cx<'_>) {
 
 /// The robots that exist as far as anybody knows: vision sees them, they report, or somebody
 /// holds them. A bit for each.
-fn listed(ops: &TeamOps, world: Option<&World>, team: TeamColor, held: &Manual) -> u16 {
+fn listed(ops: &TeamOps, world: Option<&World>, team: TeamColor, stack: &Stack<'_>) -> u16 {
     let is_there = |id: &RobotId| {
         let robot = &ops.robots[id.index()];
         let seen =
             || world.is_some_and(|world| world.robots.iter().any(|at| (at.team, at.id) == (team, *id)));
         robot.feedback.is_some()
             || robot.owner.is_some_and(|owner| owner != Owner::Ai)
-            || orders::order_of(held, (team, *id)).is_some()
+            || orders::order_of(stack.held, (team, *id)).is_some()
+            || stack.elsewhere.contains(&(team, *id))
             || seen()
     };
     RobotId::all().filter(is_there).fold(0, |all, id| all | 1 << id.index())
@@ -431,7 +431,7 @@ mod tests {
     use super::*;
     use crate::ops::Kicker;
     use crate::testing::{Recording, at};
-    use base::msg::ManualOrder;
+    use base::msg::{Manual, ManualOrder};
     use base::{Angle, Vec2};
 
     const BLUE: TeamColor = TeamColor::Blue;
@@ -468,7 +468,9 @@ mod tests {
         let (index, reader) = (recording.index(), &recording.reader);
         let session = recording.session(&index);
         let ops = ops::read(&session, BLUE, at(0.9));
-        let ids = |ops: &TeamOps, world: Option<&World>, held: &Manual| listed(ops, world, BLUE, held);
+        let ids = |ops: &TeamOps, world: Option<&World>, held: &Manual| {
+            listed(ops, world, BLUE, &Stack::none(&mut held.clone()))
+        };
         let nobody = Manual::default();
         assert_eq!(ids(&ops, None, &nobody), 0b11_1111, "they report");
         let empty = TeamOps::default();
@@ -481,6 +483,11 @@ mod tests {
         assert_eq!(ids(&empty, None, &held), 1 << 9);
         let other = Manual { team: TeamColor::Yellow, ..held };
         assert!(ids(&empty, None, &other) == 0);
+        // Or somebody else, by the word of the stack.
+        let elsewhere = &[(BLUE, RobotId::from_index(5)), (TeamColor::Yellow, RobotId::from_index(6))];
+        let mut held = nobody;
+        let stack = Stack { elsewhere, ..Stack::none(&mut held) };
+        assert_eq!(listed(&empty, None, BLUE, &stack), 1 << 5);
         let mut remote = TeamOps::default();
         remote.robots[7].owner = Some(Owner::Bench);
         remote.robots[8].owner = Some(Owner::Ai);
