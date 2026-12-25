@@ -42,7 +42,9 @@ pub struct KickCfg {
     /// kick
     #[config(default = 500.0, unit = "mm", range = 0.0..=5000.0)]
     pub new_kick_distance: f32,
-    /// This long after a kick, the estimator that fits it worse is given up
+    /// This long after a kick, the estimator that fits it worse is given up. Until then a
+    /// flat kick that ends, at a robot say, leaves the chip estimator to show that the ball
+    /// went over
     #[config(default = Duration::from_millis(500), range = Duration::ZERO..=Duration::from_secs(10))]
     pub settle_time: Duration,
     pub detect: detect::DetectCfg,
@@ -213,6 +215,9 @@ pub struct Kicks {
     best: Option<Kind>,
     /// Time of the newest detected kick that was taken up.
     last_kick: Timestamp,
+    /// The error of the flat fit when it ended before the kick had settled, while the chip
+    /// estimator of that kick lives on. A chip fit has to do better than that.
+    flat_ended: Option<f64>,
     /// The published ball of the recent past, oldest first.
     before: Ring<BallState, BEFORE>,
     before_time: Timestamp,
@@ -258,7 +263,11 @@ impl Kicks {
         // robot in front of the ball that the chip goes over.
         let settled = ctx.time - self.last_kick > ctx.cfg.settle_time;
         let kick_over = match self.best {
-            Some(Kind::Flat) => flat_done && settled,
+            Some(Kind::Flat) if !settled && flat_done && !chip_done && self.chip.is_some() => {
+                self.flat_ended = self.fit(Kind::Flat).map(|fit| fit.error);
+                false
+            }
+            Some(Kind::Flat) => flat_done,
             Some(Kind::Chip) => chip_done,
             None => false,
         };
@@ -272,7 +281,27 @@ impl Kicks {
         if let Some(event) = event {
             self.on_kick(event, ctx);
         }
+        self.judge_chip_alone(settled);
         self.choose(ctx)
+    }
+
+    /// A chip estimator left alone by a flat one that ended early has until the kick settles
+    /// to come up with a fit, and that fit has to be better than the flat one was. What
+    /// comes off a robot can always be fitted as some chip, but not well.
+    fn judge_chip_alone(&mut self, settled: bool) {
+        let Some(bar) = self.flat_ended else {
+            return;
+        };
+        let lost = match self.fit(Kind::Chip) {
+            Some(fit) => fit.error >= bar,
+            None => settled,
+        };
+        if lost {
+            self.chip = None;
+        }
+        if settled || self.chip.is_none() {
+            self.flat_ended = None;
+        }
     }
 
     fn fit(&self, kind: Kind) -> Option<&KickFit> {
@@ -309,14 +338,16 @@ impl Kicks {
         };
         if new_kick {
             // Whatever found it, the old estimators follow another kick.
-            (self.flat, self.chip) = (None, None);
+            (self.flat, self.chip, self.flat_ended) = (None, None, None);
         }
         // A kick found by the jump in velocity has too few detections to tell a chip by. The
         // slow detector finds it again a few frames later.
         if !event.fast && self.chip.is_none() {
             self.chip = Some(ChipEstimator::new(event, ctx));
         }
-        if self.flat.is_none() {
+        // The flat estimator of this kick has said that the kick is over. The same kick
+        // reported once more does not start it again.
+        if self.flat.is_none() && self.flat_ended.is_none() {
             self.flat = Some(FlatEstimator::new(event, &self.before, ctx));
         }
         self.last_kick = event.time;
@@ -666,17 +697,17 @@ mod tests {
         let chip = kicks.chip;
         assert!(kicks.flat.is_none() && chip.is_some_and(|chip| chip.fit().is_none()));
 
-        // The same kick reported once more is not a reason to start it again.
+        // The same kick reported once more is not a reason to start either again.
         let again = KickEvent { time: event.time + FRAME * 2, ..event };
-        kicks.update(Some(&again), None, &Robots::default(), &world.at(16));
-        assert_eq!(kicks.chip, chip);
-        // The robot kicks the ball back 250 ms later. That is another kick, and the old
+        assert_eq!(kicks.update(Some(&again), None, &robots, &world.at(16)), None);
+        assert_eq!((kicks.flat, kicks.chip), (None, chip));
+        // The robot kicks the ball back at once. That is another kick, and the old
         // detections say nothing about it.
         let back = flat(at, Vec2::new(-3000.0, 0.0));
-        let second = world.event(&back, 40, 5, false);
-        kicks.update(Some(&second), None, &Robots::default(), &world.at(44));
-        assert_eq!(kicks.chip, Some(ChipEstimator::new(&second, &world.at(44))));
-        assert_eq!(kicks.fit(Kind::Flat).map(|fit| fit.time), Some(START + FRAME * 40));
+        let second = world.event(&back, 15, 5, false);
+        kicks.update(Some(&second), None, &Robots::default(), &world.at(19));
+        assert_eq!(kicks.chip, Some(ChipEstimator::new(&second, &world.at(19))));
+        assert_eq!(kicks.fit(Kind::Flat).map(|fit| fit.time), Some(START + FRAME * 15));
     }
 
     #[test]

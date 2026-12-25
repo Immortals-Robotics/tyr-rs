@@ -328,8 +328,8 @@ fn pick(view: &View<'_>, time: Timestamp, last: Option<&BallState>, cfg: &BallCf
             .min_by_key(|(_, tracker)| core::cmp::Reverse(tracker.last.captured))
             .map(|(index, _)| index);
     };
-    let unseen = (time - last.last_seen).as_secs_f32().abs();
-    let radius = (unseen * cfg.max_speed).max(cfg.min_search_radius);
+    let lost_for = (time - last.last_seen).as_secs_f32().abs();
+    let radius = (lost_for * cfg.max_speed).max(cfg.min_search_radius);
     // A camera sees a ball in the air where the line through it meets the ground.
     let expected = match view.position {
         Some(camera) if last.position.z > 0.0 && camera.z > last.position.z => {
@@ -471,10 +471,10 @@ mod tests {
         assert_eq!(ball.last_seen, T0 + FRAME * 9);
         // Later it is in reach, but a ball that was just here is still more likely under a
         // robot than 2 m away. At 3 m/s of doubt that changes after two thirds of a second.
-        for step in 20..75 {
+        for step in 20..90 {
             frame(&mut trackers, step, &[detection(2000.0, 0.0)]);
             let x = merged(&trackers, step, Some(&last)).unwrap().position.x;
-            assert_eq!(x > 1000.0, step > 9 + 67, "frame {step}: {x}");
+            assert_eq!(x > 1000.0, step >= 9 + 67, "frame {step}: {x}");
         }
     }
 

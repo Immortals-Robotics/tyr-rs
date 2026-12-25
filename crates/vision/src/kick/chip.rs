@@ -686,6 +686,30 @@ mod tests {
     }
 
     #[test]
+    fn fits_that_keep_failing_end_the_kick_and_one_that_works_starts_the_wait_again() {
+        // Steeper than 60°: every fit fails.
+        let scene = Scene::new(Vec3::new(1000.0, 0.0, 3000.0), 2);
+        let balls = scene.balls(T0 + Duration::from_millis(400), &mut Rng::new(1), 0.0);
+        let steep = scene.run(&balls);
+        // The wait runs from the first failure, not from the newest.
+        let first = steep.failing_since.expect("fits have failed");
+        assert!(first < T0 + Duration::from_millis(150), "{first}");
+        let patience = scene.cfg.chip.max_time_failing;
+        assert!(!steep.is_done(&no_robots(), &scene.ctx(first + patience)));
+        assert!(steep.is_done(&no_robots(), &scene.ctx(first + patience + Duration::from_millis(1))));
+
+        // A chip that fits. One failure long ago is forgotten with the next fit that works.
+        let scene = Scene::new(Vec3::new(2200.0, 700.0, 2500.0), 2);
+        let balls = scene.balls(T0 + Duration::from_millis(400), &mut Rng::new(1), 0.0);
+        let (last, before) = balls.split_last().unwrap();
+        let mut estimator = scene.run(before);
+        estimator.failing_since = Some(T0 + Duration::from_millis(100));
+        estimator.add(last, &scene.ctx(last.captured));
+        assert!(estimator.fit().is_some());
+        assert_eq!(estimator.failing_since, None);
+    }
+
+    #[test]
     fn done_when_the_fit_is_lost() {
         let mut scene = Scene::new(Vec3::new(2200.0, 700.0, 2500.0), 2);
         let end = T0 + Duration::from_millis(400);

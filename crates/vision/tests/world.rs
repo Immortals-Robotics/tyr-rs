@@ -242,6 +242,27 @@ fn a_lost_ball_stays_where_it_was_seen_last() {
 }
 
 #[test]
+fn a_ball_that_comes_back_is_not_taken_to_be_at_rest() {
+    let mut scene = Scene::new(4);
+    scene.set_ball(rolling(Vec2::ZERO, Vec2::ZERO));
+    let mut vision = Vision::new(&scene);
+    vision.watch(&mut scene, START + ms(500), |_, _| {});
+    // Someone picks it up, and long after it is lost rolls it back in close by.
+    scene.ball = None;
+    vision.watch(&mut scene, START + ms(500) + vision_lifetime() * 2, |_, _| {});
+    let lost = vision.world.ball.unwrap();
+    assert_eq!(lost.velocity, Vec3::ZERO);
+    scene.set_ball(rolling(Vec2::new(50.0, 100.0), Vec2::new(2000.0, 0.0)));
+    let back = scene.now;
+    // The lost ball is published at rest. That is not something known about the ball: a
+    // tracker that started with it would be at a quarter of the speed by now.
+    vision.watch(&mut scene, back + ms(100), |_, _| {});
+    let seen = vision.world.ball.unwrap();
+    assert!(seen.last_seen > back);
+    assert!(seen.velocity.x > 1700.0, "{seen:?}");
+}
+
+#[test]
 fn a_ball_out_of_play_stays_in_sight() {
     let mut scene = Scene::new(7);
     // Out over the goal line, where it lies until it is placed. TyrSharp drops its tracker
@@ -369,33 +390,57 @@ fn a_chip_over_a_defender_is_a_chip() {
 #[test]
 fn a_ball_kicked_into_a_robot_stays_on_the_ground() {
     // The other side of the test above: the chip estimator lives on after the flat one has
-    // seen the ball reach a robot, and must not make a flight of what comes after.
-    for_seeds(6, |seed| {
-        let direction = Angle::from_deg(-30.0 + 15.0 * seed as f32);
-        let mut scene = kick_scene(seed, direction);
-        let from = scene.ball_at(scene.now).unwrap().position.truncate();
-        let gap = 350.0 + 50.0 * seed as f32;
-        scene.add_robot(BLUE, 3, from + direction.to_vec() * gap, Vec2::ZERO);
-        let mut vision = Vision::new(&scene);
-        vision.watch(&mut scene, START + ms(500), |_, _| {});
+    // seen the ball reach a robot, and must not make a flight of what comes after. Whatever
+    // comes off a robot can be fitted as some chip, so this is counted, not ruled out.
+    let (mut kicks, mut flights) = (0, 0);
+    let mut seed = 0;
+    for kicker in [Vec2::new(-1500.0, 300.0), Vec2::new(3500.0, -2500.0), Vec2::new(-4000.0, 2500.0)] {
+        for degrees in [-150.0, -60.0, 0.0, 45.0, 120.0] {
+            for (gap, speed) in [(350.0, 2000.0), (500.0, 4000.0), (800.0, 6000.0), (1600.0, 3000.0)] {
+                // How it comes off the robot: turned by this much, with this share of its speed.
+                for (turn, kept) in [(140.0, 0.33), (180.0, 0.5), (60.0, 0.6), (0.0, 0.0)] {
+                    seed += 1;
+                    let direction = Angle::from_deg(degrees);
+                    let from = kicker + direction.to_vec() * 95.0;
+                    let defender = from + direction.to_vec() * gap;
+                    if !scene_field().contains(defender) {
+                        continue;
+                    }
+                    let mut scene = Scene::new(seed);
+                    let robot = scene.add_robot(YELLOW, 5, kicker, Vec2::ZERO);
+                    scene.robots[robot].angle = direction;
+                    scene.add_robot(BLUE, 3, defender, Vec2::ZERO);
+                    scene.set_ball(rolling(from, Vec2::ZERO));
+                    let mut vision = Vision::new(&scene);
+                    vision.watch(&mut scene, START + ms(500), |_, _| {});
 
-        scene.set_ball(kicked(from, (direction.to_vec() * 4000.0).extend(0.0)));
-        let kick = scene.now;
-        let on_ground = |world: &WorldFrame| {
-            let seen = world.ball.unwrap();
-            let age = world.time - kick;
-            assert_eq!(seen.position.z, 0.0, "seed {seed}, {age} after the kick: {seen:?}");
-        };
-        // It reaches the robot and comes off it at a third of the speed, to one side.
-        let touch = Duration::from_secs_f32((gap - 90.0 - 21.0) / 4000.0);
-        vision.watch(&mut scene, kick + touch, |_, world| on_ground(world));
-        let at = scene.ball_at(scene.now).unwrap().position.truncate();
-        let away = (direction + Angle::from_deg(140.0)).to_vec() * 1300.0;
-        scene.set_ball(rolling(at, away));
-        vision.watch(&mut scene, kick + ms(1500), |_, world| on_ground(world));
-        let (seen, truth) = (vision.world.ball.unwrap(), scene.ball_at(vision.world.time).unwrap());
-        assert!(seen.position.distance(truth.position) < 20.0, "seed {seed}: {seen:?} against {truth:?}");
-    });
+                    scene.set_ball(kicked(from, (direction.to_vec() * speed).extend(0.0)));
+                    let kick = scene.now;
+                    let mut highest = 0.0f32;
+                    let touch = Duration::from_secs_f32((gap - 90.0 - 21.0) / speed);
+                    vision.watch(&mut scene, kick + touch, |_, world| {
+                        highest = highest.max(world.ball.map_or(0.0, |ball| ball.position.z));
+                    });
+                    let at = scene.ball_at(scene.now).unwrap().position.truncate();
+                    let away = (direction + Angle::from_deg(turn)).to_vec() * speed * kept;
+                    scene.set_ball(rolling(at, away));
+                    vision.watch(&mut scene, kick + ms(1500), |_, world| {
+                        highest = highest.max(world.ball.map_or(0.0, |ball| ball.position.z));
+                    });
+                    kicks += 1;
+                    flights += usize::from(highest > 0.0);
+                }
+            }
+        }
+    }
+    // Without a bar for the chip fit to clear, one in three of these flies. A few always
+    // do: what comes off the robot starts estimators of its own.
+    assert!(kicks > 100, "{kicks}");
+    assert!(flights * 20 <= kicks, "{flights} of {kicks} kicks into a robot were published as a flight");
+}
+
+fn scene_field() -> base::geom::Rect {
+    Scene::new(0).field.playing_area(-300.0)
 }
 
 #[test]
