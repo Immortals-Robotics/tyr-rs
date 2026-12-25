@@ -8,15 +8,16 @@
 //!
 //! `error!`, `warn!` and `info!` are on by default, `debug!` and `trace!` off until their
 //! call site is switched on. A line that is off is neither formatted nor are its arguments
-//! evaluated. Lines go to the installed buffer like every other debug item, and there is no
+//! evaluated, so these must be free of side effects. The first argument is a format string
+//! literal; lines of one level in one file that share it share their switch. Lines go to the installed buffer like every other debug item, and there is no
 //! global logger: a binary that wants them on stderr calls [`write_lines`].
 
 use core::fmt;
 use std::io;
 
 pub use crate::item::Level;
-use crate::item::{Body, KIND_LOG, SiteKind, decode};
-use crate::sink::{self, Context};
+use crate::item::{Body, KIND_LOG, SiteKind, Sites, decode};
+use crate::sink::{self, Context, Token};
 
 pub use crate::{__debug as debug, __error as error, __info as info, __trace as trace, __warn as warn};
 
@@ -26,9 +27,9 @@ pub const MAX_LINE: usize = 400;
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __log {
-    ($level:ident, $($arg:tt)+) => {
-        if let Some(site) = $crate::log::site($crate::log::Level::$level) {
-            $crate::log::line(site, $crate::log::Level::$level, format_args!($($arg)+));
+    ($level:ident, $format:literal $($arg:tt)*) => {
+        if let Some(site) = $crate::log::site($crate::log::Level::$level, $format) {
+            $crate::log::line(site, $crate::log::Level::$level, format_args!($format $($arg)*));
         }
     };
 }
@@ -61,25 +62,29 @@ macro_rules! __trace {
 #[doc(hidden)]
 #[inline]
 #[track_caller]
-pub fn site(level: Level) -> Option<u32> {
-    sink::site(SiteKind::Log(level), "")
+pub fn site(level: Level, format: &'static str) -> Option<Token> {
+    sink::site(SiteKind::Log(level), format)
 }
 
 #[doc(hidden)]
 #[cold]
-pub fn line(site: u32, level: Level, text: fmt::Arguments<'_>) {
+pub fn line(site: Token, level: Level, text: fmt::Arguments<'_>) {
     // Formatted before the sink is touched, so a `Display` impl may itself draw or log.
     let line = Line::<MAX_LINE>::format(text);
     sink::push(KIND_LOG, level as u8, site, |out| out.bytes(line.as_str().as_bytes()));
 }
 
 /// Writes the log lines of a buffer's bytes as text, one per line, leaving out those less
-/// severe than `least`. `module` is the name behind [`Context::module`].
+/// severe than `least`. `sites` says where they come from; add what [`Buffer::sites`] has
+/// before the call. `module` is the name behind [`Context::module`].
 ///
 /// `12.500000s WARN soccer blue crates/soccer/src/assign.rs:42: required role unfilled`
+///
+/// [`Buffer::sites`]: crate::buffer::Buffer::sites
 pub fn write_lines(
     out: &mut impl io::Write,
     bytes: &[u8],
+    sites: &Sites,
     module: &str,
     ctx: &Context,
     least: Level,
@@ -100,12 +105,7 @@ pub fn write_lines(
         if let Some(team) = ctx.team {
             write!(out, "{team} ")?;
         }
-        // Log lines are rare next to the size of a buffer, so a scan beats keeping a table.
-        let place = decode(bytes).find_map(|other| match other.body {
-            Body::Site(place) if other.site == item.site => Some(place),
-            _ => None,
-        });
-        if let Some(place) = place {
+        if let Some(place) = sites.get(item.site) {
             write!(out, "{}:{}: ", place.file, place.line)?;
         }
         writeln!(out, "{text}")?;

@@ -31,7 +31,8 @@
 //!   24  u8       kind
 //!   25  u8       source: the module, or the socket of an input
 //!   26  u8       team: 0 yellow, 1 blue, 255 none
-//!   27  u8       flags: bit 0, this tick's debug bytes were dropped
+//!   27  u8       flags of a tick: bit 0, its debug bytes were dropped; bit 1, some of its
+//!                debug items did not fit in the buffer they were emitted into
 //!   28  u32      type number of a message
 //!
 //! payloads, back to back, padded to 8 bytes
@@ -46,7 +47,8 @@
 //! 5 config change  version it leads to      bytes defined by the config side
 //! 6 input          sequence number          the packet as received
 //! 7 message        sequence number          `Record` encoding of the row's type
-//! 8 tick           tick index               `TickRecord`, then the debug bytes
+//! 8 tick           tick index               `TickRecord`, then the debug items, see `item`
+//! 9 sites          tick index               descriptions of call sites, see `item`
 //! ```
 //!
 //! The rows are the record headers. Keeping them together instead of in front of each
@@ -62,6 +64,9 @@
 //! records by binary search on them. Between streams, timestamps are only roughly in order,
 //! because a tick is written when it ends and carries the time it started.
 //!
+//! **Sites.** Debug items refer to call sites that the sites records describe. There is no
+//! order between the two; a reader collects all descriptions first.
+//!
 //! **Open or closed.** State 2 in the last segment says the session was closed. If it is not
 //! there and the lock is held, the session is live; if the lock is free, its writer died.
 //! The operating system releases the lock with the process, so a crash cannot leave a
@@ -74,7 +79,6 @@ use std::fs::{self, File};
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use base::ids::TeamColor;
 use base::schema::{Record, TypeDesc, layout_hash};
@@ -133,6 +137,7 @@ pub enum Kind {
     Input = 6,
     Message = 7,
     Tick = 8,
+    Sites = 9,
 }
 
 impl Kind {
@@ -146,6 +151,7 @@ impl Kind {
             6 => Self::Input,
             7 => Self::Message,
             8 => Self::Tick,
+            9 => Self::Sites,
             _ => return None,
         })
     }
@@ -256,25 +262,23 @@ pub(crate) struct Head {
     pub(crate) team: Option<TeamColor>,
     pub(crate) time: Timestamp,
     pub(crate) key: u64,
-    /// Set on a tick whose debug bytes were dropped.
-    pub(crate) debug_lost: bool,
+    pub(crate) flags: u8,
 }
 
+/// A tick whose debug bytes were dropped.
 pub(crate) const FLAG_DEBUG_LOST: u8 = 1;
+/// A tick that emitted more than its buffer holds.
+pub(crate) const FLAG_DEBUG_CUT: u8 = 2;
 pub(crate) const NO_TEAM: u8 = 255;
 
 impl Head {
     pub(crate) fn new(kind: Kind, time: Timestamp, key: u64) -> Self {
-        Self { kind, source: 0, team: None, time, key, debug_lost: false }
+        Self { kind, source: 0, team: None, time, key, flags: 0 }
     }
 
-    pub(crate) fn tick(tick: &TickRecord, debug_lost: bool) -> Self {
-        Self {
-            source: tick.module,
-            team: tick.team,
-            debug_lost,
-            ..Self::new(Kind::Tick, tick.start, tick.index)
-        }
+    /// For the record of a tick or the sites it described.
+    pub(crate) fn of_tick(kind: Kind, tick: &TickRecord, flags: u8) -> Self {
+        Self { source: tick.module, team: tick.team, flags, ..Self::new(kind, tick.start, tick.index) }
     }
 }
 
@@ -317,9 +321,17 @@ pub struct Writer {
 }
 
 impl Writer {
-    /// Starts a session in the new directory `dir`, which must not exist yet. `build` says
-    /// which build writes it; `started` is the first timestamp on the stack's clock.
-    pub fn create(dir: &Path, started: Timestamp, build: &str, size: SegmentSize) -> Result<Self, Error> {
+    /// Starts a session in the new directory `dir`, which must not exist yet. `created` is the
+    /// Unix time now, by which sessions are listed and pruned; `started` is the first timestamp
+    /// on the stack's clock, which in a replay or a simulation is another one. `build` says
+    /// which build writes it.
+    pub fn create(
+        dir: &Path,
+        created: Timestamp,
+        started: Timestamp,
+        build: &str,
+        size: SegmentSize,
+    ) -> Result<Self, Error> {
         if segment::payload_start(size.rows) + build.len() > size.bytes as usize || size.rows == 0 {
             return Err(Error::TooLarge(build.len()));
         }
@@ -327,7 +339,7 @@ impl Writer {
             fs::create_dir_all(parent)?;
         }
         fs::create_dir(dir)?;
-        match Self::create_in(dir, size) {
+        match Self::create_in(dir, created.as_nanos() as u64, size) {
             Ok(mut writer) => {
                 writer.append(Head::new(Kind::Session, started, 0), 0, &[build.as_bytes()])?;
                 Ok(writer)
@@ -341,11 +353,10 @@ impl Writer {
         }
     }
 
-    fn create_in(dir: &Path, size: SegmentSize) -> Result<Self, Error> {
+    fn create_in(dir: &Path, created: u64, size: SegmentSize) -> Result<Self, Error> {
         // Locked before the first segment exists, so nobody sees a session without a writer.
         let lock = File::create_new(dir.join(LOCK_FILE))?;
         lock.lock()?;
-        let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos() as u64);
         let segment = SegmentWriter::create(dir, &header(size, created, 0, 0))?;
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -395,8 +406,15 @@ impl Writer {
         self.encoded(head, T::DESC, &base::schema::to_bytes(value))
     }
 
+    /// `debug` is the tick's items, [`crate::buffer::Buffer::as_bytes`]. What describes their
+    /// call sites goes to [`Self::sites`].
     pub fn tick(&mut self, tick: &TickRecord, debug: &[u8]) -> Result<(), Error> {
-        self.append(Head::tick(tick, false), 0, &[&tick.encode(), debug])
+        self.append(Head::of_tick(Kind::Tick, tick, 0), 0, &[&tick.encode(), debug])
+    }
+
+    /// The call sites described during `tick`, [`crate::buffer::Buffer::sites`].
+    pub fn sites(&mut self, tick: &TickRecord, sites: &[u8]) -> Result<(), Error> {
+        self.append(Head::of_tick(Kind::Sites, tick, 0), 0, &[sites])
     }
 
     /// A message that is already encoded. The first one of a type writes the type before it.
@@ -447,7 +465,7 @@ impl Writer {
             kind: head.kind as u8,
             source: head.source,
             team: head.team.map_or(NO_TEAM, |team| team as u8),
-            flags: if head.debug_lost { FLAG_DEBUG_LOST } else { 0 },
+            flags: head.flags,
             ty,
         };
         self.segment.push(row, parts);
@@ -469,9 +487,12 @@ pub(crate) const LOCK_FILE: &str = "lock";
 
 /// Whether a writer is alive. A session copied without its lock file has none.
 pub(crate) fn has_writer(dir: &Path) -> bool {
-    let Ok(lock) = File::open(dir.join(LOCK_FILE)) else { return false };
-    // Any failure to take the lock counts as held: wrong only in the safe direction.
-    lock.try_lock_shared().is_err()
+    match File::open(dir.join(LOCK_FILE)) {
+        // Any other failure, here or to take the lock, counts as held: wrong only in the safe
+        // direction.
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+        Ok(lock) => lock.try_lock_shared().is_err(),
+    }
 }
 
 #[cfg(test)]

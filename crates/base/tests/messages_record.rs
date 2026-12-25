@@ -44,8 +44,7 @@ fn a_full_world_frame_round_trips() {
     let size = round_trip(&frame);
     assert!(size <= 2048, "{size}");
 
-    // A viewer finds the type again by this hash, so two builds of the same source agree.
-    assert_eq!(layout_hash(WorldFrame::DESC), layout_hash(WorldFrame::DESC));
+    // A viewer finds the type again by this hash.
     assert_ne!(layout_hash(WorldFrame::DESC), layout_hash(Commands::DESC));
 }
 

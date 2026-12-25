@@ -53,7 +53,7 @@ fn names(root: &PathBuf) -> Vec<String> {
 fn a_session_holds_the_config_and_what_was_recorded() {
     let dir = Dir::new("session");
     let live = live(&dir);
-    let cfg = live.store().value().clone();
+    let cfg = *live.store().value();
     let root = dir.0.join("new/sessions");
     let started = session::start(&root, &cfg.shell.recording, &live, NOW, [ROOM], SIZE).unwrap();
     assert_eq!(started.dir, root.join("2025-01-01_00-00-00"));

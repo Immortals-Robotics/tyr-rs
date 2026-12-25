@@ -32,9 +32,11 @@
 //! angle            radians f32
 //! ```
 //!
-//! The first item from a call site in an installed buffer follows a `site` item that says
-//! where it is, so each tick's bytes can be read without any other tick. A site that is
-//! switched off emits only that description. The same site can be described more than once.
+//! `site` items describe the call sites that the others refer to. They travel in runs of their
+//! own, which [`Sites`] collects: each thread writes one the first time it meets a site,
+//! switched on or not. The same site can be described more than once, and the last one counts.
+
+use std::collections::HashMap;
 
 use base::{Angle, RobotId, Vec2, Vec3};
 
@@ -63,7 +65,7 @@ const NO_INDEX: u16 = 0xffff;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Item<'a> {
-    /// Identifies the call site: a hash of its file, line and column.
+    /// Identifies the call site: a hash of its file, kind and name. See [`crate::sink`].
     pub site: u32,
     pub body: Body<'a>,
 }
@@ -91,10 +93,12 @@ pub enum Body<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Site<'a> {
     pub kind: SiteKind,
-    /// The layer or plot name; empty for draws and logs.
+    /// The format string of a log, the name of a plot, and for layers and draws their path of
+    /// layers, a draw's ending in its shape: `candidates/circle`.
     pub name: &'a str,
     /// Relative to the workspace, with forward slashes on every platform.
     pub file: &'a str,
+    /// Of the call that was described: calls with the same kind, name and file are one site.
     pub line: u32,
     pub column: u16,
 }
@@ -119,6 +123,13 @@ impl SiteKind {
         }
     }
 
+    /// Whether the layers around a site are part of its name.
+    #[inline]
+    pub(crate) const fn is_in_layers(self) -> bool {
+        matches!(self, Self::Layer | Self::Draw)
+    }
+
+    #[inline]
     pub(crate) const fn to_byte(self) -> u8 {
         match self {
             Self::Layer => 0,
@@ -433,6 +444,38 @@ pub fn decode(bytes: &[u8]) -> impl Iterator<Item = Item<'_>> {
         };
         Some(Item { site: u32::from_le_bytes(site), body })
     })
+}
+
+/// The call sites known so far, by id.
+#[derive(Clone, Debug, Default)]
+pub struct Sites(HashMap<u32, Box<[u8]>>);
+
+impl Sites {
+    /// Takes in a run of descriptions. Allocates, but only if there are any.
+    pub fn add(&mut self, bytes: &[u8]) {
+        for raw in raw_items(bytes) {
+            if let Some(Item { site, body: Body::Site(_) }) = decode(raw.bytes).next() {
+                self.0.insert(site, raw.bytes.into());
+            }
+        }
+    }
+
+    /// `None` until the description has arrived, which can be a few ticks after the first item.
+    pub fn get(&self, site: u32) -> Option<Site<'_>> {
+        described(self.0.get(&site)?)
+    }
+
+    /// In no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, Site<'_>)> {
+        self.0.iter().filter_map(|(id, bytes)| Some((*id, described(bytes)?)))
+    }
+}
+
+fn described(item: &[u8]) -> Option<Site<'_>> {
+    match decode(item).next()?.body {
+        Body::Site(site) => Some(site),
+        _ => None,
+    }
 }
 
 fn read_site(aux: u8, payload: &[u8]) -> Option<Site<'_>> {

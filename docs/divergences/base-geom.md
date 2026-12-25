@@ -100,6 +100,26 @@ outside the test suite and compared with the exact answer.
 - Test: `base::geom::vec::tests::lengths`, `base::geom::intersect::tests::line_against_rect`
 - Parity: none
 
+### Segment that starts on another
+- Kind: bug
+- TyrSharp: `Vision/Data/RobotCollisionShape.cs:187`
+- What C# does: tests the position along both segments against exactly 0 and 1. Whether a ball that
+  touches the front of a robot meets it then depends on rounding: of random segments that start on
+  another one, about a third are missed.
+- What Rust does: `segment_segment` accepts an end that is within `TOUCH_MM` of the other segment.
+- Test: `base::geom::intersect::tests::segments`
+- Parity: collisions of a ball that starts within 0.01 mm of a robot's front
+
+### NaN and negative radii
+- Kind: design
+- TyrSharp: `Common/Math/Shapes/Rectangle.cs`, `Common/Math/Shapes/Circle.cs`, `Common/Math/Geometry.cs`
+- What C# does: nothing in particular; what comes out depends on how each comparison is written.
+- What Rust does: with NaN there is no hit, `contains` and `hits_segment` are `false`, and distances
+  and closest points are NaN. A circle with a negative or NaN radius contains and hits nothing.
+- Test: `base::geom::intersect::tests::nan_and_negative_radius_hit_nothing`,
+  `base::geom::shapes::tests::nan_is_in_nothing_and_stays_nan`, `a_circle_with_a_negative_radius_is_empty`
+- Parity: none for finite input
+
 ### Defects in code that was not ported
 Nothing calls these in TyrSharp, so they have no Rust counterpart and no test. All are
 established by reading.

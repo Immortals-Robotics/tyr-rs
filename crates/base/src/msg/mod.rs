@@ -19,7 +19,7 @@ mod world;
 pub use command::{Commands, Dribbler, Kick, RobotCommand};
 pub use feedback::{Feedback, Imu, Kicker, KickerFaults, KickerState, MOTORS, Motor, RobotFeedback};
 pub use manual::{Aim, CommandOwner, Facing, Manual, ManualOrder};
-pub use referee::{GameState, RefereeState};
+pub use referee::{GameState, PenaltyPhase, RefereeState};
 pub use world::{BallModel, BallState, RobotState, WorldFrame};
 
 use crate::Record;

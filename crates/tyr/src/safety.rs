@@ -169,7 +169,8 @@ fn command_for(
         return Err(HaltCause::ManualTimeout);
     }
     let may_move = match from.world.map(|world| world.referee.game).unwrap_or_default() {
-        GameState::Halt => order.is_some() && cfg.manual_ignores_halt,
+        // A referee that went silent counts as its halt: losing the cable must not lift one.
+        GameState::Halt | GameState::Lost => order.is_some() && cfg.manual_ignores_halt,
         // Nobody referees: a lab, where a person may drive but the AI may not play.
         GameState::Unknown => order.is_some(),
         _ => true,
@@ -220,7 +221,7 @@ fn is_stale(time: Timestamp, now: Timestamp, limit: Duration) -> bool {
 mod tests {
     use super::*;
     use base::Vec2;
-    use base::msg::RefereeState;
+    use base::msg::{PenaltyPhase, RefereeState};
     use base::rng::Rng;
 
     const TEAM: TeamColor = TeamColor::Blue;
@@ -381,7 +382,7 @@ mod tests {
             GameState::Running,
             GameState::Timeout { team },
             GameState::Kickoff { team, ready: false },
-            GameState::Penalty { team, ready: true },
+            GameState::Penalty { team, phase: PenaltyPhase::Ready },
             GameState::FreeKick { team },
             GameState::BallPlacement { team, target: Vec2::ZERO },
         ] {
