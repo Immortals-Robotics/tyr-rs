@@ -1,0 +1,24 @@
+[package]
+name = "soccer"
+description = "The AI: plays, roles, role assignment, tactics and skills"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base.workspace = true
+config.workspace = true
+record.workspace = true
+jobs.workspace = true
+nav.workspace = true
+
+[dev-dependencies]
+testkit.workspace = true
+
+[[bench]]
+name = "tick"
+harness = false
+
+[lints]
+workspace = true
