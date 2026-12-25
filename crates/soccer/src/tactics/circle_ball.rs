@@ -47,6 +47,8 @@ pub struct State {
     ready_since: Option<Timestamp>,
     /// The way round the ball the robot has taken.
     way: Option<Way>,
+    /// Since when the robot is in its place behind the ball, or drives in from there.
+    in_place_since: Option<Timestamp>,
 }
 
 #[derive(Record, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -138,6 +140,11 @@ const KICK_OFF_LINE: f32 = 35.0;
 /// It also does when it faces this many times farther away from the kick's direction than it
 /// may at the start.
 const KICK_TURNED_AWAY: f32 = 2.0;
+/// How long a robot in its place gets to turn. After that it may face farther away from the
+/// kick's direction every second, by as much as it may at the start, up to so many times that:
+/// one that cannot do better still kicks, and a poor kick is worth more than none.
+const TURN_TIME: Duration = Duration::from_secs(1);
+const MOST_TURNED_AWAY: f32 = 4.0;
 
 /// Goes to the next phase if it is time to. False when the phase stays.
 fn advance(
@@ -150,6 +157,14 @@ fn advance(
     state: &mut State,
 ) -> bool {
     let left = |limit: f32| distance > limit * cfg.hysteresis;
+    let in_place = offset.abs_rad() < cfg.kick_angle.abs_rad();
+    state.in_place_since = match state.phase {
+        Phase::Circle if in_place && kick != Kick::None => state.in_place_since.or(Some(now)),
+        Phase::Kick => state.in_place_since,
+        _ => None,
+    };
+    let waited = state.in_place_since.map_or(Duration::ZERO, |since| now - since - TURN_TIME);
+    let may_turn_away = cfg.kick_angle.abs_rad() * (1.0 + waited.as_secs_f32()).clamp(1.0, MOST_TURNED_AWAY);
     // What throws the robot back, what lets it go on, and how long that has to hold.
     let (back, ready, hold) = match state.phase {
         Phase::Approach => (None, distance < cfg.slow_distance, Duration::ZERO),
@@ -162,7 +177,7 @@ fn advance(
             left(cfg.circle_distance).then_some(Phase::Close),
             // The ball leaves in the direction the robot faces, and a robot turns more slowly
             // than it is told to.
-            kick != Kick::None && offset.abs_rad().max(turn) < cfg.kick_angle.abs_rad(),
+            kick != Kick::None && in_place && turn < may_turn_away,
             cfg.kick_hold,
         ),
         Phase::Kick if left(cfg.radius) => (Some(Phase::Close), false, Duration::ZERO),
@@ -170,7 +185,7 @@ fn advance(
         // push the ball where nobody chose.
         Phase::Kick => {
             let off_line = offset.cos() < 0.0 || distance * offset.sin().abs() > KICK_OFF_LINE;
-            let turned_away = turn > KICK_TURNED_AWAY * cfg.kick_angle.abs_rad();
+            let turned_away = turn > KICK_TURNED_AWAY * may_turn_away;
             ((kick == Kick::None || off_line || turned_away).then_some(Phase::Circle), false, Duration::ZERO)
         }
     };
@@ -188,7 +203,8 @@ fn advance(
         None
     };
     if let Some(next) = next {
-        *state = State { phase: next, ready_since: None, way: None };
+        let in_place_since = state.in_place_since.filter(|_| next == Phase::Kick);
+        *state = State { phase: next, ready_since: None, way: None, in_place_since };
     }
     next.is_some()
 }
@@ -212,12 +228,13 @@ fn next_on_circle(radius: f32, away_from: Angle, offset: Angle, way: &mut Option
 #[cfg(test)]
 mod tests {
     use base::geom::Segment;
+    use base::msg::RobotState;
     use base::rng::Rng;
     use nav::Request;
     use nav::traj::{Path, bang_bang};
 
     use super::*;
-    use crate::testing::Scene;
+    use crate::testing::{Scene, US, id};
 
     const SHOT: Kick = Kick::Flat { speed: 3000.0 };
     const DT: Duration = Duration::from_millis(10);
@@ -239,6 +256,10 @@ mod tests {
 
         fn position(&self) -> Vec2 {
             self.scene.me(1).position
+        }
+
+        fn robot(&mut self) -> &mut RobotState {
+            self.scene.world.robots[US.index()].get_mut(id(1)).unwrap()
         }
 
         /// One tick and the way to go. The robot does not move.
@@ -347,15 +368,45 @@ mod tests {
     }
 
     #[test]
+    fn the_robot_goes_round_no_faster_than_it_can_hold_the_circle() {
+        for degrees in [180.0, 170.0, 120.0, 90.0] {
+            let mut run = Run::new(Angle::from_deg(degrees).to_vec() * 140.0, Angle::ZERO, Kick::None);
+            for _ in 0..500 {
+                run.step();
+                let speed = run.scene.commanded[1].length();
+                let needed = speed * speed / run.position().length();
+                let gentle = run.scene.cfg.profiles.calm.accel;
+                assert!(needed < gentle, "from {degrees}: {speed} mm/s needs {needed} mm/s² to the ball");
+            }
+            let round = Angle::from_vec(run.position()).distance(Angle::ZERO);
+            assert!(round < 0.07, "from {degrees}: {round} rad from behind the ball");
+        }
+    }
+
+    #[test]
+    fn a_robot_that_is_always_a_little_off_still_kicks() {
+        for (degrees, kicks) in [(6.0, true), (30.0, false)] {
+            let mut run = Run::new(Vec2::new(140.0, 0.0), Angle::ZERO, SHOT);
+            let kicked = (0..1000).any(|_| {
+                let order = run.step();
+                run.robot().angle = order.face + Angle::from_deg(degrees);
+                order.kick == SHOT
+            });
+            assert_eq!(kicked, kicks, "{degrees} degrees off");
+        }
+    }
+
+    #[test]
     fn the_robot_faces_the_target_before_it_drives_in() {
         // It is in its place, but has not turned yet.
         let mut run = Run::new(Vec2::new(140.0, 0.0), Angle::ZERO, SHOT);
         run.state.phase = Phase::Circle;
         let allowed = run.scene.cfg.tactics.circle_ball.kick_angle.abs_rad();
         let mut kicked = false;
-        for degrees in (0..=150).rev() {
+        // All of it within the time a robot gets to turn.
+        for degrees in (0..=60).rev().step_by(2) {
             run.scene.us(1, 140.0, 0.0).angle = Angle::from_deg(180.0 + degrees as f32);
-            for _ in 0..10 {
+            for _ in 0..3 {
                 let order = run.tick();
                 assert_eq!(order.face, Angle::from_deg(180.0), "it turns to the target");
                 let still = Vec2::new(140.0, 0.0);

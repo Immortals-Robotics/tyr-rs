@@ -1064,7 +1064,7 @@ In the order of the layers: the frame, knowledge, skills, tactics.
 - What Rust does: judges it by the way to the target while the ball is passed. All 100 are
   done.
 - Test: `soccer::tactics::placement::tests::the_receiver_of_a_pass_is_judged_by_the_way_to_the_target`,
-  `tyr/tests/rules.rs::a_ball_placement`
+  `soccer/tests/game.rs::the_receiver_of_a_placement_pass_is_not_replaced`
 - Parity: only for a placement with a pass.
 
 ### The robots pushed the ball before our own kickoff or free kick
@@ -1075,12 +1075,14 @@ In the order of the layers: the frame, knowledge, skills, tactics.
   circle and against the ball. All its team mates may drive through the ball and through the
   kicker's way round it, because the rules let the team near the ball. In the simulator the
   ball was touched before the kick in 14 of 200 free kicks, and before the whistle in 16 of
-  160 kickoffs after a change of ends.
+  160 kickoffs after a change of ends. In part that was navigation's (see `nav.md`, "Robots
+  touched the ball on their way out of its keep-out").
 - What Rust does: goes round the ball with the slow profile, and every other robot stays
-  230 mm away from the ball until it is in play. None of the 200 free kicks and 160 kickoffs
-  has such a touch. At our ball placement the robots that do not place the ball stay away from
+  230 mm away from the ball until it is in play. None of the 200 free kicks has such a touch
+  any more. At our ball placement the robots that do not place the ball stay away from
   it too, and from its way to the target.
-- Test: `soccer/tests/game.rs::the_others_leave_room_at_the_ball`,
+- Test: `soccer::tactics::circle_ball::tests::the_robot_goes_round_no_faster_than_it_can_hold_the_circle`,
+  `soccer/tests/game.rs::the_others_leave_room_at_the_ball`,
   `tyr/tests/rules.rs::nobody_touches_the_ball_before_the_kickoff`
 - Parity: it takes up to a second longer to get behind the ball.
 
@@ -1092,11 +1094,13 @@ In the order of the layers: the frame, knowledge, skills, tactics.
   just changed.
 - What Rust does: also waits until the robot faces the target to within
   `tactics.circle_ball.kick_angle`, and gives the kick up when it is turned away by more than
-  twice that. It turns to the target from 30 degrees before its place on, instead of facing the
+  twice that. After a second in its place it takes a poorer heading, up to 16 degrees off,
+  so that a robot that cannot hold its heading still kicks. It turns to the target from 30 degrees before its place on, instead of facing the
   ball until the kick. The kick is no longer given up by the angle round the ball but by how far
   the robot is to the side of the line, 35 mm: next to the ball the cameras' noise alone is a
   big angle.
-- Test: `soccer::tactics::circle_ball::tests::the_robot_faces_the_target_before_it_drives_in`
+- Test: `soccer::tactics::circle_ball::tests::the_robot_faces_the_target_before_it_drives_in`,
+  `soccer::tactics::circle_ball::tests::a_robot_that_is_always_a_little_off_still_kicks`
 - Parity: the kick comes later when the robot still has to turn.
 
 ### Robots dribbled further than the rules allow
@@ -1105,10 +1109,11 @@ In the order of the layers: the frame, knowledge, skills, tactics.
 - What C# does: nothing limits how far a robot takes the ball. The rules allow 1 m. In the
   simulator a robot that turned with the ball while it chased it took it for up to 2.5 m, about
   once in 60 games.
-- What Rust does: in open play a robot that has had the ball at its hull for 600 mm brakes and
-  stops its dribbler, whatever its role, and the ball rolls away from it.
+- What Rust does: in open play a robot that has had the ball at its hull for 600 mm backs off
+  and stops its dribbler, whatever its role, and the ball rolls away from it. One that does
+  not get away from the ball within a second goes on with what it does.
 - Test: `soccer/tests/game.rs::nobody_dribbles_further_than_the_rules_allow`,
-  `tyr/tests/rules.rs::open_play`
+  `soccer/tests/game.rs::a_robot_that_let_the_ball_go_is_not_stuck_at_it`
 - Parity: only for a robot that keeps the ball that long.
 
 ## Open questions

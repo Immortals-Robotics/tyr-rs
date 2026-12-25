@@ -1,13 +1,18 @@
 //! The rules of the game, checked on the real stack against the simulator: the vision, the
 //! referee and the AI of both teams in one process, with the cameras' noise and delay and the
 //! simulator's contact physics. A [`Judge`] watches where everything really is and holds both
-//! teams to every rule that applies at that moment, in every run.
+//! teams in every run to the rules about who may touch the ball and where, the second touch
+//! after a restart, dribbling in open play, the speed of kicks, the speed of robots in stop and
+//! halt, and the places that a stop, a restart, a penalty and a ball placement close. Each test
+//! adds that its restart is taken or its ball is placed.
 //!
-//! What it does not judge is collisions between robots, because the AI does not prevent them
-//! all, and whether the play is any good.
+//! What it does not judge: collisions and pushing between robots, a keeper that holds the ball,
+//! kicks out of the field, dribbling before open play, and where robots stand once a penalty is
+//! on its way. Nor whether the play is any good.
 //!
 //! `TYR_SEEDS=100 cargo test --release -p tyr --test rules` plays many more games and lists
-//! everything that went wrong.
+//! everything that went wrong. Run it after a change to how robots move or who plays what: the
+//! few games of a normal run find only what goes wrong often.
 
 #![allow(clippy::unwrap_used)]
 
@@ -110,7 +115,8 @@ impl Judge {
     fn watch(&mut self, run: &Run, now: &Truth, events: &[Event]) {
         let game = run.headless.world.frame.referee.game;
         let ball = now.ball.position.truncate();
-        if core::mem::discriminant(&game) != core::mem::discriminant(&self.game) {
+        let kind = |game: &GameState| (core::mem::discriminant(game), game.team());
+        if kind(&game) != kind(&self.game) {
             // A restart that becomes open play is one and the same for its kicker.
             if game != GameState::Running {
                 self.kicker = None;
@@ -306,7 +312,9 @@ impl Judge {
                     self.check(run, now, "robots are 1 m behind the ball at a penalty", over, who);
                 }
             }
-            GameState::BallPlacement { team: playing, target } if playing != team && self.settled(now) => {
+            GameState::BallPlacement { team: playing, target }
+                if playing != team && now.time - self.since > GRACE =>
+            {
                 let gap = Segment::new(ball, target).distance(position) - r;
                 let over = KEEP_OUT - gap - TOLERANCE;
                 self.check(run, now, "robots keep 0.5 m from a ball placement", over, who);
@@ -332,8 +340,7 @@ impl Judge {
 ///
 /// One game in a test may go wrong: about 1 in 100 still does, mostly by a robot that cuts a few
 /// centimetres into the room around the ball, and which one it is changes with every change to the
-/// AI and with the platform's maths. A bug worth the name shows in more games than that. With
-/// `TYR_SEEDS` set nothing is let through, so that shows all that is left to do.
+/// AI and with the platform's maths. With `TYR_SEEDS` set nothing is let through.
 #[derive(Default)]
 struct Failures {
     games: BTreeSet<u64>,
@@ -416,7 +423,7 @@ fn asked_seeds() -> Option<u64> {
 
 /// The games played by each test.
 fn seeds() -> std::ops::Range<u64> {
-    0..asked_seeds().unwrap_or(4)
+    0..asked_seeds().unwrap_or(8)
 }
 
 #[test]

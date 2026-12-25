@@ -33,7 +33,7 @@ pub mod tactics;
 pub(crate) mod testing;
 
 use base::msg::{CommandOwner, Commands, Feedback, Kick, Manual, RobotCommand, TickInfo, WorldFrame};
-use base::{Angle, MAX_ROBOTS, Record, RobotArray, RobotId, TeamColor, Timestamp, Vec2};
+use base::{Angle, Duration, MAX_ROBOTS, Record, RobotArray, RobotId, TeamColor, Timestamp, Vec2};
 use jobs::Jobs;
 use nav::{BallKeepOut, Request};
 use record::draw;
@@ -109,9 +109,19 @@ pub struct RobotMemory {
     pub tactic: Tactic,
     /// Where it was last told to face.
     pub facing: Option<Angle>,
-    /// Where the ball was when the robot came to it, while it stays there.
-    pub carries_from: Option<Vec2>,
+    /// While the ball is at the robot's hull.
+    pub carry: Option<Carry>,
     pub manual: manual::Memory,
+}
+
+/// How a robot has the ball.
+#[derive(Record, Clone, Copy, PartialEq, Debug)]
+#[repr(C)]
+pub struct Carry {
+    /// Where the ball was when the robot came to it.
+    pub from: Vec2,
+    /// Since when the robot gets away from it.
+    pub let_go_since: Option<Timestamp>,
 }
 
 impl State {
@@ -273,7 +283,7 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
             _ => {
                 memory.manual = manual::Memory::default();
                 play(&ctx, &know, &mut state.team, &me, assignment.roles[robot], memory, &mut order);
-                let_the_ball_go(&ctx, &me, &mut memory.carries_from, &mut order);
+                let_the_ball_go(&ctx, &me, &mut memory.carry, &mut order);
                 if !ctx.game.may_touch_ball() {
                     order.kick = Kick::None;
                 }
@@ -394,23 +404,39 @@ fn stay_in_own_half(ctx: &Ctx<'_>, drive: &mut nav::Move) {
     }
 }
 
-/// The rules let a robot dribble the ball for 1 m. Shortly before that it brakes, whatever it
-/// was up to, and the ball rolls away from it.
-fn let_the_ball_go(ctx: &Ctx<'_>, me: &Me, carries_from: &mut Option<Vec2>, order: &mut Order) {
+/// The rules let a robot dribble the ball for 1 m. Shortly before that it backs off, whatever it
+/// was up to, and the ball rolls away from it. A kick that it was about to make gets rid of the
+/// ball too, so that stays.
+fn let_the_ball_go(ctx: &Ctx<'_>, me: &Me, carry: &mut Option<Carry>, order: &mut Order) {
     /// The rest is for the way it takes until the ball is free, mm.
     const FAR_ENOUGH: f32 = 600.0;
     /// What vision is off by, mm, and how far the ball is behind while it is pushed.
     const ROOM: f32 = 30.0;
+    /// Where to back off to, from where the robot is, mm.
+    const BACK: f32 = 200.0;
+    /// A robot that is still at the ball after this long cannot get away from it. It goes on with
+    /// what it does, rather than stand there for good.
+    const GIVE_UP: Duration = Duration::from_secs(1);
     // At a ball placement the robots carry the ball as far as they have to.
     if ctx.game != Game::Running || !at_ball(ctx, me.position, ROOM) {
-        *carries_from = None;
+        *carry = None;
         return;
     }
-    let from = *carries_from.get_or_insert(ctx.ball_pos());
-    if from.distance(ctx.ball_pos()) > FAR_ENOUGH {
-        order.brake(ctx.cfg.profiles.normal.accel);
-        order.dribbler = None;
+    let ball = ctx.ball_pos();
+    let Carry { from, let_go_since } = carry.get_or_insert(Carry { from: ball, let_go_since: None });
+    if let_go_since.is_none() && from.distance(ball) <= FAR_ENOUGH {
+        return;
     }
+    if ctx.now - *let_go_since.get_or_insert(ctx.now) > GIVE_UP {
+        *carry = None;
+        return;
+    }
+    let own_area = matches!(order.drive, Request::Move(drive) if drive.enter_own_penalty_area);
+    let away = (me.position - ball).normalize_or(-me.angle.to_vec());
+    let drive = order.go(me.position + away * BACK, ctx.cfg.profiles.normal);
+    drive.ball = BallKeepOut::Never;
+    drive.enter_own_penalty_area = own_area;
+    order.dribbler = None;
 }
 
 /// The command for one robot, with what the robot cannot do left out.

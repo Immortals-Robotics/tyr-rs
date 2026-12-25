@@ -108,7 +108,7 @@ written down in the test, so a change to them is noticed.
 - What Rust does: the physical obstacle is 60 mm larger than the ball, or as large as the
   keep-out the robot asked for if that is less. The same 200 kickoffs have one touch.
 - Test: `nav::obstacles::tests::the_ball_is_kept_as_far_as_the_rules_and_the_order_say`,
-  `tyr/tests/rules.rs::nobody_touches_the_ball_before_the_kickoff`
+  and with `TYR_SEEDS=100` `tyr/tests/rules.rs::nobody_touches_the_ball_before_the_kickoff`
 - Parity: only for a robot within the keep-out of a ball it may not touch.
 
 ### Slow game states speed slow robots up
@@ -145,10 +145,10 @@ written down in the test, so a change to them is noticed.
   times the braking time, and does nothing with the answer. The full stop was commented
   out on purpose in commit 2d78c4e, "Remove collisionImminent (Should be changed)". C++
   Tyr brakes.
-- What Rust does: has the brake, behind `brake.enabled`, which is on by default. A robot faster than `brake.above_speed` whose trajectory hits a
-  robot, the ball or a goal wall within the lookahead brakes at `brake.accel` (8000 mm/s²,
-  twice the normal profile, as the C# intends). `no_brake` on a request switches it off for
-  that robot. At or below the threshold nothing is checked; C# would check a lookahead of
+- What Rust does: has the brake, behind `brake.enabled`, which is on by default. A robot
+  faster than `brake.above_speed` whose trajectory hits a robot, the ball or a goal wall
+  within the lookahead brakes at `brake.accel` (8000 mm/s², twice the normal profile, as the
+  C# intends). `no_brake` on a request switches it off for that robot. At or below the threshold nothing is checked; C# would check a lookahead of
   zero there, which is hit only by a robot already inside an obstacle.
 - Test: `nav::tick::a_robot_about_to_hit_another_brakes_hard`,
   `nav::tick::the_brake_takes_the_speed_out_of_a_crash` (`tests/tick.rs`)
