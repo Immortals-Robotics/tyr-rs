@@ -10,7 +10,7 @@ use record::{Color, draw, log, plot};
 
 use crate::Config;
 use crate::ball::{self, BallTracker, MAX_BALL_TRACKERS, RawBall};
-use crate::clock::ClockOffset;
+use crate::clock::{Beat, ClockOffset};
 use crate::collision::Obstacle;
 use crate::kick::detect::History;
 use crate::kick::{KickFit, Robots};
@@ -42,6 +42,7 @@ pub struct Camera {
     /// As the camera sends it.
     pub id: u32,
     clock: ClockOffset,
+    beat: Beat,
     /// Whether a frame has been taken, so that the fields below mean something.
     started: bool,
     /// Number of the newest frame taken.
@@ -116,7 +117,11 @@ impl Camera {
         } else {
             self.clock = ClockOffset::new(frame.sent, frame.arrival);
         }
-        let time = self.clock.to_stack(frame.captured);
+        let captured = match cfg.clock.regular_frames {
+            true => self.beat.on_frame(frame.captured),
+            false => frame.captured,
+        };
+        let time = self.clock.to_stack(captured);
         if self.started && time <= self.time {
             // The sender's clock was set back, or the first packets were slow ones. The clock
             // estimate finds the new offset; until then the trackers keep the time they have.

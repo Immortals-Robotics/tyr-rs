@@ -21,7 +21,7 @@
 // A tool, not the module: it reads files and the clock.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types, clippy::disallowed_macros)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
@@ -45,6 +45,9 @@ const TOO_FAST: f32 = 8000.0;
 const TOO_HIGH: f32 = 3000.0;
 /// A robot that is there for less than this has flickered.
 const FLICKER: f64 = 0.3;
+/// A clip begins with the capture times of this many frames of each camera from before it:
+/// what vision needs to find the rate of the camera, which takes it a second or two.
+const CLIP_LEAD: usize = 160;
 /// A clip keeps the robots this close to a ball detection, mm.
 const CLIP_ROBOTS: f32 = 1200.0;
 
@@ -115,6 +118,8 @@ struct Clip {
     arrival: Timestamp,
     /// The tracker's own time of its newest frame written, to leave out the repeats.
     reference: f64,
+    /// The cameras that have a frame in it.
+    cameras: Vec<u32>,
 }
 
 /// What vision published for one thing, to compare with the tracker later.
@@ -237,6 +242,8 @@ struct Stats {
     trace: Vec<String>,
     references: Vec<Reference>,
     clips: Vec<Clip>,
+    /// The capture times of each camera's newest frames, ns, for the lead of a clip.
+    captured: BTreeMap<u32, VecDeque<i64>>,
     /// The tracker whose ball goes into the clips.
     clip_reference: Option<usize>,
     geometry_seen: Option<Geometry>,
@@ -328,6 +335,11 @@ impl Stats {
             }
         }
         camera.number = Some(frame.number);
+        let stamps = self.captured.entry(frame.camera).or_default();
+        stamps.push_back(frame.captured.as_nanos());
+        if stamps.len() > CLIP_LEAD + 1 {
+            stamps.pop_front();
+        }
         camera.robots += frame.robots.iter().map(|team| team.len() as u64).sum::<u64>();
         camera.balls += frame.balls.len() as u64;
         let balls = frame.balls.iter().map(|ball| ball.position).collect();
@@ -387,6 +399,15 @@ impl Stats {
                 }
             }
             let micros = |ns: i64| ns / 1000;
+            if !clip.cameras.contains(&frame.camera) {
+                clip.cameras.push(frame.camera);
+                let stamps =
+                    self.captured.get(&frame.camera).map(|stamps| stamps.iter()).into_iter().flatten();
+                let times: Vec<i64> = stamps.map(|stamp| micros(stamp - clip.captured)).collect();
+                let gaps: Vec<String> =
+                    times.windows(2).map(|pair| (pair[1] - pair[0]).to_string()).collect();
+                let _ = writeln!(out, "L {} {}", frame.camera, gaps.join(" "));
+            }
             let _ = writeln!(
                 out,
                 "F {} {} {} {} {}",

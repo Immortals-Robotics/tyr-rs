@@ -40,6 +40,28 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
 - Parity: Rust times are on the stack clock. Compare on one machine, where the two differ by a
   constant below a millisecond, and mask times.
 
+### A capture time is when the vision software got the image
+- Kind: bug
+- TyrSharp: `Vision/Camera.cs:87`; `Common/Time/DeltaTimeEstimator.cs` has the regression that
+  could have corrected it, used only to show the frame rate
+- What C# does: takes `t_capture` as the moment the image was taken. In the league logs of
+  RoboCup 2023 and 2026 most stamps are within half a millisecond of a fixed beat (73 Hz), and
+  several times a second one is about 9 ms late and the next few less so, while the vision
+  computer catches up. The balls in those frames are where the beat says, not where the stamp
+  says: a ball at 4 m/s is 36 mm off. Every velocity over such a frame is wrong, and a chip
+  seen by one camera, whose height is in a few centimetres of image, fits to 10 mm instead of
+  1 mm with a height that swings by half.
+- What Rust does: puts the capture times of a camera with a fixed rate back on its beat
+  (`vision::clock::Beat`): no later than any recent stamp plus the periods since. The period
+  comes from the promptest stamps of two seconds. A camera whose stamps do not lie on a line
+  keeps them, and `clock.regular_frames` turns it off.
+- Test: `vision::clock::tests::late_frames_are_put_back_on_the_beat`,
+  `an_image_left_out_is_not_a_late_frame`, `a_camera_without_a_beat_keeps_its_times`,
+  `a_new_rate_is_followed`, `a_silence_starts_the_beat_anew`,
+  `a_sender_clock_set_back_starts_the_beat_anew`
+- Parity: on a recording, frames stamped late differ by up to 9 ms in time; compare with
+  `clock.regular_frames` off
+
 ### A late packet is run as the newest frame
 - Kind: bug
 - TyrSharp: `Vision/Camera.cs:75`

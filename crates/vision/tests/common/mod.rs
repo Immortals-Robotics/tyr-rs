@@ -4,6 +4,8 @@
 // Each test binary uses its own part of this.
 #![allow(dead_code)]
 
+pub(crate) mod clip;
+
 use base::field::FieldGeometry;
 use base::geom::Rect;
 use base::msg::raw::{BallDetection, CameraCalibration, CameraFrame, Geometry, RobotDetection, SourceTime};
