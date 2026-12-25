@@ -462,6 +462,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
+name = "nav"
+version = "0.1.0"
+dependencies = [
+ "base",
+ "config",
+ "jobs",
+ "record",
+ "testkit",
+]
+
+[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -828,6 +839,18 @@ name = "smallvec"
 version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+
+[[package]]
+name = "soccer"
+version = "0.1.0"
+dependencies = [
+ "base",
+ "config",
+ "jobs",
+ "nav",
+ "record",
+ "testkit",
+]
 
 [[package]]
 name = "socket2"
