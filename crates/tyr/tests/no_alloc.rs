@@ -4,7 +4,7 @@ use base::RobotId;
 use base::ids::TeamColor;
 use base::msg::{Commands, Manual, ManualOrder, WorldFrame};
 use base::time::{Duration, Timestamp};
-use tyr::safety::{Sources, StopLatch, arbitrate, check_at_link};
+use tyr::safety::{SharedLatch, Sources, arbitrate, check_at_link};
 use tyr::shell_cfg::SafetyCfg;
 use tyr::sync::{Slot, queue};
 use tyr::ticker::Ticker;
@@ -23,7 +23,7 @@ fn a_tick_of_the_shell_does_not_allocate() {
     let mut manual = Manual::default();
     manual.orders.insert(RobotId::from_index(3), ManualOrder::Hold);
     let cfg = SafetyCfg::default();
-    let latch = StopLatch::default();
+    let shared_latch = SharedLatch::default();
 
     testkit::assert_no_alloc(|| {
         for _ in 0..10 {
@@ -32,6 +32,7 @@ fn a_tick_of_the_shell_does_not_allocate() {
             slot.publish(&WorldFrame { time: now, ..WorldFrame::default() });
             assert!(slot.read(&mut seen, &mut world));
             let ai = guard::run(|| Commands { time: now, ..Commands::default() }).ok();
+            let latch = shared_latch.get();
             let from = Sources {
                 team: TeamColor::Yellow,
                 now,

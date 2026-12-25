@@ -12,19 +12,20 @@
 //! 2. [`check_at_link`] runs just before the commands leave, on the thread that sends them.
 //!    It repeats the two rules that must hold even when the AI's thread hangs.
 //!
-//! One [`StopLatch`] serves the whole process, both teams included. Several threads change
-//! it, so keep it in a `Mutex` and change it with the lock held: a copy that is written back
-//! later could undo a stop.
+//! One [`SharedLatch`] serves the whole process, both teams included.
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use base::Record;
+use base::containers::FixedVec;
 use base::ids::{MAX_ROBOTS, RobotId, TeamColor};
 use base::msg::{CommandOwner, Commands, GameState, Manual, ManualOrder, RobotCommand, WorldFrame};
 use base::time::{Duration, Timestamp};
 
 use crate::shell_cfg::SafetyCfg;
 
-/// The emergency stop. While it is set every robot halts, whoever commands it, and only
-/// [`rearm`](Self::rearm) clears it.
+/// What the emergency stop is at one moment, for a tick and for the recording. While it is set
+/// every robot halts, whoever commands it. Only [`SharedLatch`] can change it.
 #[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct StopLatch {
@@ -53,46 +54,68 @@ impl StopLatch {
         self.stop.is_some()
     }
 
+    fn trip(&mut self, reason: StopReason, now: Timestamp) {
+        self.stop.get_or_insert(Stop { reason, time: now });
+    }
+}
+
+/// The emergency stop of the process, which any thread can set.
+///
+/// Every change happens under the lock, so none can undo a stop that another thread sets at
+/// the same time. A thread that panics does not take the emergency stop with it.
+///
+/// It is only in memory: a process that is started again starts with the stop clear, also
+/// after a crash. The driver decides what to do about that, for example set it again when the
+/// previous recording ended with it set.
+#[derive(Debug, Default)]
+pub struct SharedLatch(Mutex<StopLatch>);
+
+impl SharedLatch {
+    fn lock(&self) -> MutexGuard<'_, StopLatch> {
+        // Every change is one assignment, so a poisoned lock still guards a whole value.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn get(&self) -> StopLatch {
+        *self.lock()
+    }
+
     /// Stops everything. When it is stopped already the first reason and time stay, since
     /// they say what went wrong.
-    #[must_use]
-    pub fn trip(self, reason: StopReason, now: Timestamp) -> Self {
-        Self { stop: self.stop.or(Some(Stop { reason, time: now })) }
+    pub fn trip(&self, reason: StopReason, now: Timestamp) {
+        self.lock().trip(reason, now);
     }
 
     /// Lets the robots move again. Only for a person's explicit request.
-    #[must_use]
-    pub fn rearm(self) -> Self {
-        Self { stop: None }
+    pub fn rearm(&self) {
+        *self.lock() = StopLatch::default();
+    }
+
+    /// Counts a tick that panicked, and stops everything when that makes `panic_limit` of them
+    /// within `panic_window`.
+    ///
+    /// Only counting ticks in a row would miss a module that fails on every second tick, once
+    /// its fresh state has filled up, and the robots would twitch for ever.
+    pub fn tick_panicked(&self, panics: &mut PanicCount, now: Timestamp, cfg: &SafetyCfg) {
+        panics.total = panics.total.saturating_add(1);
+        panics.recent.retain(|&time| !is_stale(time, now, cfg.panic_window));
+        // Without room for it there are too many already.
+        let _ = panics.recent.push(now);
+        if panics.recent.len() >= (cfg.panic_limit as usize).min(MAX_PANIC_LIMIT) {
+            self.trip(StopReason::Panics, now);
+        }
     }
 }
+
+/// The highest [`SafetyCfg::panic_limit`].
+pub const MAX_PANIC_LIMIT: usize = 16;
 
 /// How often the ticks of one module have panicked.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PanicCount {
     pub total: u32,
-    /// Panics that followed each other within `panic_window`.
-    streak: u32,
-    last: Timestamp,
-}
-
-/// Counts a tick that panicked, and trips the latch when there were `panic_limit` of them,
-/// each within `panic_window` of the one before.
-///
-/// Only counting ticks in a row would miss a module that fails on every second tick, once
-/// its fresh state has filled up, and the robots would twitch for ever.
-#[must_use]
-pub fn tick_panicked(
-    latch: StopLatch,
-    panics: &mut PanicCount,
-    now: Timestamp,
-    cfg: &SafetyCfg,
-) -> StopLatch {
-    let continues = panics.streak > 0 && !is_stale(panics.last, now, cfg.panic_window);
-    panics.streak = if continues { panics.streak.saturating_add(1) } else { 1 };
-    panics.total = panics.total.saturating_add(1);
-    panics.last = now;
-    if panics.streak >= cfg.panic_limit { latch.trip(StopReason::Panics, now) } else { latch }
+    /// The times of those within the last `panic_window`.
+    recent: FixedVec<Timestamp, MAX_PANIC_LIMIT>,
 }
 
 /// What [`arbitrate`] decides from, for one team.
@@ -333,7 +356,7 @@ mod tests {
     fn a_stop_outlasts_every_input() {
         let mut scene = scene(GameState::Running);
         scene.cfg.manual_ignores_halt = true;
-        scene.latch = scene.latch.trip(StopReason::Operator, NOW);
+        scene.latch.trip(StopReason::Operator, NOW);
         for _ in 0..3 {
             assert_eq!(scene.causes(), [Some(HaltCause::Stopped); 3]);
             // Fresh input keeps coming, and says "move".
@@ -342,20 +365,59 @@ mod tests {
         }
         assert!(checked(&scene.sources(), &scene.cfg).commands.robots.iter().all(|(_, c)| c.halt));
 
-        scene.latch = scene.latch.rearm();
+        scene.latch = StopLatch::default();
         assert_eq!(scene.causes(), [None; 3]);
     }
 
     #[test]
     fn the_latch_keeps_its_first_reason() {
         let later = NOW + Duration::from_secs(1);
-        let latch = StopLatch::default().trip(StopReason::Panics, NOW).trip(StopReason::Operator, later);
-        assert_eq!(latch.stop, Some(Stop { reason: StopReason::Panics, time: NOW }));
-        assert!(!latch.rearm().is_set());
-        assert_eq!(
-            latch.rearm().trip(StopReason::Operator, later).stop,
-            Some(Stop { reason: StopReason::Operator, time: later })
-        );
+        let latch = SharedLatch::default();
+        assert!(!latch.get().is_set());
+        latch.trip(StopReason::Panics, NOW);
+        latch.trip(StopReason::Operator, later);
+        assert_eq!(latch.get().stop, Some(Stop { reason: StopReason::Panics, time: NOW }));
+        latch.rearm();
+        assert!(!latch.get().is_set());
+        latch.trip(StopReason::Operator, later);
+        assert_eq!(latch.get().stop, Some(Stop { reason: StopReason::Operator, time: later }));
+    }
+
+    /// Prevents: the operator presses stop while a tick panics, the panicking thread writes
+    /// back the latch as it was before, and the robots drive on.
+    #[test]
+    fn a_panic_at_the_same_time_does_not_undo_a_stop() {
+        let cfg = SafetyCfg::default();
+        let latch = SharedLatch::default();
+        let start = std::sync::Barrier::new(2);
+        for round in 0..2000 {
+            latch.rearm();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    latch.tick_panicked(&mut PanicCount::default(), NOW, &cfg);
+                });
+                start.wait();
+                latch.trip(StopReason::Operator, NOW);
+            });
+            assert!(latch.get().is_set(), "round {round}");
+        }
+    }
+
+    /// Prevents: after a panic under the lock, every thread that asks for the stop panics too,
+    /// the one that feeds the robots included.
+    #[test]
+    fn the_latch_works_after_a_panic_under_its_lock() {
+        let latch = SharedLatch::default();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = latch.0.lock();
+            panic!("expected by this test");
+        }));
+        assert!(panicked.is_err() && latch.0.is_poisoned());
+        latch.trip(StopReason::Operator, NOW);
+        assert!(latch.get().is_set());
+        latch.rearm();
+        assert!(!latch.get().is_set());
     }
 
     /// TyrSharp: manual mode returned before the plays ran, and the halt is a play. The bench
@@ -477,7 +539,7 @@ mod tests {
             let (old_manual, old_world, old_ai) = (coin(), coin(), coin());
             scene.cfg.manual_ignores_halt = override_halt;
             if stopped {
-                scene.latch = scene.latch.trip(StopReason::Operator, NOW);
+                scene.latch.trip(StopReason::Operator, NOW);
             }
             if old_manual {
                 scene.manual.time = after(scene.cfg.manual_timeout);
@@ -509,7 +571,8 @@ mod tests {
         assert_eq!(check_at_link(&commands, latch, limit, cfg), commands);
         let late = limit + Duration::from_nanos(1);
         assert_eq!(check_at_link(&commands, latch, late, cfg), halt_all(TEAM, late));
-        let stopped = latch.trip(StopReason::Operator, NOW);
+        let mut stopped = latch;
+        stopped.trip(StopReason::Operator, NOW);
         assert_eq!(check_at_link(&commands, stopped, NOW, cfg), halt_all(TEAM, NOW));
     }
 
@@ -526,25 +589,44 @@ mod tests {
     #[test]
     fn repeated_panics_trip_the_latch() {
         let cfg = SafetyCfg::default();
-        let latch = StopLatch::default();
+        let limit = cfg.panic_limit as i64;
         let tick = Duration::from_millis(10);
-        // Every tick, and every second tick with a good one in between.
-        for spacing in [tick, tick * 2] {
+        // Every tick, every second tick, and one now and then for as long as a match lasts, when
+        // each panic costs the module its state.
+        for spacing in [tick, tick * 2, Duration::from_millis(2010), Duration::from_secs(14)] {
+            let latch = SharedLatch::default();
             let mut panics = PanicCount::default();
-            for n in 1..cfg.panic_limit {
-                assert!(!tick_panicked(latch, &mut panics, NOW + spacing * n as i64, &cfg).is_set());
+            for n in 1..limit {
+                latch.tick_panicked(&mut panics, NOW + spacing * n, &cfg);
+                assert!(!latch.get().is_set(), "{n} at {spacing}");
             }
-            let last = NOW + spacing * cfg.panic_limit as i64;
-            let tripped = tick_panicked(latch, &mut panics, last, &cfg);
-            assert_eq!(tripped.stop, Some(Stop { reason: StopReason::Panics, time: last }));
-            assert!(tick_panicked(latch, &mut panics, last + tick, &cfg).is_set(), "re-armed, not repaired");
+            let last = NOW + spacing * limit;
+            latch.tick_panicked(&mut panics, last, &cfg);
+            assert_eq!(latch.get().stop, Some(Stop { reason: StopReason::Panics, time: last }), "{spacing}");
+            latch.rearm();
+            latch.tick_panicked(&mut panics, last + tick, &cfg);
+            assert!(latch.get().is_set(), "re-armed, not repaired");
         }
-        // One now and then only halts for that tick.
-        let mut panics = PanicCount::default();
+        // Fewer than that only halt for their tick.
+        let (latch, mut panics) = (SharedLatch::default(), PanicCount::default());
         for n in 1..100 {
-            let now = NOW + (cfg.panic_window + tick) * n;
-            assert!(!tick_panicked(latch, &mut panics, now, &cfg).is_set());
+            latch.tick_panicked(&mut panics, NOW + (cfg.panic_window + tick) * n, &cfg);
+            assert!(!latch.get().is_set());
         }
         assert_eq!(panics.total, 99);
+    }
+
+    /// Prevents: a limit larger than what can be counted never stops anything.
+    #[test]
+    fn every_panic_limit_can_be_reached() {
+        for limit in [0, 1, MAX_PANIC_LIMIT as u32, u32::MAX] {
+            let cfg = SafetyCfg { panic_limit: limit, ..SafetyCfg::default() };
+            let (latch, mut panics) = (SharedLatch::default(), PanicCount::default());
+            for n in 1..=MAX_PANIC_LIMIT {
+                assert_eq!(latch.get().is_set(), n > limit.max(1) as usize, "{limit} after {}", n - 1);
+                latch.tick_panicked(&mut panics, NOW, &cfg);
+            }
+            assert!(latch.get().is_set(), "{limit}");
+        }
     }
 }

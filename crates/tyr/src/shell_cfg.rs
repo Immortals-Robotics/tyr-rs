@@ -9,6 +9,8 @@ use base::ids::TeamColor;
 use base::time::Duration;
 use config::{Change, Config, Shared, Store};
 
+use crate::safety::MAX_PANIC_LIMIT;
+
 /// The whole configuration: the shell and, in time, every module.
 ///
 /// It is plain data without heap memory, so a real-time thread can copy it.
@@ -73,15 +75,15 @@ pub struct SafetyCfg {
     /// tick periods
     #[config(default = Duration::from_millis(100), range = Duration::from_millis(50)..=Duration::from_secs(1))]
     pub commands_timeout: Duration,
-    /// Lets manual and bench control move robots while the referee says halt. For the lab
-    /// only. Without a referee they can move robots anyway
+    /// Lets manual and bench control move robots while the referee says halt, or went silent.
+    /// For the lab only. When no referee was heard since the start they can move robots anyway
     #[config(default = false, user)]
     pub manual_ignores_halt: bool,
-    /// So many panicking ticks, each soon after the one before, set the emergency stop
-    #[config(default = 3, range = 1..=100)]
+    /// So many panicking ticks of one module within `panic_window` set the emergency stop
+    #[config(default = 3, range = 1..=MAX_PANIC_LIMIT as u32)]
     pub panic_limit: u32,
-    /// Two panics further apart than this do not count together
-    #[config(default = Duration::from_secs(2), range = Duration::from_millis(100)..=Duration::from_secs(60))]
+    /// How long a panicking tick counts
+    #[config(default = Duration::from_secs(30), range = Duration::from_secs(1)..=Duration::from_secs(600))]
     pub panic_window: Duration,
     /// How long the halt command is repeated before the process ends
     #[config(default = Duration::from_millis(300), range = Duration::from_millis(50)..=Duration::from_secs(3))]
