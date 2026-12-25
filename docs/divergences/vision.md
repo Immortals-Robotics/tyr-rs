@@ -58,7 +58,9 @@ Contents: [the tick, cameras and time](#the-tick-cameras-and-time), [robots](#ro
 - Test: `vision::clock::tests::late_frames_are_put_back_on_the_beat`,
   `an_image_left_out_is_not_a_late_frame`, `a_camera_without_a_beat_keeps_its_times`,
   `a_new_rate_is_followed`, `a_silence_starts_the_beat_anew`,
-  `a_sender_clock_set_back_starts_the_beat_anew`
+  `a_sender_clock_set_back_starts_the_beat_anew`; on a chip of a real match,
+  `vision::clips::a_chip_seen_by_one_camera_has_its_height` and
+  `either_camera_alone_sees_the_same_chip`
 - Parity: on a recording, frames stamped late differ by up to 9 ms in time; compare with
   `clock.regular_frames` off
 
