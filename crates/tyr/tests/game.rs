@@ -3,15 +3,19 @@
 
 #![allow(clippy::unwrap_used)]
 
-use base::field::Division;
+use base::field::{Division, FieldGeometry};
 use base::ids::TeamColor;
 use base::msg::GameState;
 use base::time::Duration;
 use jobs::Jobs;
 use soccer::role::Role;
-use tyr::simdrive::{Event, RefereeOrder, Run, Scenario, events, hash, line_up, panics, start, step, truth};
+use tyr::simdrive::{
+    Event, RefereeOrder, Run, START, Scenario, events, hash, line_up, panics, start, step, truth,
+};
 
 const YELLOW: TeamColor = TeamColor::Yellow;
+
+const NORMAL_START: Duration = Duration::from_secs(6);
 
 fn kickoff(seed: u64) -> Scenario {
     Scenario {
@@ -22,7 +26,7 @@ fn kickoff(seed: u64) -> Scenario {
             (Duration::ZERO, RefereeOrder::Halt),
             (Duration::from_secs(1), RefereeOrder::Stop),
             (Duration::from_secs(3), RefereeOrder::Kickoff(YELLOW)),
-            (Duration::from_secs(6), RefereeOrder::NormalStart),
+            (NORMAL_START, RefereeOrder::NormalStart),
         ],
         duration: Duration::from_secs(20),
         ..Scenario::default()
@@ -61,7 +65,9 @@ struct Summary {
     fastest_in_halt: f32,
     /// How far all robots went together, mm.
     travelled: f32,
-    running: bool,
+    /// When it was first kicked after the normal start, and when the game was running, since the start.
+    kicked: Option<Duration>,
+    ran: Option<Duration>,
 }
 
 fn play(scenario: &Scenario) -> (Run, Summary) {
@@ -73,7 +79,8 @@ fn play(scenario: &Scenario) -> (Run, Summary) {
         collisions: 0,
         fastest_in_halt: 0.0,
         travelled: 0.0,
-        running: false,
+        kicked: None,
+        ran: None,
     };
     let mut touched = [0_u16; 2];
     let mut before = truth(&run);
@@ -85,6 +92,9 @@ fn play(scenario: &Scenario) -> (Run, Summary) {
                 Event::Touch { team, robot } => touched[team.index()] |= 1 << robot.index(),
                 Event::Kick { team, robot, .. } => {
                     summary.kicks[team.index()] += 1;
+                    if run.now - START > NORMAL_START {
+                        summary.kicked.get_or_insert(run.now - START);
+                    }
                     assert!(
                         touched[team.index()] & 1 << robot.index() != 0,
                         "{team} {robot} touched nothing"
@@ -106,7 +116,9 @@ fn play(scenario: &Scenario) -> (Run, Summary) {
                 }
             }
         }
-        summary.running |= run.headless.world.frame.referee.game == GameState::Running;
+        if run.headless.world.frame.referee.game == GameState::Running {
+            summary.ran.get_or_insert(run.now - START);
+        }
         before = now;
     }
     summary.hash = hash(&run);
@@ -119,7 +131,11 @@ fn both_teams_play_a_kickoff_against_the_simulator() {
     assert_eq!(panics(&run), 0, "{summary:?}");
     assert!(summary.fastest_in_halt < 50.0, "{summary:?}");
     assert!(summary.kicks[YELLOW.index()] > 0, "yellow never took its kickoff: {summary:?}");
-    assert!(summary.running, "the game never ran: {summary:?}");
+    // The real referee sees the ball move and the real vision the field, which is not the one that both
+    // start with.
+    let (Some(kicked), Some(ran)) = (summary.kicked, summary.ran) else { panic!("{summary:?}") };
+    assert!(ran > kicked && ran - kicked < Duration::from_millis(200), "{summary:?}");
+    assert_eq!(run.headless.world.frame.field.length, FieldGeometry::DIVISION_B.length);
     assert!(summary.travelled > 10_000.0, "{summary:?}");
 }
 

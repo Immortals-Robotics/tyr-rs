@@ -13,7 +13,10 @@ use std::time::Instant;
 
 use base::ids::{Module, TeamColor};
 use base::msg::shell::Operator;
-use base::msg::{BallModel, BallState, Commands, Facing, Feedback, GameState, Kick, Manual, ManualOrder};
+use base::msg::{
+    BallModel, BallState, Commands, Facing, Feedback, GameState, Kick, Manual, ManualOrder, RobotCommand,
+    RobotFeedback,
+};
 use base::time::Duration;
 use base::{Angle, Vec2};
 use jobs::Jobs;
@@ -22,7 +25,7 @@ use proto::referee::{Command, Point, Stage};
 use proto::vision::{GeometryData, GeometryFieldSize};
 use record::reader::{Body, Reader, StreamId};
 use record::schema::Value;
-use tyr::headless::{referee_packet, vision_packet};
+use tyr::headless::{Headless, referee_packet, vision_packet};
 use tyr::modules::{Ai, Modules, Referee, Vision};
 use tyr::pipeline::{
     Perception, Team, TeamInput, TeamOutput, World, perception_packet, perception_record, perception_step,
@@ -85,7 +88,7 @@ impl Game {
     }
 
     /// What arrives at `ms`: a camera, every second time another one with it, the field once a
-    /// second, and the game controller.
+    /// second, and the game controller. No camera sees all robots, though some are in both.
     fn packets(&self, ms: i64) -> Vec<(Source, Vec<u8>)> {
         let now = at(ms);
         let robots: Vec<_> = TeamColor::BOTH
@@ -94,7 +97,11 @@ impl Game {
             .map(|(team, (i, &(position, angle)))| (team, id(i), position, angle))
             .collect();
         let ball = [self.ball.position.truncate()];
-        let camera = |camera, number| vision_packet(camera, number as u32, now, &ball, &robots);
+        let camera = |camera, number| {
+            let sees = |id: usize| if camera == 0 { id < 7 } else { id >= 5 };
+            let robots: Vec<_> = robots.iter().filter(|robot| sees(robot.1.index())).copied().collect();
+            vision_packet(camera, number as u32, now, &ball, &robots)
+        };
         let mut first = camera(0, ms / STEP);
         if ms % 1000 == 0 {
             let field = GeometryFieldSize {
@@ -276,6 +283,52 @@ fn the_roles_can_be_read_without_their_type() {
         assert!(seen.contains(role), "no {role} in {seen:?}");
     }
     assert!(waiting > 100, "{waiting}");
+}
+
+/// The AI of yellow is off while the game runs, and a person has robot 1 take the ball, which is a metre
+/// ahead of it. Returns what the AI says in the end, not the arbiter, who halts everybody else anyway.
+/// `contact` is whether the robot reports that it has the ball already.
+fn capture_with_the_ai_off(contact: bool) -> [RobotCommand; 3] {
+    let mut h = Headless::new(&Cfg::default(), 1, Jobs::inline(), None, Modules::Real);
+    let robots: Vec<_> =
+        (0..3).map(|i| (YELLOW, id(i), Vec2::new(0.0, 1000.0 * i as f32), Angle::ZERO)).collect();
+    let mut operator = Operator { run: false, ..Operator::playing(YELLOW) };
+    operator.manual.orders.insert(id(1), ManualOrder::Capture);
+    let mut feedback = Feedback { team: YELLOW, ..Feedback::default() };
+    let mut last = None;
+    for ms in (0..200).step_by(10) {
+        let now = at(ms);
+        let frame = vision_packet(0, ms as u32 / 10, now, &[Vec2::new(1000.0, 1000.0)], &robots);
+        let referee = referee_packet(Command::ForceStart, Stage::NormalFirstHalf, 1, at(0), now);
+        h.feed(Source::Vision, now, &frame.encode_to_vec());
+        h.feed(Source::Referee, now, &referee.encode_to_vec());
+        h.perceive(now).unwrap();
+        operator.manual.time = now;
+        let report = RobotFeedback { time: now, ball_contact: contact, ..RobotFeedback::default() };
+        feedback.robots.insert(id(1), report);
+        let out = h.tick_team(YELLOW, now, &operator, &feedback);
+        assert_eq!(out.panic, None);
+        assert!(out.roles.is_some_and(|roles| roles.robots.is_empty()), "nobody plays: {:?}", out.roles);
+        last = out.commands;
+    }
+    let commands = last.unwrap().robots;
+    [0, 1, 2].map(|i| *commands.get(id(i)).unwrap())
+}
+
+/// Prevents: an AI that is switched off plays with the robots that nobody holds, and only the arbiter
+/// keeps them still.
+#[test]
+fn the_real_ai_that_is_off_moves_only_the_robots_that_are_held() {
+    let [before, held, after] = capture_with_the_ai_off(false);
+    assert!(held.velocity.x > 100.0, "{held:?}");
+    assert!(before.halt && after.halt, "{before:?} {after:?}");
+}
+
+/// Prevents: the real AI does not hear what the robots report.
+#[test]
+fn the_real_ai_knows_which_robot_has_the_ball() {
+    let [_, held, _] = capture_with_the_ai_off(true);
+    assert!(held.velocity.length() < 1.0, "it has the ball already: {held:?}");
 }
 
 /// How long the steps of perception and the ticks of the teams took.
