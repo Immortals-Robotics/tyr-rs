@@ -191,6 +191,9 @@ dependencies = [
 [[package]]
 name = "jobs"
 version = "0.1.0"
+dependencies = [
+ "testkit",
+]
 
 [[package]]
 name = "libc"

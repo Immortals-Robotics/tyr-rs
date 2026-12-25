@@ -8,5 +8,12 @@ publish.workspace = true
 
 [dependencies]
 
+[dev-dependencies]
+testkit.workspace = true
+
+[[bench]]
+name = "for_each"
+harness = false
+
 [lints]
 workspace = true
