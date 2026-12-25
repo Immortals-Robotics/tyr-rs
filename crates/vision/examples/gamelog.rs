@@ -262,7 +262,7 @@ fn run(path: &Path, division: Division, mut stats: Stats) -> Result<(String, Vec
                     match io::convert::geometry(wire, division) {
                         Ok(geometry) => {
                             stats.geometry += 1;
-                            stats.geometry_seen = Some(geometry);
+                            stats.see_geometry(&geometry);
                             let input = Input { geometry: Some(&geometry), detection: None };
                             vision::tick(&mut state, &input, &cfg, &mut world);
                         }
@@ -332,6 +332,21 @@ impl Stats {
         camera.balls += frame.balls.len() as u64;
         let balls = frame.balls.iter().map(|ball| ball.position).collect();
         self.raw.insert(frame.camera, (frame.arrival, balls));
+    }
+
+    /// Keeps the newest geometry, with the calibration of every camera seen so far: with one
+    /// vision process per camera, a packet has only its own.
+    fn see_geometry(&mut self, geometry: &Geometry) {
+        let mut merged = *geometry;
+        if let Some(before) = &self.geometry_seen {
+            for camera in &before.cameras {
+                if !merged.cameras.iter().any(|new| new.camera == camera.camera) {
+                    // More cameras than a geometry holds are not kept.
+                    let _ = merged.cameras.push(*camera);
+                }
+            }
+        }
+        self.geometry_seen = Some(merged);
     }
 
     /// Adds a camera frame to the clips it falls into.
@@ -716,6 +731,10 @@ impl Stats {
             2.0 * world.field.half_width(),
             self.geometry
         ));
+        for calibration in self.geometry_seen.iter().flat_map(|geometry| &geometry.cameras) {
+            let p = calibration.position;
+            line(format!("camera {} is at {:.0} {:.0} {:.0}", calibration.camera, p.x, p.y, p.z));
+        }
         for (id, camera) in &self.cameras {
             let span = camera.last - camera.first.unwrap_or(camera.last);
             let frames = camera.frames.max(1) as f64;
