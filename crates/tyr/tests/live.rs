@@ -11,6 +11,7 @@ mod robot;
 use std::collections::HashSet;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -626,7 +627,7 @@ fn a_value_that_is_set_takes_effect_and_is_recorded() {
 fn a_debug_site_can_be_switched() {
     let mut rig = Rig::start("live-sites", Setup { record: true, ..Setup::default() });
     let mut client = rig.client();
-    let dir = std::path::PathBuf::from(status(&mut client).session.as_str());
+    let dir = PathBuf::from(status(&mut client).session.as_str());
     // As the GUI does: it learns the sites from the recording while that is written.
     let mut reader = wait_for("a session", || Reader::open(&dir).ok());
     let ticks = StreamId::tick(Module::Soccer as u8, Some(YELLOW));
@@ -679,6 +680,15 @@ fn the_last_thing_the_robots_hear_is_a_halt() {
     assert_eq!(Reader::open(&dir).unwrap().state(), State::Closed);
 }
 
+/// Runs a session again and checks that everything is there and comes out the same.
+fn replays(dir: &Path) -> replay::Report {
+    let options = replay::Options { cfg: None, teams: None, record: None, created: Timestamp::ZERO };
+    let report = replay::run(dir, &options, Jobs::inline()).unwrap();
+    assert_eq!((report.mismatches, report.missing), (0, 0), "{report}");
+    assert!(report.passed(), "{report}");
+    report
+}
+
 /// What proves that the live driver feeds the pipeline in the way that replay assumes.
 #[test]
 fn a_run_replays_without_a_difference() {
@@ -715,10 +725,7 @@ fn a_run_replays_without_a_difference() {
 
     let (dir, stats) = rig.finish().session.unwrap();
     assert_eq!((stats.records_dropped, stats.records_too_large), (0, 0));
-    let options = replay::Options { cfg: None, teams: None, record: None, created: Timestamp::ZERO };
-    let report = replay::run(&dir, &options, Jobs::inline()).unwrap();
-    assert_eq!((report.mismatches, report.missing), (0, 0), "{report}");
-    assert!(report.passed(), "{report}");
+    let report = replays(&dir);
     assert!(report.panics >= 3 && report.team_ticks.iter().all(|&ticks| ticks > 50), "{report}");
 
     // The robots' reports came back into the ticks.
@@ -811,6 +818,7 @@ fn a_real_robot() {
         })
     };
     assert_eq!((battery(YELLOW), battery(BLUE)), (Some(BATTERY), None));
+    replays(&dir);
 }
 
 /// The same over multicast, as on a real field.
@@ -871,7 +879,7 @@ fn what_cannot_start_says_so() {
 /// in both places. `BLESS=1 cargo test -p tyr --test live` writes it again.
 #[test]
 fn the_projects_configuration_is_the_default() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/config.toml");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/config.toml");
     if std::env::var_os("BLESS").is_some() {
         fs::write(&path, documented()).unwrap();
     }
