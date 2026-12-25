@@ -15,7 +15,8 @@ use base::rng::Rng;
 use base::schema::to_bytes;
 use base::{Duration, Record, TeamColor, Timestamp};
 use io::control::{
-    Client, HANDSHAKE_LIMIT, MAX_CONNECTIONS, MAX_QUEUED_REPLIES, MAX_UNANSWERED, REQUESTS_PER_POLL, Server,
+    Arrived, Client, HANDSHAKE_LIMIT, MAX_CONNECTIONS, MAX_QUEUED_REPLIES, MAX_UNANSWERED, REQUESTS_PER_POLL,
+    Server,
 };
 use io::net::Error;
 use testkit::{assert_no_alloc, for_seeds};
@@ -52,6 +53,10 @@ fn answer(request: &Request) -> Reply {
     }
 }
 
+fn reply(_: Arrived, request: &Request) -> Reply {
+    answer(request)
+}
+
 fn hello(version: u32) -> Vec<u8> {
     [&b"TYRC"[..], &version.to_le_bytes()].concat()
 }
@@ -61,7 +66,7 @@ fn connect(server: &mut Server) -> Client {
     let port = server.local_port();
     let client = thread::spawn(move || Client::connect(port, LONG));
     wait_until(|| {
-        server.poll(NOW, answer);
+        server.poll(NOW, reply);
         client.is_finished()
     });
     client.join().unwrap().unwrap()
@@ -71,7 +76,7 @@ fn connect(server: &mut Server) -> Client {
 fn poll_for(server: &mut Server, count: usize) {
     let mut handled = 0;
     wait_until(|| {
-        handled += server.poll(NOW, answer);
+        handled += server.poll(NOW, reply);
         handled >= count
     });
     assert_eq!(handled, count);
@@ -133,7 +138,7 @@ fn greeted(server: &mut Server) -> Raw {
 fn accept(server: &mut Server, more: usize) {
     let want = server.connections() + more;
     wait_until(|| {
-        server.poll(NOW, answer);
+        server.poll(NOW, reply);
         server.connections() == want
     });
 }
@@ -149,7 +154,7 @@ fn every_request_is_answered() {
     let requests = [
         Request::Status,
         Request::Stop,
-        Request::Rearm,
+        Request::Rearm { stop: Timestamp::from_nanos(3) },
         Request::Manual { manual: Manual { team: TeamColor::Blue, ..Manual::default() } },
         Request::Team { team: TeamColor::Blue, run: true },
         Request::ConfigSet { path, value },
@@ -167,12 +172,14 @@ fn every_request_is_answered() {
     let asking = thread::spawn(move || requests.map(|request| client.request(&request, LONG).unwrap()));
     let mut seen = Vec::new();
     wait_until(|| {
-        server.poll(NOW, |request| {
+        server.poll(NOW, |_, request| {
             seen.push(*request);
             answer(request)
         });
         asking.is_finished()
     });
+    // A stop comes once ahead of its turn.
+    seen.dedup();
     assert_eq!(seen, requests);
     assert_eq!(asking.join().unwrap(), requests.map(|request| answer(&request)));
 }
@@ -206,7 +213,7 @@ fn a_request_after_sends_gets_its_own_reply() {
         reply
     });
     wait_until(|| {
-        server.poll(NOW, answer);
+        server.poll(NOW, reply);
         asking.is_finished()
     });
     assert_eq!(asking.join().unwrap(), refused("3"));
@@ -222,7 +229,7 @@ fn a_client_with_the_wrong_magic_or_version_is_closed() {
         // Before the close, so that the client can say which versions met.
         raw.expect(&hello(VERSION));
         wait_until(|| {
-            assert_eq!(server.poll(NOW, answer), 0);
+            assert_eq!(server.poll(NOW, reply), 0);
             server.connections() == 0
         });
         raw.expect_end();
@@ -260,14 +267,14 @@ fn a_stalled_handshake_is_dropped_and_an_idle_client_is_not() {
     let mut stalled = Raw::connect(&server);
     stalled.say(&hello(VERSION)[..5]);
     accept(&mut server, 1);
-    server.poll(NOW + HANDSHAKE_LIMIT, answer);
+    server.poll(NOW + HANDSHAKE_LIMIT, reply);
     assert_eq!(server.connections(), 2);
-    server.poll(NOW + HANDSHAKE_LIMIT + Duration::from_nanos(1), answer);
+    server.poll(NOW + HANDSHAKE_LIMIT + Duration::from_nanos(1), reply);
     assert_eq!(server.connections(), 1);
     stalled.expect(&hello(VERSION));
     stalled.expect_end();
 
-    server.poll(NOW + Duration::from_secs(3600), answer);
+    server.poll(NOW + Duration::from_secs(3600), reply);
     client.send(&site(1)).unwrap();
     poll_for(&mut server, 1);
     assert_eq!(collect(&mut client, 1), [refused("1")]);
@@ -284,7 +291,7 @@ fn a_connection_that_ends_inside_a_frame_handles_only_whole_ones() {
     raw.expect(&to_bytes(&Reply::Done));
     drop(raw);
     wait_until(|| {
-        assert_eq!(server.poll(NOW, answer), 0);
+        assert_eq!(server.poll(NOW, reply), 0);
         server.connections() == 0
     });
 }
@@ -324,7 +331,7 @@ fn a_client_that_does_not_read_is_dropped() {
                 Err(_) => break,
             }
         }
-        handled += server.poll(NOW, answer);
+        handled += server.poll(NOW, reply);
     }
     assert!(handled > MAX_QUEUED_REPLIES, "{handled}");
     // The other client did not notice.
@@ -340,19 +347,112 @@ fn a_flood_does_not_starve_the_others() {
     let mut good = connect(&mut server);
     let sent = 2 * REQUESTS_PER_POLL + 5;
     for _ in 0..sent {
-        flood.send(&Request::Rearm).unwrap();
+        flood.send(&site(1)).unwrap();
     }
     good.send(&Request::Stop).unwrap();
     // Let everything arrive.
     thread::sleep(std::time::Duration::from_millis(50));
     let mut stops = 0;
-    let first = server.poll(NOW, |request| {
+    let first = server.poll(NOW, |_, request| {
         stops += usize::from(*request == Request::Stop);
         Reply::Done
     });
-    assert_eq!(stops, 1);
+    assert!(stops >= 1);
     assert!(first <= REQUESTS_PER_POLL + 1, "{first}");
     poll_for(&mut server, sent + 1 - first);
+}
+
+/// Prevents: a stop waits until the files are written that others asked for before.
+#[test]
+fn a_stop_is_handled_before_everything_else() {
+    let mut server = Server::bind(0).unwrap();
+    let mut others = [connect(&mut server), connect(&mut server)];
+    let mut person = connect(&mut server);
+    for id in 0..MAX_UNANSWERED as u32 {
+        others.iter_mut().for_each(|client| client.send(&site(id)).unwrap());
+    }
+    // Behind more of its own than one poll handles.
+    for id in 0..20 {
+        person.send(&site(100 + id)).unwrap();
+    }
+    person.send(&Request::Stop).unwrap();
+    thread::sleep(std::time::Duration::from_millis(50));
+
+    let mut seen = Vec::new();
+    let handled = server.poll(NOW, |_, request| {
+        seen.push(*request);
+        // Not the reply that the client gets, which would come too early.
+        if seen.len() == 1 { refused("early") } else { answer(request) }
+    });
+    assert_eq!(seen[0], Request::Stop);
+    assert_eq!((handled, seen.len()), (3 * REQUESTS_PER_POLL, 3 * REQUESTS_PER_POLL + 1));
+    poll_for(&mut server, 2 * MAX_UNANSWERED + 21 - handled);
+    let want: Vec<Reply> = (0..20).map(|id| answer(&site(100 + id))).chain([Reply::Done]).collect();
+    assert_eq!(collect(&mut person, 21), want, "in the order of the requests");
+}
+
+/// Prevents: orders by hand that waited while the stack hung are taken for new when it comes back,
+/// and a robot drives on although its GUI has died.
+#[test]
+fn a_request_is_as_old_as_the_last_time_nothing_waited() {
+    let at = |ms| NOW + Duration::from_millis(ms);
+    let settle = || thread::sleep(std::time::Duration::from_millis(50));
+    let mut server = Server::bind(0).unwrap();
+    let mut clients = [connect(&mut server), connect(&mut server)];
+    let mut poll = |ms: i64| {
+        let mut seen = Vec::new();
+        server.poll(at(ms), |arrived, request| {
+            let Request::Site { id, .. } = request else { panic!("{request:?}") };
+            seen.push((arrived.connection, *id, arrived.time));
+            Reply::Done
+        });
+        seen
+    };
+    assert_eq!(poll(100), []);
+    clients[0].send(&site(1)).unwrap();
+    settle();
+    let first = poll(105);
+    let number = first[0].0;
+    assert_eq!(first, [(number, 1, at(100))], "one poll ago at the most");
+
+    // The stack hangs for three seconds.
+    for id in 0..40 {
+        clients[0].send(&site(id)).unwrap();
+    }
+    clients[1].send(&site(7)).unwrap();
+    settle();
+    let mut late = poll(3105);
+    let other = late.pop().unwrap();
+    assert!(other.0 != number && other.1 == 7 && other.2 == at(105), "{other:?}");
+    // What stays in the inbox does not get younger there, nor does what comes behind it.
+    clients[0].send(&site(40)).unwrap();
+    settle();
+    late.extend(poll(3110));
+    late.extend(poll(3115));
+    assert_eq!(late, (0..41).map(|id| (number, id, at(105))).collect::<Vec<_>>());
+
+    clients[0].send(&site(9)).unwrap();
+    settle();
+    assert_eq!(poll(3120), [(number, 9, at(3115))], "as before");
+}
+
+/// A peer can send before it is accepted, and wait there for as long as the stack hangs.
+#[test]
+fn a_connection_that_waited_to_be_accepted_brings_nothing_new() {
+    let at = |ms| NOW + Duration::from_millis(ms);
+    let mut server = Server::bind(0).unwrap();
+    server.poll(at(10), reply);
+    let mut raw = Raw::connect(&server);
+    raw.say(&hello(VERSION));
+    raw.say(&to_bytes(&site(1)));
+    thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(server.poll(at(3000), reply), 0, "only accepted");
+    let mut times = Vec::new();
+    server.poll(at(3005), |arrived, request| {
+        times.push(arrived.time);
+        answer(request)
+    });
+    assert_eq!(times, [at(10)]);
 }
 
 #[test]
@@ -363,7 +463,7 @@ fn connections_are_limited_and_a_free_place_is_used_again() {
     let port = server.local_port();
     let refused = thread::spawn(move || Client::connect(port, LONG));
     wait_until(|| {
-        server.poll(NOW, answer);
+        server.poll(NOW, reply);
         refused.is_finished()
     });
     assert_eq!(server.connections(), MAX_CONNECTIONS);
@@ -373,7 +473,7 @@ fn connections_are_limited_and_a_free_place_is_used_again() {
 
     drop(clients.pop());
     wait_until(|| {
-        server.poll(NOW, answer);
+        server.poll(NOW, reply);
         server.connections() < MAX_CONNECTIONS
     });
     let mut last = connect(&mut server);
@@ -424,7 +524,7 @@ fn a_stack_that_hangs_gets_no_backlog() {
     });
     let mut seen = Vec::new();
     wait_until(|| {
-        server.poll(NOW, |request| {
+        server.poll(NOW, |_, request| {
             seen.push(*request);
             answer(request)
         });
@@ -458,10 +558,10 @@ fn a_client_that_leaves_takes_its_requests_along() {
         raw.say(&to_bytes(&site(id)));
     }
     thread::sleep(std::time::Duration::from_millis(50));
-    assert_eq!(server.poll(NOW, answer), REQUESTS_PER_POLL);
+    assert_eq!(server.poll(NOW, reply), REQUESTS_PER_POLL);
     drop(raw);
     thread::sleep(std::time::Duration::from_millis(50));
-    assert_eq!(server.poll(NOW, answer), 0);
+    assert_eq!(server.poll(NOW, reply), 0);
     assert_eq!(server.connections(), 0);
 }
 
@@ -469,7 +569,7 @@ fn a_client_that_leaves_takes_its_requests_along() {
 fn an_open_connection_does_not_use_the_heap() {
     let mut server = Server::bind(0).unwrap();
     let mut client = connect(&mut server);
-    let done = |_: &Request| Reply::Done;
+    let done = |_: Arrived, _: &Request| Reply::Done;
     assert_no_alloc(|| {
         for _ in 0..10 {
             assert_eq!(server.poll(NOW, done), 0);
@@ -506,7 +606,7 @@ fn frames_may_arrive_in_any_pieces() {
             stream.extend(to_bytes(&site(id)));
         }
         let mut seen = Vec::new();
-        let mut handle = |request: &Request| {
+        let mut handle = |_: Arrived, request: &Request| {
             seen.push(*request);
             answer(request)
         };

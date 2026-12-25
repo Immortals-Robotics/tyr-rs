@@ -16,7 +16,7 @@ use proto::referee::{Command, Stage};
 use record::recorder::{Recorder, Stats};
 use record::store::SegmentSize;
 use tyr::headless::{Headless, referee_packet, vision_packet};
-use tyr::modules::PANIC_CAMERA;
+use tyr::modules::{PANIC_CAMERA, PANIC_COUNTER};
 use tyr::safety::{Stop, StopLatch, StopReason};
 use tyr::shell_cfg::Cfg;
 use tyr::streams::{HEADLESS_ROOM, Operator, Source};
@@ -91,7 +91,7 @@ pub fn detections(ms: i64) -> Vec<(TeamColor, RobotId, Vec2, Angle)> {
 
 /// Two cameras, a referee with a script, two teams that are each switched off for a while, a person who
 /// takes a robot, presses the stop and arms it again, two changes of the configuration, packets that make no sense, and one
-/// panic each in perception and in an AI.
+/// panic each in vision, in the referee and in an AI.
 pub fn play(h: &mut Headless) {
     guard::install_hook();
     let mut feedback = TeamColor::BOTH.map(|team| Feedback { team, ..Feedback::default() });
@@ -121,7 +121,7 @@ pub fn play(h: &mut Headless) {
             h.feed(Source::Referee, now, b"");
         }
         let panicked = h.perceive(now).is_err();
-        assert_eq!(panicked, ms == 5700);
+        assert_eq!(panicked, ms == 5600 || ms == 5700);
 
         if ms % 10 == 0 {
             for team in TeamColor::BOTH {
@@ -147,6 +147,7 @@ fn referee_at(ms: i64) -> Option<Vec<u8>> {
         3000..4000 => (4, 3000, Command::ForceStart),
         // Long enough to count as lost.
         4000..5300 => return None,
+        5600 => (PANIC_COUNTER, 5600, Command::Halt),
         _ => (5, 5300, Command::ForceStart),
     };
     let mut packet = referee_packet(command, Stage::NormalFirstHalf, counter, at(since), at(ms));

@@ -3,20 +3,22 @@
 //! **A session of ours** is repeated tick by tick, as its tick records say: the same packets in
 //! the same steps, the same times, the configuration of the same version, and for a team the
 //! same world, orders and feedback. The world is the one that replay itself made, so a fault in
-//! perception shows in everything after it. All outputs are compared with the recorded ones,
+//! perception shows in everything after it. The order of the ticks follows from the worlds that
+//! the teams used and not from the time: a thread can stall between the start of its tick and the
+//! moment it takes the newest world, for any number of steps of perception. All outputs are compared with the recorded ones,
 //! byte for byte, and any difference means that the code changed or is not deterministic.
 //!
 //! **A league log** has only packets. Perception steps once for each, and the teams tick at the
 //! configured rate in the log's time, as if nobody touched anything. There is nothing to compare
 //! with; it is a way to look at a match, and to try code on it.
 //!
-//! Either can be recorded to a new session.
+//! Either can be recorded to a new session. The replay of a session keeps its times, so what is new in
+//! there are the outputs and the debug items, and not how long a tick took.
 //!
 //! A recording can have gaps (the recorder fell behind), end early (the process died) or be
 //! damaged. Replay does what is left of it and reports what was missing. The ticks after a gap
 //! ran with state that replay cannot have, so expect them to differ.
 
-use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -32,7 +34,7 @@ use record::reader::{Body, Entry, Message, Reader, State, StreamId};
 use record::recorder::{Recorder, Stats};
 use record::store::{self, ConfigPart, SegmentSize, TickRecord};
 
-use crate::headless::Headless;
+use crate::headless::{Headless, Moments};
 use crate::pipeline::{PacketCounts, World};
 use crate::safety::Arbitrated;
 use crate::session;
@@ -90,7 +92,8 @@ pub struct Place {
     pub module: Module,
     pub team: Option<TeamColor>,
     pub tick: u64,
-    pub time: Timestamp,
+    /// `None` when the tick itself is missing, and with it its time.
+    pub time: Option<Timestamp>,
 }
 
 impl fmt::Display for Place {
@@ -99,7 +102,8 @@ impl fmt::Display for Place {
         if let Some(team) = self.team {
             write!(f, "{team} ")?;
         }
-        write!(f, "tick {} at {}", self.tick, self.time)
+        write!(f, "tick {}", self.tick)?;
+        self.time.map_or(Ok(()), |time| write!(f, " at {time}"))
     }
 }
 
@@ -118,8 +122,15 @@ pub struct Report {
     pub first_missing: Option<Place>,
     /// Rows of the session that make no sense.
     pub corrupt: u64,
-    /// Replayed ticks that panicked. When the original did too, that is no mismatch.
+    /// Replayed ticks that panicked.
     pub panics: u64,
+    /// Ticks of a module that panicked in the original and not here, as after the bug was fixed.
+    /// What they made has nothing to be compared with, and is neither a mismatch nor missing.
+    pub panics_gone: u64,
+    pub first_panic_gone: Option<Place>,
+    /// The other way round.
+    pub panics_new: u64,
+    pub first_panic_new: Option<Place>,
     pub packets: PacketCounts,
     /// Messages of a league log in a protocol that the stack does not use.
     pub skipped: u64,
@@ -133,6 +144,8 @@ pub struct Report {
     pub hash: u64,
     /// The new session.
     pub recorded: Option<(PathBuf, Stats)>,
+    /// Why that one ended early. The replay itself is complete all the same.
+    pub record_error: Option<String>,
 }
 
 impl Report {
@@ -142,6 +155,8 @@ impl Report {
         self.compared > 0
             && self.mismatches == 0
             && self.missing == 0
+            && self.panics_gone == 0
+            && self.panics_new == 0
             && self.corrupt == 0
             && self.damage.is_none()
     }
@@ -158,7 +173,18 @@ impl Report {
         self.first_mismatch.get_or_insert(place);
     }
 
-    /// Compares an output with the recorded one. `None` is no output, as from a panic.
+    /// Compares whether a tick panicked. When it did only once, what it made is there only once.
+    fn compare_panic(&mut self, recorded: bool, replayed: bool, place: Place) {
+        let (count, first) = match (recorded, replayed) {
+            (true, false) => (&mut self.panics_gone, &mut self.first_panic_gone),
+            (false, true) => (&mut self.panics_new, &mut self.first_panic_new),
+            _ => return,
+        };
+        *count += 1;
+        first.get_or_insert(place);
+    }
+
+    /// Compares an output with the recorded one. `None` is no output.
     fn compare<T: Record>(&mut self, recorded: Option<Message<'_>>, replayed: Option<&T>, place: Place) {
         match (recorded, replayed) {
             (None, None) => {}
@@ -209,11 +235,28 @@ impl fmt::Display for Report {
         if let Some(place) = &self.first_missing {
             writeln!(f, "{} records are missing, the first is the {place}", self.missing)?;
         }
+        if let Some(place) = &self.first_panic_gone {
+            let count = self.panics_gone;
+            writeln!(
+                f,
+                "{count} ticks panicked in the original and not in the replay, the first is the {place}"
+            )?;
+        }
+        if let Some(place) = &self.first_panic_new {
+            let count = self.panics_new;
+            writeln!(
+                f,
+                "{count} ticks panicked in the replay and not in the original, the first is the {place}"
+            )?;
+        }
         if let Some((dir, stats)) = &self.recorded {
             writeln!(f, "recorded to {}", dir.display())?;
             if *stats != (Stats { debug_dropped: 0, records_dropped: 0, records_too_large: 0, ..*stats }) {
                 writeln!(f, "that recording is not complete: {stats:?}")?;
             }
+        }
+        if let Some(error) = &self.record_error {
+            writeln!(f, "that recording ended early: {error}")?;
         }
         writeln!(f, "output hash {:016x}", self.hash)?;
         match &self.first_mismatch {
@@ -257,15 +300,14 @@ impl Run {
         })
     }
 
-    fn finish(self, report: &mut Report) -> Result<(), Error> {
+    fn finish(self, report: &mut Report) {
         report.packets = self.headless.perception.counts;
         report.hash = self.headless.hash();
         if let Some((dir, recorder)) = self.recorder {
             let (stats, result) = recorder.stop();
-            result?;
             report.recorded = Some((dir, stats));
+            report.record_error = result.err().map(|error| error.to_string());
         }
-        Ok(())
     }
 }
 
@@ -294,7 +336,7 @@ impl<'r> Ticks<'r> {
             Body::Tick(tick) => Some(tick.record),
             _ => None,
         })?;
-        let first_lost = Place { tick: self.expected, ..self.place("tick", &tick) };
+        let first_lost = Place { tick: self.expected, time: None, ..self.place("tick", &tick) };
         report.miss(tick.index.saturating_sub(self.expected), first_lost);
         self.expected = tick.index.saturating_add(1);
         Some(tick)
@@ -307,7 +349,19 @@ impl<'r> Ticks<'r> {
     }
 
     fn place(&self, what: &'static str, tick: &TickRecord) -> Place {
-        Place { what, module: self.module, team: self.team, tick: tick.index, time: tick.time }
+        Place { what, module: self.module, team: self.team, tick: tick.index, time: Some(tick.time) }
+    }
+}
+
+fn moments(tick: &TickRecord) -> Moments {
+    Moments { start: tick.start, end: tick.end, commands_sent: tick.commands_sent }
+}
+
+/// The record of one tick.
+fn tick_of(reader: &Reader, id: StreamId, index: u64) -> Option<TickRecord> {
+    match reader.get(reader.with_key(id, index)?).ok()?.body {
+        Body::Tick(tick) => Some(tick.record),
+        _ => None,
     }
 }
 
@@ -418,7 +472,7 @@ impl<'r> Configs<'r> {
 
     /// Puts `version` in force, or the one before it if that is missing. Returns whether it is
     /// there.
-    fn select(&mut self, version: u64, now: Timestamp, headless: &mut Headless) -> bool {
+    fn select(&mut self, version: u64, headless: &mut Headless) -> bool {
         if self.fixed.is_some() || self.selected == Some(version) {
             return true;
         }
@@ -426,24 +480,24 @@ impl<'r> Configs<'r> {
         let end = self.all.partition_point(|(recorded, _)| *recorded <= version);
         let found = self.all[..end].last().copied();
         headless.use_config(&found.unwrap_or_else(|| self.first()).1, version);
-        self.copy(version, now, headless);
+        self.copy(version, headless);
         found.is_some_and(|(recorded, _)| recorded == version)
     }
 
     /// Copies what was recorded up to `version` to the new session, which began with the first.
-    fn copy(&mut self, version: u64, now: Timestamp, headless: &mut Headless) {
+    fn copy(&mut self, version: u64, headless: &mut Headless) {
         let (first, _) = self.first();
         for (part, records) in [ConfigPart::Values, ConfigPart::Change].into_iter().zip(&mut self.not_copied)
         {
             while let Some((&number, rest)) = records.split_first() {
-                if let Ok(Entry { key, body: Body::Config(_, bytes), .. }) = self.reader.get(number) {
+                if let Ok(Entry { key, time, body: Body::Config(_, bytes), .. }) = self.reader.get(number) {
                     if key > version {
                         break;
                     }
                     if key > first
                         && let Some(rec) = headless.rec()
                     {
-                        rec.config(part, key, now, bytes);
+                        rec.config(part, key, time, bytes);
                     }
                 }
                 *records = rest;
@@ -451,10 +505,6 @@ impl<'r> Configs<'r> {
         }
     }
 }
-
-/// Perception and a team run at the same time, so a team can still use a world for a while after
-/// newer ones were made. This is far more than it ever does.
-const WORLDS: usize = 64;
 
 /// What is recorded of one team.
 struct TeamReplay<'r> {
@@ -484,7 +534,9 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
     let mut perception = Ticks::new(reader, Module::Vision, None, &mut report);
     let mut inputs = Inputs::new(reader);
     let recorded_worlds = Messages::new::<WorldFrame>(reader, Module::Vision, None);
-    let mut worlds: VecDeque<World> = VecDeque::with_capacity(WORLDS);
+    // The number that the newest step of perception gave its world in the recording. Replay has
+    // that world too, unless its own step panicked.
+    let mut made = None;
     let wanted = |team: &TeamColor| options.teams.is_none_or(|teams| teams.contains(*team));
     let mut teams: Vec<TeamReplay<'_>> = TeamColor::BOTH
         .into_iter()
@@ -504,29 +556,27 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
         .collect();
 
     loop {
-        // In the order in which they started. But a team that started first may have waited for a
-        // world that perception was still making, and then perception goes first.
+        // The team that needs the oldest world goes next, and perception goes on only until it has
+        // made that one. The worlds of a team never go back, so nobody needs an older one again.
         let next_team = teams
             .iter_mut()
-            .filter_map(|team| Some((team.ticks.next.as_ref()?.start, team)))
-            .min_by_key(|(start, _)| *start)
-            .map(|(_, team)| team);
-        let perceives = match (&perception.next, next_team.as_ref().and_then(|team| team.ticks.next.as_ref()))
-        {
+            .filter_map(|team| {
+                let tick = team.ticks.next.as_ref()?;
+                Some(((tick.world.unwrap_or(0), tick.start), team))
+            })
+            .min_by_key(|(order, _)| *order);
+        let perceives = match (&perception.next, &next_team) {
             (None, _) => false,
             (Some(_), None) => true,
-            (Some(step), Some(tick)) => {
-                let newest = worlds.back().map_or(0, |world| world.frame.id);
-                let waits = tick
-                    .world
-                    .is_some_and(|needed| needed > newest && step.world.is_none_or(|made| made <= needed));
-                step.start <= tick.start || waits
+            // A step that goes beyond the world means that the one that made it is missing.
+            (Some(step), Some(((needed, _), _))) => {
+                made.unwrap_or(0) < *needed && step.world.is_none_or(|next| next <= *needed)
             }
         };
         if perceives {
             let Some(tick) = perception.take(&mut report) else { break };
             let place = |what| perception.place(what, &tick);
-            let found = configs.select(tick.config_version, tick.start, &mut headless);
+            let found = configs.select(tick.config_version, &mut headless);
             report.miss(u64::from(!found), place("config"));
             let mut packets = 0;
             while let Some((source, entry)) = inputs.next(&tick.inputs) {
@@ -540,29 +590,29 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
 
             headless.perception.resume(&tick);
             report.perception_ticks += 1;
-            let world = headless.perceive(tick.time).ok().copied();
+            let world = headless.perceive_at(tick.time, &moments(&tick)).ok().copied();
             report.panics += u64::from(world.is_none());
-            let frame = world.as_ref().map(|world| &world.frame);
-            match tick.world {
-                Some(id) => match recorded_worlds.get(id) {
+            let [vision, referee] = headless.perception.panicked;
+            report.compare_panic(tick.panicked, vision, place("tick"));
+            let of_referee = Place { module: Module::Referee, ..place("tick") };
+            match tick_of(reader, StreamId::tick(Module::Referee as u8, None), tick.index) {
+                Some(tick) => report.compare_panic(tick.panicked, referee, of_referee),
+                None => report.miss(1, of_referee),
+            }
+            // Without a world in one of the two, a panic says why.
+            if let (Some(id), Some(world)) = (tick.world, &world) {
+                match recorded_worlds.get(id) {
                     None => report.miss(1, place("WorldFrame")),
-                    recorded => report.compare(recorded, frame, place("WorldFrame")),
-                },
-                None if frame.is_some() => report.mismatch(place("WorldFrame")),
-                None => {}
-            }
-            if let Some(world) = world {
-                if worlds.len() == WORLDS {
-                    worlds.pop_front();
+                    recorded => report.compare(recorded, Some(&world.frame), place("WorldFrame")),
                 }
-                worlds.push_back(world);
             }
+            made = tick.world.or(made);
         } else {
-            let Some(team) = next_team else { break };
+            let Some((_, team)) = next_team else { break };
             let Some(tick) = team.ticks.take(&mut report) else { break };
             let Some(color) = team.ticks.team else { break };
             let place = |what| team.ticks.place(what, &tick);
-            let found = configs.select(tick.config_version, tick.start, &mut headless);
+            let found = configs.select(tick.config_version, &mut headless);
             report.miss(u64::from(!found), place("config"));
 
             // The tick used the last of each range. An empty one says that it had none.
@@ -581,28 +631,70 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
             }
             let mut world = None;
             if let Some(id) = tick.world {
-                world = worlds.iter().rev().find(|world| world.frame.id == id).copied();
+                let published = tick.world_published;
+                world = Some(World { published, ..headless.world })
+                    .filter(|world| made == Some(id) && world.frame.id == id);
                 if world.is_none() {
-                    // The tick that made it is missing. The recorded one is as good.
-                    report.miss(1, place("world"));
+                    // The step that made it is missing, or panicked in the replay, which is
+                    // reported there. The recorded one is as good.
+                    report.miss(u64::from(made != Some(id)), place("world"));
                     world = recorded_worlds.read(id).map(|frame| World {
                         frame,
                         packet_arrival: tick.packet_arrival,
-                        published: tick.world_published,
+                        published,
                     });
                 }
             }
 
             headless.team(color).resume(&tick);
             report.team_ticks[color.index()] += 1;
-            let out = headless.tick_team_on(color, tick.time, world.as_ref(), &team.operator, &team.feedback);
+            let out = headless.tick_team_at(
+                color,
+                tick.time,
+                &moments(&tick),
+                world.as_ref(),
+                &team.operator,
+                &team.feedback,
+            );
             report.panics += u64::from(out.panic.is_some());
-            report.compare(team.commands.get(tick.index), out.commands.as_ref(), place("Commands"));
+            report.compare_panic(tick.panicked, out.panic.is_some(), place("tick"));
+            if tick.panicked == out.panic.is_some() {
+                report.compare(team.commands.get(tick.index), out.commands.as_ref(), place("Commands"));
+            }
             report.compare(team.arbitrated.get(tick.index), Some(&out.arbitrated), place("Arbitrated"));
         }
     }
-    Run { headless, recorder }.finish(&mut report)?;
+    Run { headless, recorder }.finish(&mut report);
     Ok(report)
+}
+
+/// When the teams tick.
+struct Rate {
+    /// `None` when time has run out: it saturates at its end, and the next tick is never later.
+    due: Option<Timestamp>,
+    period: Duration,
+}
+
+impl Rate {
+    /// The first tick is one period after `now`.
+    fn start(&mut self, now: Timestamp) {
+        self.due = Some(now + self.period).filter(|due| *due > now);
+    }
+
+    /// The next tick, if it is due by `until`.
+    fn next(&mut self, until: Timestamp) -> Option<Timestamp> {
+        let due = self.due.filter(|due| *due <= until)?;
+        self.start(due);
+        Some(due)
+    }
+
+    /// Leaves out the ticks up to `now`.
+    fn skip(&mut self, now: Timestamp) {
+        if let Some(due) = self.due.filter(|due| *due <= now) {
+            let since = Duration::from_nanos((now - due).as_nanos() % self.period.as_nanos());
+            self.start(now - since);
+        }
+    }
 }
 
 fn replay_log(path: &Path, options: &Options, jobs: Jobs) -> Result<Report, Error> {
@@ -619,7 +711,7 @@ fn replay_log(path: &Path, options: &Options, jobs: Jobs) -> Result<Report, Erro
     // Started by the first message, whose time it needs.
     let mut run: Option<Run> = None;
     let mut now = Timestamp::ZERO;
-    let mut due = Timestamp::ZERO;
+    let mut rate = Rate { due: None, period };
     loop {
         let message = match log.next() {
             Ok(Some(message)) => message,
@@ -638,7 +730,8 @@ fn replay_log(path: &Path, options: &Options, jobs: Jobs) -> Result<Report, Erro
             }
         };
         if let Some(jobs) = jobs.take() {
-            (now, due) = (message.time, message.time + period);
+            now = message.time;
+            rate.start(now);
             run = Some(Run::start(options, &cfg, 1, now, jobs)?);
         }
         let Some(Run { headless, .. }) = &mut run else { break };
@@ -646,26 +739,78 @@ fn replay_log(path: &Path, options: &Options, jobs: Jobs) -> Result<Report, Erro
         let quiet = now + QUIET;
         // Two loggers can disagree about the time, and a joined log can go back in it.
         now = now.max(message.time);
-        while due <= now.min(quiet) {
+        while let Some(due) = rate.next(now.min(quiet)) {
             for team in TeamColor::BOTH.into_iter().filter(|&team| teams.contains(team)) {
                 let feedback = Feedback { team, ..Feedback::default() };
                 let out = headless.tick_team(team, due, &Operator::playing(team), &feedback);
                 report.panics += u64::from(out.panic.is_some());
                 report.team_ticks[team.index()] += 1;
             }
-            due += period;
         }
-        if due <= now {
-            let periods = (now - due).as_nanos() / period.as_nanos() + 1;
-            due += Duration::from_nanos(period.as_nanos() * periods);
-        }
+        rate.skip(now);
 
         headless.feed(source, now, message.bytes);
         report.panics += u64::from(headless.perceive(now).is_err());
         report.perception_ticks += 1;
     }
     if let Some(run) = run {
-        run.finish(&mut report)?;
+        run.finish(&mut report);
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Prevents: near the end of time the next tick is always due, and replay never ends.
+    #[test]
+    fn a_rate_ends_with_time() {
+        let period = Duration::from_millis(10);
+        let ms = |ms| Timestamp::ZERO + Duration::from_millis(ms);
+        let mut rate = Rate { due: None, period };
+        assert_eq!(rate.next(Timestamp::MAX), None, "not started");
+        rate.start(ms(5));
+        let ticks: Vec<_> = std::iter::from_fn(|| rate.next(ms(35))).collect();
+        assert_eq!(ticks, [ms(15), ms(25), ms(35)]);
+        rate.skip(ms(40));
+        assert_eq!(rate.next(ms(45)), Some(ms(45)), "nothing to leave out");
+        rate.skip(ms(75));
+        assert_eq!((rate.next(ms(84)), rate.next(ms(85))), (None, Some(ms(85))), "it keeps the beat");
+
+        let start = Timestamp::MAX - Duration::from_millis(25);
+        rate.start(start);
+        let mut left = || std::iter::from_fn(|| rate.next(Timestamp::MAX)).take(10).count();
+        assert_eq!((left(), left()), (3, 0), "10 and 20 ms later, and once at the very end");
+        rate.start(start);
+        rate.skip(Timestamp::MAX);
+        assert!(std::iter::from_fn(|| rate.next(Timestamp::MAX)).take(10).count() <= 1);
+    }
+
+    /// Prevents: an hour of replay is lost because the disk is full.
+    #[test]
+    fn a_recording_that_fails_does_not_cost_the_report() {
+        let root = std::env::temp_dir().join(format!("tyr-replay-fails-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg = Cfg::default();
+        let zero = Timestamp::ZERO;
+        let size = SegmentSize { bytes: 2 << 20, rows: 64 };
+        let new = session::begin(&root, &cfg, 1, zero, zero, [HEADLESS_ROOM], size).unwrap();
+        // The next segment cannot be created over this one.
+        std::fs::write(new.dir.join("000001.seg"), b"in the way").unwrap();
+        let [rec] = new.producers;
+        let mut headless = Headless::new(&cfg, 1, Jobs::inline(), Some(rec));
+        for i in 0..100 {
+            headless.perceive(zero + Duration::from_millis(i)).unwrap();
+        }
+        let hash = headless.hash();
+        let mut report = Report { compared: 7, ..Report::default() };
+        Run { headless, recorder: Some((new.dir, new.recorder)) }.finish(&mut report);
+        assert_eq!((report.compared, report.hash), (7, hash));
+        assert!(
+            report.record_error.is_some() && report.recorded.as_ref().is_some_and(|(_, stats)| stats.failed)
+        );
+        assert!(report.to_string().contains("that recording ended early"), "{report}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

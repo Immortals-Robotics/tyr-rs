@@ -8,14 +8,14 @@
 //!
 //! There are two places in the driver for this:
 //!
-//! 1. [`arbitrate`] picks one source for each robot. Call it right after the AI's tick, or
-//!    without an [`AiTick`] when the tick panicked.
+//! 1. [`arbitrate`] picks one source for each robot. Call it right after the AI's tick, with the last
+//!    good [`AiTick`] when that one panicked.
 //! 2. [`check_at_link`] runs just before the commands leave, on the thread that sends them.
 //!    It repeats the two rules that must hold even when the AI's thread hangs.
 //!
 //! One [`SharedLatch`] serves the whole process, both teams included.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base::containers::FixedVec;
 use base::ids::{MAX_ROBOTS, RobotId, TeamColor};
@@ -38,7 +38,9 @@ pub struct StopLatch {
 #[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct Stop {
+    /// The first one, since that says what went wrong.
     pub reason: StopReason,
+    /// When it was set, or when a person last asked for it again. A re-arm names this time.
     pub time: Timestamp,
 }
 
@@ -58,50 +60,73 @@ impl StopLatch {
     }
 
     fn trip(&mut self, reason: StopReason, now: Timestamp) {
-        self.stop.get_or_insert(Stop { reason, time: now });
+        let before = self.stop;
+        let stop = self.stop.get_or_insert(Stop { reason, time: now });
+        // A person who presses stop once more has seen something new. A re-arm that somebody decided
+        // on before must not undo it. Panics go on and on, and would keep everybody from re-arming.
+        if before.is_some() && reason == StopReason::Operator {
+            stop.time = now;
+        }
     }
 }
 
 /// The emergency stop of the process, which any thread can set.
 ///
-/// Every change happens under the lock, so none can undo a stop that another thread sets at
-/// the same time. A thread that panics does not take the emergency stop with it.
+/// It is one atomic number, so nobody waits for anybody, no reader sees the reason of one stop with
+/// the time of another, and no change can undo a stop that another thread sets at the same time.
 ///
 /// It is only in memory: a process that is started again starts with the stop clear, also
 /// after a crash. The driver decides what to do about that, for example set it again when the
 /// previous recording ended with it set.
 #[derive(Debug)]
-pub struct SharedLatch(Mutex<StopLatch>);
+pub struct SharedLatch(AtomicU64);
+
+/// The time in nanoseconds in the upper 63 bits and the reason in the lowest, or [`CLEAR`]. That
+/// number would be a panic at the end of 2262, one step after the last time that [`pack`] uses.
+const CLEAR: u64 = u64::MAX;
+
+fn pack(latch: StopLatch) -> u64 {
+    let Some(Stop { reason, time }) = latch.stop else { return CLEAR };
+    let reason = match reason {
+        StopReason::Operator => 0,
+        StopReason::Panics => 1,
+    };
+    (time.as_nanos().clamp(0, i64::MAX - 1) as u64) << 1 | reason
+}
+
+fn unpack(bits: u64) -> StopLatch {
+    let reason = if bits & 1 == 0 { StopReason::Operator } else { StopReason::Panics };
+    let stop = Stop { reason, time: Timestamp::from_nanos((bits >> 1) as i64) };
+    StopLatch { stop: (bits != CLEAR).then_some(stop) }
+}
 
 impl Default for SharedLatch {
     fn default() -> Self {
-        let latch = Self(Mutex::new(StopLatch::default()));
-        // On macOS a std mutex allocates when it is first locked. Do that here, not on a
-        // real-time thread.
-        drop(latch.lock());
-        latch
+        Self(AtomicU64::new(CLEAR))
     }
 }
 
 impl SharedLatch {
-    fn lock(&self) -> MutexGuard<'_, StopLatch> {
-        // Every change is one assignment, so a poisoned lock still guards a whole value.
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     pub fn get(&self) -> StopLatch {
-        *self.lock()
+        unpack(self.0.load(Ordering::Acquire))
     }
 
-    /// Stops everything. When it is stopped already the first reason and time stay, since
-    /// they say what went wrong.
+    /// Stops everything. When it is stopped already the first reason stays, and only a person moves
+    /// the time.
     pub fn trip(&self, reason: StopReason, now: Timestamp) {
-        self.lock().trip(reason, now);
+        let tripped = |bits| {
+            let mut latch = unpack(bits);
+            latch.trip(reason, now);
+            pack(latch)
+        };
+        self.0.update(Ordering::AcqRel, Ordering::Acquire, tripped);
     }
 
-    /// Lets the robots move again. Only for a person's explicit request.
-    pub fn rearm(&self) {
-        *self.lock() = StopLatch::default();
+    /// Lets the robots move again, if the stop that is set has this time. Returns whether it did.
+    /// Only for a person's explicit request.
+    pub fn rearm(&self, stop: Timestamp) -> bool {
+        let lifted = |bits| unpack(bits).stop.is_some_and(|set| set.time == stop).then_some(CLEAR);
+        self.0.try_update(Ordering::AcqRel, Ordering::Acquire, lifted).is_ok()
     }
 
     /// Counts a tick that panicked, and stops everything when that makes `panic_limit` of them
@@ -139,7 +164,9 @@ pub struct Sources<'a> {
     pub latch: StopLatch,
     /// The team's AI is switched on. When it is not, it still carries out manual orders.
     pub run: bool,
-    /// The AI's newest tick. `None` when it panicked or has not run yet.
+    /// The AI's newest tick that did not panic. It counts until it is older than `commands_timeout`, so
+    /// robots go on with it for that long when later ticks panic. `None` when there is none since the
+    /// AI was last switched on or off.
     pub ai: Option<AiTick<'a>>,
     /// The newest there is, not the one the AI's tick used.
     pub manual: &'a Manual,
@@ -158,6 +185,12 @@ pub struct AiTick<'a> {
 }
 
 /// The commands for the link, and why they are what they are.
+///
+/// This is what the arbiter decided and what is recorded. The check just before the commands are sent
+/// ([`check_at_link`] and [`hold_still`]) can still turn them into halts, and that is not in here:
+/// replay has to get the same result from the recorded inputs. The recording shows such a halt by its
+/// reason: a stop in the operator's input of the next tick, or a line in the debug log of the tick when
+/// the housekeeping thread hangs.
 #[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct Arbitrated {
@@ -205,7 +238,7 @@ pub fn arbitrate(from: &Sources<'_>, cfg: &SafetyCfg) -> Arbitrated {
     for id in RobotId::all() {
         let i = id.index();
         out.owners[i] = owner(from.manual, from.team, id);
-        let command = match command_for(from, cfg, id, out.owners[i]) {
+        let mut command = match command_for(from, cfg, id, out.owners[i]) {
             Ok(command) => {
                 if out.owners[i] != CommandOwner::Bench
                     && let Some(ai) = from.ai
@@ -217,30 +250,32 @@ pub fn arbitrate(from: &Sources<'_>, cfg: &SafetyCfg) -> Arbitrated {
             }
             Err(cause) => {
                 out.overruled[i] = Some(cause);
-                halt(discharges(cause))
+                RobotCommand::HALT
             }
         };
+        if command.halt {
+            command.discharge |= people_may_come(from, out.owners[i]);
+        }
         out.commands.robots.insert(id, command);
     }
     out
 }
 
-/// Whether a robot that halts for `cause` also empties its kicker's capacitors. This is the
-/// one place that decides it; [`check_at_link`] and the final halt go by the same reasons.
+/// Whether people may walk up to a robot of `owner`, so that its kicker's capacitors have to be
+/// empty while it halts.
 ///
-/// It discharges when people may walk up to the robots: the referee's halt, the emergency stop and
-/// a team that is switched off. It keeps the charge when the robot is only out of sight or out of reach for a
-/// moment, since charging again takes seconds of play.
-pub const fn discharges(cause: HaltCause) -> bool {
-    match cause {
-        HaltCause::Stopped | HaltCause::Referee | HaltCause::Off => true,
-        HaltCause::ManualTimeout
-        | HaltCause::StaleWorld
-        | HaltCause::StaleCommands
-        | HaltCause::NoCommand
-        | HaltCause::OwnerChanged
-        | HaltCause::InvalidOrder => false,
-    }
+/// It goes by everything that is known and not by the one [`HaltCause`] that is reported: when
+/// vision dies and the referee then calls a halt, the cause is still the vision, and people go to
+/// the cameras. For the same reason the referee's state counts however old the world is that has it.
+///
+/// In every other case the charge is kept. The robot is only out of sight or out of reach for a
+/// moment, and charging again takes seconds of play.
+fn people_may_come(from: &Sources<'_>, owner: CommandOwner) -> bool {
+    let by_ai = owner == CommandOwner::Ai;
+    let game = from.world.map(|world| world.referee.game).unwrap_or_default();
+    from.latch.is_set()
+        || matches!(game, GameState::Halt | GameState::Lost)
+        || by_ai && (game == GameState::Unknown || !from.run)
 }
 
 const fn halt(discharge: bool) -> RobotCommand {
@@ -355,15 +390,28 @@ fn is_possible(order: &ManualOrder) -> bool {
 
 /// The last look at arbitrated commands before they are sent: they pass when the stop is not
 /// set and they are not too old, and otherwise everything halts. This is what stops the
-/// robots when the thread that makes the commands hangs.
+/// robots when the thread that makes the commands hangs. That may be for a moment, so it alone keeps
+/// the charge; the stop does not.
 pub fn check_at_link(commands: &Commands, latch: StopLatch, now: Timestamp, cfg: &SafetyCfg) -> Commands {
     if latch.is_set() {
-        return halt_all(commands.team, now, discharges(HaltCause::Stopped));
+        return halt_all(commands.team, now, true);
     }
     if is_stale(commands.time, now, cfg.commands_timeout) {
-        return halt_all(commands.team, now, discharges(HaltCause::StaleCommands));
+        return halt_all(commands.team, now, false);
     }
     *commands
+}
+
+/// The same commands with a halt for every robot that would move. What is a halt already stays, so
+/// that one which discharges still does.
+pub fn hold_still(commands: &Commands) -> Commands {
+    let mut held = *commands;
+    for id in RobotId::all() {
+        if let Some(command) = held.robots.get_mut(id).filter(|command| !command.halt) {
+            *command = RobotCommand::HALT;
+        }
+    }
+    held
 }
 
 /// A halt for every robot id, whether or not vision or the AI knows of the robot. On shutdown
@@ -379,7 +427,7 @@ pub fn halt_all(team: TeamColor, now: Timestamp, discharge: bool) -> Commands {
 
 /// Whether something from `time` is too old to act on. A time that is as far in the future is
 /// no better: whatever set it uses another clock, and it would seem fresh for ever.
-fn is_stale(time: Timestamp, now: Timestamp, limit: Duration) -> bool {
+pub(crate) fn is_stale(time: Timestamp, now: Timestamp, limit: Duration) -> bool {
     now.as_nanos().abs_diff(time.as_nanos()) > limit.as_nanos().max(0) as u64
 }
 
@@ -474,9 +522,16 @@ mod tests {
         assert!(out.commands.time <= from.now);
         assert_eq!(out.commands.robots.len(), MAX_ROBOTS, "no robot is met with silence");
         for (id, command) in out.commands.robots.iter() {
-            if let Some(cause) = out.overruled[id.index()] {
-                assert_eq!(*command, halt(discharges(cause)));
+            if out.overruled[id.index()].is_some() {
+                assert_eq!(*command, halt(command.discharge), "{id}: a halt and nothing else");
             }
+            let ai = out.owners[id.index()] == CommandOwner::Ai;
+            let discharge = match from.world.map(|world| world.referee.game) {
+                Some(GameState::Halt | GameState::Lost) => true,
+                None | Some(GameState::Unknown) if ai => true,
+                _ => from.latch.is_set() || ai && !from.run,
+            };
+            assert_eq!(command.discharge, command.halt && discharge, "{id}");
         }
         out
     }
@@ -530,16 +585,80 @@ mod tests {
 
     #[test]
     fn the_latch_keeps_its_first_reason() {
-        let later = NOW + Duration::from_secs(1);
+        let [first, second, third] = [0, 1, 2].map(|s| NOW + Duration::from_secs(s));
         let latch = SharedLatch::default();
         assert!(!latch.get().is_set());
-        latch.trip(StopReason::Panics, NOW);
-        latch.trip(StopReason::Operator, later);
-        assert_eq!(latch.get().stop, Some(Stop { reason: StopReason::Panics, time: NOW }));
-        latch.rearm();
-        assert!(!latch.get().is_set());
-        latch.trip(StopReason::Operator, later);
-        assert_eq!(latch.get().stop, Some(Stop { reason: StopReason::Operator, time: later }));
+        latch.trip(StopReason::Panics, first);
+        let stop = |reason, time| Some(Stop { reason, time });
+        assert_eq!(latch.get().stop, stop(StopReason::Panics, first));
+        latch.trip(StopReason::Panics, second);
+        assert_eq!(latch.get().stop, stop(StopReason::Panics, first), "or nobody could re-arm it");
+        latch.trip(StopReason::Operator, second);
+        assert_eq!(latch.get().stop, stop(StopReason::Panics, second), "somebody asked again");
+        assert!(latch.rearm(second) && !latch.get().is_set());
+        latch.trip(StopReason::Operator, third);
+        latch.trip(StopReason::Panics, third + Duration::from_secs(1));
+        assert_eq!(latch.get().stop, stop(StopReason::Operator, third));
+    }
+
+    /// Prevents: one person lifts a stop at the moment another one presses the button, and the
+    /// robots drive on.
+    #[test]
+    fn a_rearm_lifts_only_the_stop_it_names() {
+        let [first, second] = [0, 1].map(|s| NOW + Duration::from_secs(s));
+        let latch = SharedLatch::default();
+        assert!(!latch.rearm(first), "none is set");
+        latch.trip(StopReason::Operator, first);
+        for other in [second, Timestamp::ZERO, first - Duration::from_nanos(1), Timestamp::MAX] {
+            assert!(!latch.rearm(other) && latch.get().is_set());
+        }
+        // Pressed again while the re-arm was on its way.
+        latch.trip(StopReason::Operator, second);
+        assert!(!latch.rearm(first) && latch.get().is_set());
+        assert!(latch.rearm(second) && !latch.get().is_set());
+        assert!(!latch.rearm(second), "it is lifted already");
+    }
+
+    /// The time and the reason are in one number, which has to hold both in full.
+    #[test]
+    fn the_latch_hands_out_what_was_put_in() {
+        let last = Timestamp::from_nanos(i64::MAX - 1);
+        for reason in [StopReason::Operator, StopReason::Panics] {
+            for time in [Timestamp::ZERO, Timestamp::from_nanos(1), NOW, last] {
+                let latch = SharedLatch::default();
+                latch.trip(reason, time);
+                assert_eq!(latch.get().stop, Some(Stop { reason, time }));
+                assert!(latch.rearm(time));
+            }
+            // A clock that is broken still stops the robots.
+            for time in [Timestamp::MAX, Timestamp::from_nanos(-1), Timestamp::from_nanos(i64::MIN)] {
+                let latch = SharedLatch::default();
+                latch.trip(reason, time);
+                assert!(latch.get().is_set());
+            }
+        }
+    }
+
+    /// Prevents: a reader sees the reason of one stop with the time of another.
+    #[test]
+    fn a_reader_never_sees_half_a_stop() {
+        let latch = SharedLatch::default();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 0..200_000_i64 {
+                    let reason = if n % 2 == 0 { StopReason::Operator } else { StopReason::Panics };
+                    latch.trip(reason, Timestamp::from_nanos(n));
+                    assert!(latch.rearm(Timestamp::from_nanos(n)));
+                }
+                done.store(true, Ordering::Release);
+            });
+            while !done.load(Ordering::Acquire) {
+                if let Some(stop) = latch.get().stop {
+                    assert_eq!(stop.time.as_nanos() % 2 == 1, stop.reason == StopReason::Panics, "{stop:?}");
+                }
+            }
+        });
     }
 
     /// Prevents: the operator presses stop while a tick panics, the panicking thread writes
@@ -550,7 +669,7 @@ mod tests {
         let latch = SharedLatch::default();
         let start = std::sync::Barrier::new(2);
         for round in 0..2000 {
-            latch.rearm();
+            latch.rearm(NOW);
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     start.wait();
@@ -561,22 +680,6 @@ mod tests {
             });
             assert!(latch.get().is_set(), "round {round}");
         }
-    }
-
-    /// Prevents: after a panic under the lock, every thread that asks for the stop panics too,
-    /// the one that feeds the robots included.
-    #[test]
-    fn the_latch_works_after_a_panic_under_its_lock() {
-        let latch = SharedLatch::default();
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = latch.0.lock();
-            panic!("expected by this test");
-        }));
-        assert!(panicked.is_err() && latch.0.is_poisoned());
-        latch.trip(StopReason::Operator, NOW);
-        assert!(latch.get().is_set());
-        latch.rearm();
-        assert!(!latch.get().is_set());
     }
 
     /// TyrSharp: manual mode returned before the plays ran, and the halt is a play. The bench
@@ -871,7 +974,13 @@ mod tests {
             let sees = !old_world && !old_ai;
             let expected = [scene.run && !stopped && playing && sees, hand && sees, hand];
             let out = scene.run();
-            assert_eq!(ALL_KINDS.map(|id| !out.commands.robots.get(id).unwrap().halt), expected);
+            let commands = ALL_KINDS.map(|id| *out.commands.robots.get(id).unwrap());
+            assert_eq!(commands.map(|command| !command.halt), expected);
+            // Nothing but this decides it, whatever else is wrong at the same time.
+            let handled = stopped || matches!(game, GameState::Halt | GameState::Lost);
+            let ai = handled || game == GameState::Unknown || !scene.run;
+            let discharge = [ai && !expected[0], handled && !expected[1], handled && !expected[2]];
+            assert_eq!(commands.map(|command| command.discharge), discharge);
         });
     }
 
@@ -941,19 +1050,39 @@ mod tests {
         let mut off = scene(GameState::Running);
         off.run = false;
         assert_eq!(robot(&off.run(), AI), RobotCommand::HALT_DISCHARGE);
-        for cause in [
-            HaltCause::ManualTimeout,
-            HaltCause::StaleWorld,
-            HaltCause::StaleCommands,
-            HaltCause::NoCommand,
-            HaltCause::OwnerChanged,
-            HaltCause::InvalidOrder,
-        ] {
-            assert!(!discharges(cause), "{cause:?}");
+    }
+
+    /// Prevents: vision dies, the referee calls a halt so that people can go to the cameras, and the
+    /// kickers stay charged because the robots halt for the vision already. The same with a
+    /// controller that went silent.
+    #[test]
+    fn a_halt_discharges_whatever_else_is_wrong() {
+        for game in [GameState::Halt, GameState::Lost] {
+            for ignores in [false, true] {
+                let mut blind = scene(game);
+                blind.cfg.manual_ignores_halt = ignores;
+                blind.world.time = after(blind.cfg.world_timeout);
+                let out = blind.run();
+                assert_eq!(blind.causes()[..2], [Some(HaltCause::StaleWorld); 2]);
+                for id in [AI, MANUAL] {
+                    assert_eq!(out.commands.robots.get(id), Some(&RobotCommand::HALT_DISCHARGE), "{game:?}");
+                }
+
+                let mut alone = scene(game);
+                alone.cfg.manual_ignores_halt = ignores;
+                alone.manual.time = after(alone.cfg.manual_timeout);
+                let out = alone.run();
+                assert_eq!(alone.causes()[1..], [Some(HaltCause::ManualTimeout); 2]);
+                for id in ALL_KINDS {
+                    assert_eq!(out.commands.robots.get(id), Some(&RobotCommand::HALT_DISCHARGE), "{game:?}");
+                }
+            }
         }
-        for cause in [HaltCause::Stopped, HaltCause::Referee, HaltCause::Off] {
-            assert!(discharges(cause), "{cause:?}");
-        }
+        // Without the referee's halt each of them keeps the charge.
+        let mut both = scene(GameState::Running);
+        both.world.time = after(both.cfg.world_timeout);
+        both.manual.time = after(both.cfg.manual_timeout);
+        assert!(both.run().commands.robots.iter().all(|(_, command)| *command == RobotCommand::HALT));
     }
 
     /// TyrSharp: one exception in a tick ended the process, without a halt.
@@ -974,7 +1103,7 @@ mod tests {
             let last = NOW + spacing * limit;
             latch.tick_panicked(&mut panics, last, &cfg);
             assert_eq!(latch.get().stop, Some(Stop { reason: StopReason::Panics, time: last }), "{spacing}");
-            latch.rearm();
+            assert!(latch.rearm(last));
             latch.tick_panicked(&mut panics, last + tick, &cfg);
             assert!(latch.get().is_set(), "re-armed, not repaired");
         }

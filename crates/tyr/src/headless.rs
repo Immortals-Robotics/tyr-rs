@@ -35,6 +35,22 @@ use crate::session;
 use crate::shell_cfg::Cfg;
 use crate::streams::{Operator, Source};
 
+/// When a step happened on the clock of the run. Only the recording shows it.
+#[derive(Clone, Copy)]
+pub(crate) struct Moments {
+    pub(crate) start: Timestamp,
+    pub(crate) end: Timestamp,
+    /// `None` when the link did not get the commands.
+    pub(crate) commands_sent: Option<Timestamp>,
+}
+
+impl Moments {
+    /// Everything takes no time.
+    fn at(now: Timestamp) -> Self {
+        Self { start: now, end: now, commands_sent: Some(now) }
+    }
+}
+
 pub struct Headless {
     pub perception: Perception,
     /// The newest one.
@@ -80,11 +96,16 @@ impl Headless {
 
     /// Makes a world of the packets since the last call. After a panic the world is the old one.
     pub fn perceive(&mut self, now: Timestamp) -> Result<&World, Panic> {
+        self.perceive_at(now, &Moments::at(now))
+    }
+
+    pub(crate) fn perceive_at(&mut self, now: Timestamp, moments: &Moments) -> Result<&World, Panic> {
+        let start = moments.start;
         let (cfg, version) = (&self.cfg, self.config_version);
         let result =
-            perception_step(&mut self.perception, now, now, cfg, version, &mut self.jobs, &mut self.world);
+            perception_step(&mut self.perception, start, now, cfg, version, &mut self.jobs, &mut self.world);
         self.rec();
-        perception_record(&mut self.perception, now, self.rec.as_mut());
+        perception_record(&mut self.perception, moments.end, self.rec.as_mut());
         result?;
         self.world.published = Some(now);
         self.hash.world.add(&self.world.frame);
@@ -101,21 +122,22 @@ impl Headless {
         feedback: &Feedback,
     ) -> &TeamOutput {
         let world = self.world;
-        self.tick_team_on(team, now, world.seen(), operator, feedback)
+        self.tick_team_at(team, now, &Moments::at(now), world.seen(), operator, feedback)
     }
 
     /// [`tick_team`](Self::tick_team) on a world of the caller's choice.
-    pub(crate) fn tick_team_on(
+    pub(crate) fn tick_team_at(
         &mut self,
         color: TeamColor,
         now: Timestamp,
+        moments: &Moments,
         world: Option<&World>,
         operator: &Operator,
         feedback: &Feedback,
     ) -> &TeamOutput {
         self.rec();
         let input = TeamInput {
-            start: now,
+            start: moments.start,
             now,
             world,
             operator,
@@ -126,7 +148,7 @@ impl Headless {
         let (team, out) = self.teams[color.index()]
             .get_or_insert_with(|| (Team::new(color, self.rec.as_ref()), TeamOutput::default()));
         team_step(team, &input, &mut self.jobs, out);
-        team_record(team, &input, out, now, Some(now), self.rec.as_mut());
+        team_record(team, &input, out, moments.end, moments.commands_sent, self.rec.as_mut());
         let hash = &mut self.hash.teams[color.index()];
         if let Some(commands) = &out.commands {
             hash.add(commands);

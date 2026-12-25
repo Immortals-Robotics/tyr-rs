@@ -6,8 +6,8 @@
 //! emergency stop just before it sends, so robots halt also when the team's thread hangs.
 
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use ::io::convert::{LinkCfg, robot_status, zmq_commands};
@@ -17,13 +17,13 @@ use ::io::udp;
 use ::io::zmq::{Push, Sub};
 use base::RobotArray;
 use base::ids::{MAX_ROBOTS, RobotId, TeamColor};
-use base::msg::{Commands, RobotFeedback};
+use base::msg::{Commands, RobotCommand, RobotFeedback};
 use base::time::{Duration, Timestamp};
-use proto::robot::zmq::{MikonaCommand, RobotCommand, Status};
+use proto::robot::zmq::{self, MikonaCommand, Status};
 
 use super::{Count, Shared};
 use crate::os::{self, Priority};
-use crate::safety::{StopLatch, check_at_link, halt_all};
+use crate::safety::{StopLatch, check_at_link, halt_all, hold_still};
 use crate::shell_cfg::SafetyCfg;
 use crate::sync::Slot;
 
@@ -33,6 +33,9 @@ pub(super) struct RobotLinks {
     pub(super) orders: Slot<Orders>,
     /// By robot id.
     pub(super) reports: [Slot<RobotFeedback>; MAX_ROBOTS],
+    /// By robot id. The thread that sends to the robot has its lock for as long as it runs. It
+    /// outlasts the thread, because a robot that was out of reach comes back as we left it.
+    pilots: [Mutex<Pilot>; MAX_ROBOTS],
 }
 
 /// What the team's thread wants from the robots.
@@ -49,6 +52,7 @@ impl RobotLinks {
             team,
             orders: Slot::new(Orders { playing: false, commands: Commands::default() }),
             reports: std::array::from_fn(|_| Slot::new(RobotFeedback::default())),
+            pilots: Default::default(),
         }
     }
 }
@@ -110,12 +114,18 @@ pub(super) fn discover(shared: &Arc<Shared>, links: &Arc<RobotLinks>) {
             shared.pause(RETRY);
         }
     }
-    for connection in fleet.connections.into_iter().flatten() {
-        connection.gone.store(true, Ordering::Release);
-        for thread in connection.threads {
-            let _ = thread.join();
+    finish(fleet, alive, shared);
+}
+
+fn finish(fleet: Fleet, alive: bool, shared: &Shared) {
+    if !alive {
+        // The threads of the other robots go on, and give them the final halt when everybody stops.
+        shared.broken.store(true, Ordering::Release);
+        while !shared.stopping() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
+    fleet.end();
 }
 
 #[derive(Default)]
@@ -186,6 +196,18 @@ impl Fleet {
         Ok(true)
     }
 
+    /// Ends the threads of every robot at the same time, so that the last one does not halt later
+    /// than the first by all the final halts between them.
+    fn end(self) {
+        for connection in self.connections.iter().flatten() {
+            connection.gone.store(true, Ordering::Release);
+        }
+        for thread in self.connections.into_iter().flatten().flat_map(|connection| connection.threads) {
+            // A panic is reported by the panic hook.
+            let _ = thread.join();
+        }
+    }
+
     fn connect(&mut self, id: RobotId, shared: &Arc<Shared>, links: &Arc<RobotLinks>) {
         let Some(robot) = self.robots.get(id).copied() else { return };
         if self.connections[id.index()].is_some() {
@@ -223,42 +245,64 @@ impl Fleet {
 
 /// What one robot has been told, and so what it still has to hear.
 ///
-/// While the team is played it gets every command. Afterwards it gets halts, until enough of them
-/// got through to be sure: the network may have been down just when the team stopped.
+/// While the team is played it gets every command. Afterwards it gets halts that discharge, until
+/// enough of them got through to be sure: the network may have been down just when the team stopped.
 #[derive(Default)]
 struct Pilot {
     /// It may be moving because of us.
     moving: bool,
+    /// Its kicker may be charged. Only a halt that discharges says anything else: with any other
+    /// command the capacitors stay as they were, and we do not know how that is.
+    charged: bool,
     /// Since when everything that got through was a halt.
     halted: Option<Timestamp>,
+    /// Since when everything that got through was a halt that discharges.
+    discharging: Option<Timestamp>,
+}
+
+/// Why the thread of a robot has to end.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// Its beacons have stopped. That may be a moment of bad radio in the middle of play, so it
+    /// halts and keeps its charge.
+    Gone,
+    /// The run ends, and people come to pick it up.
+    Stopping,
 }
 
 impl Pilot {
-    /// The commands to send now, if any.
+    /// The commands to send now, if any. `alone` says that the housekeeping thread hangs, so that
+    /// nobody could stop the robot.
     fn next(
         &self,
         orders: &Orders,
-        ending: bool,
+        end: Option<End>,
         latch: StopLatch,
+        alone: bool,
         now: Timestamp,
         cfg: &SafetyCfg,
     ) -> Option<Commands> {
-        let team = orders.commands.team;
-        if orders.playing && !ending {
-            return Some(check_at_link(&orders.commands, latch, now, cfg));
+        if !orders.playing || end == Some(End::Stopping) {
+            // The run ends, or the team is switched off and nobody holds a robot. People may come.
+            let more = orders.playing || self.moving || self.charged;
+            return more.then(|| halt_all(orders.commands.team, now, true));
         }
-        // The run ends, or the team is switched off and nobody holds a robot. People may come.
-        (orders.playing || self.moving).then(|| halt_all(team, now, true))
+        let commands = if end.is_some() || alone { hold_still(&orders.commands) } else { orders.commands };
+        Some(check_at_link(&commands, latch, now, cfg))
     }
 
-    /// Takes note of what became of them.
-    fn sent(&mut self, halt: bool, arrived: bool, now: Timestamp, cfg: &SafetyCfg) {
+    /// Takes note of what became of the `command` for the robot.
+    fn sent(&mut self, command: &RobotCommand, arrived: bool, now: Timestamp, cfg: &SafetyCfg) {
+        let (halt, discharge) = (command.halt, command.halt && command.discharge);
         self.moving |= !halt;
+        self.charged |= !discharge;
         // After an error the connection is closed, and what was on its way is lost.
-        self.halted = if halt && arrived { self.halted.or(Some(now)) } else { None };
-        if self.halted.is_some_and(|since| now - since >= cfg.final_halt) {
-            self.moving = false;
-        }
+        let since = |before: Option<Timestamp>, what| (what && arrived).then(|| before.unwrap_or(now));
+        self.halted = since(self.halted, halt);
+        self.discharging = since(self.discharging, discharge);
+        let enough = |since: Option<Timestamp>| since.is_some_and(|since| now - since >= cfg.final_halt);
+        self.moving &= !enough(self.halted);
+        self.charged &= !enough(self.discharging);
     }
 }
 
@@ -270,34 +314,49 @@ fn command(shared: &Shared, links: &RobotLinks, id: RobotId, addr: SocketAddrV4,
     let pace = if period < SEND_PERIOD { SEND_PERIOD } else { Duration::ZERO };
     let mut push = Push::new(addr, CONNECT, cfg.value.shell.safety.commands_timeout);
     let mut orders = Orders { playing: false, commands: Commands { team: links.team, ..Default::default() } };
-    let (mut seen, mut pilot) = (0, Pilot::default());
-    let mut end = None;
+    let mut pilot = links.pilots[id.index()].lock().unwrap_or_else(PoisonError::into_inner);
+    // On this connection nothing has got through yet.
+    (pilot.halted, pilot.discharging) = (None, None);
+    let mut seen = 0;
+    let mut ending: Option<(End, Timestamp)> = None;
     let mut reachable = None;
     let mut next_send = Timestamp::ZERO;
     loop {
         // Before the wait below, which then returns the newest commands. Nothing else is waited for
         // here, so a stop or a halt is at most this much later.
         os::sleep_until(&shared.clock, next_send);
-        let ending = gone.load(Ordering::Acquire) || shared.stopping();
+        let end = if shared.stopping() {
+            Some(End::Stopping)
+        } else {
+            gone.load(Ordering::Acquire).then_some(End::Gone)
+        };
         // Not sooner than it takes a tick that is a little late, which would send commands twice.
         // At the end there are no more ticks to wait for.
-        links.orders.wait(&mut seen, &mut orders, if ending { period } else { period * 2 });
+        links.orders.wait(&mut seen, &mut orders, if end.is_some() { period } else { period * 2 });
         shared.cfg.refresh(&mut cfg);
         let safety = &cfg.value.shell.safety;
         let now = shared.clock.now();
-        if ending && now >= *end.get_or_insert(now + safety.final_halt) {
-            return;
+        if let Some(end) = end {
+            // When the run ends while a robot that is gone gets its halts, the last ones start anew,
+            // because only those discharge.
+            if ending.is_none_or(|(before, _)| before != end) {
+                ending = Some((end, now + safety.final_halt));
+            }
+            if ending.is_some_and(|(_, until)| now >= until) {
+                return;
+            }
         }
-        let Some(commands) = pilot.next(&orders, ending, shared.latch.get(), now, safety) else {
-            if ending {
+        let alone = shared.housekeeping_hangs(now, safety);
+        let Some(commands) = pilot.next(&orders, end, shared.latch.get(), alone, now, safety) else {
+            if end.is_some() {
                 return;
             }
             continue;
         };
         next_send = now + pace;
         let result = send(&mut push, now, &commands, id, &cfg.value.link);
-        let halt = commands.robots.get(id).is_none_or(|command| command.halt);
-        pilot.sent(halt, result.is_ok(), now, safety);
+        let command = commands.robots.get(id).unwrap_or(&RobotCommand::HALT);
+        pilot.sent(command, result.is_ok(), now, safety);
         match result {
             Ok(()) if reachable != Some(true) => {
                 shared.log.info(format_args!("robot {id} takes commands"));
@@ -328,9 +387,9 @@ fn send(
         let len = kicker.encode(&mut payload);
         push.send(now, &[&[MikonaCommand::TOPIC], &payload[..len]])?;
     }
-    let mut payload = [0; RobotCommand::MAX_LEN];
+    let mut payload = [0; zmq::RobotCommand::MAX_LEN];
     let len = robot.encode(&mut payload);
-    push.send(now, &[&[RobotCommand::TOPIC], &payload[..len]])
+    push.send(now, &[&[zmq::RobotCommand::TOPIC], &payload[..len]])
 }
 
 /// The thread that receives what one robot reports.
@@ -378,12 +437,11 @@ mod fake;
 #[cfg(test)]
 mod tests {
     use base::Vec2;
-    use base::msg;
 
-    use super::super::tests::{shared, wait_until};
+    use super::super::tests::{shared, test_cfg, wait_until};
     use super::fake::{FakeRobot, Heard};
     use super::*;
-    use crate::shell_cfg::Cfg;
+    use crate::safety::{SharedLatch, StopReason};
 
     const ROBOT: RobotId = RobotId::from_index(4);
     const NOW: Timestamp = Timestamp::from_nanos(1_700_000_000_000_000_000);
@@ -391,7 +449,7 @@ mod tests {
     fn driving(time: Timestamp) -> Orders {
         let mut commands = Commands { team: TeamColor::Yellow, time, ..Commands::default() };
         let velocity = Vec2::new(1000.0, 0.0);
-        commands.robots.insert(ROBOT, msg::RobotCommand { halt: false, velocity, ..msg::RobotCommand::HALT });
+        commands.robots.insert(ROBOT, RobotCommand { velocity, ..DRIVE });
         Orders { playing: true, commands }
     }
 
@@ -399,18 +457,64 @@ mod tests {
         NOW + Duration::from_millis(ms)
     }
 
-    /// What the pilot has the robot told, as (halt, discharge).
-    fn told(pilot: &Pilot, orders: &Orders, ending: bool, now: Timestamp) -> Option<(bool, bool)> {
-        let commands = pilot.next(orders, ending, StopLatch::default(), now, &SafetyCfg::default())?;
+    const DRIVE: RobotCommand = RobotCommand { halt: false, ..RobotCommand::HALT };
+
+    fn told_with(
+        pilot: &Pilot,
+        orders: &Orders,
+        end: Option<End>,
+        latch: StopLatch,
+        now: Timestamp,
+    ) -> Option<(bool, bool)> {
+        let commands = pilot.next(orders, end, latch, false, now, &SafetyCfg::default())?;
         commands.robots.get(ROBOT).map(|command| (command.halt, command.discharge))
+    }
+
+    /// What the pilot has the robot told, as (halt, discharge).
+    fn told(pilot: &Pilot, orders: &Orders, end: Option<End>, now: Timestamp) -> Option<(bool, bool)> {
+        told_with(pilot, orders, end, StopLatch::default(), now)
     }
 
     #[test]
     fn old_commands_become_halts_when_they_are_sent() {
         let (orders, pilot) = (driving(NOW), Pilot::default());
-        assert_eq!(told(&pilot, &orders, false, after(100)), Some((false, false)));
-        assert_eq!(told(&pilot, &orders, false, after(101)), Some((true, false)));
-        assert_eq!(told(&pilot, &orders, true, after(0)), Some((true, true)), "the final halt");
+        assert_eq!(told(&pilot, &orders, None, after(100)), Some((false, false)));
+        assert_eq!(told(&pilot, &orders, None, after(101)), Some((true, false)));
+        assert_eq!(
+            told(&pilot, &orders, Some(End::Stopping), after(0)),
+            Some((true, true)),
+            "the final halt"
+        );
+    }
+
+    /// Prevents: the thread that hears the stop button hangs in a file, and the robot drives on.
+    #[test]
+    fn a_robot_that_nobody_could_stop_halts() {
+        let (mut orders, pilot, cfg) = (driving(NOW), Pilot::default(), SafetyCfg::default());
+        let mut told = |command, alone| {
+            orders.commands.robots.insert(ROBOT, command);
+            let commands = pilot.next(&orders, None, StopLatch::default(), alone, NOW, &cfg).unwrap();
+            *commands.robots.get(ROBOT).unwrap()
+        };
+        assert_eq!(told(DRIVE, true), RobotCommand::HALT, "and keeps its charge");
+        assert_eq!(told(RobotCommand::HALT_DISCHARGE, true), RobotCommand::HALT_DISCHARGE);
+        assert_eq!(told(DRIVE, false), DRIVE);
+    }
+
+    /// Prevents: three seconds without a beacon in the middle of play, while the commands still
+    /// arrive, empty the kicker.
+    #[test]
+    fn a_robot_that_is_gone_halts_and_keeps_its_charge() {
+        let (mut orders, pilot, gone) = (driving(NOW), Pilot::default(), Some(End::Gone));
+        for ms in [0, 100, 101, 5000] {
+            assert_eq!(told(&pilot, &orders, gone, after(ms)), Some((true, false)), "{ms}");
+        }
+        let latch = SharedLatch::default();
+        latch.trip(StopReason::Operator, NOW);
+        assert_eq!(told_with(&pilot, &orders, gone, latch.get(), NOW), Some((true, true)), "people come");
+        // The referee's halt, which the arbiter has turned into this command.
+        orders.commands.robots.insert(ROBOT, RobotCommand::HALT_DISCHARGE);
+        assert_eq!(told(&pilot, &orders, gone, NOW), Some((true, true)));
     }
 
     /// Prevents: the network is down while the team stops, and the robot, which heard none of the
@@ -420,32 +524,84 @@ mod tests {
         let cfg = SafetyCfg::default();
         let mut pilot = Pilot::default();
         let quiet = Orders { playing: false, ..driving(NOW) };
-        assert_eq!(told(&pilot, &quiet, false, NOW), None, "we never moved it");
-        assert_eq!(told(&pilot, &quiet, true, NOW), None);
+        assert_eq!(told(&pilot, &quiet, None, NOW), None, "we never moved it");
+        assert_eq!(told(&pilot, &quiet, Some(End::Stopping), NOW), None);
 
-        pilot.sent(false, true, after(0), &cfg);
-        pilot.sent(true, true, after(10), &cfg);
-        pilot.sent(true, false, after(20), &cfg);
+        let halt = RobotCommand::HALT_DISCHARGE;
+        pilot.sent(&DRIVE, true, after(0), &cfg);
+        pilot.sent(&halt, true, after(10), &cfg);
+        pilot.sent(&halt, false, after(20), &cfg);
         for ms in (30..5000).step_by(10) {
-            assert_eq!(told(&pilot, &quiet, false, after(ms)), Some((true, true)), "{ms}");
-            pilot.sent(true, false, after(ms), &cfg);
+            assert_eq!(told(&pilot, &quiet, None, after(ms)), Some((true, true)), "{ms}");
+            pilot.sent(&halt, false, after(ms), &cfg);
         }
         for ms in (5000..5300).step_by(10) {
-            assert_eq!(told(&pilot, &quiet, false, after(ms)), Some((true, true)), "{ms}");
-            pilot.sent(true, true, after(ms), &cfg);
+            assert_eq!(told(&pilot, &quiet, None, after(ms)), Some((true, true)), "{ms}");
+            pilot.sent(&halt, true, after(ms), &cfg);
         }
-        pilot.sent(true, true, after(5300), &cfg);
-        assert_eq!(told(&pilot, &quiet, false, after(5310)), None);
+        pilot.sent(&halt, true, after(5300), &cfg);
+        assert_eq!(told(&pilot, &quiet, None, after(5310)), None);
         // A command that failed to leave may still have arrived.
-        pilot.sent(false, false, after(5320), &cfg);
-        assert_eq!(told(&pilot, &quiet, false, after(5330)), Some((true, true)));
+        pilot.sent(&DRIVE, false, after(5320), &cfg);
+        assert_eq!(told(&pilot, &quiet, None, after(5330)), Some((true, true)));
+    }
+
+    /// Prevents: a robot stands still on halts that keep its charge, then the team is switched off,
+    /// or the run ends, and it hears nothing more.
+    #[test]
+    fn a_robot_that_stood_still_is_discharged_before_it_is_left_alone() {
+        let cfg = SafetyCfg::default();
+        let playing = driving(NOW);
+        let quiet = Orders { playing: false, ..playing };
+        let mut pilot = Pilot::default();
+        // The last one alone would do: the robot may have been charged when we found it.
+        for (ms, command) in [(0, DRIVE), (10, RobotCommand::HALT), (400, RobotCommand::HALT)] {
+            pilot.sent(&command, true, after(ms), &cfg);
+        }
+        assert!(!pilot.moving);
+        let latch = SharedLatch::default();
+        latch.trip(StopReason::Operator, NOW);
+        let now = after(410);
+        assert_eq!(told(&pilot, &quiet, None, now), Some((true, true)), "team off");
+        assert_eq!(told(&pilot, &quiet, Some(End::Gone), now), Some((true, true)), "team off, robot gone");
+        assert_eq!(told_with(&pilot, &quiet, None, latch.get(), now), Some((true, true)), "stop, team off");
+        assert_eq!(told_with(&pilot, &playing, None, latch.get(), now), Some((true, true)), "stop");
+        assert_eq!(told(&pilot, &quiet, Some(End::Stopping), now), Some((true, true)), "shutdown");
+        assert_eq!(told(&pilot, &playing, Some(End::Stopping), now), Some((true, true)), "shutdown");
+
+        // Until it was told for long enough.
+        for ms in (410..=710).step_by(10) {
+            assert_eq!(told(&pilot, &quiet, None, after(ms)), Some((true, true)), "{ms}");
+            pilot.sent(&RobotCommand::HALT_DISCHARGE, true, after(ms), &cfg);
+        }
+        assert_eq!(told(&pilot, &quiet, None, after(720)), None);
+    }
+
+    /// Prevents: a robot is out of reach when the team is switched off, and when it is back it is
+    /// taken for one that we never commanded.
+    #[test]
+    fn a_robot_that_comes_back_is_discharged_too() {
+        let (shared, robot) = (Arc::new(shared()), FakeRobot::start());
+        let links = Arc::new(RobotLinks::new(TeamColor::Yellow));
+        links.pilots[ROBOT.index()].lock().unwrap().charged = true;
+        links.orders.publish(&Orders { playing: false, ..driving(shared.clock.now()) });
+        let gone = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let (shared, links, gone, addr) = (shared.clone(), links.clone(), gone.clone(), robot.commands);
+            move || command(&shared, &links, ROBOT, addr, &gone)
+        });
+        wait_until("it discharges", || {
+            robot.heard().iter().any(|heard| matches!(heard, Heard::Kicker(kicker) if kicker.discharge))
+        });
+        gone.store(true, Ordering::Release);
+        thread.join().unwrap();
     }
 
     /// Prevents: at a tick rate of 1000 Hz a robot that answers a little late fills the send queue
     /// within a few ticks, and its connection is closed for that.
     #[test]
     fn a_robot_hears_the_newest_command_at_most_100_times_a_second() {
-        let mut cfg = Cfg::default();
+        let mut cfg = test_cfg();
         cfg.shell.tick_rate = 1000;
         let (shared, robot) = (Arc::new(shared()), FakeRobot::start());
         shared.cfg.publish(cfg);
@@ -489,8 +645,66 @@ mod tests {
         // 0.3 s of the final halt, on a machine that may be busy.
         assert!(sends() >= halts + 10, "{} after {halts}", sends());
         assert!(sends() <= most(), "{} in {:?}", sends(), start.elapsed());
-        let last = robot.heard();
-        assert!(last.iter().rev().take(4).any(|heard| matches!(heard, Heard::Kicker(k) if k.discharge)));
+        let discharged = |heard: &Heard| matches!(heard, Heard::Kicker(kicker) if kicker.discharge);
+        assert!(!robot.heard().iter().any(discharged), "it is only out of sight");
+    }
+
+    /// A robot that ends only when all of them have been told to.
+    #[test]
+    fn all_robots_are_told_to_end_at_the_same_time() {
+        let flags = [(); 3].map(|()| Arc::new(AtomicBool::new(false)));
+        let (report, reports) = std::sync::mpsc::channel();
+        let mut fleet = Fleet::default();
+        for (flag, slot) in flags.iter().zip(&mut fleet.connections) {
+            let thread = || {
+                let (own, all, report) = (flag.clone(), flags.clone(), report.clone());
+                std::thread::spawn(move || {
+                    let set = |flag: &Arc<AtomicBool>| flag.load(Ordering::Acquire);
+                    wait_until("its own end", || set(&own));
+                    let start = std::time::Instant::now();
+                    while !all.iter().all(set) && start.elapsed().as_secs() < 5 {
+                        std::thread::yield_now();
+                    }
+                    report.send(all.iter().all(set)).unwrap();
+                })
+            };
+            *slot = Some(Connection { gone: flag.clone(), threads: [thread(), thread()] });
+        }
+        fleet.end();
+        assert_eq!(reports.try_iter().collect::<Vec<_>>(), [true; 6]);
+    }
+
+    /// A robot thread that dies ends the run, and the other robots then get the final halt that
+    /// discharges, not the one of a robot that is gone.
+    #[test]
+    fn a_thread_that_dies_is_reported_before_the_others_end() {
+        let shared = Arc::new(shared());
+        let mut fleet = Fleet::default();
+        let dead = || {
+            let thread = std::thread::spawn(|| {});
+            wait_until("it ends", || thread.is_finished());
+            thread
+        };
+        let others = Arc::new(AtomicBool::new(false));
+        fleet.connections[0] = Some(Connection { gone: Arc::default(), threads: [dead(), dead()] });
+        fleet.connections[1] = Some(Connection {
+            gone: others.clone(),
+            threads: [(); 2].map(|()| {
+                let shared = shared.clone();
+                std::thread::spawn(move || wait_until("the stop", || shared.stopping()))
+            }),
+        });
+        let socket = udp::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), Duration::from_millis(1)).unwrap();
+        let links = Arc::new(RobotLinks::new(TeamColor::Yellow));
+        assert!(!fleet.follow(&socket, &shared, &links).unwrap());
+        let discovery = std::thread::spawn({
+            let shared = shared.clone();
+            move || finish(fleet, false, &shared)
+        });
+        wait_until("it is reported", || shared.broken.load(Ordering::Acquire));
+        assert!(!others.load(Ordering::Acquire) && !discovery.is_finished());
+        shared.stop.store(true, Ordering::Release);
+        discovery.join().unwrap();
     }
 
     /// The team's thread delivers one command to move and then hangs.
@@ -515,7 +729,7 @@ mod tests {
         assert!(robot.heard()[halted..].iter().all(halt), "and keeps its charge: {:?}", robot.heard());
 
         // The emergency stop needs nothing from the team's thread either.
-        shared.latch.trip(crate::safety::StopReason::Operator, shared.clock.now());
+        shared.latch.trip(StopReason::Operator, shared.clock.now());
         let discharge = |heard: &Heard| matches!(heard, Heard::Kicker(kicker) if kicker.discharge);
         wait_until("it discharges", || {
             links.orders.publish(&driving(shared.clock.now()));

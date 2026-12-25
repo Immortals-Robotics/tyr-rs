@@ -382,23 +382,17 @@ impl Producer {
         let items = debug.as_bytes();
         let mut flags = if debug.dropped() == Dropped::default() { 0 } else { FLAG_DEBUG_CUT };
         let pushed = !items.is_empty()
-            && self.push(
-                true,
-                Head::of_tick(Kind::Tick, tick, flags),
-                None,
-                TICK_BYTES + items.len(),
-                |out| {
-                    out.extend_from_slice(&record);
-                    out.extend_from_slice(items);
-                },
-            );
+            && self.push(true, Head::of_tick(tick, flags), None, TICK_BYTES + items.len(), |out| {
+                out.extend_from_slice(&record);
+                out.extend_from_slice(items);
+            });
         if !pushed {
             if !items.is_empty() {
                 flags |= FLAG_DEBUG_LOST;
                 self.shared.debug_dropped.fetch_add(1, Ordering::Relaxed);
                 self.shared.debug_bytes_dropped.fetch_add(items.len() as u64, Ordering::Relaxed);
             }
-            self.record(Head::of_tick(Kind::Tick, tick, flags), None, TICK_BYTES, |out| {
+            self.record(Head::of_tick(tick, flags), None, TICK_BYTES, |out| {
                 out.extend_from_slice(&record);
             });
         }
@@ -415,7 +409,7 @@ impl Producer {
             // It would block the others for good.
             self.shared.records_too_large.fetch_add(1, Ordering::Relaxed);
             len = first.bytes.len();
-        } else if !self.push(false, Head::of_tick(Kind::Sites, tick, 0), None, len, |out| {
+        } else if !self.push(false, Head::of_sites(tick), None, len, |out| {
             out.extend_from_slice(&sites[..len]);
         }) {
             return;

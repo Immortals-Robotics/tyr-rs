@@ -5,6 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::print_stderr)]
 
 mod common;
+#[path = "common/ports.rs"]
+mod ports;
 #[path = "common/robot.rs"]
 mod robot;
 
@@ -36,10 +38,12 @@ use tyr::cli::{Args, Record};
 use tyr::clock::Clock;
 use tyr::headless::{referee_packet, vision_packet};
 use tyr::live::{self, Outcome};
+use tyr::safety::{Arbitrated, HaltCause};
 use tyr::shell_cfg::{Cfg, Teams};
 use tyr::{logging, replay};
 
 use common::{BLUE, Dir, YELLOW, id};
+use ports::free_port;
 use robot::{BATTERY, FakeRobot, Heard};
 
 /// Long enough that only a fault reaches it, on a machine that is busy with other things.
@@ -64,19 +68,6 @@ fn wait_for<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
 
 fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
     wait_for(what, || check().then_some(()));
-}
-
-/// A port of this machine that is free now, and that no other test here gets.
-fn free_port() -> u16 {
-    static GIVEN: Mutex<Option<HashSet<u16>>> = Mutex::new(None);
-    loop {
-        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = udp.local_addr().unwrap().port();
-        let both = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok();
-        if both && GIVEN.lock().unwrap().get_or_insert_default().insert(port) {
-            return port;
-        }
-    }
 }
 
 /// A thread of a fake peer. It ends with the test.
@@ -177,7 +168,7 @@ struct Simulator {
 
 impl Simulator {
     fn start() -> Self {
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, free_port())).unwrap();
         socket.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
         let port = socket.local_addr().unwrap().port();
         let heard = Arc::new(Mutex::new(vec![]));
@@ -342,6 +333,25 @@ impl Rig {
         Self { field, yellow, blue, control_port, stop, run: Some(run), log, dir }
     }
 
+    /// Waits until the newest tick of yellow that is recorded says that robot `i` halts because of
+    /// `cause`, and returns its command. The run has to be recorded, but not to be over.
+    fn wait_cause(&self, i: usize, cause: HaltCause) -> RobotCommand {
+        let mut sessions = fs::read_dir(self.dir.0.join("sessions")).unwrap();
+        let mut reader = Reader::open(&sessions.next().unwrap().unwrap().path()).unwrap();
+        wait_for(&format!("robot {i} halts for {cause:?}"), || {
+            reader.poll().unwrap();
+            // Not there before the first tick.
+            let ty = reader.type_of::<Arbitrated>()?.number;
+            let stream = StreamId::message(Module::Shell as u8, Some(YELLOW), ty);
+            let Body::Message(message) = reader.get(*reader.stream(stream).last()?).unwrap().body else {
+                panic!()
+            };
+            let newest = message.read::<Arbitrated>().unwrap();
+            let command = *newest.commands.robots.get(id(i)).unwrap();
+            (newest.overruled[i] == Some(cause)).then_some(command)
+        })
+    }
+
     fn client(&self) -> Client {
         wait_for("the control socket opens", || Client::connect(self.control_port, REPLY).ok())
     }
@@ -396,19 +406,57 @@ fn go_ahead(team: TeamColor, i: usize) -> ManualOrder {
     ManualOrder::GoTo { target, facing: Facing::Angle { angle: Angle::ZERO } }
 }
 
-/// A person at the GUI, who sends the same order again and again until this is dropped.
-fn hold(rig: &Rig, manual: Manual) -> Peer {
+/// A person at the GUI, who sends the same order again and again. Dropped, the GUI has crashed.
+struct Hand {
+    lets_go: Arc<AtomicBool>,
+    _peer: Peer,
+}
+
+impl Hand {
+    /// Gives the robots back.
+    fn let_go(self) {
+        self.lets_go.store(true, Ordering::Relaxed);
+    }
+}
+
+fn hold(rig: &Rig, manual: Manual) -> Hand {
     let mut client = rig.client();
-    Peer::start(move |stop| {
-        while !stop.load(Ordering::Relaxed) {
-            match client.request(&Request::Manual { manual }, REPLY) {
-                Ok(reply) => assert_eq!(reply, Reply::Done),
-                // The run has ended, which is for the test to judge.
-                Err(_) => return,
+    let lets_go = Arc::new(AtomicBool::new(false));
+    let peer = Peer::start({
+        let lets_go = lets_go.clone();
+        move |stop| {
+            let mut holds = false;
+            while !stop.load(Ordering::Relaxed) {
+                match client.request(&Request::Manual { manual }, REPLY) {
+                    Ok(Reply::Done) => holds = true,
+                    // The one before may have crashed just now.
+                    Ok(reply) => assert!(!holds && is_refused(&reply, "another client"), "{reply:?}"),
+                    // The run has ended, which is for the test to judge.
+                    Err(_) => return,
+                }
+                sleep(15);
             }
-            sleep(15);
+            if lets_go.load(Ordering::Relaxed) {
+                let _ = client.request(&nobody(manual.team), REPLY);
+            }
         }
-    })
+    });
+    Hand { lets_go, _peer: peer }
+}
+
+/// Holds nothing any more.
+fn nobody(team: TeamColor) -> Request {
+    Request::Manual { manual: Manual { team, ..Manual::default() } }
+}
+
+fn is_refused(reply: &Reply, because: &str) -> bool {
+    matches!(reply, Reply::Refused { why } if why.contains(because))
+}
+
+/// Lifts the stop that is set.
+fn rearm(client: &mut Client) {
+    let stop = status(client).stop.expect("a stop is set");
+    order(client, Request::Rearm { stop });
 }
 
 fn set(path: &str, value: &str) -> Request {
@@ -443,31 +491,38 @@ fn the_emergency_stop_holds_until_it_is_lifted() {
     let _hand = hold(&rig, holding(YELLOW, 0, go_ahead(YELLOW, 0)));
     rig.yellow.wait_moving(0);
     let mut client = rig.client();
-    assert!(!status(&mut client).stopped);
+    assert_eq!(status(&mut client).stop, None);
+    let stop = Timestamp::from_nanos(1);
+    assert!(is_refused(&ask(&mut client, Request::Rearm { stop }), "no stop"));
 
     order(&mut client, Request::Stop);
     // A tick may have been on its way to the simulator when the reply came.
     rig.yellow.wait_halted();
     let halted = rig.yellow.count();
-    assert!(status(&mut client).stopped);
+    let first = status(&mut client).stop.unwrap();
+    // Somebody else presses it too. Lifting the first one does not undo that.
+    order(&mut rig.client(), Request::Stop);
+    assert!(is_refused(&ask(&mut client, Request::Rearm { stop: first }), "again"));
+    assert!(status(&mut client).stop.is_some_and(|stop| stop > first));
     // The order to go keeps coming, and does not lift it.
     wait_until("20 more ticks", || rig.yellow.count() > halted + 20);
     assert!(rig.yellow.heard.lock().unwrap()[halted..].iter().all(halts_all));
 
-    order(&mut client, Request::Rearm);
+    rearm(&mut client);
     rig.yellow.wait_moving(0);
     let now = status(&mut client);
-    assert_eq!((now.stopped, now.teams), (false, [true, false]));
+    assert_eq!((now.stop, now.teams), (None, [true, false]));
     assert!(now.time > Timestamp::ZERO && now.session.is_empty());
     rig.finish();
 }
 
 #[test]
 fn robots_halt_without_vision_and_without_a_referee_that_lets_them_play() {
-    let mut rig = Rig::start("live-vision", Setup::default());
+    let mut rig = Rig::start("live-vision", Setup { record: true, ..Setup::default() });
     let _hand = hold(&rig, holding(YELLOW, 0, go_ahead(YELLOW, 0)));
     rig.yellow.wait_moving(0);
     rig.field.see(false);
+    assert_eq!(rig.wait_cause(0, HaltCause::StaleWorld), RobotCommand::HALT, "it keeps its charge");
     rig.yellow.wait_halted();
     let halted = rig.yellow.count();
     wait_until("20 more ticks", || rig.yellow.count() > halted + 20);
@@ -476,6 +531,7 @@ fn robots_halt_without_vision_and_without_a_referee_that_lets_them_play() {
     rig.yellow.wait_moving(0);
 
     rig.field.referee(Command::Halt);
+    assert_eq!(rig.wait_cause(0, HaltCause::Referee), RobotCommand::HALT_DISCHARGE);
     rig.yellow.wait_halted();
     rig.field.referee(Command::ForceStart);
     rig.yellow.wait_moving(0);
@@ -496,6 +552,129 @@ fn a_robot_halts_when_the_person_who_holds_it_is_gone() {
     // And moves again for the next person.
     let _hand = hold(&rig, holding(YELLOW, 2, go_ahead(YELLOW, 2)));
     rig.yellow.wait_moving(2);
+    rig.finish();
+}
+
+/// Prevents: two GUIs that each hold a robot take turns, and in between each robot is the AI's.
+#[test]
+fn one_client_at_a_time_holds_robots() {
+    let mut rig = Rig::start("live-two-hands", Setup::default());
+    let hand = hold(&rig, holding(YELLOW, 0, go_ahead(YELLOW, 0)));
+    rig.yellow.wait_moving(0);
+    let mut other = rig.client();
+    let from = rig.yellow.count();
+    for (team, robot) in [(YELLOW, 1), (BLUE, 1)] {
+        let manual = holding(team, robot, go_ahead(team, robot));
+        let reply = ask(&mut other, Request::Manual { manual });
+        assert!(is_refused(&reply, "another client"), "{reply:?}");
+    }
+    assert!(
+        is_refused(&ask(&mut other, nobody(YELLOW)), "another client"),
+        "nor does it let go for the first"
+    );
+    wait_until("20 more ticks", || rig.yellow.count() > from + 20);
+    assert!(rig.yellow.heard.lock().unwrap()[from..].iter().all(|packet| velocity_is_halt(packet, 1)));
+    rig.yellow.wait_moving(0);
+    assert_eq!(rig.blue.count(), 0);
+    drop(other);
+
+    // Whoever lets go makes room at once, and whoever falls silent after the dead-man timeout.
+    hand.let_go();
+    let hand = hold(&rig, holding(YELLOW, 1, go_ahead(YELLOW, 1)));
+    rig.yellow.wait_moving(1);
+    drop(hand);
+    let _hand = hold(&rig, holding(YELLOW, 2, go_ahead(YELLOW, 2)));
+    rig.yellow.wait_moving(2);
+    rig.finish();
+}
+
+/// Prevents: a GUI crashes while it holds a robot of a team that the AI does not play, and we send
+/// halts to that team for ever, against another program that may play it.
+#[test]
+fn a_team_goes_quiet_when_the_person_who_plays_it_is_gone() {
+    let mut rig = Rig::start("live-gone", Setup { teams: Teams::None, ..Setup::default() });
+    for _ in 0..2 {
+        let hand = hold(&rig, holding(BLUE, 1, go_ahead(BLUE, 1)));
+        rig.blue.wait_moving(1);
+        drop(hand);
+        assert!(halts_all(&rig.blue.wait_quiet(1000)), "a halt is the last thing it hears");
+        let heard = rig.blue.heard.lock().unwrap();
+        let halts = heard.iter().rev().take_while(|packet| halts_all(packet)).count();
+        assert!(halts >= 10, "{halts}");
+    }
+    rig.finish();
+}
+
+/// The driver's main thread stuck in a file, as on a network drive that is gone: the user's
+/// configuration file becomes a pipe whose writer says nothing. It lasts until this is dropped.
+#[cfg(unix)]
+struct Stall {
+    user: PathBuf,
+    _writer: fs::File,
+}
+
+#[cfg(unix)]
+impl Stall {
+    fn begin(rig: &Rig) -> Self {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let user = rig.dir.0.join("user.toml");
+        assert!(std::process::Command::new("mkfifo").arg(&user).status().unwrap().success());
+        // Refused until the driver has opened the other end.
+        let mut open = fs::OpenOptions::new();
+        open.write(true).custom_flags(libc::O_NONBLOCK);
+        let writer = wait_for("the driver reads its files", || open.open(&user).ok());
+        Self { user, _writer: writer }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Stall {
+    fn drop(&mut self) {
+        // Before the writer closes, or the driver would get stuck in the next read.
+        let _ = fs::remove_file(&self.user);
+    }
+}
+
+/// Prevents: the stack hangs, a GUI goes on sending for a moment and freezes, and when the stack is
+/// back it takes the orders that waited for new ones and drives a robot that nobody holds any more.
+#[cfg(unix)]
+#[test]
+fn orders_that_waited_while_the_driver_hung_move_nothing() {
+    let mut rig = Rig::start("live-backlog", Setup::default());
+    let mut client = rig.client();
+    let go = |client: &mut Client| {
+        client.send(&Request::Manual { manual: holding(YELLOW, 0, go_ahead(YELLOW, 0)) }).unwrap();
+        client.replies(|reply| assert_eq!(reply, Reply::Done)).unwrap();
+    };
+    let moves = |rig: &Rig| rig.yellow.newest(0).is_some_and(|velocity| !is_halt(&velocity));
+    let drive = |client: &mut Client| {
+        wait_until("it moves", || {
+            go(client);
+            sleep(15);
+            moves(&rig)
+        });
+    };
+    drive(&mut client);
+    let stall = Stall::begin(&rig);
+    // Fewer than it may have unanswered.
+    for _ in 0..30 {
+        client.send(&Request::Manual { manual: holding(YELLOW, 0, go_ahead(YELLOW, 0)) }).unwrap();
+        sleep(5);
+    }
+    // Its connection stays open, so only their age tells that these orders are nobody's.
+    rig.yellow.wait_halted();
+    let halted = rig.yellow.count();
+    wait_until("20 more ticks", || rig.yellow.count() > halted + 20);
+    drop(stall);
+    wait_until("they are handled", || {
+        client.replies(|reply| assert_eq!(reply, Reply::Done)).unwrap();
+        status(&mut rig.client()).time > Timestamp::ZERO && rig.log.has("housekeeping hung for")
+    });
+    let back = rig.yellow.count();
+    wait_until("30 more ticks", || rig.yellow.count() > back + 30);
+    assert!(rig.yellow.heard.lock().unwrap()[halted..].iter().all(halts_all), "it stays halted");
+    // The GUI thaws.
+    drive(&mut client);
     rig.finish();
 }
 
@@ -524,9 +703,7 @@ fn a_team_that_is_switched_off_halts_and_goes_quiet() {
     let heard = rig.blue.heard.lock().unwrap()[ticks..].to_vec();
     assert!(heard.iter().any(|packet| !velocity_is_halt(packet, 1)));
     assert!(heard.iter().all(|packet| [0, 2, 3].iter().all(|&i| velocity_is_halt(packet, i))));
-    drop(hand);
-    // Orders for nobody give the robot back.
-    order(&mut client, Request::Manual { manual: Manual { team: BLUE, ..Manual::default() } });
+    hand.let_go();
     assert!(halts_all(&rig.blue.wait_quiet(1000)), "a halt is the last thing it hears");
 
     order(&mut client, Request::Team { team: BLUE, run: true });
@@ -549,8 +726,7 @@ fn a_robot_on_the_bench_moves_without_anything_else() {
     let velocity = rig.blue.wait_moving(9);
     assert!((velocity.forward - 0.3).abs() < 1e-3, "{velocity:?}");
     // Let go in full motion.
-    drop(hand);
-    order(&mut rig.client(), Request::Manual { manual: Manual { team: BLUE, ..Manual::default() } });
+    hand.let_go();
     let last = rig.blue.wait_quiet(1000);
     assert!(velocity_is_halt(&last, 9), "it is not forgotten: {last:?}");
     rig.finish();
@@ -568,6 +744,7 @@ fn a_value_that_is_set_takes_effect_and_is_recorded() {
     // With the referee's halt overruled, a person can drive on.
     rig.field.referee(Command::Halt);
     let _hand = hold(&rig, holding(YELLOW, 0, go_ahead(YELLOW, 0)));
+    rig.wait_cause(0, HaltCause::Referee);
     rig.yellow.wait_halted();
     order(&mut client, set("shell.safety.manual_ignores_halt", "true"));
     rig.yellow.wait_moving(0);
@@ -590,6 +767,7 @@ fn a_value_that_is_set_takes_effect_and_is_recorded() {
     assert!(fs::read_to_string(rig.dir.0.join("config.toml")).unwrap().contains("tick_rate = 200"));
     assert_eq!(status(&mut client).config_pending, 1);
     order(&mut client, Request::ConfigRevert { path: FixedStr::new() });
+    rig.wait_cause(0, HaltCause::Referee);
     rig.yellow.wait_halted();
     order(&mut client, Request::ConfigReset { path: "shell.tick_rate".into(), to_default: true });
     assert_eq!(status(&mut client).config_pending, 1);
@@ -602,10 +780,10 @@ fn a_value_that_is_set_takes_effect_and_is_recorded() {
     wait_until("the file is read", || status(&mut client).config_version > last);
     // And one that they break. The values stay.
     let last = status(&mut client).config_version;
-    let warnings = || rig.log.text().matches(" WARN ").count();
-    let before = warnings();
+    let reported = || rig.log.has(" WARN shell project file, line 1");
+    assert!(!reported());
     fs::write(&file, "[[[").unwrap();
-    wait_until("the mistake is reported", || warnings() > before);
+    wait_until("the mistake is reported", reported);
     assert_eq!(status(&mut client).config_version, last);
 
     let (dir, stats) = rig.finish().session.unwrap();
@@ -664,25 +842,29 @@ fn a_debug_site_can_be_switched() {
 
 #[test]
 fn the_last_thing_the_robots_hear_is_a_halt() {
-    let mut rig = Rig::start("live-end", Setup { teams: Teams::Both, record: true, ..Setup::default() });
-    let _hand = hold(&rig, holding(YELLOW, 0, go_ahead(YELLOW, 0)));
-    rig.yellow.wait_moving(0);
-    wait_until("blue plays", || rig.blue.count() > 0);
-    let before = rig.yellow.count();
-    let start = Instant::now();
-    let (dir, _) = rig.finish().session.unwrap();
-    let took = start.elapsed();
-    // The final halt is 0.3 s. Loaded or not, it must end in good time.
-    assert!(took >= std::time::Duration::from_millis(300), "{took:?}");
-    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
-    for sim in [&rig.yellow, &rig.blue] {
-        sim.wait_quiet(100);
-        let heard = sim.heard.lock().unwrap();
-        let halts = heard.iter().rev().take_while(|packet| halts_all(packet)).count();
-        assert!(halts >= 10, "{halts} halts at the end");
+    for team in TeamColor::BOTH {
+        let mut rig = Rig::start("live-end", Setup { teams: Teams::Both, record: true, ..Setup::default() });
+        let (held, other) = if team == YELLOW { (&rig.yellow, &rig.blue) } else { (&rig.blue, &rig.yellow) };
+        let _hand = hold(&rig, holding(team, 0, go_ahead(team, 0)));
+        held.wait_moving(0);
+        wait_until("the other team plays", || other.count() > 0);
+        let before = held.count();
+        let start = Instant::now();
+        let (dir, _) = rig.finish().session.unwrap();
+        let took = start.elapsed();
+        // The final halt is 0.3 s. Loaded or not, it must end in good time.
+        assert!(took >= std::time::Duration::from_millis(300), "{took:?}");
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        for sim in [&rig.yellow, &rig.blue] {
+            sim.wait_quiet(100);
+            let heard = sim.heard.lock().unwrap();
+            let halts = heard.iter().rev().take_while(|packet| halts_all(packet)).count();
+            assert!(halts >= 10, "{halts} halts at the end");
+        }
+        let held = if team == YELLOW { &rig.yellow } else { &rig.blue };
+        assert!(held.count() > before + 10);
+        assert_eq!(Reader::open(&dir).unwrap().state(), State::Closed);
     }
-    assert!(rig.yellow.count() > before + 10);
-    assert_eq!(Reader::open(&dir).unwrap().state(), State::Closed);
 }
 
 /// Runs a session again and checks that everything is there and comes out the same.
@@ -704,23 +886,23 @@ fn a_run_replays_without_a_difference() {
     rig.yellow.wait_moving(0);
     order(&mut client, Request::Stop);
     rig.yellow.wait_halted();
-    order(&mut client, Request::Rearm);
+    rearm(&mut client);
     rig.yellow.wait_moving(0);
     order(&mut client, set("shell.safety.manual_timeout", "'60ms'"));
     rig.field.see(false);
-    rig.yellow.wait_halted();
+    rig.wait_cause(0, HaltCause::StaleWorld);
     rig.field.see(true);
-    drop(hand);
+    hand.let_go();
     // The stand-in for the AI panics on this one.
     let nowhere = ManualOrder::GoTo { target: Vec2::INFINITY, facing: Facing::Angle { angle: Angle::ZERO } };
     order(&mut client, Request::Manual { manual: holding(BLUE, 0, nowhere) });
     wait_until("the panic is reported", || rig.log.has("a tick of blue panicked"));
-    wait_until("too many of them", || status(&mut client).stopped);
+    wait_until("too many of them", || status(&mut client).stop.is_some());
     order(&mut client, Request::Manual { manual: Manual::default() });
     // One more panic after it is lifted would set it again.
     let ticks = rig.blue.count();
     wait_until("the order is gone", || rig.blue.count() > ticks + 3);
-    order(&mut client, Request::Rearm);
+    rearm(&mut client);
     order(&mut client, Request::Team { team: BLUE, run: false });
     // The ticks go on where they were.
     rig.blue.wait_quiet(500);
@@ -794,7 +976,7 @@ fn a_real_robot() {
 
     order(&mut client, Request::Stop);
     wait_until("it halts", || robot.newest().is_some_and(|command| command.halted));
-    order(&mut client, Request::Rearm);
+    rearm(&mut client);
     wait_until("it moves again", moves);
 
     drop(announced);
@@ -803,6 +985,9 @@ fn a_real_robot() {
     let heard = robot.heard();
     let last = heard.iter().rev().skip(1).take_while(|heard| halts(heard)).count();
     assert!(last >= 10, "{last} messages of the halt before the connection closed");
+    let discharges = |heard: &Heard| matches!(heard, Heard::Kicker(kicker) if kicker.discharge);
+    let discharged = heard.iter().rev().skip(1).take(last).filter(|heard| discharges(heard)).count();
+    assert_eq!(discharged, 0, "it is only out of sight, and has to kick when it is back");
     let announced = beacon();
     wait_until("it moves after it came back", moves);
     assert_eq!(robot.heard().iter().filter(|heard| **heard == Heard::Connected).count(), 2);
@@ -813,7 +998,7 @@ fn a_real_robot() {
     let heard = robot.heard();
     let last: Vec<_> = heard.iter().rev().skip(1).take_while(|heard| halts(heard)).collect();
     assert!(last.len() >= 10, "{last:?}");
-    assert!(last.iter().any(|heard| matches!(heard, Heard::Kicker(kicker) if kicker.discharge)), "{last:?}");
+    assert!(last.iter().filter(|heard| discharges(heard)).count() >= 10, "{last:?}");
     assert_eq!((rig.yellow.count(), rig.blue.count()), (0, 0), "nothing for a simulator");
 
     // What it reports reaches the ticks of its team, and of no other.
