@@ -58,6 +58,10 @@ impl Push {
     /// which on Linux is after 200 ms at the earliest, so a message can arrive about that old even
     /// under a shorter limit. macOS and Windows count in whole seconds, rounded up here. To stop
     /// sending and be sure that nothing arrives any more, drop the `Push`.
+    ///
+    /// Dropping resets the connection, so a message sent just before may never arrive (a Windows
+    /// peer even loses what it has received and not read). A last message that matters, such as
+    /// the final halt, is sent several times over a while before the drop.
     pub fn new(addr: SocketAddrV4, timeout: Duration, max_age: Duration) -> Self {
         let link = Link::new(addr, timeout, Role::Push { max_age }, &[]);
         Self { link, retry_at: Timestamp::from_nanos(i64::MIN) }
@@ -520,6 +524,26 @@ mod tests {
         (listener, addr)
     }
 
+    /// Accepts, or panics when nobody connects within a while: a test whose other side has
+    /// failed must end too. The listener stays non-blocking.
+    fn accept(listener: &TcpListener) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let until = Instant::now() + std::time::Duration::from_secs(20);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < until, "nobody connected");
+                    thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        };
+        // Some systems hand the listener's mode on to the connection.
+        stream.set_nonblocking(false).unwrap();
+        stream
+    }
+
     const PUSH_READY: &[u8] = b"\x04\x1a\x05READY\x0bSocket-Type\0\0\0\x04PUSH";
     const SUB_READY: &[u8] = b"\x04\x19\x05READY\x0bSocket-Type\0\0\0\x03SUB";
 
@@ -529,7 +553,7 @@ mod tests {
     impl Peer {
         /// Accepts and shakes hands as libzmq does: the greeting comes in two pieces and claims 3.1.
         fn accept(listener: &TcpListener, ready: &[u8], socket_type: &[u8]) -> Self {
-            let mut peer = Self(listener.accept().unwrap().0);
+            let mut peer = Self(accept(listener));
             peer.0.set_read_timeout(Some(wait(LONG))).unwrap();
             peer.0.set_nodelay(true).unwrap();
             peer.say(b"\xff\0\0\0\0\0\0\0\x01\x7f");
@@ -585,14 +609,16 @@ mod tests {
     fn push_puts_the_right_bytes_on_the_wire() {
         let (listener, addr) = listen();
         let large = [7; 1000];
+        let (all_read, wait_for_peer) = std::sync::mpsc::channel();
         thread::scope(|scope| {
-            scope.spawn(|| {
+            scope.spawn(move || {
                 let mut peer = Peer::pull(&listener);
                 peer.expect(b"\x01\x01\x05\0\x05hello");
                 peer.expect(b"\0\0");
                 peer.expect(&[&b"\0\xff"[..], &[7; 255]].concat());
                 peer.expect(&[&b"\x02\0\0\0\0\0\0\x01\0"[..], &[7; 256]].concat());
                 peer.expect(&[&b"\x01\x01a\x01\x01b\x02\0\0\0\0\0\0\x03\xe8"[..], &large].concat());
+                all_read.send(()).unwrap();
                 peer.expect_end();
             });
             let mut push = Push::new(addr, LONG, LONG);
@@ -601,6 +627,9 @@ mod tests {
             push.send(NOW, &[&large[..255]]).unwrap();
             push.send(NOW, &[&large[..256]]).unwrap();
             push.send(NOW, &[b"a", b"b", &large]).unwrap();
+            // Dropping a push resets the connection, and on Windows a reset also throws away
+            // what the peer has received and not yet read.
+            wait_for_peer.recv().unwrap();
         });
     }
 
@@ -899,7 +928,7 @@ mod tests {
         let (push, sub, took) = thread::scope(|scope| {
             for _ in 0..2 {
                 scope.spawn(|| {
-                    let mut stream = listener.accept().unwrap().0;
+                    let mut stream = accept(&listener);
                     stream.set_nodelay(true).unwrap();
                     stream.write_all(&hello(b"PUB")[..GREETING_LEN]).unwrap();
                     stream.write_all(b"\x06\0\0\0\0\0\x0f\0\0").unwrap(); // A command of almost 1 MiB.
@@ -946,7 +975,7 @@ mod tests {
             let (listener, addr) = listen();
             thread::scope(|scope| {
                 scope.spawn(|| {
-                    let mut stream = listener.accept().unwrap().0;
+                    let mut stream = accept(&listener);
                     let _ = stream.write_all(&bytes);
                     let _ = stream.shutdown(std::net::Shutdown::Write);
                     let _ = stream.read_to_end(&mut Vec::new());

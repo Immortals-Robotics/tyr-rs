@@ -196,24 +196,51 @@ pub enum HaltCause {
 ///
 /// A robot whose owner may not move it halts. It never falls through to another source.
 pub fn arbitrate(from: &Sources<'_>, cfg: &SafetyCfg) -> Arbitrated {
-    let mut out = Arbitrated { commands: halt_all(from.team, from.now), ..Default::default() };
+    let commands = Commands { team: from.team, time: from.now, ..Default::default() };
+    let mut out = Arbitrated { commands, ..Default::default() };
     for id in RobotId::all() {
         let i = id.index();
         out.owners[i] = owner(from.manual, from.team, id);
-        match command_for(from, cfg, id, out.owners[i]) {
+        let command = match command_for(from, cfg, id, out.owners[i]) {
             Ok(command) => {
-                out.commands.robots.insert(id, command);
                 if out.owners[i] != CommandOwner::Bench
                     && let Some(ai) = from.ai
                 {
                     // Never later than now, which would make them last longer.
                     out.commands.time = ai.commands.time.min(from.now);
                 }
+                command
             }
-            Err(cause) => out.overruled[i] = Some(cause),
-        }
+            Err(cause) => {
+                out.overruled[i] = Some(cause);
+                halt(discharges(cause))
+            }
+        };
+        out.commands.robots.insert(id, command);
     }
     out
+}
+
+/// Whether a robot that halts for `cause` also empties its kicker's capacitors. This is the
+/// one place that decides it; [`check_at_link`] and the final halt go by the same two reasons.
+///
+/// It discharges when people may walk up to the robots: the referee's halt and the emergency
+/// stop. It keeps the charge when the robot is only out of sight or out of reach for a
+/// moment, since charging again takes seconds of play.
+pub const fn discharges(cause: HaltCause) -> bool {
+    match cause {
+        HaltCause::Stopped | HaltCause::Referee => true,
+        HaltCause::ManualTimeout
+        | HaltCause::StaleWorld
+        | HaltCause::StaleCommands
+        | HaltCause::NoCommand
+        | HaltCause::OwnerChanged
+        | HaltCause::InvalidOrder => false,
+    }
+}
+
+const fn halt(discharge: bool) -> RobotCommand {
+    if discharge { RobotCommand::HALT_DISCHARGE } else { RobotCommand::HALT }
 }
 
 fn owner(manual: &Manual, team: TeamColor, id: RobotId) -> CommandOwner {
@@ -323,18 +350,22 @@ fn is_possible(order: &ManualOrder) -> bool {
 /// set and they are not too old, and otherwise everything halts. This is what stops the
 /// robots when the thread that makes the commands hangs.
 pub fn check_at_link(commands: &Commands, latch: StopLatch, now: Timestamp, cfg: &SafetyCfg) -> Commands {
-    if latch.is_set() || is_stale(commands.time, now, cfg.commands_timeout) {
-        return halt_all(commands.team, now);
+    if latch.is_set() {
+        return halt_all(commands.team, now, discharges(HaltCause::Stopped));
+    }
+    if is_stale(commands.time, now, cfg.commands_timeout) {
+        return halt_all(commands.team, now, discharges(HaltCause::StaleCommands));
     }
     *commands
 }
 
 /// A halt for every robot id, whether or not vision or the AI knows of the robot. On shutdown
-/// the driver sends it for `final_halt` as the last thing the robots hear.
-pub fn halt_all(team: TeamColor, now: Timestamp) -> Commands {
+/// the driver sends it for `final_halt` as the last thing the robots hear, with `discharge`
+/// set: whoever ends a run is about to pick the robots up.
+pub fn halt_all(team: TeamColor, now: Timestamp, discharge: bool) -> Commands {
     let mut commands = Commands { team, time: now, ..Default::default() };
     for id in RobotId::all() {
-        commands.robots.insert(id, RobotCommand::HALT);
+        commands.robots.insert(id, halt(discharge));
     }
     commands
 }
@@ -426,8 +457,8 @@ mod tests {
         assert!(out.commands.time <= from.now);
         assert_eq!(out.commands.robots.len(), MAX_ROBOTS, "no robot is met with silence");
         for (id, command) in out.commands.robots.iter() {
-            if out.overruled[id.index()].is_some() {
-                assert_eq!(*command, RobotCommand::HALT);
+            if let Some(cause) = out.overruled[id.index()] {
+                assert_eq!(*command, halt(discharges(cause)));
             }
         }
         out
@@ -702,7 +733,7 @@ mod tests {
         let out = scene.run().commands;
         assert_eq!(out.time, scene.ai.time);
         let next = NOW + Duration::from_nanos(1);
-        assert_eq!(check_at_link(&out, StopLatch::default(), next, &scene.cfg), halt_all(TEAM, next));
+        assert_eq!(check_at_link(&out, StopLatch::default(), next, &scene.cfg), halt_all(TEAM, next, false));
 
         scene.ai.time = NOW + limit;
         assert_eq!(scene.run().commands.time, NOW, "nor keep them past their time");
@@ -811,19 +842,69 @@ mod tests {
         let limit = NOW + cfg.commands_timeout;
         assert_eq!(check_at_link(&commands, latch, limit, cfg), commands);
         let late = limit + Duration::from_nanos(1);
-        assert_eq!(check_at_link(&commands, latch, late, cfg), halt_all(TEAM, late));
+        // Silence may be a thread that hangs for a moment: the charge is kept.
+        assert_eq!(check_at_link(&commands, latch, late, cfg), halt_all(TEAM, late, false));
         let mut stopped = latch;
         stopped.trip(StopReason::Operator, NOW);
-        assert_eq!(check_at_link(&commands, stopped, NOW, cfg), halt_all(TEAM, NOW));
+        assert_eq!(check_at_link(&commands, stopped, NOW, cfg), halt_all(TEAM, NOW, true));
     }
 
     /// TyrSharp: closing the window ended the threads and sent nothing.
     #[test]
     fn the_final_halt_reaches_every_robot() {
-        let commands = halt_all(TEAM, NOW);
+        let commands = halt_all(TEAM, NOW, true);
         assert_eq!((commands.team, commands.time), (TEAM, NOW));
         assert_eq!(commands.robots.len(), MAX_ROBOTS);
-        assert!(commands.robots.iter().all(|(_, command)| *command == RobotCommand::HALT));
+        assert!(commands.robots.iter().all(|(_, command)| *command == RobotCommand::HALT_DISCHARGE));
+        let kept = halt_all(TEAM, NOW, false);
+        assert!(kept.robots.iter().all(|(_, command)| *command == RobotCommand::HALT));
+    }
+
+    /// TyrSharp discharged on every halt and sent nothing to a robot it did not see. Here a
+    /// robot that is not seen halts, so the charge must not go with every halt.
+    #[test]
+    fn only_people_on_the_field_discharge() {
+        let robot =
+            |out: &Arbitrated, id: RobotId| *out.commands.robots.get(id).expect("every id has a command");
+        // The referee's halt, a referee that went silent and none at all.
+        for game in [GameState::Halt, GameState::Lost, GameState::Unknown] {
+            let out = scene(game).run();
+            assert_eq!(out.overruled[AI.index()], Some(HaltCause::Referee), "{game:?}");
+            assert_eq!(robot(&out, AI), RobotCommand::HALT_DISCHARGE, "{game:?}");
+        }
+        // The emergency stop: every robot, whoever owns it.
+        let mut stopped = scene(GameState::Running);
+        stopped.latch.trip(StopReason::Operator, NOW);
+        let out = stopped.run();
+        assert!(RobotId::all().all(|id| robot(&out, id) == RobotCommand::HALT_DISCHARGE));
+        // Vision lost: the robots halt and keep their charge.
+        let mut blind = scene(GameState::Running);
+        blind.world.time = NOW - blind.cfg.world_timeout - Duration::from_nanos(1);
+        let out = blind.run();
+        assert_eq!(out.overruled[AI.index()], Some(HaltCause::StaleWorld));
+        assert_eq!(robot(&out, AI), RobotCommand::HALT);
+        // The AI gave no command for a robot, as it does for one that vision does not see.
+        let mut absent = scene(GameState::Running);
+        absent.ai.robots.remove(AI);
+        let out = absent.run();
+        assert_eq!(out.overruled[AI.index()], Some(HaltCause::NoCommand));
+        assert_eq!(robot(&out, AI), RobotCommand::HALT);
+        // A robot that the AI tells to stand still is not overruled and keeps its charge.
+        let mut still = scene(GameState::Running);
+        still.ai.robots.insert(AI, RobotCommand::HALT);
+        let out = still.run();
+        assert_eq!((out.overruled[AI.index()], robot(&out, AI)), (None, RobotCommand::HALT));
+        for cause in [
+            HaltCause::ManualTimeout,
+            HaltCause::StaleWorld,
+            HaltCause::StaleCommands,
+            HaltCause::NoCommand,
+            HaltCause::OwnerChanged,
+            HaltCause::InvalidOrder,
+        ] {
+            assert!(!discharges(cause), "{cause:?}");
+        }
+        assert!(discharges(HaltCause::Stopped) && discharges(HaltCause::Referee));
     }
 
     /// TyrSharp: one exception in a tick ended the process, without a halt.
