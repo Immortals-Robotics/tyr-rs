@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Runs the macOS job too: Actions tab, "Run workflow", pick the branch.
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -13,10 +15,12 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
+# A test that hangs must not run for the six hours GitHub allows, least of all on macOS.
 jobs:
   check:
     name: fmt, clippy, test (linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       # rust-toolchain.toml pins the version; rustup installs it on first use.
@@ -35,6 +39,7 @@ jobs:
   policy:
     name: dependency policy
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: cargo-deny
@@ -46,10 +51,13 @@ jobs:
   other-os:
     name: clippy, test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        # A macOS minute on a private repository is billed as ten, so macOS runs only when
+        # somebody starts the workflow by hand.
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["windows-latest", "macos-latest"]' || '["windows-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
