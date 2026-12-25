@@ -63,8 +63,8 @@ pub(crate) static SIM_FEEDBACK: Shape =
     Shape { name: "sim.RobotControlResponse", required: &[], nested: &[(2, &FEEDBACK)] };
 static FEEDBACK: Shape = flat("sim.RobotFeedback", &[1]);
 
-/// Slightly stricter than protobuf: it rejects groups, and a nested message that is sent in parts
-/// to be merged. No known sender does either.
+/// Slightly stricter than protobuf: it rejects groups, and a nested message that is sent in
+/// several incomplete parts to be merged. No known sender does either.
 fn scan(mut buf: &[u8], shape: &'static Shape) -> Result<(), Error> {
     let mut seen = 0u32;
     while let Some((number, value)) = wire::field(&mut buf)? {

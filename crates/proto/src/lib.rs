@@ -1,7 +1,7 @@
 //! League protobuf types and the robot link protocol.
 //!
 //! The league types come from the `.proto` files in `proto/` (see `proto/SOURCES.md`). The
-//! generated code is committed; `tests/drift.rs` checks it and `BLESS=1` rewrites it. The files
+//! generated code is committed; `tests/drift.rs` checks it and says how to rewrite it. The files
 //! declare no package, so each goes to the module below that fits it, and names lose their `SSL_`
 //! and `grSim_` prefixes: `SSL_DetectionFrame` is [`vision::DetectionFrame`].
 //!
