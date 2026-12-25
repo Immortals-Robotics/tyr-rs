@@ -177,7 +177,6 @@ dependencies = [
  "flate2",
  "libc",
  "proto",
- "record",
  "socket2",
  "testkit",
  "windows-sys 0.61.2",
