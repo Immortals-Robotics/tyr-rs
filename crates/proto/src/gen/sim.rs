@@ -348,3 +348,80 @@ pub struct SimulationSyncResponse {
     #[prost(message, optional, tag = "2")]
     pub robot_control_response: ::core::option::Option<RobotControlResponse>,
 }
+/// Realism configuration for ER-Force simulator
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct RealismConfigErForce {
+    /// Standard deviation of the gaussian noise applied to the ball position \[m\]
+    #[prost(float, optional, tag = "1")]
+    pub stddev_ball_p: ::core::option::Option<f32>,
+    /// Standard deviation of the gaussian noise applied to the robot position \[m\]
+    #[prost(float, optional, tag = "2")]
+    pub stddev_robot_p: ::core::option::Option<f32>,
+    /// Standard deviation of the gaussian noise applied to the robot angle \[rad\]
+    #[prost(float, optional, tag = "3")]
+    pub stddev_robot_phi: ::core::option::Option<f32>,
+    /// Standard deviation of the gaussian noise applied to reported ball area \[pixel\]
+    #[prost(float, optional, tag = "4")]
+    pub stddev_ball_area: ::core::option::Option<f32>,
+    /// Whether or not to simulate the ball being invisible when the view from the camera
+    /// to it is blocked by a robot.
+    /// It also simulates the slight perceived motion of the ball when it is partially
+    /// overshadowed by a robot as the visible center of the ball shifts
+    #[prost(bool, optional, tag = "5")]
+    pub enable_invisible_ball: ::core::option::Option<bool>,
+    /// The occlusion threshold at which the ball will no longer be visible \[0-1\]
+    /// A value of 0 would make the ball always visible
+    #[prost(float, optional, tag = "6")]
+    pub ball_visibility_threshold: ::core::option::Option<f32>,
+    /// The overlap of the visible range of the different cameras \[m\]
+    #[prost(float, optional, tag = "7")]
+    pub camera_overlap: ::core::option::Option<f32>,
+    /// With this probability, additional erroneous ball detections are added
+    /// at the edge of a robots dribbler (to emulate the red break beam lights
+    /// sometimes being visible from the camera). \[detections/s/robot\]
+    #[prost(float, optional, tag = "8")]
+    pub dribbler_ball_detections: ::core::option::Option<f32>,
+    /// How much the reported camera positions should deviate from the actual
+    /// camera positions used for ball projection etc. \[m\]
+    #[prost(float, optional, tag = "9")]
+    pub camera_position_error: ::core::option::Option<f32>,
+    /// The percentage of robot control commands that are "lost in transit" \[0-1\]
+    #[prost(float, optional, tag = "10")]
+    pub robot_command_loss: ::core::option::Option<f32>,
+    /// The percentage of robot reply messages that are "lost in transit" \[0-1\]
+    #[prost(float, optional, tag = "11")]
+    pub robot_response_loss: ::core::option::Option<f32>,
+    /// The percentage of times the ball is erroneously not "seen" by the camera \[0-1\]
+    #[prost(float, optional, tag = "12")]
+    pub missing_ball_detections: ::core::option::Option<f32>,
+    /// Sending out the vision data is delayed by this time after capturing the positions \[ns\]
+    #[prost(int64, optional, tag = "13")]
+    pub vision_delay: ::core::option::Option<i64>,
+    /// The difference between the reported t_capture and t_sent of the vision frame \[ns\]
+    #[prost(int64, optional, tag = "14")]
+    pub vision_processing_time: ::core::option::Option<i64>,
+    /// If false, 'glue' the ball during dribbling
+    #[prost(bool, optional, tag = "15")]
+    pub simulate_dribbling: ::core::option::Option<bool>,
+    /// Simulates an offset of all reported object positions (robots, ball) at this magnitude \[m\]
+    #[prost(float, optional, tag = "16")]
+    pub object_position_offset: ::core::option::Option<f32>,
+    /// The percentage of times a robot is erroneously not "seen" by a camera \[0-1\]
+    #[prost(float, optional, tag = "17")]
+    pub missing_robot_detections: ::core::option::Option<f32>,
+}
+/// Custom robot specs for ER-Force simulator
+/// See ./Robot.jpg and ./Robot.pdf for details on how these parameters are applied to the robot model.
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct RobotSpecErForce {
+    /// The distance \[m\] from the robot center to the ball, when the ball is as close as possible to the robot.
+    /// The ball may be a little bit inside the robot when looking from top, due to the dimensions of the dribbler.
+    ///
+    /// The height of the dribbling bar from the ground \[m\]
+    /// required float dribbler_height = 2;
+    #[prost(float, optional, tag = "1")]
+    pub shoot_radius: ::core::option::Option<f32>,
+    /// The width of the dribbler itself (where the ball can be controlled), without the mechanical frame \[m\].
+    #[prost(float, optional, tag = "3")]
+    pub dribbler_width: ::core::option::Option<f32>,
+}

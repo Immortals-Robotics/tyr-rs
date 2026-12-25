@@ -21,6 +21,8 @@ jobs = { path = "crates/jobs" }
 testkit = { path = "crates/testkit" }
 io = { path = "crates/io" }
 nav = { path = "crates/nav" }
+sim = { path = "crates/sim" }
+sim-net = { path = "crates/sim-net" }
 
 # stack
 glam = { version = "0.34.4", default-features = false, features = ["std", "f64"] }
@@ -37,6 +39,20 @@ windows-sys = "0.61.2"
 syn = { version = "3.0.10", default-features = false, features = ["derive", "parsing", "printing", "proc-macro"] }
 quote = "1.0.47"
 proc-macro2 = "1.0.107"
+
+# The simulator crates only (`sim*`), as they came from the Simulator repository. Nothing else
+# may name them, and they go when the simulator moves to our own code: see docs/sim/README.md.
+rand = { version = "0.9.5", default-features = false }
+rand_xoshiro = "0.7.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+thiserror = "2.0.24"
+anyhow = "1.0.105"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+clap = { version = "4.6.10", features = ["derive"] }
+crossbeam-channel = "0.5.17"
 
 # tests only
 prost-build = "=0.14.6"

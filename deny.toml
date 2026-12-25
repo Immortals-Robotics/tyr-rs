@@ -18,6 +18,20 @@ deny = [
   { crate = "bindgen", reason = "needs libclang" },
   { crate = "openssl-sys", reason = "needs OpenSSL" },
   { crate = "tokio", reason = "no async runtime" },
+  # Not used by our code. The simulator crates came with them and are the only ones of ours
+  # that may name them, until they are moved to our own code: docs/sim/README.md. The other
+  # wrappers are third-party crates that depend on them.
+  { crate = "serde", wrappers = ["sim", "sim-logtool"] },
+  { crate = "serde_json", wrappers = ["sim-logtool"] },
+  { crate = "toml", wrappers = ["sim-cli"] },
+  { crate = "rand", wrappers = ["sim"] },
+  { crate = "rand_xoshiro", wrappers = ["sim"] },
+  { crate = "thiserror", wrappers = ["sim", "protox", "protox-parse"] },
+  { crate = "anyhow", wrappers = ["sim-net", "sim-cli", "sim-logtool", "prost-derive"] },
+  { crate = "tracing", wrappers = ["sim-net", "sim-cli", "tracing-subscriber"] },
+  { crate = "tracing-subscriber", wrappers = ["sim-cli"] },
+  { crate = "clap", wrappers = ["sim-cli", "sim-logtool"] },
+  { crate = "crossbeam-channel", wrappers = ["sim-net"] },
 ]
 
 [advisories]
