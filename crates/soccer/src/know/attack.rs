@@ -12,7 +12,7 @@ use crate::know::open_angle::{self, CenterFilter, OpenAngle};
 use crate::know::{intercept, kicker_opp, zones};
 use crate::role::Role;
 
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Cfg {
     /// A ball slower than this costs the time to drive to it, a faster one the time until it
     /// can be met

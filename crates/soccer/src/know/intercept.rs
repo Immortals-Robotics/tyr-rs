@@ -15,7 +15,7 @@ use nav::traj::Profile;
 use crate::ctx::{Ctx, Me};
 use crate::know::receive;
 
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Cfg {
     /// A moving ball counts as at rest once it is slower than this
     #[config(default = 100.0, unit = "mm/s", range = 0.0..=1000.0, step = 10.0)]

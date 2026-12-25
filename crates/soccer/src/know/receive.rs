@@ -8,7 +8,7 @@ use config::Config as ConfigDerive;
 
 use crate::ctx::{Ctx, Me};
 
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Cfg {
     /// Distance to keep between the centre of a receiving robot and a penalty area
     #[config(default = 110.0, unit = "mm", range = 0.0..=500.0, step = 10.0)]

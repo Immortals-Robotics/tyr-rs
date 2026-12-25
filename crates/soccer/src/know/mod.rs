@@ -14,7 +14,7 @@ use config::Config as ConfigDerive;
 
 use crate::ctx::Ctx;
 
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Cfg {
     pub zones: zones::Cfg,
     pub defense: defense::Cfg,

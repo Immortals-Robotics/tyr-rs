@@ -70,7 +70,7 @@ const RULE_DISTANCE: f32 = 500.0;
 /// Radius around the ball for a robot that drives next to it without touching it, mm.
 const NEXT_TO_BALL: f32 = 60.0;
 
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Cfg {
     /// How long the robots must be in place before the next step
     #[config(default = Duration::from_millis(333), range = Duration::ZERO..=Duration::from_secs(2))]

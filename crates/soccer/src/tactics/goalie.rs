@@ -14,7 +14,7 @@ use crate::know::{Know, defense, intercept};
 use crate::order::Order;
 use crate::skills;
 
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Cfg {
     /// From this far before a ball right beside the goal, the keeper pulls in from its usual
     /// distance to the post that is closer to the ball

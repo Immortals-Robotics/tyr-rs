@@ -12,7 +12,7 @@ use crate::ctx::{Ctx, Me};
 use crate::order::Order;
 use crate::skills;
 
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Cfg {
     /// Closer to the ball than this the robot slows down
     #[config(default = 600.0, unit = "mm", range = 200.0..=3000.0, step = 10.0)]

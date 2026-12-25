@@ -14,7 +14,7 @@ use nav::traj::Profile;
 use crate::ctx::Me;
 use crate::order::Order;
 
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Cfg {
     pub kick: kick::Cfg,
     pub receive: receive::Cfg,

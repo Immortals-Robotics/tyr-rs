@@ -12,7 +12,7 @@ use crate::ctx::{Ctx, Me};
 use crate::know::open_angle::{self, CenterFilter};
 use crate::order::Order;
 
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Cfg {
     /// How far ahead of the plan the robot aims for the ball when it goes to kick it
     #[config(default = Duration::from_millis(200), range = Duration::ZERO..=Duration::from_secs(1))]

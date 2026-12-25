@@ -7,7 +7,7 @@ use nav::traj::Profile;
 
 use crate::{know, skills, tactics};
 
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Config {
     pub nav: nav::Config,
     /// How far ahead of the newest vision frame the AI plans: the time from a camera frame to

@@ -18,7 +18,7 @@ const CROWD: usize = 2;
 /// A robot that defends a zone from closer to the ball than this is in the attacker's way.
 const MIN_BALL_DISTANCE: f32 = 400.0;
 
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Cfg {
     /// Zones from goal line to goal line
     #[config(default = 6, range = 1..=8, step = 1)]

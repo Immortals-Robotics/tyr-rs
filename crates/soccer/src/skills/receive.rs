@@ -15,7 +15,7 @@ use crate::know::receive;
 use crate::order::Order;
 use crate::tactics::toward;
 
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Cfg {
     /// Surface speed of the dribbler while receiving a moving ball
     #[config(default = 2000.0, unit = "mm/s", range = 0.0..=10000.0, step = 100.0)]
@@ -40,7 +40,7 @@ pub struct Cfg {
 }
 
 /// Taking a ball that is at rest or slow.
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct CaptureCfg {
     /// Surface speed of the dribbler
     #[config(default = 2000.0, unit = "mm/s", range = 0.0..=10000.0, step = 100.0)]

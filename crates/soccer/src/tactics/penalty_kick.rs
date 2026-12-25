@@ -11,7 +11,7 @@ use crate::know::open_angle::{self, CenterFilter};
 use crate::order::Order;
 use crate::skills;
 
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Cfg {
     /// How far behind the ball the kicker waits for the referee, from centre to centre
     #[config(default = 160.0, unit = "mm", range = 155.0..=1000.0, step = 5.0)]

@@ -14,7 +14,7 @@ const HALFWAY_MARGIN: f32 = 500.0;
 /// mostly noise.
 const MIN_SHOT_SPEED: f32 = 300.0;
 
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Cfg {
     /// How far ahead of the ball the defence positions itself
     #[config(default = Duration::from_millis(150), range = Duration::ZERO..=Duration::from_secs(1))]

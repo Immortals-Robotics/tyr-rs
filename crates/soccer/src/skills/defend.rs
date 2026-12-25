@@ -13,7 +13,7 @@ use crate::know::kicker_opp;
 use crate::order::Order;
 use crate::tactics::toward;
 
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Cfg {
     /// Distance from the ball to the edge of the robot that stands in the way of their free
     /// kick or kickoff. The rules ask for 500 mm

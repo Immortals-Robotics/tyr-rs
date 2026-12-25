@@ -14,7 +14,7 @@ use crate::order::Order;
 use crate::role::Role;
 use crate::skills;
 
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Cfg {
     /// From this far before a ball right beside the goal, the defender on the far side no
     /// longer follows it round and keeps the middle covered

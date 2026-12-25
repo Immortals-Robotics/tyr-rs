@@ -19,7 +19,7 @@ use crate::order::Order;
 use crate::role::Role;
 use crate::skills;
 
-#[derive(ConfigDerive, Clone, PartialEq, Debug)]
+#[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct Cfg {
     /// Distance from the ball of the robot that stands between it and our goal while the
     /// game is stopped. The rules ask for 500 mm between the ball and the robot's edge
