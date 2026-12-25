@@ -26,8 +26,8 @@ cargo fmt --all
 BLESS=1 cargo test -p proto               # regenerate the committed protobuf code
 ```
 
-CI runs fmt, clippy with `-D warnings`, the tests on Linux, Windows and macOS, `cargo deny
-check` and `cargo shear`.
+CI runs fmt and `cargo deny check` on Linux, and clippy with `-D warnings` and the tests on
+Linux, Windows and macOS.
 
 ## The one rule
 
@@ -76,16 +76,22 @@ recording, recorded time) and the in-process simulator (virtual time).
   `match`. Entities are indices into fixed arrays, not references. A state machine is an
   enum, a `since` timestamp and a `match`. Context is passed explicitly (`ctx: &Ctx`).
 - **Messages** between modules are `Copy`, `repr(C)` structs built from `FixedVec`,
-  `RobotArray` and friends, and derive `Record`.
+  `RobotArray` and friends, and derive `Record`. An `Option<T>` field has a layout the
+  compiler chooses. That is acceptable: the host and a reloaded library come from one
+  compiler, `Record::MEM` catches a change of size, and a recording stores the encoding,
+  not the memory.
 - **State and config** hold no `&'static str`, no function pointers, no trait objects, so
-  the AI can be hot-reloaded.
+  the AI can be hot-reloaded. Module state derives `Record`, and a reload keeps it only when
+  `base::schema::state_hash` is unchanged. Recordings compare `layout_hash`, which does not
+  depend on memory layout or platform.
 - **Maths functions.** Outside `base`, call `base::math::{sin, cos, atan2, ...}` or the
   `Angle` methods instead of `f32::sin` and friends, so the implementation can be switched
   for bit-identical results across platforms. `sqrt` and arithmetic are fine as they are.
 - **Errors.** Module ticks return no errors. Shell code uses small plain enums that
   implement `Display`. No `anyhow`, no `thiserror`.
 - **Output.** No `println!` or `eprintln!` (clippy denies them). Modules log through
-  `record::log`; the `tyr` binary owns stderr.
+  `record::log`; the `tyr` binary owns stderr. Arguments to draw, plot and log calls must be
+  free of side effects: a disabled site does not evaluate them.
 - **Panics.** `unwrap` is a clippy warning outside tests. Use `expect` with the reason it
   cannot fail, or handle the case. Wire data and files are never trusted.
 - **Unsafe.** Denied workspace-wide. A crate that needs it (`jobs`, `record`, `io`, `tyr`)
@@ -106,11 +112,25 @@ thiserror, clap, rand, rayon, nalgebra, crossbeam, notify, criterion, proptest.
 
 ## Module crates
 
-A module crate starts with `#![forbid(unsafe_code)]` and copies `docs/module-clippy.toml`
-to its own `clippy.toml`. That file bans what would break purity: clocks, threads, sockets,
-files, atomics and locks, `thread_local!`, hash maps, and the `f32`/`f64` maths methods
-listed under Conventions. The workspace denies the three `disallowed_*` lints, so a
-violation fails CI.
+A module crate copies `docs/module-clippy.toml` to its own `clippy.toml` and starts with
+
+```rust
+#![forbid(unsafe_code)]
+#![forbid(clippy::disallowed_macros, clippy::disallowed_methods, clippy::disallowed_types)]
+```
+
+The file bans what would break purity: clocks, threads, sockets, files, atomics and locks,
+`thread_local!`, hash maps, and the maths methods of `f32`, `f64` and glam that end in a std
+transcendental. `forbid` makes an `#[allow]` further down an error. The workspace only denies
+the three lints, because generated code in `proto` needs `#[allow(clippy::all)]`.
+
+The lints match paths by name, so they do not catch everything:
+
+- Pointers in state (`&'static str`, `fn` pointers, trait objects). The type system does:
+  module state must be `Record`, which has no impl for any of them.
+- What a dependency does inside, a method added to std or glam after the list was written, a
+  `static` of a type of our own, and values that depend on an address. Review catches these,
+  and so do the golden tests, which replay a module and compare the hash of its outputs.
 
 ## Porting from TyrSharp
 
