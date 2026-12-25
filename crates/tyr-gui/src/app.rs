@@ -58,6 +58,11 @@ pub struct App {
     ops: ops::Cache,
     /// The recording directory the stack last reported, to notice when it starts another.
     stack_session: String,
+    /// The [`View::connection`] that `held` was said to.
+    connection: u64,
+    /// A text was being typed or a menu was open at the end of the last frame. egui lets go
+    /// of both before the frame in which Esc reaches the window, and that Esc is not ours.
+    busy: bool,
     notices: Notices,
 }
 
@@ -112,6 +117,8 @@ impl App {
             pick: Pick::default(),
             ops: ops::Cache::default(),
             stack_session: String::new(),
+            connection: 0,
+            busy: false,
             notices: Notices::default(),
         };
         app.connect(port, &cc.egui_ctx);
@@ -184,10 +191,12 @@ impl App {
         if let Some(due) = self.notices.expire() {
             ctx.request_repaint_after(due);
         }
-        if !view.connected {
-            // A stack that comes back is not handed robots it never heard of.
+        if !view.connected || view.connection != self.connection {
+            // A stack that comes back is not handed robots it never heard of, also when this
+            // window was not drawn while it was away.
             self.held.orders.clear();
             self.holding = false;
+            self.connection = view.connection;
         }
         let session = view.status.map(|status| status.session.as_str().to_string()).unwrap_or_default();
         if view.status.is_some() && session != self.stack_session {
@@ -211,7 +220,7 @@ impl App {
         let Some(link) = &self.link else { return };
         let held = !self.held.orders.is_empty();
         if held || self.holding {
-            link.hold(&self.held);
+            link.hold(&self.held, self.connection);
         }
         self.holding = held;
         if held {
@@ -322,9 +331,14 @@ impl eframe::App for App {
             if !ctx.egui_wants_keyboard_input() {
                 shortcuts(&ctx, &mut cx, &mut menu);
             }
-            // Before the emergency stop, which has the same key.
-            pick_keys(&ctx, cx.pick);
-            controls::keys(&ctx, &cx.stack);
+            if !self.busy {
+                // Before the emergency stop, which has the same key.
+                pick_keys(&ctx, cx.pick);
+            }
+            if controls::stop_key(&ctx, cx.stack.connected, self.busy) {
+                cx.stack.send(base::msg::control::Request::Stop);
+            }
+            let mut refusals_top = 0.0;
             egui::Panel::top("top").show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
                     menu_bar(ui, &mut self.tree, &mut menu);
@@ -341,11 +355,10 @@ impl eframe::App for App {
                         });
                     });
                 });
-                controls::banners(ui, &mut cx.stack, &mut self.notices);
-                if let Some(problem) = &self.problem {
-                    ui.colored_label(ui.visuals().error_fg_color, problem);
-                }
+                controls::state_row(ui, &mut cx.stack, self.problem.as_deref());
+                refusals_top = ui.max_rect().bottom();
             });
+            controls::refusals(&ctx, refusals_top, &mut self.notices);
             egui::Panel::bottom("timeline")
                 .resizable(false)
                 .show(ui, |ui| timeline::ui(ui, &mut cx, &mut self.timeline));
@@ -354,6 +367,7 @@ impl eframe::App for App {
             });
             // Also in a frame in which the pane is not drawn, and before the orders go out.
             panes::robots::settle(&mut cx, &mut self.panes.robots);
+            self.busy = controls::busy(&ctx);
         }
 
         if menu.open {

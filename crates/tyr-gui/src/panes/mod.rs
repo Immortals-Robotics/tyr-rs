@@ -18,7 +18,7 @@ use crate::index::Index;
 use crate::link::Link;
 use crate::ops::TeamOps;
 use crate::sites::{SiteFilter, Switched};
-use crate::transport::Transport;
+use crate::transport::{Mode, Transport};
 use crate::widgets::centred_note;
 
 pub mod config;
@@ -242,6 +242,28 @@ pub struct Cx<'a> {
     pub gl: Option<&'a Arc<glow::Context>>,
     /// The directory whose sessions the sessions pane lists.
     pub root: &'a Path,
+}
+
+impl Cx<'_> {
+    /// Why nothing that acts on what is shown can be used at the moment, for a person to
+    /// read. `None` when it can: [`Stack::live`].
+    pub fn why_not_live(&self) -> Option<&'static str> {
+        if self.stack.live {
+            return None;
+        }
+        let live = self.session.is_some_and(|session| session.is_live());
+        Some(match self.stack.status {
+            _ if !self.stack.connected => "No stack is connected.",
+            None => "The stack has not said yet what it does.",
+            Some(status) if status.session.is_empty() => {
+                "The stack is not recording, so the screen cannot show what it does."
+            }
+            Some(_) if live && self.transport.mode != Mode::Follow => {
+                "The view is behind live. Press L to follow."
+            }
+            Some(_) => "The screen shows a recording and not the running stack.",
+        })
+    }
 }
 
 /// A stream that has not ticked for this long before the cursor is shown as stale: its

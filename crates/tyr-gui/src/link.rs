@@ -40,6 +40,9 @@ const POLL: Duration = Duration::from_millis(5);
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct View {
     pub connected: bool,
+    /// Counts the connections that were made. What was said to one stack is not said to the
+    /// next, and this tells them apart also when the frames between them were not drawn.
+    pub connection: u64,
     /// Why there is no connection. Empty while connected.
     pub problem: String,
     /// The newest status. `None` until the first one of a connection has come.
@@ -105,8 +108,14 @@ impl Link {
 
     /// Says what the window holds by hand right now. To be called in every frame while any
     /// robot is held, and once more with none to give the last ones back.
-    pub fn hold(&self, manual: &Manual) {
-        lock(&self.shared).held = Some((*manual, Instant::now()));
+    ///
+    /// `connection` is the [`View::connection`] the window decided on. Orders for a stack
+    /// that is gone by now are dropped.
+    pub fn hold(&self, manual: &Manual, connection: u64) {
+        let mut state = lock(&self.shared);
+        if state.view.connected && state.view.connection == connection {
+            state.held = Some((*manual, Instant::now()));
+        }
     }
 }
 
@@ -171,12 +180,14 @@ impl Conn {
 }
 
 fn run(port: u16, shared: &Mutex<Shared>, orders: &Receiver<Order>, changed: impl Fn()) {
+    let mut connection = 0;
     loop {
         let mut conn = match Client::connect(port, CONNECT_TIMEOUT) {
             Ok(client) => {
                 let now = Instant::now();
                 let mut state = lock(shared);
-                state.view = View { connected: true, problem: String::new(), status: None };
+                connection += 1;
+                state.view = View { connected: true, connection, problem: String::new(), status: None };
                 // What was held for a stack before this one is not this one's business.
                 state.held = None;
                 drop(state);
@@ -194,7 +205,7 @@ fn run(port: u16, shared: &Mutex<Shared>, orders: &Receiver<Order>, changed: imp
                 let problem = error.to_string();
                 let mut state = lock(shared);
                 let new = state.view.problem != problem;
-                state.view = View { connected: false, problem, status: None };
+                state.view = View { connected: false, connection, problem, status: None };
                 drop(state);
                 if new {
                     changed();
@@ -220,7 +231,7 @@ fn run(port: u16, shared: &Mutex<Shared>, orders: &Receiver<Order>, changed: imp
             }
         };
         let mut state = lock(shared);
-        state.view = View { connected: false, problem: ended.clone(), status: None };
+        state.view = View { connected: false, connection, problem: ended.clone(), status: None };
         state.held = None;
         let lost = conn.owed.into_iter().flatten();
         state
@@ -430,7 +441,7 @@ mod tests {
         // A window that draws: the orders keep coming, faster than the stack's timeout.
         let began = Instant::now();
         assert!(stack.serve(LONG, |asked| {
-            link.hold(&holding(3));
+            link.hold(&holding(3), 1);
             manuals(asked).len() >= 10
         }));
         let took = began.elapsed();
@@ -444,11 +455,11 @@ mod tests {
         assert_eq!(manuals(&stack.asked).len(), before, "orders went on without the window");
 
         // It draws again and lets go: one order with nobody in it, then silence.
-        link.hold(&Manual { team: TeamColor::Blue, ..Manual::default() });
+        link.hold(&Manual { team: TeamColor::Blue, ..Manual::default() }, 1);
         assert!(stack.serve(LONG, |asked| manuals(asked).last() == Some(&0)));
         let before = manuals(&stack.asked).len();
         stack.serve(Duration::from_millis(200), |asked| {
-            link.hold(&Manual::default());
+            link.hold(&Manual::default(), 1);
             manuals(asked).len() > before
         });
         assert_eq!(manuals(&stack.asked).len(), before, "nothing held, and still orders by hand");
@@ -488,16 +499,26 @@ mod tests {
         let mut stack = Stack::new();
         let link = Link::start(stack.server.local_port(), || {}).unwrap();
         assert!(stack.serve(LONG, |asked| {
-            link.hold(&holding(1));
+            link.hold(&holding(1), 1);
             !manuals(asked).is_empty()
         }));
         drop(stack);
         let until = Instant::now() + LONG;
         while link.view().connected && Instant::now() < until {
-            link.hold(&holding(1));
+            link.hold(&holding(1), 1);
             std::thread::sleep(Duration::from_millis(5));
         }
         let view = link.view();
         assert!(!view.connected && !view.problem.is_empty(), "{view:?}");
+        assert_eq!(view.connection, 1);
+
+        // The next stack on the port is another connection, also for a window that saw
+        // nothing of the time between them.
+        let Ok(server) = Server::bind(link.port) else { return };
+        let mut stack = Stack { server, asked: vec![], refuse_config: false };
+        assert!(stack.serve(LONG, |_| link.view().connected));
+        assert_eq!(link.view().connection, 2);
+        stack.serve(MANUAL_PERIOD * 4, |_| false);
+        assert_eq!(manuals(&stack.asked), [], "what was held for the stack before is not this one's");
     }
 }

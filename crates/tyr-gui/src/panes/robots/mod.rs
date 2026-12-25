@@ -16,7 +16,6 @@ use super::field::world::{self, World, age};
 use super::{Cx, Robot, Session};
 use crate::cfg::Recorded;
 use crate::ops::{self, Feedback, Owner, RobotOps, TeamOps};
-use crate::transport::Mode;
 use crate::widgets::table::{self, Column, Row, Spec, TableState};
 use crate::widgets::team_color;
 use crate::{settings, timefmt};
@@ -144,23 +143,6 @@ pub fn settle(cx: &mut Cx<'_>, state: &mut State) {
     if !shown {
         cx.pick.got = None;
     }
-}
-
-/// Why nothing can be controlled at the moment. `None` when it can.
-fn why_not(cx: &Cx<'_>) -> Option<&'static str> {
-    if cx.stack.live {
-        return None;
-    }
-    let live = cx.session.is_some_and(|session| session.is_live());
-    Some(match cx.stack.status {
-        _ if !cx.stack.connected => "No stack is connected.",
-        None => "The stack has not said yet what it does.",
-        Some(status) if status.session.is_empty() => {
-            "The stack is not recording, so the screen cannot show what it does."
-        }
-        Some(_) if live && cx.transport.mode != Mode::Follow => "The view is behind live. Press L to follow.",
-        Some(_) => "The screen shows a recording and not the running stack.",
-    })
 }
 
 fn read_world(state: &mut State, session: &Session<'_>, cx: &Cx<'_>) {

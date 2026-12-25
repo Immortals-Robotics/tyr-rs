@@ -96,7 +96,7 @@ pub(super) fn editor(
                 Ok(_) => Ok(()),
                 Err(_) => Err("not an address such as 224.5.23.2:10006".to_string()),
             };
-            text(ui, &now, check, value, |text| text.trim().into())
+            text(ui, &now, "", check, value, |text| text.trim().into())
         }),
         Kind::Text { max } => value.as_str().map(str::to_string).map(|now| {
             let check = |text: &str| match max {
@@ -105,7 +105,7 @@ pub(super) fn editor(
                 }
                 _ => Ok(()),
             };
-            text(ui, &now, check, value, |text| text.into())
+            text(ui, &now, "", check, value, |text| text.into())
         }),
         Kind::Enum(names) => value.as_str().map(str::to_string).map(|now| {
             let mut chosen = now.clone();
@@ -122,21 +122,33 @@ pub(super) fn editor(
             }
             Edited::changed(changed)
         }),
-        Kind::Optional(item) => {
+        Kind::Optional(item) if is_none(value) => {
+            // Nothing is made up here. A value that the stack runs with from the moment a box
+            // is ticked, until the person has typed the one they meant, can do harm: a ball
+            // speed limit of zero throws every ball away.
+            let last = last_set().filter(|last| !is_none(last));
+            let mut edited = Edited::default();
+            if let Some(last) = last {
+                let back = ui.small_button("as before");
+                if back
+                    .on_hover_text(format!("Sets it to {} again", format(item, &entry.unit, &last)))
+                    .clicked()
+                {
+                    *value = last;
+                    edited = Edited::changed(true);
+                }
+            }
             let inner = with_kind(entry, item);
-            let mut set = !is_none(value);
-            let switch = ui.checkbox(&mut set, "").on_hover_text("Whether there is a value");
-            if switch.changed() {
-                *value = match set {
-                    true => last_set().filter(|last| !is_none(last)).unwrap_or_else(|| blank(&inner)),
-                    false => "none".into(),
-                };
+            let hint = "none. Type a value and press Enter";
+            Some(edited.and(text(ui, "", hint, |_| Ok(()), value, |text| typed(&inner, text))))
+        }
+        Kind::Optional(item) => {
+            let unset = ui.small_button("none").on_hover_text("Takes the value away").clicked();
+            if unset {
+                *value = "none".into();
                 Some(Edited::changed(true))
-            } else if set {
-                Some(editor(ui, &inner, value, last_set))
             } else {
-                ui.weak("none");
-                Some(Edited::default())
+                Some(editor(ui, &with_kind(entry, item), value, last_set))
             }
         }
         Kind::List { max, .. } => value.as_array().map(Array::len).map(|len| {
@@ -195,7 +207,7 @@ fn integer(ui: &mut Ui, entry: &Entry, limits: (i64, i64), now: i64, value: &mut
     if now.checked_abs().is_none_or(|size| size > EXACT) {
         let check =
             |text: &str| text.trim().parse::<i64>().map(|_| ()).map_err(|_| "not a whole number".to_string());
-        return text(ui, &now.to_string(), check, value, |text| {
+        return text(ui, &now.to_string(), "", check, value, |text| {
             text.trim().parse::<i64>().unwrap_or(now).into()
         });
     }
@@ -323,6 +335,7 @@ fn drag(ui: &mut Ui, now: f64, how: &Drag, unit: &str) -> (f64, Edited) {
 fn text(
     ui: &mut Ui,
     now: &str,
+    hint: &str,
     check: impl Fn(&str) -> Result<(), String>,
     value: &mut Value,
     make: impl Fn(&str) -> Value,
@@ -333,7 +346,8 @@ fn text(
     let typed = ui.data_mut(|data| data.remove_temp::<String>(id));
     let mut text = typed.unwrap_or_else(|| now.to_string());
     let problem = check(&text).err();
-    let mut field = TextEdit::singleline(&mut text).id(id).desired_width(ui.available_width() - 10.0);
+    let width = ui.available_width() - 10.0;
+    let mut field = TextEdit::singleline(&mut text).id(id).hint_text(hint).desired_width(width);
     // Without a colour of its own it does not look as if it could be edited.
     field = field.background_color(ui.visuals().widgets.inactive.weak_bg_fill);
     if problem.is_some() {
@@ -359,6 +373,20 @@ fn text(
             Edited::changed(true)
         }
         Err(why) => Edited { problem: Some(why), ..Edited::default() },
+    }
+}
+
+/// What a person typed for a value of `entry`'s kind, as the TOML the stack reads. A number or
+/// `true` is taken as it is; anything else is a text, such as `300ms` or the name of a variant.
+/// Whether it is a value of the kind is for the stack to say.
+fn typed(entry: &Entry, text: &str) -> Value {
+    let text = text.trim();
+    let literal = text.parse::<Value>().ok().filter(|_| !matches!(entry.kind, Kind::Text { .. }));
+    match (literal, &entry.kind) {
+        // `3` for a float is `3.0` to the stack.
+        (Some(Value::Integer(whole)), Kind::Float | Kind::Angle) => (*whole.value() as f64).into(),
+        (Some(value), _) => value,
+        (None, _) => text.into(),
     }
 }
 
@@ -648,6 +676,30 @@ mod tests {
                 assert_eq!(set(&mut store, &entry.path, &value), Ok(text_of(&value)));
             }
         }
+    }
+
+    #[test]
+    fn what_is_typed_for_a_value_without_one_is_read_as_its_kind() {
+        let (_dir, mut store) = store("typed");
+        let inner = |store: &Store<Cfg>, path: &str| {
+            let whole = entry(store, path);
+            let Kind::Optional(item) = &whole.kind else { return whole };
+            with_kind(&whole, item)
+        };
+        for (path, text, stored) in [
+            ("vision.ball.max_speed", " 3000 ", "3000.0"),
+            ("vision.ball.max_speed", "2500.5", "2500.5"),
+            ("soccer.goalie.clear_hysteresis", "250ms", "\"250ms\""),
+            ("shell.teams", "Blue", "\"Blue\""),
+            ("soccer.attack.aggressive", "true", "true"),
+            ("soccer.name", "12", "\"12\""),
+        ] {
+            let value = typed(&inner(&store, path), text);
+            assert_eq!(set(&mut store, path, &value).as_deref().map(str::trim), Ok(stored), "{path}");
+        }
+        // What is not a value of the kind goes to the stack as it was typed, and it says no.
+        let nonsense = typed(&inner(&store, "vision.ball.max_speed"), "fast");
+        assert!(set(&mut store, "vision.ball.max_speed", &nonsense).is_err());
     }
 
     #[test]

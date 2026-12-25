@@ -8,7 +8,7 @@ use base::{Angle, Vec2};
 use egui::{Button, Color32, ComboBox, DragValue, Id, Key, Rect, RichText, Sense, Ui, UiBuilder};
 
 use super::orders::{self, Bench, Draft, Input, Keys, KickDraft, KickKind, Kind, MAX_KICK};
-use super::{BENCH, HAND, State, why_not};
+use super::{BENCH, HAND, State};
 use crate::ops;
 use crate::panes::{Action, Cx, Pane, PointOf, Robot, Want};
 use crate::widgets::team_color;
@@ -26,7 +26,7 @@ const IGNORES_HALT: &str = "shell.safety.manual_ignores_halt";
 
 /// `pane` is where the whole pane is on the screen.
 pub(super) fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, pane: Rect) {
-    let off = why_not(cx);
+    let off = cx.why_not_live();
     let closes_list = closes_list(ui);
     if let Some(robot) = *cx.selected {
         state.hands.sync(cx.stack.held, robot);
@@ -400,7 +400,7 @@ fn keys_down(ui: &Ui) -> Keys {
 /// of the stack's config, shown as it is recorded. It has a place that never changes: below the
 /// controls it would slide under a pointer that is about to press one of them.
 pub(super) fn halt_override(ui: &mut Ui, cx: &Cx<'_>, state: &State) {
-    let (off, closes_list) = (why_not(cx), closes_list(ui));
+    let (off, closes_list) = (cx.why_not_live(), closes_list(ui));
     let config = &state.config;
     let Some(index) = config.entries.iter().position(|entry| entry.path == IGNORES_HALT) else { return };
     let recorded = config.values.get(index).and_then(Option::as_ref);

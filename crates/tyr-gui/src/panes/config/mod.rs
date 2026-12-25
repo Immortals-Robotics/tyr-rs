@@ -18,7 +18,6 @@ use toml_edit::{Array, Item, Table, value};
 
 use super::{Cx, Session};
 use crate::cfg::Recorded;
-use crate::transport::Mode;
 use crate::widgets::search::{self, Query};
 use crate::widgets::table::TableState;
 use crate::{settings, timefmt};
@@ -166,20 +165,6 @@ fn follow_stack(cx: &Cx<'_>, state: &mut State, now: f64) {
     }
 }
 
-/// Why nothing that acts on what is shown can be used, for a person to read. Only while
-/// `cx.stack.live` is off.
-pub(super) fn why_not_live(cx: &Cx<'_>, session: &Session<'_>) -> &'static str {
-    if !session.is_live() {
-        "this is a recording"
-    } else if !cx.stack.connected {
-        "no stack is connected"
-    } else if cx.transport.mode != Mode::Follow {
-        "the view is behind live, press L"
-    } else {
-        "the connected stack is recording another session"
-    }
-}
-
 /// A text that must fit as a whole: a path that is cut is another path.
 fn fixed<const N: usize>(text: &str) -> Option<FixedStr<N>> {
     let mut fixed = FixedStr::new();
@@ -227,8 +212,8 @@ fn heading(ui: &mut Ui, cx: &Cx<'_>, session: &Session<'_>, state: &mut State, r
                 ui.weak(format!("The running configuration, version {version}. Edits apply at once."));
             }
             Some(version) => {
-                let why = why_not_live(cx, session);
-                ui.weak(format!("Recorded configuration at {time}, version {version}. Read-only: {why}."));
+                let why = cx.why_not_live().unwrap_or_default();
+                ui.weak(format!("Recorded configuration at {time}, version {version}. Read-only. {why}"));
             }
             None => _ = ui.weak(format!("No configuration recorded yet at {time}.")),
         }

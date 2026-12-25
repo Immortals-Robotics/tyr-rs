@@ -17,7 +17,6 @@ use record::item::SiteKind;
 use record::reader::Reader;
 use toml_edit::{Array, Table, value};
 
-use super::config::why_not_live;
 use super::{Cx, Session};
 use crate::index::Index;
 use crate::settings;
@@ -428,7 +427,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     }
     let recording = Recording {
         switched: cx.switched,
-        locked: (!cx.stack.live).then(|| why_not_live(cx, &session)),
+        locked: cx.why_not_live(),
         // A paused view is still of the stack's session, by the name the stack gave it.
         known: cx.stack.live
             || stack_session.is_some_and(|stack| std::path::Path::new(stack.as_str()) == session.dir),
