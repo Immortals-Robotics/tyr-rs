@@ -1,0 +1,557 @@
+//! Sessions written and read back, across threads and processes.
+#![allow(clippy::unwrap_used)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration as StdDuration, Instant};
+
+use base::containers::RobotArray;
+use base::ids::{RobotId, TeamColor};
+use base::schema::to_bytes;
+use base::time::{Duration, Timestamp};
+use record::reader::{Body, Reader, State, StreamId};
+use record::recorder::{self, Room};
+use record::schema::Value;
+use record::sessions;
+use record::store::{ConfigPart, Error, SegmentSize, TickRecord, Writer};
+
+/// A directory of its own, gone when the test ends.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let unique = format!("tyr-record-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const SMALL: SegmentSize = SegmentSize { bytes: 16 << 10, rows: 64 };
+
+fn at(ms: i64) -> Timestamp {
+    Timestamp::ZERO + Duration::from_millis(ms)
+}
+
+fn create(dir: &Path, size: SegmentSize) -> Writer {
+    Writer::create(dir, at(0), "test build", size).unwrap()
+}
+
+fn tick(module: u8, team: Option<TeamColor>, index: u64, start: Timestamp) -> TickRecord {
+    TickRecord {
+        module,
+        team,
+        index,
+        start,
+        end: start + Duration::from_millis(3),
+        time: start,
+        dt: Duration::from_millis(10),
+        packet_arrival: Some(start - Duration::from_millis(2)),
+        world: Some(index * 4),
+        feedback: index..index + 2,
+        config_version: 1,
+        ..TickRecord::default()
+    }
+}
+
+fn error<T>(result: Result<T, Error>) -> Error {
+    match result {
+        Ok(_) => panic!("expected an error"),
+        Err(error) => error,
+    }
+}
+
+#[test]
+fn every_kind_reads_back() {
+    let temp = TempDir::new();
+    let dir = temp.join("a");
+    let mut writer = create(&dir, SMALL);
+    let mut robots: RobotArray<f32> = RobotArray::new();
+    robots.insert(RobotId::from_index(5), 1.5);
+    writer.config(ConfigPart::Schema, 1, at(0), b"schema").unwrap();
+    writer.config(ConfigPart::Values, 1, at(0), b"a = 1").unwrap();
+    writer.input(2, 10, at(1), b"packet").unwrap();
+    writer.message(1, Some(TeamColor::Blue), 7, at(2), &robots).unwrap();
+    writer.message(1, Some(TeamColor::Blue), 8, at(3), &robots).unwrap();
+    writer.config(ConfigPart::Change, 2, at(3), b"a = 2").unwrap();
+    let written = tick(4, Some(TeamColor::Blue), 9, at(4));
+    writer.tick(&written, b"debug bytes").unwrap();
+    writer.input(2, 11, at(5), b"").unwrap();
+    writer.close();
+
+    let mut reader = Reader::open(&dir).unwrap();
+    assert_eq!((reader.state(), reader.build()), (State::Closed, "test build"));
+    assert_eq!((reader.records(), reader.corrupt()), (10, 0));
+    assert_eq!(reader.poll().unwrap(), 0);
+    assert_eq!(reader.time_range(), (at(0), at(5)));
+
+    let body = |number| reader.get(number).unwrap().body;
+    assert!(matches!(body(0), Body::Session("test build")));
+    assert!(matches!(body(1), Body::Config(ConfigPart::Schema, b"schema")));
+    assert!(matches!(body(2), Body::Config(ConfigPart::Values, b"a = 1")));
+    assert!(matches!(body(3), Body::Input(b"packet")));
+    assert!(matches!(body(4), Body::Type(_)), "the type comes before its first message, once");
+    assert!(matches!(body(7), Body::Config(ConfigPart::Change, b"a = 2")));
+    assert!(matches!(body(9), Body::Input(b"")));
+
+    let entry = reader.get(6).unwrap();
+    assert_eq!((entry.time, entry.key, entry.source, entry.team), (at(3), 8, 1, Some(TeamColor::Blue)));
+    let Body::Message(message) = entry.body else { panic!() };
+    assert_eq!(message.bytes, to_bytes(&robots));
+    assert_eq!(message.read::<RobotArray<f32>>().unwrap(), robots);
+    assert!(matches!(message.read::<RobotArray<u32>>(), Err(Error::Layout)));
+    assert_eq!(message.decode().unwrap(), Value::Robots(vec![(5, Value::F32(1.5))]));
+    assert_eq!(reader.type_of::<RobotArray<f32>>().unwrap().number, message.ty.number);
+
+    let Body::Tick(read) = body(8) else { panic!() };
+    assert_eq!((read.record, read.debug, read.debug_lost), (written, &b"debug bytes"[..], false));
+    assert!(matches!(reader.get(10), Err(Error::Corrupt(_))));
+}
+
+/// Writes `count` packets of `len(i)` bytes, each filled with its number, 1 ms apart.
+fn write_inputs(writer: &mut Writer, range: std::ops::Range<u64>, len: impl Fn(u64) -> usize) {
+    for i in range {
+        writer.input(0, i, at(i as i64), &vec![i as u8; len(i)]).unwrap();
+    }
+}
+
+fn check_inputs(reader: &Reader, range: std::ops::Range<u64>, len: impl Fn(u64) -> usize) {
+    let numbers = reader.stream(StreamId::input(0));
+    for i in range {
+        let entry = reader.get(numbers[i as usize]).unwrap();
+        let Body::Input(bytes) = entry.body else { panic!() };
+        assert_eq!((entry.key, entry.time), (i, at(i as i64)));
+        assert!(bytes.len() == len(i) && bytes.iter().all(|byte| *byte == i as u8), "packet {i}");
+    }
+}
+
+#[test]
+fn segments_roll_over_when_bytes_or_rows_run_out() {
+    let temp = TempDir::new();
+    // The first length fills the 14 kB payload area first, the second the 64 rows.
+    for (name, len, segments) in [("bytes", 1000, 36), ("rows", 8, 8)] {
+        let dir = temp.join(name);
+        let mut writer = create(&dir, SMALL);
+        write_inputs(&mut writer, 0..500, |_| len);
+        let largest = writer.max_payload();
+        assert!(matches!(writer.input(0, 500, at(500), &vec![0; largest + 1]), Err(Error::TooLarge(_))));
+        writer.input(1, 0, at(500), &vec![9; largest]).unwrap();
+        writer.close();
+        let reader = Reader::open(&dir).unwrap();
+        assert_eq!((reader.state(), reader.corrupt()), (State::Closed, 0));
+        check_inputs(&reader, 0..500, |_| len);
+        let Body::Input(bytes) = reader.get(reader.records() - 1).unwrap().body else { panic!() };
+        assert_eq!(bytes.len(), largest);
+        let files = fs::read_dir(&dir).unwrap().count() - 1;
+        assert!((segments..=segments + 3).contains(&files), "{name}: {files} segments");
+    }
+}
+
+#[test]
+fn seek_and_streams_find_records_by_time_and_key() {
+    let temp = TempDir::new();
+    let dir = temp.join("a");
+    let mut writer = create(&dir, SMALL);
+    // As in a match: a tick is written after packets that arrived while it ran. One tick
+    // index is missing and yellow stops half way.
+    let mut times = vec![at(0)];
+    for i in 0..1000_u64 {
+        let now = at(10 * i as i64);
+        writer.input(0, i, now + Duration::from_millis(2), b"packet").unwrap();
+        times.push(now + Duration::from_millis(2));
+        if i != 500 {
+            writer.tick(&tick(1, Some(TeamColor::Blue), i, now), &[1; 100]).unwrap();
+            times.push(now);
+        }
+        if i < 400 {
+            writer.tick(&tick(1, Some(TeamColor::Yellow), i, now), &[2; 50]).unwrap();
+            times.push(now);
+        }
+    }
+    writer.close();
+    let reader = Reader::open(&dir).unwrap();
+    assert_eq!(reader.records(), times.len() as u64);
+    for ms in (-20..10_020).step_by(7) {
+        let expected = times.iter().position(|time| *time >= at(ms)).unwrap_or(times.len());
+        assert_eq!(reader.seek(at(ms)), expected as u64, "seek to {ms} ms");
+    }
+
+    let blue = StreamId::tick(1, Some(TeamColor::Blue));
+    let yellow = StreamId::tick(1, Some(TeamColor::Yellow));
+    let index = |number: Option<u64>| number.map(|number| reader.get(number).unwrap().key);
+    assert_eq!(index(reader.at(blue, at(-1))), None);
+    assert_eq!(index(reader.at(blue, at(0))), Some(0));
+    assert_eq!(index(reader.at(blue, at(1239))), Some(123));
+    assert_eq!(index(reader.at(yellow, at(9000))), Some(399), "the last one, long ago");
+    assert_eq!(index(reader.with_key(blue, 499)), Some(499));
+    assert_eq!(index(reader.with_key(blue, 500)), None);
+    assert_eq!(index(reader.with_key(blue, 1000)), None);
+    assert_eq!(index(reader.with_key(StreamId::tick(2, None), 0)), None);
+    let keys: Vec<_> =
+        reader.window(blue, at(4970), at(5020)).iter().map(|n| reader.get(*n).unwrap().key).collect();
+    assert_eq!(keys, [497, 498, 499, 501, 502]);
+    assert!(reader.window(blue, at(5020), at(4970)).is_empty());
+    assert_eq!(reader.streams().count(), 4);
+}
+
+/// Follows a session until its end and checks every packet on the way.
+fn tail(dir: &Path, count: u64, len: impl Fn(u64) -> usize) -> State {
+    let deadline = Instant::now() + StdDuration::from_secs(60);
+    let mut reader = loop {
+        match Reader::open(dir) {
+            Ok(reader) => break reader,
+            Err(_) => assert!(Instant::now() < deadline, "no session"),
+        }
+        std::thread::yield_now();
+    };
+    let mut seen = 0;
+    loop {
+        reader.poll().unwrap();
+        let now = reader.stream(StreamId::input(0)).len() as u64;
+        check_inputs(&reader, seen..now, &len);
+        seen = now;
+        let state = reader.state();
+        if state != State::Live {
+            assert_eq!((seen, reader.corrupt()), (count, 0));
+            return state;
+        }
+        assert!(Instant::now() < deadline, "saw {seen} of {count}");
+        std::thread::yield_now();
+    }
+}
+
+fn varied(i: u64) -> usize {
+    (i * 37 % 900) as usize
+}
+
+#[test]
+fn a_reader_thread_follows_the_writer() {
+    let temp = TempDir::new();
+    let dir = temp.join("a");
+    std::thread::scope(|scope| {
+        let readers: [_; 2] = std::array::from_fn(|_| scope.spawn(|| tail(&dir, 20_000, varied)));
+        let mut writer = create(&dir, SMALL);
+        write_inputs(&mut writer, 0..20_000, varied);
+        writer.close();
+        for reader in readers {
+            assert_eq!(reader.join().unwrap(), State::Closed);
+        }
+    });
+}
+
+const CHILD_DIR: &str = "TYR_RECORD_TEST_CHILD_DIR";
+const CHILD_PACKETS: u64 = 20_000;
+
+/// Not a test of its own: the process that `a_reader_survives_a_writer_that_dies` starts.
+#[test]
+fn child_writer() {
+    let Some(dir) = std::env::var_os(CHILD_DIR) else { return };
+    let mut writer = create(Path::new(&dir), SMALL);
+    write_inputs(&mut writer, 0..CHILD_PACKETS, varied);
+    std::process::abort();
+}
+
+#[test]
+fn a_reader_survives_a_writer_that_dies() {
+    let temp = TempDir::new();
+    let dir = temp.join("a");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_writer", "--nocapture"])
+        .env(CHILD_DIR, &dir)
+        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let state = tail(&dir, CHILD_PACKETS, varied);
+    assert!(!child.wait().unwrap().success());
+    assert_eq!(state, State::Crashed);
+}
+
+#[test]
+fn a_session_dropped_without_closing_keeps_its_records() {
+    let temp = TempDir::new();
+    let dir = temp.join("a");
+    let mut writer = create(&dir, SMALL);
+    write_inputs(&mut writer, 0..300, |_| 100);
+    let mut reader = Reader::open(&dir).unwrap();
+    assert_eq!(reader.state(), State::Live);
+    write_inputs(&mut writer, 300..301, |_| 100);
+    drop(writer);
+    assert_eq!(reader.state(), State::Live, "there is a record left to poll");
+    assert_eq!(reader.poll().unwrap(), 1);
+    assert_eq!(reader.state(), State::Crashed);
+    check_inputs(&reader, 0..301, |_| 100);
+}
+
+/// Uses everything a reader offers.
+fn exercise(reader: &mut Reader) -> usize {
+    let mut errors = reader.poll().is_err() as usize;
+    for number in 0..reader.records() + 1 {
+        match reader.get(number) {
+            Ok(entry) => {
+                if let Body::Message(message) = entry.body {
+                    errors += message.decode().is_err() as usize;
+                    errors += message.read::<RobotArray<f32>>().is_err() as usize;
+                }
+            }
+            Err(_) => errors += 1,
+        }
+    }
+    for ms in [-1, 0, 50, 100, 1_000_000] {
+        reader.seek(at(ms));
+        for id in reader.streams() {
+            reader.at(id, at(ms));
+            reader.with_key(id, ms as u64);
+            reader.window(id, at(ms), at(ms + 50));
+        }
+    }
+    reader.state();
+    errors
+}
+
+#[test]
+fn damaged_files_give_errors_and_no_panics() {
+    let temp = TempDir::new();
+    let dir = temp.join("a");
+    let mut writer = create(&dir, SegmentSize { bytes: 4096, rows: 16 });
+    let robots: RobotArray<f32> =
+        RobotId::all().map(|id| (id, 1.0)).fold(RobotArray::new(), |mut all, (id, value)| {
+            all.insert(id, value);
+            all
+        });
+    for i in 0..40 {
+        writer.input(0, i, at(i as i64), &[1; 40]).unwrap();
+        writer.message(1, None, i, at(i as i64), &robots).unwrap();
+        writer.tick(&tick(1, None, i, at(i as i64)), &[3; 64]).unwrap();
+    }
+    writer.close();
+    assert_eq!(exercise(&mut Reader::open(&dir).unwrap()), 1, "only the record past the end");
+
+    let count = fs::read_dir(&dir).unwrap().count() - 1;
+    let good: Vec<Vec<u8>> = (0..count).map(|i| fs::read(dir.join(format!("{i:06}.seg"))).unwrap()).collect();
+    let seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut state = seed;
+    let mut random = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    let (mut refused, mut damaged) = (0, 0);
+    for round in 0..1500 {
+        // A new directory each time: a mapped file must not change under its reader.
+        let copy = temp.join(&format!("copy{round}"));
+        fs::create_dir(&copy).unwrap();
+        for (index, bytes) in good.iter().enumerate() {
+            let mut bytes = bytes.clone();
+            if random(3) == 0 {
+                for _ in 0..1 + random(4) {
+                    // Half of the damage goes to the header and the rows.
+                    let range = if random(2) == 0 { 64 + 16 * 32 } else { bytes.len() };
+                    bytes[random(range)] ^= 1 << random(8);
+                }
+            }
+            if random(20) == 0 {
+                bytes.truncate(random(bytes.len()));
+            }
+            if random(40) != 0 {
+                fs::write(copy.join(format!("{index:06}.seg")), bytes).unwrap();
+            }
+        }
+        match Reader::open(&copy) {
+            Ok(mut reader) => damaged += (exercise(&mut reader) > 1) as usize,
+            Err(_) => refused += 1,
+        }
+        fs::remove_dir_all(&copy).unwrap();
+    }
+    assert!(refused > 50 && damaged > 500, "refused {refused}, damaged {damaged}, seed {seed:#x}");
+}
+
+#[test]
+fn a_missing_segment_or_another_version_is_reported() {
+    let temp = TempDir::new();
+    let dir = temp.join("a");
+    let mut writer = create(&dir, SMALL);
+    write_inputs(&mut writer, 0..200, |_| 8);
+    writer.close();
+    fs::remove_file(dir.join("000002.seg")).unwrap();
+    let mut reader = Reader::open(&dir).unwrap();
+    assert_eq!((reader.state(), reader.records()), (State::Damaged, 128));
+    assert!(matches!(reader.poll(), Err(Error::Io(_))));
+    check_inputs(&reader, 0..127, |_| 8);
+
+    let mut first = fs::read(dir.join("000000.seg")).unwrap();
+    first[8] = 99;
+    let future = temp.join("future");
+    fs::create_dir(&future).unwrap();
+    fs::write(future.join("000000.seg"), &first).unwrap();
+    assert!(matches!(error(Reader::open(&future)), Error::Version(99)));
+    let empty = temp.join("empty");
+    fs::create_dir(&empty).unwrap();
+    assert!(matches!(error(Reader::open(&empty)), Error::Io(_)));
+    fs::write(empty.join("000000.seg"), b"").unwrap();
+    assert!(matches!(error(Reader::open(&empty)), Error::NotASession));
+}
+
+#[test]
+fn a_session_never_writes_into_an_existing_directory() {
+    let temp = TempDir::new();
+    let dir = temp.join("a");
+    create(&dir, SMALL).close();
+    assert!(matches!(error(Writer::create(&dir, at(0), "", SMALL)), Error::Io(_)));
+    assert_eq!(Reader::open(&dir).unwrap().state(), State::Closed);
+}
+
+const ROOM: Room = Room { records: 64, record_bytes: 256, debug: 4, debug_bytes: 1024 };
+
+#[test]
+fn the_recorder_stores_what_producers_hand_it() {
+    let temp = TempDir::new();
+    let dir = temp.join("a");
+    let (recorder, [mut a, mut b]) = recorder::start(create(&dir, SMALL), [ROOM; 2], || {}).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for i in 0..50 {
+                a.input(0, i, at(i as i64), &vec![i as u8; varied(i) % 200]);
+            }
+        });
+        scope.spawn(|| {
+            b.config(ConfigPart::Values, 1, at(0), b"a = 1");
+            for i in 0..4 {
+                b.message(1, None, i, at(i as i64), &(i as u32));
+                b.tick(&tick(1, None, i, at(i as i64)), &[7; 1024]);
+            }
+        });
+    });
+    let (stats, result) = recorder.stop();
+    result.unwrap();
+    assert_eq!((stats.records_written, stats.records_dropped, stats.debug_dropped), (59, 0, 0));
+    a.input(0, 50, at(50), b"too late");
+    let reader = Reader::open(&dir).unwrap();
+    assert_eq!((reader.state(), reader.corrupt()), (State::Closed, 0));
+    check_inputs(&reader, 0..50, |i| varied(i) % 200);
+    let ticks = reader.stream(StreamId::tick(1, None));
+    assert_eq!(ticks.len(), 4);
+    let Body::Tick(last) = reader.get(ticks[3]).unwrap().body else { panic!() };
+    assert_eq!((last.record, last.debug), (tick(1, None, 3, at(3)), &[7; 1024][..]));
+}
+
+#[test]
+fn back_pressure_drops_debug_first_and_counts_it() {
+    use std::sync::atomic::AtomicBool;
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    static GO: AtomicBool = AtomicBool::new(false);
+    /// Stands in for a disk that does not keep up.
+    fn stall() {
+        STARTED.store(true, Ordering::Release);
+        while !GO.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+    }
+    let temp = TempDir::new();
+    let dir = temp.join("a");
+    let (recorder, [mut ai, mut vision]) = recorder::start(create(&dir, SMALL), [ROOM; 2], stall).unwrap();
+    while !STARTED.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    // Four debug slots and 64 record slots each.
+    for i in 0..10 {
+        ai.tick(&tick(1, None, i, at(i as i64)), &[1; 100]);
+    }
+    let stats = recorder.stats();
+    assert_eq!((stats.debug_dropped, stats.debug_bytes_dropped, stats.records_dropped), (6, 600, 0));
+    for i in 0..60 {
+        ai.message(1, None, i, at(i as i64), &(i as u32));
+    }
+    assert_eq!(recorder.stats().records_dropped, 2, "64 slots took 6 ticks and 58 messages");
+    vision.input(0, 0, at(0), &[0; 256]);
+    assert_eq!(recorder.stats().records_dropped, 2, "one producer does not use up another's room");
+    vision.input(0, 1, at(1), &[0; 257]);
+    assert_eq!(recorder.stats().records_dropped, 3, "larger than a slot");
+    ai.tick(&tick(1, None, 10, at(10)), &[1; 1025]);
+    assert_eq!((recorder.stats().debug_dropped, recorder.stats().records_dropped), (7, 4));
+    GO.store(true, Ordering::Release);
+    let (_, result) = recorder.stop();
+    result.unwrap();
+
+    let reader = Reader::open(&dir).unwrap();
+    let lost: Vec<bool> = reader
+        .stream(StreamId::tick(1, None))
+        .iter()
+        .map(|number| match reader.get(*number).unwrap().body {
+            Body::Tick(tick) => {
+                assert_eq!(tick.debug.is_empty(), tick.debug_lost);
+                tick.debug_lost
+            }
+            _ => panic!(),
+        })
+        .collect();
+    assert_eq!(lost, [false, false, false, false, true, true, true, true, true, true]);
+}
+
+#[test]
+fn a_disk_failure_stops_the_recording_but_not_the_producers() {
+    let temp = TempDir::new();
+    let dir = temp.join("a");
+    let writer = create(&dir, SMALL);
+    // The next segment cannot be created over this one.
+    fs::write(dir.join("000001.seg"), b"in the way").unwrap();
+    let (recorder, [mut vision]) = recorder::start(writer, [ROOM], || {}).unwrap();
+    let mut sent = 0;
+    while !recorder.stats().failed {
+        vision.input(0, sent, at(sent as i64), &[0; 200]);
+        sent += 1;
+    }
+    vision.input(0, sent, at(sent as i64), &[0; 200]);
+    let (stats, result) = recorder.stop();
+    assert!(matches!(result, Err(Error::Io(_))));
+    assert_eq!(stats.records_written + stats.records_dropped, sent + 1);
+    let reader = Reader::open(&dir).unwrap();
+    assert_eq!(reader.stream(StreamId::input(0)).len() as u64, stats.records_written);
+}
+
+#[test]
+fn pruning_takes_the_oldest_and_leaves_live_sessions() {
+    let temp = TempDir::new();
+    let segment = SMALL.bytes as u64;
+    let live = create(&temp.join("s0"), SMALL);
+    for name in ["s1", "s2", "s3", "s4"] {
+        // So that the creation times differ whatever the clock's resolution.
+        std::thread::sleep(StdDuration::from_millis(20));
+        create(&temp.join(name), SMALL).close();
+    }
+    fs::create_dir(temp.join("not a session")).unwrap();
+    fs::create_dir(temp.join("half.deleting")).unwrap();
+    let names = || -> Vec<String> {
+        let sessions = sessions::list(&temp.0).unwrap();
+        sessions.iter().map(|s| s.path.file_name().unwrap().to_str().unwrap().to_owned()).collect()
+    };
+    assert_eq!(names(), ["s4", "s3", "s2", "s1", "s0"]);
+    let session = &sessions::list(&temp.0).unwrap()[4];
+    assert_eq!((session.live, session.bytes, session.version), (true, segment, 1));
+
+    let pruned = sessions::prune(&temp.0, 10, u64::MAX).unwrap();
+    assert_eq!((pruned.deleted, pruned.failed), (0, 0));
+    assert!(!temp.join("half.deleting").exists(), "an interrupted deletion is finished");
+    assert_eq!(sessions::prune(&temp.0, 4, u64::MAX).unwrap().deleted, 1);
+    assert_eq!(names(), ["s4", "s3", "s2", "s0"], "the live one is the oldest and stays");
+    let pruned = sessions::prune(&temp.0, 10, 3 * segment).unwrap();
+    assert_eq!((pruned.deleted, pruned.bytes), (1, segment));
+    assert_eq!(sessions::prune(&temp.0, 0, 0).unwrap().deleted, 2);
+    assert_eq!(names(), ["s0"]);
+    assert!(temp.join("not a session").exists());
+    drop(live);
+    assert_eq!(sessions::prune(&temp.0, 0, 0).unwrap().deleted, 1, "its writer is gone");
+}

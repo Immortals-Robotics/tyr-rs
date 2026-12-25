@@ -1,1 +1,334 @@
-//! Filled in next.
+//! The thread that writes the session, and the handles real-time threads feed it through.
+//!
+//! Every producer has two rings of preallocated slots: one for records that replay needs
+//! (inputs, messages, tick records, config) and one for ticks with their debug bytes. It
+//! copies its data into a free slot and queues a ticket for the recorder. When the recorder
+//! falls behind, the ring of a producer fills up and what does not fit is dropped and
+//! counted. The debug ring holds large slots and fills first, and when it is full the tick
+//! record itself still goes through the other ring, so replay stays possible.
+//!
+//! A producer never waits: it only tries its slot's lock, and the lock is contended only
+//! while the recorder is writing that very slot, which means the ring is full. It never
+//! allocates either, because the slots are allocated and touched before the threads start.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle, Thread};
+use std::time::Duration as StdDuration;
+
+use base::ids::TeamColor;
+use base::schema::{Record, TypeDesc};
+use base::time::Timestamp;
+
+use crate::store::{ConfigPart, Error, Head, Kind, TICK_BYTES, TickRecord, Writer};
+
+/// The room one producer gets, all of it allocated up front.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    /// Slots for inputs, messages, config and ticks without debug bytes.
+    pub records: usize,
+    pub record_bytes: usize,
+    /// Slots for ticks with debug bytes.
+    pub debug: usize,
+    /// The most debug bytes one tick can have.
+    pub debug_bytes: usize,
+}
+
+struct Slot {
+    /// Set by the producer, cleared by the recorder.
+    filled: bool,
+    head: Head,
+    /// For messages.
+    desc: Option<&'static TypeDesc>,
+    bytes: Vec<u8>,
+}
+
+type Ring = Box<[Mutex<Slot>]>;
+
+struct Rings {
+    records: Ring,
+    debug: Ring,
+}
+
+struct Shared {
+    rings: Vec<Rings>,
+    stop: AtomicBool,
+    failed: AtomicBool,
+    records_written: AtomicU64,
+    bytes_written: AtomicU64,
+    records_dropped: AtomicU64,
+    debug_dropped: AtomicU64,
+    debug_bytes_dropped: AtomicU64,
+}
+
+impl Shared {
+    fn stats(&self) -> Stats {
+        Stats {
+            records_written: self.records_written.load(Ordering::Relaxed),
+            bytes_written: self.bytes_written.load(Ordering::Relaxed),
+            records_dropped: self.records_dropped.load(Ordering::Relaxed),
+            debug_dropped: self.debug_dropped.load(Ordering::Relaxed),
+            debug_bytes_dropped: self.debug_bytes_dropped.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Where a filled slot is.
+struct Ticket {
+    producer: usize,
+    debug: bool,
+    slot: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Stats {
+    pub records_written: u64,
+    pub bytes_written: u64,
+    /// Inputs, messages, config and whole ticks that were lost. Anything but zero means that
+    /// replay has a gap.
+    pub records_dropped: u64,
+    /// Ticks that were recorded without their debug bytes, and how many bytes that was.
+    pub debug_dropped: u64,
+    pub debug_bytes_dropped: u64,
+    /// The disk failed. Nothing is written any more; [`Recorder::stop`] returns the reason.
+    pub failed: bool,
+}
+
+/// One thread's way into the recording.
+pub struct Producer {
+    shared: Arc<Shared>,
+    index: usize,
+    next_record: usize,
+    next_debug: usize,
+    tickets: SyncSender<Ticket>,
+    recorder: Thread,
+}
+
+/// Handle to the recorder thread. Call [`Self::stop`] at shutdown, after the producing
+/// threads: without it the process ends with the session still open.
+pub struct Recorder {
+    shared: Arc<Shared>,
+    thread: JoinHandle<Result<(), Error>>,
+}
+
+/// Starts the recorder thread with one producer per entry of `rooms`. `setup` runs first on
+/// the new thread: the place to lower its priority.
+pub fn start<const N: usize>(
+    writer: Writer,
+    rooms: [Room; N],
+    setup: fn(),
+) -> Result<(Recorder, [Producer; N]), Error> {
+    for room in &rooms {
+        let largest = room.record_bytes.max(room.debug_bytes + TICK_BYTES);
+        if largest > writer.max_payload() {
+            return Err(Error::TooLarge(largest));
+        }
+    }
+    let ring = |slots: usize, bytes: usize| -> Ring {
+        let slot = || {
+            // Filled with ones, so that the pages are there before a real-time thread
+            // writes to them. Zeros would come from the allocator untouched.
+            let mut buffer = vec![1; bytes];
+            buffer.clear();
+            let head = Head::new(Kind::Session, Timestamp::ZERO, 0);
+            Mutex::new(Slot { filled: false, head, desc: None, bytes: buffer })
+        };
+        (0..slots).map(|_| slot()).collect()
+    };
+    let rings = rooms.iter().map(|room| Rings {
+        // A tick record must fit in a record slot.
+        records: ring(room.records, room.record_bytes.max(TICK_BYTES)),
+        debug: ring(room.debug, room.debug_bytes + TICK_BYTES),
+    });
+    let shared = Arc::new(Shared {
+        rings: rings.collect(),
+        stop: AtomicBool::new(false),
+        failed: AtomicBool::new(false),
+        records_written: AtomicU64::new(0),
+        bytes_written: AtomicU64::new(0),
+        records_dropped: AtomicU64::new(0),
+        debug_dropped: AtomicU64::new(0),
+        debug_bytes_dropped: AtomicU64::new(0),
+    });
+    // A slot has at most one ticket, so with room for all slots the queue is never full.
+    let slots: usize = rooms.iter().map(|room| room.records + room.debug).sum();
+    let (tickets, queue) = sync_channel(slots.max(1));
+    let thread = thread::Builder::new().name("recorder".into()).spawn({
+        let shared = shared.clone();
+        move || {
+            setup();
+            run(writer, &shared, &queue)
+        }
+    })?;
+    let producers = std::array::from_fn(|index| Producer {
+        shared: shared.clone(),
+        index,
+        next_record: 0,
+        next_debug: 0,
+        tickets: tickets.clone(),
+        recorder: thread.thread().clone(),
+    });
+    Ok((Recorder { shared, thread }, producers))
+}
+
+fn run(mut writer: Writer, shared: &Shared, queue: &Receiver<Ticket>) -> Result<(), Error> {
+    let mut result = Ok(());
+    loop {
+        // Read before draining, so that what was queued before the stop is still written.
+        let stopping = shared.stop.load(Ordering::Acquire);
+        let connected = loop {
+            match queue.try_recv() {
+                Ok(ticket) => {
+                    let rings = &shared.rings[ticket.producer];
+                    let ring = if ticket.debug { &rings.debug } else { &rings.records };
+                    let mut slot = ring[ticket.slot].lock().unwrap_or_else(PoisonError::into_inner);
+                    if result.is_ok() {
+                        result = write(&mut writer, &slot);
+                    }
+                    if result.is_ok() {
+                        shared.records_written.fetch_add(1, Ordering::Relaxed);
+                        shared.bytes_written.fetch_add(slot.bytes.len() as u64, Ordering::Relaxed);
+                    } else {
+                        shared.failed.store(true, Ordering::Relaxed);
+                        shared.records_dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    slot.filled = false;
+                }
+                Err(TryRecvError::Empty) => break true,
+                Err(TryRecvError::Disconnected) => break false,
+            }
+        };
+        if stopping || !connected {
+            writer.close();
+            return result;
+        }
+        // Woken by every push. Blocking on the queue instead would make producers take the
+        // lock that wakes a blocked receiver, and this thread could be preempted holding it.
+        // The timeout notices producers that are gone without a stop.
+        thread::park_timeout(StdDuration::from_millis(200));
+    }
+}
+
+fn write(writer: &mut Writer, slot: &Slot) -> Result<(), Error> {
+    match slot.desc {
+        Some(desc) => writer.encoded(slot.head, desc, &slot.bytes),
+        None => writer.append(slot.head, 0, &[&slot.bytes]),
+    }
+}
+
+impl Producer {
+    /// Fills the next slot of a ring with `len` bytes; false when it is taken or too small.
+    fn push(
+        &mut self,
+        debug: bool,
+        head: Head,
+        desc: Option<&'static TypeDesc>,
+        len: usize,
+        fill: impl FnOnce(&mut Vec<u8>),
+    ) -> bool {
+        let rings = &self.shared.rings[self.index];
+        let (ring, next) = match debug {
+            true => (&rings.debug, &mut self.next_debug),
+            false => (&rings.records, &mut self.next_record),
+        };
+        // The recorder empties slots in the order they were filled, so if this one is taken
+        // they all are.
+        let Some(slot) = ring.get(*next) else { return false };
+        {
+            let Ok(mut slot) = slot.try_lock() else { return false };
+            if slot.filled || slot.bytes.capacity() < len {
+                return false;
+            }
+            slot.filled = true;
+            slot.head = head;
+            slot.desc = desc;
+            slot.bytes.clear();
+            fill(&mut slot.bytes);
+        }
+        let ticket = Ticket { producer: self.index, debug, slot: *next };
+        *next = (*next + 1) % ring.len();
+        // Fails only when the recorder has stopped; the slot then stays filled for good.
+        let sent = self.tickets.try_send(ticket).is_ok();
+        self.recorder.unpark();
+        sent
+    }
+
+    fn record(
+        &mut self,
+        head: Head,
+        desc: Option<&'static TypeDesc>,
+        len: usize,
+        fill: impl FnOnce(&mut Vec<u8>),
+    ) {
+        if !self.push(false, head, desc, len, fill) {
+            self.shared.records_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A packet as received from socket `source`, with its arrival time.
+    pub fn input(&mut self, source: u8, sequence: u64, time: Timestamp, packet: &[u8]) {
+        let head = Head { source, ..Head::new(Kind::Input, time, sequence) };
+        self.record(head, None, packet.len(), |out| out.extend_from_slice(packet));
+    }
+
+    /// `sequence` rises by one per message of this module, team and type.
+    pub fn message<T: Record>(
+        &mut self,
+        module: u8,
+        team: Option<TeamColor>,
+        sequence: u64,
+        time: Timestamp,
+        value: &T,
+    ) {
+        let head = Head { source: module, team, ..Head::new(Kind::Message, time, sequence) };
+        self.record(head, Some(T::DESC), T::SIZE, |out| {
+            out.resize(T::SIZE, 0);
+            value.write(out);
+        });
+    }
+
+    pub fn config(&mut self, part: ConfigPart, version: u64, time: Timestamp, bytes: &[u8]) {
+        let head = Head::new(part.kind(), time, version);
+        self.record(head, None, bytes.len(), |out| out.extend_from_slice(bytes));
+    }
+
+    /// A finished tick with the debug bytes it emitted.
+    pub fn tick(&mut self, tick: &TickRecord, debug: &[u8]) {
+        let record = tick.encode();
+        if !debug.is_empty() {
+            let pushed = self.push(true, Head::tick(tick, false), None, TICK_BYTES + debug.len(), |out| {
+                out.extend_from_slice(&record);
+                out.extend_from_slice(debug);
+            });
+            if pushed {
+                return;
+            }
+            self.shared.debug_dropped.fetch_add(1, Ordering::Relaxed);
+            self.shared.debug_bytes_dropped.fetch_add(debug.len() as u64, Ordering::Relaxed);
+        }
+        self.record(Head::tick(tick, !debug.is_empty()), None, TICK_BYTES, |out| {
+            out.extend_from_slice(&record);
+        });
+    }
+}
+
+impl Recorder {
+    pub fn stats(&self) -> Stats {
+        self.shared.stats()
+    }
+
+    /// Writes what is queued, closes the session and returns the final counters and the
+    /// error that ended the recording early, if one did.
+    pub fn stop(self) -> (Stats, Result<(), Error>) {
+        self.shared.stop.store(true, Ordering::Release);
+        self.thread.thread().unpark();
+        let shared = self.shared.clone();
+        let result = self
+            .thread
+            .join()
+            .unwrap_or_else(|_| Err(Error::Io(std::io::Error::other("the recorder thread panicked"))));
+        (shared.stats(), result)
+    }
+}
