@@ -30,6 +30,8 @@ pub const PATH: usize = 120;
 pub const VALUE: usize = 360;
 
 /// An order to the stack. Each is answered by one [`Reply`].
+// A frame has one fixed size whatever it carries, so boxing the large variant gains nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(u8)]
 pub enum Request {
