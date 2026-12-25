@@ -45,6 +45,66 @@
 - Test: `proto::robot::tests::beacon_rejects_bad_input`
 - Parity: none.
 
+## Sockets (`io::udp`, `io::zmq`, `io::discovery`)
+
+### A cable plugged in after the start is never used
+- Kind: bug
+- TyrSharp: `Common/Network/UdpReceiver.cs:80`, `Common/Network/UdpSocket.cs:288` at 568d84c
+- What C# does: joins the multicast group on the interfaces that are up when the socket is opened.
+  The watchdog that opens it again only runs after a first packet has arrived, so a stream that was
+  not there at the start stays silent until a restart. Found by reading.
+- What Rust does: `Receiver::rejoin` follows the interfaces and joins on new ones. The shell calls it
+  periodically.
+- Test: `io::udp::tests::an_interface_that_appears_later_is_joined`
+- Parity: none.
+
+### Other multicast groups on the same port are received
+- Kind: bug
+- TyrSharp: `Common/Network/UdpSocket.cs:236` at 568d84c
+- What C# does: binds to all addresses. On Linux such a socket also gets every group that any other
+  program on the machine joined on that port, so the stack reads the vision of a second field when
+  the two differ only in the group. Confirmed with a small Python program that opens its sockets the
+  same way.
+- What Rust does: binds to the group on Linux and macOS, and on Linux accepts it only from the
+  interfaces it joined on. Windows does not mix groups.
+- Test: `io::udp::tests::{another_group_on_the_same_port_is_not_heard,
+  the_group_on_another_interface_is_not_heard}`
+- Parity: none.
+
+### Commands queue for a robot that does not answer
+- Kind: bug
+- TyrSharp: `Common/Network/ZmqSender.cs:32,90` at 568d84c
+- What C# does: sends on a PUSH socket with the default options, which keeps up to 1000 messages (500
+  commands, 5 s at 100 Hz) for a peer that is not connected and delivers them, oldest first, when it
+  connects. When the queue is full, the send blocks the thread that serves all robots. Robot
+  discovery closes the socket 3 s after the last beacon, which limits this to robots that still send
+  beacons. C++ Tyr sets a send timeout, a short queue, `ZMQ_IMMEDIATE` and no linger
+  (`source/sender/zmq_robot_sender.cpp:113`). Confirmed with libzmq 4.3.5, whose defaults NetMQ
+  copies; not run with NetMQ itself.
+- What Rust does: sends now or fails, and throws away what the OS still holds when a send times out.
+- Test: `io::zmq::tests::a_dead_robot_fails_fast_and_nothing_queues`
+- Parity: none.
+
+### A change of address can be lost
+- Kind: bug
+- TyrSharp: `Common/Network/UdpReceiver.cs:72`, `Common/Network/ZmqReceiver.cs:97` at 568d84c
+- What C# does: clears the requested address after it has opened the new socket. A second change that
+  another thread makes in between is cleared with it, and the receiver stays on the first one. Found
+  by reading.
+- What Rust does: nothing changes the address of an open socket. The thread that owns it opens
+  another.
+- Test: none, there is no shared request to lose.
+- Parity: none.
+
+### Multicast on loopback
+- Kind: design
+- TyrSharp: `Common/Network/UdpSocket.cs:289` at 568d84c
+- What C# does: does not join on the loopback interface, so it does not hear a simulator or game
+  controller that sends there.
+- What Rust does: joins on loopback too, unless the config names one interface.
+- Test: `io::udp::tests::two_receivers_share_a_group_and_port`
+- Parity: none.
+
 ## Open: what the senders put on the wire
 
 `proto` defines the formats and does not convert. These are the disagreements between the C#
