@@ -15,17 +15,20 @@
 
 ### Incomplete packets are accepted
 - Kind: bug
-- TyrSharp: `Common/Data/Ssl/Gc/Referee.cs:28`, `Common/Data/Ssl/Simulation/RobotFeedback.cs:8` at
+- TyrSharp: `Common/Data/Ssl/Gc/Referee.cs:46`, `Common/Data/Ssl/Simulation/RobotFeedback.cs:8` at
   568d84c
-- What C# does: protobuf-net does not report a missing required field on reading. An empty or cut
-  referee packet is a HALT at time zero, and simulator feedback without an id is for robot 0. An
-  unknown command number goes through as an undefined enum value.
-- What Rust does: `vision::decode`, `referee::decode` and `sim::decode_feedback` reject an empty
-  packet, a missing required field, and an unknown command or stage. An unknown value in an optional
-  enum field counts as absent.
+- What C# does: protobuf-net does not report a missing required field on reading. A referee packet
+  without a `command` field is a HALT, and simulator feedback without an id is for robot 0. An
+  unknown command number goes through as an undefined enum value. Empty packets are already dropped
+  (`Common/Network/UdpSocket.cs:144`), and so are those that protobuf-net fails to parse (:151).
+- What Rust does: `vision::decode`, `referee::decode` and `sim::decode_feedback` reject a missing
+  required field, and `referee::decode` an unknown command. An unknown stage goes through as its
+  number, as in C#. An unknown value in an optional enum field counts as absent. An empty packet is
+  an error, except from a simulator, where it is a reply with no errors and no feedback.
 - Test: `proto::league::{an_empty_packet_is_rejected,
   a_referee_packet_without_a_required_field_is_rejected,
-  a_missing_field_in_a_nested_message_is_rejected, unknown_enum_values}`
+  a_missing_field_in_a_nested_message_is_rejected, unknown_enum_values,
+  a_simulator_reply_with_nothing_to_say_is_empty}`
 - Parity: none for packets from the real game controller, vision and simulators.
 
 ### A command that is not finite is a halt
