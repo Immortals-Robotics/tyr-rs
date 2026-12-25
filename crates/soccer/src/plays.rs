@@ -117,8 +117,10 @@ pub fn formation(ctx: &Ctx<'_>, know: &Know) -> Formation {
             formation
         }
         Game::Placement { ours: false, .. } => {
+            // Their free kick comes next. By the ball and not by the target: once the ball is
+            // on its way over the halfway line there is still time to change.
             let mut formation = with(Role::StopWall);
-            support(&mut formation, know, robots, false);
+            support(&mut formation, know, robots, defending);
             formation
         }
     };
@@ -362,6 +364,30 @@ mod tests {
         let formation = formation_of(&scene, 3);
         let expected = [Role::BallPlacer { slot: 1 }, Role::BallPlacer { slot: 2 }, Role::Goalie];
         assert_eq!(formation.roles[..formation.required], expected);
+    }
+
+    #[test]
+    fn supporters_defend_their_ball_placement_in_our_half() {
+        for (ball_x, wanted) in [(-2000.0, true), (2000.0, false)] {
+            let mut scene = full_field();
+            scene.ball(Vec2::new(ball_x, 500.0), Vec2::ZERO);
+            let target = Vec2::new(ball_x, -500.0);
+            scene.game(GameState::BallPlacement { team: US.opposite(), target });
+            let formation = formation_of(&scene, 11);
+            let supporters: Vec<bool> = formation
+                .roles
+                .iter()
+                .filter_map(|role| match role {
+                    Role::Supporter { defensive, .. } => Some(*defensive),
+                    _ => None,
+                })
+                .collect();
+            assert!(!supporters.is_empty());
+            assert!(
+                supporters.iter().all(|defensive| *defensive == wanted),
+                "ball at {ball_x}: {supporters:?}"
+            );
+        }
     }
 
     #[test]

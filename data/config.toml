@@ -689,6 +689,10 @@ clear_margin = 200.0
 # mm. From 0.0 to 1000.0
 goal_margin = 100.0
 
+# For how long we stay in defence after the other team took a kickoff or a free kick, wherever the
+# ball is: it still has it then. From "0s" to "10s"
+after_their_restart = "2s"
+
 [soccer.know.intercept]
 
 # A moving ball counts as at rest once it is slower than this. In mm/s. From 0.0 to 1000.0
