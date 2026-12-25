@@ -11,8 +11,6 @@ tick itself. These are outside of it, or not worth fixing yet:
 
 - **Perception, every packet.** `prost` allocates the repeated fields of a vision or referee packet when
   it decodes one. `decoding_a_packet_allocates_little` in `crates/io/tests/packets.rs` keeps it small.
-- **A robot's sending thread, when it connects.** `io::zmq::Push` makes new buffers for each connection.
-  Opening it also blocks for up to 300 ms, which is why every robot has a thread of its own.
 - **Any tick that panics.** The message, its place, and fresh module state. Repeated panics set the
   emergency stop.
 - **A receive thread, when the network interfaces change.** It copies the new list and names what it

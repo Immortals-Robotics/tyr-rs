@@ -36,7 +36,7 @@ mod referee;
 mod vision;
 
 pub use command::{
-    KickCurve, KickerCfg, LinkCfg, NrfCfg, SimCfg, ZmqCfg, nrf_datagram, sim_control, zmq_commands,
+    KickCurve, KickerCfg, LinkCfg, NrfCfg, SimCfg, UdpCfg, nrf_datagram, robot_command, sim_control,
 };
 pub use feedback::{expire, robot_status, sim_feedback};
 pub use referee::referee;

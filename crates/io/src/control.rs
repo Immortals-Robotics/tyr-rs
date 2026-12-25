@@ -10,7 +10,7 @@
 //! starts with an HTTP request.
 
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::time::Instant;
 
 use base::containers::FixedStr;
@@ -368,6 +368,24 @@ struct Link {
     inbox: Inbox,
     /// Requests sent whose reply has not been taken out of the inbox.
     unanswered: usize,
+}
+
+impl Drop for Link {
+    /// Closes so that what was sent still arrives. A socket that is closed with replies unread
+    /// resets the connection, and on Windows the stack then loses what it has received and not yet
+    /// read, which is a stop when the stack hung. So the replies are read first. A reply that arrives
+    /// right after that still resets, which a stack that hangs does not send.
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(Shutdown::Write);
+        let _ = self.stream.set_nonblocking(true);
+        let mut unread = [0; 4096];
+        // More than the stack queues for one client.
+        for _ in 0..MAX_QUEUED_REPLIES * Reply::SIZE / unread.len() + 2 {
+            if !matches!((&self.stream).read(&mut unread), Ok(1..)) {
+                break;
+            }
+        }
+    }
 }
 
 impl Link {

@@ -23,14 +23,14 @@ use base::containers::FixedStr;
 use base::ids::{Module, TeamColor};
 use base::msg::control::{Reply, Request, Status};
 use base::msg::shell::{Arbitrated, HaltCause, Override, Sites};
-use base::msg::{Facing, Feedback, Manual, ManualOrder, RobotCommand};
+use base::msg::{Facing, Feedback, Kick, Manual, ManualOrder, RobotCommand};
 use base::time::{Duration, Timestamp};
 use base::{Angle, Vec2};
 use io::control::Client;
 use jobs::Jobs;
 use proto::Message as _;
 use proto::referee::{Command, Stage};
-use proto::robot::Beacon;
+use proto::robot::udp::{self as link, Capacitors};
 use proto::sim::{MoveCommand, MoveLocalVelocity, RobotControl, RobotControlResponse, RobotFeedback};
 use record::log::Level;
 use record::reader::{Body, Reader, State, StreamId};
@@ -44,7 +44,7 @@ use tyr::{logging, replay};
 
 use common::{BLUE, Dir, YELLOW, id};
 use ports::free_port;
-use robot::{BATTERY, FakeRobot, Heard};
+use robot::{Accepted, BATTERY, BadNetwork, FakeRobot};
 
 /// Long enough that only a fault reaches it, on a machine that is busy with other things.
 const HANG: std::time::Duration = std::time::Duration::from_secs(30);
@@ -1013,87 +1013,263 @@ fn a_run_replays_without_a_difference() {
     assert!(had_ball);
 }
 
-/// A robot that announces itself, plays, falls silent, comes back, and hears the final halt.
-#[test]
-fn a_real_robot() {
-    let robot = FakeRobot::start();
-    let discovery = free_port();
-    let more = format!(
+/// The configuration for a stack whose yellow robots take commands on `command_port`.
+fn real_robots(discovery: u16, command_port: u16) -> String {
+    format!(
         "shell.network.link = 'Robots'\n\
+         shell.safety.manual_timeout = '2s'\n\
          [shell.network.robots]\n\
          team = 'Yellow'\n\
          discovery_port = {discovery}\n\
-         command_port = {}\n\
-         status_port = {}\n",
-        robot.commands.port(),
-        robot.status.port()
-    );
-    let mut rig = Rig::start("live-robot", Setup { teams: Teams::Both, record: true, more, groups: None });
-    let beacon = || {
-        Peer::start(move |stop| {
-            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let mut datagram = [0; Beacon::MAX_LEN];
-            let len = Beacon { robot: 1 }.encode(&mut datagram);
-            while !stop.load(Ordering::Relaxed) {
-                let _ = socket.send_to(&datagram[..len], (Ipv4Addr::LOCALHOST, discovery));
-                sleep(100);
-            }
-        })
+         command_port = {command_port}\n"
+    )
+}
+
+/// Whether the robot drives towards the target of [`go_ahead`].
+fn moves(robot: &FakeRobot) -> bool {
+    robot.driven().is_some_and(|command| command.vx > 0.5)
+}
+
+/// Checks what holds for all that a robot ever accepts: within a session it is always newer, and
+/// another session comes only after a silence.
+fn check_order(accepted: &[Accepted]) {
+    for pair in accepted.windows(2) {
+        let [before, after] = pair else { unreachable!() };
+        if before.command.session == after.command.session {
+            assert!(link::newer(after.command.seq, before.command.seq), "{before:?}, then {after:?}");
+        } else {
+            assert!(after.at - before.at > link::LINK_TIMEOUT_MS, "{before:?}, then {after:?}");
+        }
+    }
+}
+
+/// Checks that the run left the robot halted and told it to discharge.
+fn check_end(robot: &FakeRobot) {
+    // The last datagrams may still be on their way.
+    wait_until("the final halt", || robot.newest().is_some_and(|command| command.halt && command.discharge));
+    assert_eq!((robot.driven(), robot.capacitors()), (None, Capacitors::Discharge));
+    let accepted = robot.accepted();
+    let halts = accepted.iter().rev().take_while(|accepted| accepted.command.halt).count();
+    assert!(halts >= 5, "{halts} halts at the end");
+    check_order(&accepted);
+}
+
+/// The voltages that robot 1 of `team` reported, as far as the ticks of the team knew.
+fn batteries(reader: &Reader, team: TeamColor) -> Vec<f32> {
+    let Some(ty) = reader.type_of::<Feedback>() else { return vec![] };
+    let feedbacks = reader.stream(StreamId::message(Module::Shell as u8, Some(team), ty.number));
+    let battery = |&number| match reader.get(number).unwrap().body {
+        Body::Message(message) => message.read::<Feedback>().unwrap().robots.get(id(1))?.battery,
+        _ => None,
     };
-    let moves = || robot.newest().is_some_and(|command| !command.halted && command.vx > 0.5);
-    let halts = |heard: &Heard| !matches!(heard, Heard::Robot(command) if !command.halted);
+    feedbacks.iter().filter_map(battery).collect()
+}
+
+/// A robot that announces itself, plays, falls silent, comes back, and hears the final halt.
+#[test]
+fn a_real_robot() {
+    let robot = FakeRobot::start(1);
+    let discovery = free_port();
+    let more = real_robots(discovery, robot.port);
+    let mut rig = Rig::start("live-robot", Setup { teams: Teams::Both, record: true, more, groups: None });
     let mut client = rig.client();
     // Blue plays too and halts its robot 1, since nobody holds that. Any of it at our robot would
     // show below.
     let hand = hold(&rig, holding(YELLOW, 1, go_ahead(YELLOW, 1)));
-    let announced = beacon();
-    wait_until("it moves", moves);
-    let from = robot.heard().len();
-    wait_until("it goes on", || robot.heard().len() > from + 80);
-    let commands: Vec<_> =
-        robot.heard()[from..].iter().filter(|heard| matches!(heard, Heard::Robot(_))).copied().collect();
-    let halted = commands.iter().filter(|heard| halts(heard)).count();
+    robot.announce(Some(discovery));
+    wait_until("it moves", || moves(&robot));
+    let from = robot.count();
+    wait_until("it goes on", || robot.count() > from + 80);
+    let commands = robot.accepted().split_off(from);
+    let halted = commands.iter().filter(|accepted| accepted.command.halt).count();
     assert!(halted < commands.len() / 3, "{halted} halts of {}", commands.len());
+    assert!(rig.log.has("robot 1 is at 127.0.0.1") && rig.log.has("robot 1 answers"));
 
     order(&mut client, Request::Stop);
-    wait_until("it halts", || robot.newest().is_some_and(|command| command.halted));
+    wait_until("it halts", || robot.newest().is_some_and(|command| command.halt && command.discharge));
     rearm(&mut client);
-    wait_until("it moves again", moves);
+    wait_until("it moves again", || moves(&robot));
 
-    drop(announced);
-    wait_until("it is gone", || robot.heard().last() == Some(&Heard::Closed));
-    assert!(rig.log.has("robot 1 is gone"));
-    let heard = robot.heard();
-    let last = heard.iter().rev().skip(1).take_while(|heard| halts(heard)).count();
-    assert!(last >= 10, "{last} messages of the halt before the connection closed");
-    let discharges = |heard: &Heard| matches!(heard, Heard::Kicker(kicker) if kicker.discharge);
-    let discharged = heard.iter().rev().skip(1).take(last).filter(|heard| discharges(heard)).count();
-    assert_eq!(discharged, 0, "it is only out of sight, and has to kick when it is back");
-    let announced = beacon();
-    wait_until("it moves after it came back", moves);
-    assert_eq!(robot.heard().iter().filter(|heard| **heard == Heard::Connected).count(), 2);
+    // Without beacons alone it would stay: it still answers.
+    robot.announce(None);
+    robot.switch_off();
+    wait_until("the stack lets go of it", || rig.log.has("robot 1 is gone"));
+    robot.restart();
+    let let_go = robot.count();
+    let ticks = status(&mut client).time;
+    wait_until("a while passes", || status(&mut client).time - ticks > Duration::from_millis(300));
+    assert_eq!(robot.count(), let_go, "it is left alone");
+    robot.announce(Some(discovery));
+    wait_until("it moves after it came back", || moves(&robot));
 
     let (dir, _) = rig.finish().session.unwrap();
-    drop((hand, announced));
-    wait_until("the connection is closed", || robot.heard().last() == Some(&Heard::Closed));
-    let heard = robot.heard();
-    let last: Vec<_> = heard.iter().rev().skip(1).take_while(|heard| halts(heard)).collect();
-    assert!(last.len() >= 10, "{last:?}");
-    assert!(last.iter().filter(|heard| discharges(heard)).count() >= 10, "{last:?}");
+    drop(hand);
+    check_end(&robot);
+    let accepted = robot.accepted();
+    let first = accepted[0].command.session;
+    assert!(accepted.iter().all(|accepted| accepted.command.session == first), "one run, one session");
     assert_eq!((rig.yellow.count(), rig.blue.count()), (0, 0), "nothing for a simulator");
 
     // What it reports reaches the ticks of its team, and of no other.
     let reader = Reader::open(&dir).unwrap();
-    let ty = reader.type_of::<Feedback>().unwrap().number;
-    let battery = |team| {
-        let feedbacks = reader.stream(StreamId::message(Module::Shell as u8, Some(team), ty));
-        feedbacks.iter().find_map(|&number| match reader.get(number).unwrap().body {
-            Body::Message(message) => message.read::<Feedback>().unwrap().robots.get(id(1))?.battery,
-            _ => None,
-        })
-    };
-    assert_eq!((battery(YELLOW), battery(BLUE)), (Some(BATTERY), None));
+    let ours = batteries(&reader, YELLOW);
+    assert!(ours.len() > 50 && ours.iter().all(|&volts| volts == BATTERY), "{ours:?}");
+    assert_eq!(batteries(&reader, BLUE), []);
     replays(&dir);
+}
+
+/// Loss, copies and overtaking cost time and nothing else.
+#[test]
+fn a_robot_behind_a_bad_network() {
+    let robot = FakeRobot::start(1);
+    let network = BadNetwork::start(robot.port, 0xbad);
+    let discovery = free_port();
+    let more = real_robots(discovery, network.port);
+    let mut rig = Rig::start("live-bad-network", Setup { more, ..Setup::default() });
+    let _hand = hold(&rig, holding(YELLOW, 1, go_ahead(YELLOW, 1)));
+    robot.announce(Some(discovery));
+    wait_until("it moves", || moves(&robot));
+    wait_until("it goes on", || robot.count() > 300 && moves(&robot));
+    wait_until("it is heard", || rig.log.has("robot 1 answers"));
+    rig.finish();
+    check_end(&robot);
+    let damage = network.damage();
+    assert!(damage.lost > 100 && damage.copied > 30 && damage.overtaken > 100, "{damage:?}");
+    assert!(robot.refused() > 50, "{}", robot.refused());
+}
+
+/// A kick that a person keeps ordering, with the ball at the kicker all the time.
+fn check_kicks(name: &str, bad_network: Option<u64>) {
+    /// The stack arms a kick again this long after it knows of the one before.
+    const REARM: u64 = 100;
+
+    let robot = FakeRobot::start(1);
+    let network = bad_network.map(|seed| BadNetwork::start(robot.port, seed));
+    let discovery = free_port();
+    // A tick that halts for a moment, because this machine is busy, would make the next kick another
+    // one.
+    let more = format!(
+        "shell.safety.manual_ignores_halt = true\n\
+         shell.safety.commands_timeout = '1s'\n{}",
+        real_robots(discovery, network.as_ref().map_or(robot.port, |network| network.port))
+    );
+    let mut rig = Rig::start(name, Setup { teams: Teams::None, more, ..Setup::default() });
+    let command = RobotCommand { halt: false, kick: Kick::Flat { speed: 3000.0 }, ..RobotCommand::HALT };
+    let _hand = hold(&rig, holding(YELLOW, 1, ManualOrder::Bench { command }));
+    robot.announce(Some(discovery));
+    // The ids as they came, each once for as long as it stayed.
+    let armed = || {
+        let mut ids: Vec<u8> = robot.accepted().iter().map(|accepted| accepted.command.kick_id).collect();
+        ids.dedup();
+        ids.retain(|&id| id != 0);
+        ids
+    };
+    let ordered = || robot.accepted().iter().filter(|accepted| accepted.command.kick_id != 0).count();
+    wait_until("a kick is ordered for a while", || ordered() > 60);
+    assert_eq!((armed().len(), robot.fired().len()), (1, 0), "one kick, which waits for the ball");
+
+    robot.ball(true);
+    let from = ordered();
+    wait_until("a kick is ordered for longer", || ordered() > from + 150 && robot.fired().len() >= 4);
+    rig.finish();
+    check_end(&robot);
+    let (fired, armed) = (robot.fired(), armed());
+    let ids: Vec<u8> = fired.iter().map(|fired| fired.id).collect();
+    assert_eq!(ids, armed, "every id once");
+    assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len(), "and none again: {ids:?}");
+    assert!(fired.iter().all(|fired| !fired.kick.chip && fired.kick.speed == 3.0), "{fired:?}");
+    // Both ends round to milliseconds.
+    let soon = fired.windows(2).find(|pair| pair[1].at - pair[0].at < REARM - 2);
+    assert_eq!(soon, None, "armed again before the robot had reported the last one");
+}
+
+#[test]
+fn a_kick_is_fired_once_for_each_time_it_is_armed() {
+    check_kicks("live-kick", None);
+}
+
+#[test]
+fn a_kick_is_fired_once_also_over_a_bad_network() {
+    check_kicks("live-kick-bad-network", Some(0xba11));
+}
+
+/// It counts its statuses from 1 again, and knows nothing of the stack.
+#[test]
+fn a_robot_that_restarts_plays_on_at_once() {
+    const NEW_BATTERY: f32 = 22.0;
+
+    let robot = FakeRobot::start(1);
+    let discovery = free_port();
+    let more = real_robots(discovery, robot.port);
+    let mut rig = Rig::start("live-restart", Setup { record: true, more, ..Setup::default() });
+    let mut client = rig.client();
+    let _hand = hold(&rig, holding(YELLOW, 1, go_ahead(YELLOW, 1)));
+    robot.announce(Some(discovery));
+    wait_until("it has played for a while", || moves(&robot) && robot.statuses() > 300);
+    let dir = PathBuf::from(status(&mut client).session.as_str());
+    let mut reader = wait_for("a session", || Reader::open(&dir).ok());
+
+    let last = robot.newest().unwrap();
+    let before = robot.restart();
+    // After the restart, so that only a status from after it can have this.
+    robot.battery(NEW_BATTERY);
+    wait_until("it is commanded again", || {
+        moves(&robot) && robot.newest().is_some_and(|command| link::newer(command.seq, last.seq))
+    });
+    wait_until("it is heard again", || {
+        reader.poll().unwrap();
+        batteries(&reader, YELLOW).last() == Some(&NEW_BATTERY)
+    });
+    // A stack that waits for a higher number than the last one hears it only then.
+    let since = robot.statuses();
+    assert!(since < before, "it had to send {since} statuses, and {before} before");
+    drop(reader);
+    rig.finish();
+    check_end(&robot);
+}
+
+/// The robot obeys one run of the stack at a time, and the next one as soon as that is over.
+#[test]
+fn a_stack_that_restarts_takes_its_robots_over() {
+    let robot = FakeRobot::start(1);
+    let discovery = free_port();
+    robot.announce(Some(discovery));
+    let start =
+        |name| Rig::start(name, Setup { more: real_robots(discovery, robot.port), ..Setup::default() });
+
+    let mut rig = start("live-first-run");
+    let hand = hold(&rig, holding(YELLOW, 1, go_ahead(YELLOW, 1)));
+    wait_until("it plays for a while", || moves(&robot) && robot.count() > 200);
+    let first = robot.newest().unwrap();
+    // Another program on the network, whatever its numbers are.
+    let other = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut foreign = link::Command { robot: 1, session: !first.session, seq: 1 << 30, ..first };
+    wait_until("the other one is refused", || {
+        foreign.seq += 1;
+        let mut datagram = [0; link::Command::LEN];
+        let len = foreign.encode(&mut datagram);
+        other.send_to(&datagram[..len], (Ipv4Addr::LOCALHOST, robot.port)).unwrap();
+        robot.refused() > 5
+    });
+    let count = robot.count();
+    wait_until("it goes on", || moves(&robot) && robot.count() > count + 20);
+    rig.finish();
+    drop(hand);
+    check_end(&robot);
+    let last = robot.newest().unwrap();
+    assert_eq!(last.session, first.session);
+
+    let count = robot.count();
+    let mut rig = start("live-second-run");
+    let _hand = hold(&rig, holding(YELLOW, 1, go_ahead(YELLOW, 1)));
+    wait_until("it moves for the second run", || moves(&robot));
+    let taken = robot.accepted()[count].command;
+    assert_ne!(taken.session, last.session);
+    assert!(taken.seq < last.seq, "{} after {}: it counts from the start", taken.seq, last.seq);
+    wait_until("it is heard", || rig.log.has("robot 1 answers"));
+    rig.finish();
+    check_end(&robot);
+    assert_eq!(robot.newest().unwrap().session, taken.session);
 }
 
 /// The same over multicast, as on a real field.

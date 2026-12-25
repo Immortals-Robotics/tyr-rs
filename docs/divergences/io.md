@@ -35,9 +35,10 @@
 - Kind: design
 - TyrSharp: `Sender/Nrf.cs:77`, `Sender/ZmqRobotSender.cs:85` at 568d84c
 - What C# does: sends a NaN or infinite velocity or angle to the robot.
-- What Rust does: `encode` writes a halt for that robot instead.
+- What Rust does: `encode` writes a halt for that robot instead. The newer robots also drop such a
+  datagram when another program sends it.
 - Test: `proto::robot::nrf::tests::a_motion_that_cannot_be_sent_is_a_halt`,
-  `proto::robot::zmq::tests::a_command_that_is_not_finite_is_a_halt`
+  `proto::robot::udp::tests::a_command_that_is_not_finite_is_a_halt`
 - Parity: none.
 
 ### Robot ids above 15 are refused
@@ -45,10 +46,31 @@
 - TyrSharp: `Common/Network/RobotDiscovery.cs:53` at 568d84c
 - What C# does: accepts any id from 0 to 255 in a discovery beacon and opens connections to it.
 - What Rust does: `Beacon::decode` returns an error.
-- Test: `proto::robot::tests::beacon_rejects_bad_input`
+- Test: `proto::robot::udp::tests::bad_datagrams_are_refused`
 - Parity: none.
 
-## Sockets (`io::udp`, `io::zmq`, `io::discovery`)
+## Sockets (`io::udp`, `io::robots`, `io::discovery`)
+
+### The newer robots are reached by UDP datagrams
+- Kind: design
+- TyrSharp: `Sender/ZmqRobotSender.cs:11`, `Common/Network/ZmqSender.cs:17`,
+  `Common/Network/ZmqReceiver.cs:19`, `Common/Network/RobotDiscovery.cs:19` at 568d84c
+- What C# does: opens two ZeroMQ connections over TCP to each robot. A PUSH socket carries two protobuf
+  messages per command, `MikonaCommand` for the capacitors and `RobotCommand`, and a SUB socket
+  receives eight kinds of status message. Angles are degrees, the velocity is multiplied by 1.2, and a
+  kick is a power. A beacon starts with `RBCN`.
+- What Rust does: sends one UDP datagram per robot and tick that says everything the robot is to do, and
+  gets one datagram that holds the whole status. Nothing is acknowledged or sent again. Sequence
+  numbers, sessions, a timeout of 100 ms on the robot and numbered kicks make a lost, copied or
+  overtaken datagram harmless. All units are SI: angles are radians, the gain of 1.2 is gone, and a kick
+  is the speed of the ball in m/s with a bit for the chipper. A beacon has the header of the other
+  datagrams. [robot-link.md](../robot-link.md) is the specification. Decided by Ali on 2026-12-25,
+  because the firmware is being rewritten. It has not been run against a robot; in the tests the robot is
+  `proto::robot::udp::Firmware`.
+- Test: `proto::robot::udp::tests::{beacon_layout, command_layout, status_layout,
+  a_robot_obeys_the_newest_command_of_one_session, a_robot_stops_when_the_commands_do,
+  a_kick_is_fired_once}`, `io::robots::tests::{a_bad_network_only_costs_time, either_end_can_restart}`
+- Parity: none on the wire.
 
 ### A cable plugged in after the start is never used
 - Kind: bug
@@ -84,18 +106,12 @@
   beacons. C++ Tyr sets a send timeout, a short queue, `ZMQ_IMMEDIATE` and no linger
   (`source/sender/zmq_robot_sender.cpp:113`). Confirmed with libzmq 4.3.5, whose defaults NetMQ
   copies; not run with NetMQ itself.
-- What Rust does: keeps no queue of its own, and limits the one that the OS keeps for a robot that has
-  stopped acknowledging. Its size is 10 to 14 commands; the send that no longer fits closes the
-  connection, and closing one discards what it holds. When the sends stop, the OS drops the connection
-  after `max_age`, but Linux does not look before 200 ms. With libzmq as the robot and outages of 50 ms
-  to 1 s, the oldest command to arrive was 83 ms old while the sends went on at two per 10 ms, 219 ms
-  when they stopped, and 6 ms when the `Push` was dropped. Not covered: a robot whose program hangs
-  while its TCP stack still acknowledges collects commands in its own receive buffer. Not run on macOS
-  and Windows, which count `max_age` in whole seconds.
-- Test: `io::zmq::tests::{a_robot_that_is_off_fails_fast,
-  a_peer_that_stops_reading_ends_in_an_error_at_once, dropping_a_push_discards_the_queue,
-  an_idle_push_does_not_deliver_its_queue_late}`, and with a real outage
-  `libzmq::outage::an_outage_delivers_nothing_late` (ignored: needs pyzmq, root and iptables)
+- What Rust does: sends datagrams, for which neither end keeps a queue until the other answers. A robot
+  drops a command that arrives after a newer one, stops by itself when it has accepted none for 100 ms,
+  and discharges its kicker 1 s after the last one that said to charge. A command carries no time, so one that the network itself held
+  back is obeyed if nothing newer has arrived; the next one replaces it.
+- Test: `proto::robot::udp::tests::{a_robot_obeys_the_newest_command_of_one_session,
+  a_robot_stops_when_the_commands_do}`, `io::robots::tests::a_bad_network_only_costs_time`
 - Parity: none.
 
 ### Two robots with one id take turns
@@ -104,9 +120,12 @@
 - What C# does: the last beacon wins. Two robots set to the same id take the connection from each other
   at every beacon, and each gets a part of the commands. Found by reading.
 - What Rust does: an address keeps its id until the robot expires. `on_datagram` reports a beacon with
-  that id from another address as `Sighting::Conflict`. A robot that really changes its address is
-  found again once the old one has expired.
-- Test: `io::discovery::tests::a_robot_is_new_once_and_keeps_its_id`
+  that id from another address as `Sighting::Conflict`. Nobody knows which of the two is on the
+  field, so the shell commands neither until 3 s after the last such beacon, and both stop by their
+  own timeouts. A robot that really changes its address is found again
+  once the old one has expired.
+- Test: `io::discovery::tests::a_robot_is_new_once_and_keeps_its_id`,
+  `tyr::live::robots::tests::two_robots_with_one_id_are_both_left_alone`
 - Parity: none with unique ids.
 
 ### A change of address can be lost
@@ -116,7 +135,7 @@
   another thread makes in between is cleared with it, and the receiver stays on the first one. Found
   by reading.
 - What Rust does: nothing changes the address of an open socket. The thread that owns it opens
-  another.
+  another. The address of a robot is an argument of each send.
 - Test: none, there is no shared request to lose.
 - Parity: none.
 
@@ -237,17 +256,19 @@
 ## Conversion out (`io::convert`)
 
 What the C# senders (at 568d84c) put on the wire, and what Rust sends. The simulators take physical
-units, so those rows are physics. The robots take device units that no source documents, so those are a
-calibration (`LinkCfg`) whose defaults send what TyrSharp sent.
+units, so those rows are physics, and so do the newer robots in Rust, over the UDP link that replaced ZeroMQ.
+The older robots take device units that no source documents, so those are a calibration (`LinkCfg::nrf`)
+whose defaults send what TyrSharp sent.
 
-| | NRF (`Sender/Nrf.cs`) | ZeroMQ (`Sender/ZmqRobotSender.cs`) | Simulator (`Sender/Simulator.cs`) |
+| | NRF (`Sender/Nrf.cs`) | ZeroMQ (`Sender/ZmqRobotSender.cs`), in Rust UDP | Simulator (`Sender/Simulator.cs`) |
 |---|---|---|---|
-| Speed | C#: mm/s ÷ 22 (:77). Rust: same | C#: m/s × 1.2 (:88). Rust: same | m/s (:70). Rust: same |
-| Turning | target and current angle, degrees. Rust: same | target and current angle, degrees. Rust: same | rad/s: 5.7 per second of error (:48). Rust: same, `sim.turn_gain` |
-| Flat kick | calibrated per robot (:85). Rust: same | m/s × 0.7, no limit, in the field `chip` (:92). Rust: same, limited to 6500 mm/s | **mm/s sent as m/s** (:55). Rust: m/s |
-| Chip | power up to 150, calibrated (:94). Rust: power from the distance | 5 or nothing, in the field `shoot` (:93). Rust: same | **power × 5 as m/s** (:59). Rust: m/s from the distance |
-| Dribbler | not sent. Rust: same, the format has no field | speed, and force **5 N when none was asked for** (:95). Rust: as asked | **the number sent as rpm** (:77). Rust: rpm from the surface speed |
-| Halt | a separate frame. Rust: same | `halted`, and the capacitors **discharge** (:82). Rust: `halted`, and they discharge only when the halt says so (below) | **not sent**. Rust: everything zero |
+| Speed | C#: mm/s ÷ 22 (:77). Rust: same | C#: m/s × 1.2 (:88). Rust: m/s, no gain | m/s (:70). Rust: same |
+| Turning | target and current angle, degrees. Rust: same | C#: target and current angle, degrees. Rust: both in radians | rad/s: 5.7 per second of error (:48). Rust: same, `sim.turn_gain` |
+| Flat kick | calibrated per robot (:85). Rust: same | C#: m/s × 0.7, no limit, in the field `chip` (:92). Rust: `kick_speed` in m/s with `chip` clear, limited to 6500 mm/s, with a correction per robot (`udp.kickers`) that by default does nothing | **mm/s sent as m/s** (:55). Rust: m/s |
+| Chip | power up to 150, calibrated (:94). Rust: power from the distance | C#: 5 or nothing, in the field `shoot` (:93). Rust: `kick_speed` in m/s from the distance and `chip_angle`, with `chip` set, limited and corrected alike | **power × 5 as m/s** (:59). Rust: m/s from the distance |
+| Dribbler | not sent. Rust: same, the format has no field | C#: speed, and force **5 N when none was asked for** (:95). Rust: m/s and N as asked | **the number sent as rpm** (:77). Rust: rpm from the surface speed |
+| Capacitors | not sent. Rust: same, the format has no field | C#: charge, or **discharge in every halt** (:82). Rust: `charge` while the robot plays, `discharge` only when the halt says so, else neither (below) | not sent. Rust: same |
+| Halt | a separate frame. Rust: same | C#: `halted`. Rust: `halt`, with every number zero | **not sent**. Rust: everything zero |
 
 ### Simulator kicks and dribbler are in the wrong units
 - Kind: bug
@@ -266,10 +287,10 @@ calibration (`LinkCfg`) whose defaults send what TyrSharp sent.
 - Kind: bug
 - TyrSharp: `Sender/ZmqRobotSender.cs:95` at 568d84c
 - What C# does: replaces a force of 0 by 5 N, also for a robot whose dribbler is off. C++ Tyr sends 0
-  then (`source/sender/zmq_robot_sender.cpp`). What the firmware does with a force and no speed is
+  then (`source/sender/zmq_robot_sender.cpp`). What that firmware does with a force and no speed is
   not known.
-- What Rust does: sends the force that was asked for, and 0 when the dribbler is off.
-- Test: `io::convert::command::tests::network_robots_match_tyrsharp`
+- What Rust does: `robot_command` sends the force that was asked for, and 0 when the dribbler is off.
+- Test: `io::convert::command::tests::network_robots_are_sent_si_units`
 - Parity: mask `dribbler_force` where the AI asked for none.
 
 ### A chip has a distance
@@ -288,7 +309,8 @@ calibration (`LinkCfg`) whose defaults send what TyrSharp sent.
 - TyrSharp: `Sender/ZmqRobotSender.cs:92` at 568d84c
 - What C# does: limits the flat kick on the radio link only.
 - What Rust does: `max_kick_speed`, 6500 mm/s, holds for flat kicks and chips on every link.
-- Test: `io::convert::command::tests::{simulated_kicks, radio_frames_match_tyrsharp}`
+- Test: `io::convert::command::tests::{simulated_kicks, radio_frames_match_tyrsharp,
+  network_robots_are_asked_for_the_speed_of_a_kick}`
 - Parity: none, the AI asks for 6500 at most.
 
 ### Speed and dribbler are limited
@@ -296,10 +318,10 @@ calibration (`LinkCfg`) whose defaults send what TyrSharp sent.
 - TyrSharp: `Sender/Nrf.cs:77`, `Sender/ZmqRobotSender.cs:88,94`, `Sender/Simulator.cs:48,70,77` at
   568d84c
 - What C# does: sends any speed the AI asks for.
-- What Rust does: `max_speed` (6000 mm/s, by the length of the velocity, before the 1.2 of the ZeroMQ
-  link), `max_dribbler_speed` (10 m/s) and `max_dribbler_force` (20 N) hold on every link. A turning
-  rate is only sent to simulators and is limited by `max_angular_speed` (20 rad/s; half a turn of
-  error asks for 18). A dribbler force below 0 is sent as 0.
+- What Rust does: `max_speed` (6000 mm/s, by the length of the velocity), `max_dribbler_speed` (10 m/s)
+  and `max_dribbler_force` (20 N) hold on every link. A turning rate is only sent to simulators and is
+  limited by `max_angular_speed` (20 rad/s; half a turn of error asks for 18). A dribbler force below 0
+  is sent as 0.
 - Test: `io::convert::command::tests::{huge_commands_are_limited_on_every_link,
   the_limits_can_be_lowered}`
 - Parity: none while the AI asks for less than 6 m/s.
@@ -323,28 +345,36 @@ calibration (`LinkCfg`) whose defaults send what TyrSharp sent.
   time it discharges, apart from the checkbox of the bench tool (`Gui/Views/RobotDebugView.cs:368`).
   C++ Tyr skips halted robots before it fills the message (`source/sender/zmq_robot_sender.cpp:150`),
   so it never discharges.
-- What Rust does: in Rust an absent robot is told to halt, so discharging on every halt would empty
-  the kicker at every occlusion. A halt therefore carries a flag, `RobotCommand::discharge`, and
-  `zmq_commands` sends the message to discharge only with it. The shell sets the flag when people may
-  handle the robots: the referee's halt (also a referee that went silent, and for robots of the AI one
-  that was never heard), the emergency stop, a team that is switched off (its robots that nobody
-  holds), and the final halt at the end of a run. It looks at each of these and not at the one cause
-  that the recording gives for a halt, so a referee's halt discharges also when vision or a person's
-  controller is silent at the same time. Every other halt (the robot or the whole picture lost, a
-  person's controller silent, a broken command, a thread that hangs, the AI telling a robot to stand
-  still) says nothing about the capacitors, so the last message, to charge, stands. The rule is one
-  function, `people_may_come` in `tyr::safety`. What the firmware does with the charge when the
-  messages stop is not known.
+- What Rust does: an absent robot is told to halt, so discharging on every halt would empty the kicker at
+  every occlusion. A command therefore says one of three things about the capacitors: charge, leave them
+  as they are, or discharge. `robot_command` sends `charge` for a robot that plays, `discharge` for a halt
+  with the flag `RobotCommand::discharge`, and neither for any other halt and for an absent robot. The
+  shell sets the flag when people may handle the robots: the referee's halt (also a referee that went
+  silent, and for robots of the AI one that was never heard), the emergency stop, a team that is
+  switched off (its robots that nobody holds), and the final halt at the end of a run. It looks at each
+  of these and not at the one cause that the recording gives for a halt, so a referee's halt discharges
+  also when vision or a person's controller is silent at the same time. Every other halt (the robot or
+  the whole picture lost, a person's controller silent, a broken command, a thread that hangs, the AI
+  telling a robot to stand still) leaves them. The rule is one function, `people_may_come` in
+  `tyr::safety`. Leaving them lasts a second: a robot that has not been told to charge for 1 s discharges
+  by itself, whether it hears halts or nothing at all.
 - Test: `io::convert::command::tests::only_a_halt_that_says_so_discharges`,
-  `tyr::safety::tests::{only_people_on_the_field_discharge, a_halt_discharges_whatever_else_is_wrong}`,
-  `tyr::live::robots::tests::a_robot_is_left_alone_only_after_it_has_heard_the_halt`
-- Parity: mask `MikonaCommand` of halted robots.
+  `proto::robot::udp::tests::a_robot_stops_when_the_commands_do`,
+  `proto::robot::udp::tests::a_robot_that_is_only_halted_does_not_stay_charged`,
+  `tyr::safety::tests::{only_people_on_the_field_discharge, a_halt_discharges_whatever_else_is_wrong}`
+- Parity: mask what halted robots are told about their capacitors.
 
-### Open: flat and chip are crossed over ZeroMQ
-C++ Tyr does the same (`source/sender/zmq_robot_sender.cpp:165`), so it is probably deliberate, and
-`zmq_commands` keeps it. TyrSharp's bench tool does not cross them (`Gui/Views/RobotDebugView.cs:354`),
-so its SHOOT button fires the kicker that the AI chips with. A robot or the firmware source is needed
-to say which name is wrong.
+### Flat and chip are crossed over ZeroMQ
+- Kind: design
+- TyrSharp: `Sender/ZmqRobotSender.cs:92` at 568d84c
+- What C# does: sends a flat kick in the field `chip` and a chip in the field `shoot`. C++ Tyr does the
+  same (`source/sender/zmq_robot_sender.cpp:165`), so it is probably deliberate. TyrSharp's bench tool
+  does not cross them (`Gui/Views/RobotDebugView.cs:354`), so its SHOOT button fires the kicker that the
+  AI chips with.
+- What Rust does: a command has one `kick_speed` and a bit `chip` that means the chipper, so there is
+  nothing to cross. Which coil is which is known to the firmware alone.
+- Test: `io::convert::command::tests::network_robots_are_asked_for_the_speed_of_a_kick`
+- Parity: none on the wire.
 
 ## Game logs (`io::gamelog`)
 
