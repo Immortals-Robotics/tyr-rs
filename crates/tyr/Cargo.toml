@@ -34,7 +34,6 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Media",
 [dev-dependencies]
 flate2.workspace = true
 testkit.workspace = true
-toml_edit.workspace = true
 
 [features]
 # Loads soccer and nav from a dynamic library and swaps them at a tick boundary. Dev builds only.

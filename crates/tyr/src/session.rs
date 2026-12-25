@@ -5,8 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use base::time::{Timestamp, civil_from_days};
-use config::toml::Value;
-use config::{Change, Entry, Kind, Restart, Source, inline_table};
+use config::{Change, changes_toml, schema_toml};
 use record::recorder::{self, Producer, Recorder, Room};
 use record::sessions::{Pruned, prune};
 use record::store::{ConfigPart, Error, SegmentSize, Writer};
@@ -109,121 +108,9 @@ pub fn dir_name(time: Timestamp) -> String {
     format!("{year:04}-{month:02}-{day:02}_{hour:02}-{minute:02}-{second:02}")
 }
 
-/// The description of every config value, as the session stores it: a TOML document with one
-/// line per value, in declaration order.
-///
-/// ```toml
-/// values = [
-///   { path = "goalie.box_notch", doc = "Depth of the notch", type = "float", unit = "mm", min = 0.0, max = 2000.0, step = 10.0, default = 600.0, user = false, restart = "live" },
-/// ]
-/// ```
-///
-/// - `unit`, `min`, `max` and `step` are left out when the value has none.
-/// - `restart` is `live`, `module` or `process`.
-/// - `type` is `bool`, `int`, `float`, `duration`, `angle`, `vec2`, `address` or `text`, or
-///   a table with one key when the type has parts: `{ enum = ["A", "B"] }`,
-///   `{ text = 256 }` (the most bytes), `{ array = { len = 3, item = <type> } }`,
-///   `{ list = { max = 8, item = <type> } }`, `{ per_robot = <type> }`,
-///   `{ optional = <type> }`, `{ struct = [<values>] }`.
-pub fn schema_toml(schema: &[Entry]) -> String {
-    document("values", schema.iter().map(entry_toml))
-}
-
-/// Changes of config values, as the session stores them, in the form of [`schema_toml`]:
-///
-/// ```toml
-/// changes = [
-///   { path = "goalie.box_notch", old = 600.0, new = 900.0, source = "user" },
-/// ]
-/// ```
-///
-/// `source` is the layer the new value comes from: `default`, `project`, `user` or `edit`.
-pub fn changes_toml(changes: &[Change]) -> String {
-    let source = |source| match source {
-        Source::Default => "default",
-        Source::Project => "project",
-        Source::User => "user",
-        Source::Edit => "edit",
-    };
-    document(
-        "changes",
-        changes.iter().map(|change| {
-            inline_table([
-                ("path", change.path.as_str().into()),
-                ("old", parsed(&change.old)),
-                ("new", parsed(&change.new)),
-                ("source", source(change.source).into()),
-            ])
-        }),
-    )
-}
-
-fn document(key: &str, items: impl Iterator<Item = Value>) -> String {
-    let lines: String = items.map(|item| format!("  {},\n", item.decorated("", ""))).collect();
-    format!("{key} = [\n{lines}]\n")
-}
-
-/// The `config` crate hands out values as TOML text. Text that is none stays readable as a
-/// string.
-fn parsed(text: &str) -> Value {
-    text.trim().parse::<Value>().map_or_else(|_| text.into(), |value| value.decorated("", ""))
-}
-
-fn entry_toml(entry: &Entry) -> Value {
-    let restart = match entry.restart {
-        Restart::Live => "live",
-        Restart::Module => "module",
-        Restart::Process => "process",
-    };
-    let (min, max) = entry.range.as_ref().map(|(min, max)| (min, max)).unzip();
-    let unit = Some(&entry.unit).filter(|unit| !unit.is_empty());
-    let fields = [
-        ("path", Some(entry.path.as_str().into())),
-        ("doc", Some(entry.doc.as_str().into())),
-        ("type", Some(kind_toml(&entry.kind))),
-        ("unit", unit.map(|unit| unit.as_str().into())),
-        ("min", min.map(|min| parsed(min))),
-        ("max", max.map(|max| parsed(max))),
-        ("step", entry.step.as_deref().map(parsed)),
-        ("default", Some(parsed(&entry.default))),
-        ("user", Some(entry.user.into())),
-        ("restart", Some(restart.into())),
-    ];
-    fields.into_iter().filter_map(|(key, value)| Some((key, value?))).collect()
-}
-
-fn kind_toml(kind: &Kind) -> Value {
-    let part = |key, value| inline_table([(key, value)]);
-    let items = |key, size: (&str, usize), item| {
-        part(key, inline_table([(size.0, (size.1 as i64).into()), ("item", kind_toml(item))]))
-    };
-    match kind {
-        Kind::Bool => "bool".into(),
-        // The limits of the integer type itself; `min` and `max` have the tighter ones.
-        Kind::Int { .. } => "int".into(),
-        Kind::Float => "float".into(),
-        Kind::Duration => "duration".into(),
-        Kind::Angle => "angle".into(),
-        Kind::Vec2 => "vec2".into(),
-        Kind::Address => "address".into(),
-        Kind::Text { max: None } => "text".into(),
-        Kind::Text { max: Some(max) } => part("text", (*max as i64).into()),
-        Kind::Enum(names) => part("enum", names.iter().map(String::as_str).collect()),
-        Kind::Array { len, item } => items("array", ("len", *len), item),
-        Kind::List { max, item } => items("list", ("max", *max), item),
-        Kind::PerRobot(item) => part("per_robot", kind_toml(item)),
-        Kind::Optional(item) => part("optional", kind_toml(item)),
-        Kind::Struct(entries) => part("struct", entries.iter().map(entry_toml).collect()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base::containers::FixedVec;
-    use base::{RobotArray, Vec2};
-    use config::Config;
-    use toml_edit::DocumentMut;
 
     #[test]
     fn names_of_known_moments() {
@@ -247,87 +134,5 @@ mod tests {
         assert_eq!(dir_name(Timestamp::from_nanos(-1)), "1969-12-31_23-59-59");
         assert_eq!(dir_name(Timestamp::from_nanos(i64::MIN)), "1677-09-21_00-12-43");
         assert_eq!(dir_name(Timestamp::MAX), "2262-04-11_23-47-16");
-    }
-
-    #[derive(Config, Clone, Copy)]
-    struct Item {
-        /// Has a "quote"
-        #[config(default = 1.5, unit = "mm", range = 0.0..=2.0, step = 0.5)]
-        x: f32,
-    }
-
-    #[derive(Config, Clone)]
-    struct Everything {
-        /// One of the plain types
-        #[config(default = 3, user, restart = "module")]
-        int: i32,
-        /// Text
-        #[config(default = "it's".into())]
-        text: base::FixedStr<16>,
-        /// An array
-        #[config(default = [Vec2::X; 2])]
-        array: [Vec2; 2],
-        /// A list of structs
-        #[config(default = FixedVec::new())]
-        list: FixedVec<Item, 4>,
-        /// For some robots
-        #[config(default = RobotArray::new())]
-        per_robot: RobotArray<bool>,
-        /// Perhaps
-        #[config(default = None)]
-        optional: Option<base::Duration>,
-        item: Item,
-    }
-
-    #[test]
-    fn the_schema_can_be_parsed() {
-        let text = schema_toml(&config::schema::<Everything>());
-        assert_eq!(text.lines().count(), 7 + 2, "a line for each value\n{text}");
-        let doc: DocumentMut = text.parse().unwrap();
-        let entry = |path: &str| {
-            let values = doc["values"].as_array().unwrap().iter();
-            let found = values.map(|value| value.as_inline_table().unwrap());
-            found.into_iter().find(|entry| entry["path"].as_str() == Some(path)).unwrap()
-        };
-        let kind = |path: &str| entry(path)["type"].clone().decorated("", "").to_string();
-
-        let x = entry("item.x");
-        assert_eq!(x["doc"].as_str(), Some("Has a \"quote\""));
-        assert_eq!((x["min"].as_float(), x["max"].as_float()), (Some(0.0), Some(2.0)));
-        assert_eq!((x["step"].as_float(), x["default"].as_float()), (Some(0.5), Some(1.5)));
-        assert_eq!((x["unit"].as_str(), x["type"].as_str()), (Some("mm"), Some("float")));
-        assert_eq!((x["user"].as_bool(), x["restart"].as_str()), (Some(false), Some("live")));
-        let int = entry("int");
-        assert_eq!((int["user"].as_bool(), int["restart"].as_str()), (Some(true), Some("module")));
-        assert!(!int.contains_key("unit") && !int.contains_key("min") && !int.contains_key("step"));
-        assert_eq!(entry("text")["default"].as_str(), Some("it's"));
-        assert_eq!(kind("text"), "{ text = 16 }");
-        assert_eq!(kind("array"), r#"{ array = { len = 2, item = "vec2" } }"#);
-        assert!(
-            kind("list").starts_with(r#"{ list = { max = 4, item = { struct = [{ path = "x""#),
-            "{}",
-            kind("list")
-        );
-        assert_eq!(kind("per_robot"), r#"{ per_robot = "bool" }"#);
-        assert_eq!(kind("optional"), r#"{ optional = "duration" }"#);
-    }
-
-    #[test]
-    fn changes_can_be_parsed() {
-        let change = |path: &str, old: &str, new: &str| Change {
-            path: path.into(),
-            old: old.into(),
-            new: new.into(),
-            source: Source::User,
-            restart: Restart::Live,
-        };
-        let text = changes_toml(&[change("a.b", "600.0", "900.0"), change("c", "\"1s\"", "[1.0, 2.0]")]);
-        let doc: DocumentMut = text.parse().unwrap();
-        let changes = doc["changes"].as_array().unwrap();
-        let first = changes.get(0).unwrap().as_inline_table().unwrap();
-        assert_eq!((first["path"].as_str(), first["source"].as_str()), (Some("a.b"), Some("user")));
-        assert_eq!((first["old"].as_float(), first["new"].as_float()), (Some(600.0), Some(900.0)));
-        assert_eq!(changes.len(), 2);
-        assert!(changes_toml(&[]).parse::<DocumentMut>().is_ok());
     }
 }

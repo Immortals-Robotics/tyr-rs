@@ -62,6 +62,7 @@ version = "0.1.0"
 dependencies = [
  "base",
  "macros",
+ "testkit",
  "toml_edit",
 ]
 
@@ -662,7 +663,6 @@ dependencies = [
  "proto",
  "record",
  "testkit",
- "toml_edit",
  "windows-sys 0.61.2",
 ]
 
