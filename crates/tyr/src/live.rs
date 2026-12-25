@@ -673,6 +673,29 @@ mod tests {
         }
     }
 
+    /// Prevents: a tick that never returns keeps the final halt from the robots, or the process
+    /// from ending.
+    #[test]
+    fn a_thread_that_hangs_does_not_stop_the_final_halt() {
+        let shared = Arc::new(shared());
+        let (socket, wire) = simulator();
+        let state = &shared.teams[TeamColor::Yellow.index()];
+        state.playing.store(true, Ordering::Relaxed);
+        state.addressed.store(1, Ordering::Relaxed);
+        let mut threads = Threads { shared: shared.clone(), running: vec![] };
+        threads.spawn("good", Priority::Normal, |shared| shared.pause(Duration::from_secs(60))).unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        threads.spawn("stuck", Priority::Normal, move |_| _ = released.recv()).unwrap();
+
+        let start = Instant::now();
+        assert_eq!(shut_down(threads, &mut [wire, Wire::None]), ["stuck"]);
+        assert!(start.elapsed().as_secs() < 10);
+        drop(release);
+        socket.set_nonblocking(true).unwrap();
+        let halts = std::iter::from_fn(|| socket.recv(&mut [0; 2048]).ok()).count();
+        assert!(halts >= 10, "{halts}");
+    }
+
     #[test]
     fn every_count_has_its_text() {
         for (index, (count, _)) in COUNTS.iter().enumerate() {

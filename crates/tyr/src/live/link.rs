@@ -59,10 +59,12 @@ impl Wire {
     }
 
     /// Sends commands to the robots in the mask `robots`; the radio always addresses all of them.
-    /// Returns whether there is anything to send to.
+    /// Returns whether there was anybody to send to.
     pub(super) fn send(&mut self, commands: &Commands, robots: u16, cfg: &LinkCfg) -> Result<bool, NotSent> {
         let sent = match self {
             Self::None => return Ok(false),
+            // Before vision sees the first robot. An empty packet would say nothing.
+            Self::Simulator(_) if robots == 0 => return Ok(false),
             Self::Simulator(sim) => {
                 convert::sim_control(commands, robots, cfg, &mut sim.control);
                 sim.datagram.clear();
