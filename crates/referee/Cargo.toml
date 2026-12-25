@@ -1,0 +1,18 @@
+[package]
+name = "referee"
+description = "Turns the game controller's commands and the ball into the game state we play by"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base.workspace = true
+config.workspace = true
+record.workspace = true
+
+[dev-dependencies]
+testkit.workspace = true
+
+[lints]
+workspace = true
