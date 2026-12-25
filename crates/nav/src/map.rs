@@ -194,7 +194,7 @@ pub struct Obstacle {
 }
 
 /// How finely a path is checked.
-#[derive(Config, Clone, PartialEq, Debug)]
+#[derive(Config, Clone, Copy, PartialEq, Debug)]
 pub struct TraceCfg {
     /// A path is checked in straight pieces no longer than this
     #[config(default = 125.0, unit = "mm", range = 10.0..=1000.0, step = 5.0)]

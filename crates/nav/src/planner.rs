@@ -40,7 +40,7 @@ const BEYOND_LOOKAHEAD_SPEED: f32 = 1000.0;
 const SWITCH_GAIN: f32 = 1.0;
 
 /// How the planner searches for a way round.
-#[derive(Config, Clone, PartialEq, Debug)]
+#[derive(Config, Clone, Copy, PartialEq, Debug)]
 pub struct PlannerCfg {
     /// How far ahead a path is checked
     #[config(default = Duration::from_secs(3), range = Duration::from_millis(100)..=Duration::from_secs(10))]
@@ -69,7 +69,7 @@ pub struct PlannerCfg {
 }
 
 /// The search for a free point near a blocked one.
-#[derive(Config, Clone, PartialEq, Debug)]
+#[derive(Config, Clone, Copy, PartialEq, Debug)]
 pub struct NearestFreeCfg {
     /// A free point this close to the blocked one ends the search
     #[config(default = 50.0, unit = "mm", range = 0.0..=1000.0, step = 5.0)]
@@ -931,7 +931,7 @@ mod tests {
         let mut plans = 0;
         for_seeds(6000, |seed| {
             let mut scene = Scene::random(seed);
-            let mut reference = Scene { cfg: scene.cfg.clone(), ..scene };
+            let mut reference = Scene { cfg: scene.cfg, ..scene };
             let inside = scene.map.blocked(scene.start, 0.0, Mask::All);
             // The second time from the memory the first one left.
             for _ in 0..2 {
