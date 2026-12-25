@@ -9,17 +9,20 @@
 //! mirrored so that it always attacks +x; see [`WorldFrame::mirror`].
 
 mod command;
+pub mod control;
 mod feedback;
 mod manual;
 mod mirror;
 pub mod raw;
 mod referee;
+pub mod shell;
 mod world;
 
 pub use command::{Commands, Dribbler, Kick, RobotCommand};
 pub use feedback::{Feedback, Imu, Kicker, KickerFaults, KickerState, MOTORS, Motor, RobotFeedback};
 pub use manual::{Aim, CommandOwner, Facing, Manual, ManualOrder};
 pub use referee::{GameState, PenaltyPhase, RefereeState};
+pub use shell::{Arbitrated, HaltCause, Operator, Sites, Stop, StopLatch, StopReason};
 pub use world::{BallModel, BallState, RobotState, WorldFrame};
 
 use crate::Record;

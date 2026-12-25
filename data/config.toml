@@ -1,0 +1,211 @@
+# The configuration of the project. A value that belongs to one machine goes into
+# user.toml instead, which wins over this file.
+[shell]
+
+# Which teams this process plays. Each gets its own AI thread. The command line can override it
+teams = "None"
+
+# How often the AI ticks. In Hz. From 50 to 1000
+tick_rate = 100
+
+# Threads that help each AI thread with planning. 0 plans on the AI thread alone. From 0 to 32
+workers = 2
+
+[shell.safety]
+
+# A robot under manual or bench control halts when nothing was heard from the person for this
+# long. From "50ms" to "2s"
+manual_timeout = "200ms"
+
+# Robots driven by the AI halt when vision has shown nothing new for this long. From "50ms" to
+# "2s"
+world_timeout = "150ms"
+
+# Robots halt when the AI has not produced commands for this long. Keep it at several tick
+# periods. From "50ms" to "1s"
+commands_timeout = "100ms"
+
+# Robots halt when the thread that hears the stop button has not run for this long. From "50ms" to
+# "2s"
+housekeeping_timeout = "250ms"
+
+# Lets manual and bench control move robots while the referee says halt, or went silent. For the
+# lab only. When no referee was heard since the start they can move robots anyway
+manual_ignores_halt = false
+
+# So many panicking ticks of one module within `panic_window` set the emergency stop. From 1 to 16
+panic_limit = 3
+
+# How long a panicking tick counts. From "1s" to "600s"
+panic_window = "30s"
+
+# How long the halt command is repeated before the process ends. From "50ms" to "3s"
+final_halt = "300ms"
+
+[shell.recording]
+
+# Record every run. The command line can override it
+enabled = true
+
+# Where sessions go, one directory each. It must be on a local disk
+dir = "sessions"
+
+# The oldest sessions are deleted at the start until this many are left, the new one included.
+# From 1 to 100000
+max_sessions = 50
+
+# The oldest sessions are deleted at the start until they take no more than this. A session that
+# is being recorded can exceed it. In GB. From 1 to 100000
+max_size = 50
+
+[shell.network]
+
+# Multicast group and port of SSL-Vision, or an address of this machine that it sends to
+vision = "224.5.23.2:10006"
+
+# Multicast group and port of the game controller, or an address of this machine that it sends to
+referee = "224.5.23.1:10003"
+
+# TCP port, on this machine only, that takes the orders of the GUI. From 1 to 65535
+control_port = 5680
+
+# Where commands go
+link = "Simulator"
+
+[shell.network.simulator]
+
+# Takes commands to place the ball and the robots
+control = "127.0.0.1:10300"
+
+# Takes commands for the blue robots
+blue = "127.0.0.1:10301"
+
+# Takes commands for the yellow robots
+yellow = "127.0.0.1:10302"
+
+[shell.network.robots]
+
+# The one team our robots play for. Commands of the other team never reach them
+team = "Yellow"
+
+# UDP port on which robots announce themselves. From 1 to 65535
+discovery_port = 5669
+
+# TCP port of a robot that takes its commands. From 1 to 65535
+command_port = 5671
+
+# TCP port of a robot that reports its status. From 1 to 65535
+status_port = 5670
+
+# Also send to the radio base station, for the older robots
+radio = false
+
+# Address of the radio base station
+radio_address = "224.5.92.5:60005"
+
+[link]
+
+# Limit for the speed of a robot, on every link. In mm/s. From 0.0 to 10000.0
+max_speed = 6000.0
+
+# Limit for the turning rate, where the link takes one: in simulation. A real robot is sent the
+# heading and turns by its own controller. In rad/s. From 0.0 to 100.0
+max_angular_speed = 20.0
+
+# Limit for the surface speed of the dribbler, in both directions, on every link. The default is
+# the end of the slider in TyrSharp's bench tool. In mm/s. From 0.0 to 10000.0
+max_dribbler_speed = 10000.0
+
+# Limit for the force of the dribbler, on every link. The default is the end of the slider in
+# TyrSharp's bench tool. In N. From 0.0 to 20.0
+max_dribbler_force = 20.0
+
+# Limit for the speed at which the ball leaves a robot, flat or chipped, on every link. The rules
+# allow 6500. In mm/s. From 0.0 to 10000.0
+max_kick_speed = 6500.0
+
+# Elevation at which a chipped ball leaves the robot. In simulation we choose it, and 45° carries
+# furthest for its speed and is least sensitive to an error in the angle. For real robots it only
+# scales the chipper gain. In degrees. From 10.0 to 80.0
+chip_angle = 45.0
+
+[link.sim]
+
+# Turning rate per radian of heading error, since simulators take a rate and no heading. The
+# default is TyrSharp's: the error in degrees, divided by 10. In 1/s. From 0.0 to 50.0
+turn_gain = 5.729578
+
+# Radius of the dribbler bar, which turns its surface speed into rpm. An assumption, not measured
+# on a robot. In mm. From 1.0 to 50.0
+dribbler_radius = 7.0
+
+[link.nrf]
+
+# Speed that one unit on the wire stands for. From TyrSharp, unverified. In mm/s. From 1.0 to
+# 1000.0
+velocity_unit = 22.0
+
+[link.nrf.kickers]
+
+# The robots whose flat kicker has been measured. The others use `flat`
+flat_by_robot = { 0 = { gain = 4.45, offset = 2.59 }, 1 = { gain = 4.48, offset = 2.6 }, 2 = { gain = 3.42, offset = 3.43 }, 3 = { gain = 6.22, offset = -0.43 }, 4 = { gain = 9.74, offset = 12.8 }, 5 = { gain = 4.46, offset = 2.66 }, 6 = { gain = 9.74, offset = 12.8 }, 7 = { gain = 4.02, offset = 3.38 } }
+
+# The robots whose chipper has been measured. The others use `chip`
+chip_by_robot = { 0 = { gain = 20.0, offset = 2.32507 }, 1 = { gain = 15.4922, offset = 2.81861 }, 2 = { gain = 33.8124, offset = 1.54292 }, 3 = { gain = 18.1122, offset = 3.13007 }, 4 = { gain = 20.2734, offset = 1.74667 }, 5 = { gain = 20.2734, offset = 1.74667 }, 6 = { gain = 29.131401, offset = 1.1877 }, 7 = { gain = 20.2734, offset = 1.74667 } }
+
+[link.nrf.kickers.flat]
+
+# Power per m/s
+gain = 1.0
+
+# Power at no speed
+offset = 0.0
+
+[link.nrf.kickers.chip]
+
+# Power per m/s
+gain = 20.0
+
+# Power at no speed
+offset = 0.0
+
+[link.zmq]
+
+# Factor on the speed the robot is asked for. From TyrSharp, which does not say why. From 0.1 to
+# 3.0
+velocity_gain = 1.2
+
+# Force on the dribbler from which a ball at the light barrier counts as held. In N. From 0.0 to
+# 20.0
+contact_force = 1.0
+
+# What one unit of the robot's accelerometer stands for. Assumes that it reports m/s²: a robot at
+# rest then shows 9810 upwards. In mm/s²
+imu_acceleration_unit = 1000.0
+
+# What one unit of the robot's gyroscope stands for. Assumes that it reports rad/s. In rad/s
+imu_gyro_unit = 1.0
+
+[link.zmq.kickers]
+
+# The robots whose flat kicker has been measured. The others use `flat`
+flat_by_robot = {}
+
+# The robots whose chipper has been measured. The others use `chip`
+chip_by_robot = {}
+
+[link.zmq.kickers.flat]
+
+# Power per m/s
+gain = 0.7
+
+# Power at no speed
+offset = 0.0
+
+[link.zmq.kickers.chip]
+
+# Power per m/s
+gain = 0.0
+
+# Power at no speed
+offset = 5.0

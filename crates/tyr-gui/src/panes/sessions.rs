@@ -27,7 +27,7 @@ const REFRESH: Duration = Duration::from_secs(2);
 const FORMAT: u32 = 1;
 
 fn is_readable(session: &Session) -> bool {
-    session.version == FORMAT
+    session.version == Some(FORMAT)
 }
 
 const COLUMNS: [Column; 4] = [
@@ -247,7 +247,10 @@ fn name(session: &Session) -> String {
 
 fn state_text(session: &Session) -> String {
     match (is_readable(session), session.live) {
-        (false, _) => format!("format {}, not readable", session.version),
+        (false, _) => match session.version {
+            Some(version) => format!("format {version}, not readable"),
+            None => "not readable".to_string(),
+        },
         (true, true) => "live".to_string(),
         (true, false) => "closed".to_string(),
     }
@@ -308,7 +311,7 @@ mod tests {
         vec![
             session("final", 4, 100, readable, true),
             session("half", 3, 300, readable, false),
-            session("Old", 2, 100, readable + 1, false),
+            session("Old", 2, 100, readable.map(|version| version + 1), false),
             session("friendly", 1, 200, readable, false),
         ]
     }
@@ -354,7 +357,7 @@ mod tests {
     fn the_state_says_what_can_be_done_with_a_session() {
         let sessions = sessions("state");
         let texts: Vec<_> = sessions.iter().map(state_text).collect();
-        let unreadable = format!("format {}, not readable", sessions[2].version);
+        let unreadable = format!("format {}, not readable", sessions[2].version.unwrap());
         assert_eq!(texts, ["live", "closed", unreadable.as_str(), "closed"]);
     }
 

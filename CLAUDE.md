@@ -24,7 +24,7 @@ cargo test -p base angle                  # one crate, tests matching "angle"
 cargo clippy --workspace --all-targets    # CI fails on any warning
 cargo fmt --all
 cargo run -p tyr-gui -- --demo            # the viewer on a made-up live session
-BLESS=1 cargo test -p proto               # regenerate the committed protobuf code
+BLESS=1 cargo test -p proto --test drift  # regenerate the committed protobuf code
 ```
 
 CI runs fmt and `cargo deny check` on Linux, and clippy with `-D warnings` and the tests on
@@ -58,7 +58,7 @@ recording, recorded time) and the in-process simulator (virtual time).
 | `base` | time, ids, `Angle`, geometry, containers, messages, record schema, maths | `macros`, glam |
 | `macros` | `#[derive(Config)]`, `#[derive(Record)]` | syn, quote |
 | `config` | `Config` trait, TOML storage, reload, schema | base, macros, toml_edit |
-| `record` | draw, plot, log, per-thread buffers, the recording store and reader | base, memmap2 |
+| `record` | draw, plot, log, per-thread buffers, the recording store and reader | base, memmap2, libc |
 | `proto` | league protobuf types, robot link protocol | prost |
 | `jobs` | parallel-for over a fixed worker pool | nothing |
 | `testkit` | allocation counter, bench harness, float compare | nothing |

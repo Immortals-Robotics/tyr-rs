@@ -11,8 +11,11 @@
 //! A producer never waits: it only tries its slot's lock, and the lock is contended only
 //! while the recorder is writing that very slot, which means the ring is full. It never
 //! allocates either, because the slots are allocated and touched before the threads start.
+//!
+//! The exception is a producer that asks for it with [`Producer::wait_for_room`]: a replay or
+//! a simulation, which runs faster than the recorder writes and has no robots waiting.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle, Thread};
@@ -63,6 +66,7 @@ struct Rings {
 
 struct Shared {
     rings: Vec<Rings>,
+    session: u32,
     stop: AtomicBool,
     failed: AtomicBool,
     records_written: AtomicU64,
@@ -168,6 +172,7 @@ pub fn start<const N: usize>(
     });
     let shared = Arc::new(Shared {
         rings: rings.collect(),
+        session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
         stop: AtomicBool::new(false),
         failed: AtomicBool::new(false),
         records_written: AtomicU64::new(0),
@@ -199,6 +204,9 @@ pub fn start<const N: usize>(
     });
     Ok((Recorder { shared, thread }, producers))
 }
+
+/// Starts at 1, so that 0 can stand for no recording.
+static NEXT_SESSION: AtomicU32 = AtomicU32::new(1);
 
 struct FailOnPanic<'a>(&'a Shared);
 
@@ -298,11 +306,43 @@ impl Producer {
         desc: Option<&'static TypeDesc>,
         len: usize,
         fill: impl FnOnce(&mut Vec<u8>),
-    ) {
-        if len > self.record_bytes {
-            self.shared.records_too_large.fetch_add(1, Ordering::Relaxed);
-        } else if !self.push(false, head, desc, len, fill) {
-            self.shared.records_dropped.fetch_add(1, Ordering::Relaxed);
+    ) -> bool {
+        let counter = if len > self.record_bytes {
+            &self.shared.records_too_large
+        } else if self.push(false, head, desc, len, fill) {
+            return true;
+        } else {
+            &self.shared.records_dropped
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+
+    /// The number of this recording, from 1, which no other in this process has: the value for
+    /// [`Buffer::session`] of every buffer that is handed to this producer.
+    pub fn session(&self) -> u32 {
+        self.shared.session
+    }
+
+    /// Waits until at least half of each ring is free, so that nothing is dropped. For drivers
+    /// that run faster than real time; never call it on a thread that robots wait for. Returns
+    /// at once when the recording has failed or was stopped.
+    pub fn wait_for_room(&self) {
+        let rings = &self.shared.rings[self.index];
+        for (ring, next) in [(&rings.records, self.next_record), (&rings.debug, self.next_debug)] {
+            if ring.is_empty() {
+                continue;
+            }
+            // Slots are emptied in the order they were filled, and the oldest is the next one
+            // to fill. So when this one is empty, those before it are too.
+            let half = &ring[(next + ring.len() / 2) % ring.len()];
+            while half.lock().unwrap_or_else(PoisonError::into_inner).filled {
+                if self.shared.failed.load(Ordering::Relaxed) || self.shared.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                self.recorder.unpark();
+                thread::sleep(StdDuration::from_micros(100));
+            }
         }
     }
 
@@ -312,7 +352,8 @@ impl Producer {
         self.record(head, None, packet.len(), |out| out.extend_from_slice(packet));
     }
 
-    /// `sequence` rises by one per message of this module, team and type.
+    /// `sequence` rises by one per message of this module, team and type. Returns whether there
+    /// was room, for a caller that can offer the message again.
     pub fn message<T: Record>(
         &mut self,
         module: u8,
@@ -320,12 +361,12 @@ impl Producer {
         sequence: u64,
         time: Timestamp,
         value: &T,
-    ) {
+    ) -> bool {
         let head = Head { source: module, team, ..Head::new(Kind::Message, time, sequence) };
         self.record(head, Some(T::DESC), T::SIZE, |out| {
             out.resize(T::SIZE, 0);
             value.write(out);
-        });
+        })
     }
 
     pub fn config(&mut self, part: ConfigPart, version: u64, time: Timestamp, bytes: &[u8]) {
@@ -341,23 +382,17 @@ impl Producer {
         let items = debug.as_bytes();
         let mut flags = if debug.dropped() == Dropped::default() { 0 } else { FLAG_DEBUG_CUT };
         let pushed = !items.is_empty()
-            && self.push(
-                true,
-                Head::of_tick(Kind::Tick, tick, flags),
-                None,
-                TICK_BYTES + items.len(),
-                |out| {
-                    out.extend_from_slice(&record);
-                    out.extend_from_slice(items);
-                },
-            );
+            && self.push(true, Head::of_tick(tick, flags), None, TICK_BYTES + items.len(), |out| {
+                out.extend_from_slice(&record);
+                out.extend_from_slice(items);
+            });
         if !pushed {
             if !items.is_empty() {
                 flags |= FLAG_DEBUG_LOST;
                 self.shared.debug_dropped.fetch_add(1, Ordering::Relaxed);
                 self.shared.debug_bytes_dropped.fetch_add(items.len() as u64, Ordering::Relaxed);
             }
-            self.record(Head::of_tick(Kind::Tick, tick, flags), None, TICK_BYTES, |out| {
+            self.record(Head::of_tick(tick, flags), None, TICK_BYTES, |out| {
                 out.extend_from_slice(&record);
             });
         }
@@ -374,7 +409,7 @@ impl Producer {
             // It would block the others for good.
             self.shared.records_too_large.fetch_add(1, Ordering::Relaxed);
             len = first.bytes.len();
-        } else if !self.push(false, Head::of_tick(Kind::Sites, tick, 0), None, len, |out| {
+        } else if !self.push(false, Head::of_sites(tick), None, len, |out| {
             out.extend_from_slice(&sites[..len]);
         }) {
             return;

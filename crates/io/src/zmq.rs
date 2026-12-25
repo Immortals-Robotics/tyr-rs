@@ -35,8 +35,9 @@ const MAX_BUFFERED: usize = 1 << 20;
 const FIRST_BUFFER: usize = 16 * 1024;
 
 /// What the OS may hold of our commands when a robot stops answering. Linux counts its own overhead,
-/// so this is 10 to 14 commands of 45 bytes: 50 to 70 ms at two per tick of 10 ms. At that rate it is
-/// enough for a round trip of 40 ms and too little for one of 60 ms.
+/// so this is 10 to 14 commands of 45 bytes: 50 to 70 ms at two every 10 ms, which is the most that
+/// `tyr::live` sends whatever its tick rate. At that rate it is enough for a round trip of 40 ms and
+/// too little for one of 60 ms.
 const SEND_QUEUE_BYTES: usize = 4096;
 
 /// Sends messages to a peer's PULL socket.
@@ -58,6 +59,9 @@ impl Push {
     /// which on Linux is after 200 ms at the earliest, so a message can arrive about that old even
     /// under a shorter limit. macOS and Windows count in whole seconds, rounded up here. To stop
     /// sending and be sure that nothing arrives any more, drop the `Push`.
+    ///
+    /// It is fixed for the life of the `Push`. The shell gives it `safety.commands_timeout` when a robot
+    /// is discovered, so a later change of that value holds for the robots found after it.
     ///
     /// Dropping resets the connection, so a message sent just before may never arrive (a Windows
     /// peer even loses what it has received and not read). A last message that matters, such as

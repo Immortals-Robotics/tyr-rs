@@ -9,8 +9,9 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
   next movement of a stick clears it. The halt goes to the selected robot only, and the AI's
   next command for that robot replaces it.
 - What Rust does: the stop is a latch. It halts every robot of every source and stays until an
-  explicit re-arm.
-- Test: `tyr::safety::tests::a_stop_outlasts_every_input`
+  explicit re-arm, which names the stop it lifts.
+- Test: `tyr::safety::tests::a_stop_outlasts_every_input`,
+  `tyr::safety::tests::a_rearm_lifts_only_the_stop_it_names`
 - Parity: none.
 
 ### A robot has one owner
@@ -42,7 +43,8 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
 - What C# does: the last order is carried out for as long as the AI ticks, also when the window
   it came from hangs.
 - What Rust does: the robots a person holds halt when nothing is heard for
-  `shell.safety.manual_timeout`. They do not go back to the AI.
+  `shell.safety.manual_timeout`. They do not go back to the AI. Orders that waited in the socket while
+  the stack hung count from when they can have arrived.
 - Test: `tyr::safety::tests::a_silent_operator_halts_the_robots_they_hold`
 - Parity: none.
 
@@ -67,6 +69,19 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
   `tyr::safety::tests::robots_halt_when_the_ai_stops_ticking`
 - Parity: none.
 
+### Robots halt when nobody could stop them
+- Kind: design
+- TyrSharp: `Gui/Views/RobotDebugView.cs:419`
+- What C# does: the stop button is handled by the thread that draws the window. While that hangs
+  nothing can stop the robots, and nothing notices.
+- What Rust does: one thread takes the orders of the GUI and looks after the others. The threads that
+  send commands watch it, and halt every robot that would move when it has not run for
+  `shell.safety.housekeeping_timeout`. They keep the kicker's charge. It ends by itself.
+- Test: `tyr::live::tests::robots_halt_while_housekeeping_hangs`,
+  `tyr::live::robots::tests::a_robot_that_nobody_could_stop_halts`,
+  `tyr/tests/live.rs::orders_that_waited_while_the_driver_hung_move_nothing`
+- Parity: none.
+
 ### A robot without a command is told to halt
 - Kind: bug
 - TyrSharp: `Soccer/Ai.cs:138`
@@ -75,6 +90,16 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
 - What Rust does: every robot id gets a command, and those the AI left out get a halt.
 - Test: `tyr::safety::tests::a_robot_the_ai_left_out_is_told_to_halt`
 - Parity: mask halts for robots that C# has no command for.
+
+### Our robots obey one team
+- Kind: bug
+- TyrSharp: `Sender/ZmqRobotSender.cs:74`, `Sender/Nrf.cs:50`, `Sender/Runner.cs:40`
+- What C# does: every sender gets the commands of both teams, and only the simulator's looks at
+  the colour. When both AIs run, robot 3 gets the commands for yellow 3 and for blue 3 in turn.
+- What Rust does: the robots play for `shell.network.robots.team`, and the commands of the other
+  team never reach them.
+- Test: `tyr/tests/live.rs::a_real_robot`
+- Parity: none.
 
 ### A panic in a tick does not end the stack
 - Kind: bug
@@ -103,9 +128,12 @@ How the stack stops, who commands a robot, and when ticks run. TyrSharp paths ar
 - What C# does: closing the window disposes the sender, which closes its sockets. The robots
   are left with whatever they were last told.
 - What Rust does: Ctrl+C, a termination request and a closed terminal only set a flag, and
-  `halt_all` builds the commands that the driver sends before it exits. (The driver comes with
-  the next change.) The third such signal ends the process without a halt, for when it hangs.
+  `halt_all` builds the commands that the driver repeats for `shell.safety.final_halt` before it
+  exits, also when a team's thread hangs. The third such signal ends the process without a halt,
+  for when it hangs.
 - Test: `tyr::safety::tests::the_final_halt_reaches_every_robot`,
+  `tyr/tests/live.rs::the_last_thing_the_robots_hear_is_a_halt`,
+  `tyr::live::tests::a_thread_that_hangs_does_not_stop_the_final_halt`,
   `tyr/tests/signals.rs`
 - Parity: none.
 

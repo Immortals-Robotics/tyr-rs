@@ -11,5 +11,8 @@ base.workspace = true
 macros.workspace = true
 toml_edit.workspace = true
 
+[dev-dependencies]
+testkit.workspace = true
+
 [lints]
 workspace = true

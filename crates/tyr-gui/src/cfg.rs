@@ -86,8 +86,8 @@ pub struct Change {
 
 /// The entries of a schema record and what in it could not be read.
 ///
-/// Two things are not in the record: the limits of an integer type, so that every
-/// [`Kind::Int`] here has those of `i64`, and the docs of groups, so that every string of
+/// A record of an older build has neither the limits of an integer type, so that every
+/// [`Kind::Int`] has those of `i64`, nor the docs of groups, so that every string of
 /// [`Entry::groups`] is empty.
 pub fn parse_schema(text: &str) -> (Vec<Entry>, Vec<String>) {
     parse_list(text, "values", "schema", entry)
@@ -143,7 +143,10 @@ fn entry(table: &InlineTable) -> Result<Entry, String> {
     let toml = |key| table.get(key).map(value_text);
     Ok(Entry {
         doc: text_of(table, "doc").unwrap_or_default(),
-        groups: vec![String::new(); steps - 1],
+        groups: match table.get("groups").and_then(Value::as_array) {
+            Some(docs) => docs.iter().map(|doc| doc.as_str().unwrap_or_default().to_string()).collect(),
+            None => vec![String::new(); steps - 1],
+        },
         kind: kind(table.get("type").ok_or("no `type`".into()).map_err(wrong)?).map_err(wrong)?,
         unit: text_of(table, "unit").unwrap_or_default(),
         range: toml("min").zip(toml("max")),
@@ -186,6 +189,10 @@ fn kind(value: &Value) -> Result<Kind, String> {
     };
     let list = || part.as_array().ok_or_else(unknown);
     Ok(match key {
+        "int" => match list()?.iter().map(Value::as_integer).collect::<Option<Vec<_>>>().as_deref() {
+            Some(&[min, max]) => Kind::Int { min, max },
+            _ => return Err(unknown()),
+        },
         "text" => Kind::Text { max: Some(size(part, None)?) },
         "enum" => Kind::Enum(list()?.iter().filter_map(Value::as_str).map(str::to_string).collect()),
         "array" => Kind::Array { len: size(part, Some("len"))?, item: item()? },
@@ -647,29 +654,12 @@ mod tests {
         item: Item,
     }
 
-    /// Takes the type's own limits out of every integer: the recording does not have them.
-    fn without_limits(entries: Vec<Entry>) -> Vec<Entry> {
-        fn free(kind: Kind) -> Kind {
-            let boxed = |item: Box<Kind>| Box::new(free(*item));
-            match kind {
-                Kind::Int { .. } => Kind::Int { min: i64::MIN, max: i64::MAX },
-                Kind::Array { len, item } => Kind::Array { len, item: boxed(item) },
-                Kind::List { max, item } => Kind::List { max, item: boxed(item) },
-                Kind::PerRobot(item) => Kind::PerRobot(boxed(item)),
-                Kind::Optional(item) => Kind::Optional(boxed(item)),
-                Kind::Struct(entries) => Kind::Struct(without_limits(entries)),
-                other => other,
-            }
-        }
-        entries.into_iter().map(|entry| Entry { kind: free(entry.kind.clone()), ..entry }).collect()
-    }
-
     #[test]
     fn the_schema_the_stack_writes_is_read_back() {
         for schema in [config::schema::<tyr::shell_cfg::Cfg>(), config::schema::<Everything>()] {
-            let (entries, problems) = parse_schema(&tyr::session::schema_toml(&schema));
+            let (entries, problems) = parse_schema(&config::schema_toml(&schema));
             assert_eq!(problems, Vec::<String>::new());
-            assert_eq!(entries, without_limits(schema));
+            assert_eq!(entries, schema);
         }
     }
 
@@ -702,7 +692,7 @@ mod tests {
             restart: Restart::Live,
         });
         let changes: Vec<_> = changes.collect();
-        let (parsed, problems) = parse_changes(&tyr::session::changes_toml(&changes));
+        let (parsed, problems) = parse_changes(&config::changes_toml(&changes));
         assert_eq!(problems, Vec::<String>::new());
         let expected = changes.into_iter().zip(sources).map(|(change, (_, source))| ValueChange {
             path: change.path,

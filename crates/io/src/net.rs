@@ -14,8 +14,10 @@ pub enum Error {
     Os(&'static str, io::Error),
     /// The datagram filled the whole buffer, so its end may be missing.
     Truncated,
-    /// The peer sent bytes that are not valid ZMTP 3, or refused the handshake.
+    /// The peer sent bytes that its protocol does not allow, or refused the handshake.
     Protocol(&'static str),
+    /// The other end of a control socket is from a build with another protocol version.
+    Version { ours: u32, theirs: u32 },
     /// No connection, and the next attempt is not due yet.
     NotConnected,
     /// Connected, but it took so long that the message was too old to send.
@@ -27,7 +29,10 @@ impl fmt::Display for Error {
         match self {
             Self::Os(what, error) => write!(f, "{what}: {error}"),
             Self::Truncated => f.write_str("the datagram is larger than the buffer"),
-            Self::Protocol(what) => write!(f, "ZeroMQ protocol: {what}"),
+            Self::Protocol(what) => write!(f, "protocol error: {what}"),
+            Self::Version { ours, theirs } => {
+                write!(f, "the peer speaks version {theirs} of the control protocol, and we speak {ours}")
+            }
             Self::NotConnected => f.write_str("not connected"),
             Self::Stale => f.write_str("connected too late for this message"),
         }

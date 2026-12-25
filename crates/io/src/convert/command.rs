@@ -14,7 +14,7 @@ const GRAVITY: f32 = base::ball::GRAVITY / MM_PER_M;
 /// The simulators take physical units. The robots take device units that nobody has written
 /// down, so everything under `nrf` and `zmq` is a calibration. The defaults send what TyrSharp
 /// sent; they are not measurements.
-#[derive(Config, Clone, PartialEq, Debug)]
+#[derive(Config, Clone, Copy, PartialEq, Debug)]
 pub struct LinkCfg {
     /// Limit for the speed of a robot, on every link
     #[config(default = 6000.0, unit = "mm/s", range = 0.0..=10000.0, step = 100.0)]
@@ -46,7 +46,7 @@ pub struct LinkCfg {
 }
 
 /// The simulators, all of which take the league's simulation protocol.
-#[derive(Config, Clone, PartialEq, Debug)]
+#[derive(Config, Clone, Copy, PartialEq, Debug)]
 pub struct SimCfg {
     /// Turning rate per radian of heading error, since simulators take a rate and no heading.
     /// The default is TyrSharp's: the error in degrees, divided by 10
@@ -59,7 +59,7 @@ pub struct SimCfg {
 }
 
 /// The older robots, reached by radio.
-#[derive(Config, Clone, PartialEq, Debug)]
+#[derive(Config, Clone, Copy, PartialEq, Debug)]
 pub struct NrfCfg {
     /// Speed that one unit on the wire stands for. From TyrSharp, unverified
     #[config(default = 22.0, unit = "mm/s", range = 1.0..=1000.0)]
@@ -70,7 +70,7 @@ pub struct NrfCfg {
 }
 
 /// The newer robots, reached over ZeroMQ.
-#[derive(Config, Clone, PartialEq, Debug)]
+#[derive(Config, Clone, Copy, PartialEq, Debug)]
 pub struct ZmqCfg {
     /// Factor on the speed the robot is asked for. From TyrSharp, which does not say why
     #[config(default = 1.2, range = 0.1..=3.0, step = 0.01)]
@@ -112,7 +112,7 @@ pub struct KickCurve {
 }
 
 /// The calibration of both kickers of every robot on one link.
-#[derive(Config, Clone, PartialEq, Debug)]
+#[derive(Config, Clone, Copy, PartialEq, Debug)]
 pub struct KickerCfg {
     pub flat: KickCurve,
     pub chip: KickCurve,

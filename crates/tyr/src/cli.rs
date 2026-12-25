@@ -8,13 +8,25 @@ use crate::shell_cfg::Teams;
 
 pub const USAGE: &str = "\
 Usage: tyr [CONFIG] [options]
+       tyr replay <RECORDING> [options]
+
+Plays live:
 
   CONFIG              the project's configuration file (default: data/config.toml)
   --user <file>       the configuration of this machine (default: user.toml)
   --team <team>       play as yellow, blue or both, whatever the configuration says
   --record <dir>      record to a new session in this directory
   --no-record         do not record
-  --replay <session>  run a recorded session again instead of playing live
+  --control-port <n>  take the orders of the GUI on this TCP port
+
+Runs a recording again and compares the results:
+
+  RECORDING           the directory of a session, or a league log, gzipped or not
+  --config <file>     use this configuration instead of the recorded one
+  --team <team>       run only yellow or blue; for a league log, which teams play
+  --record <dir>      record the results to a new session in this directory
+  --check             fail unless everything is there and comes out the same
+
   --help, -h          show this text
   --version           show the version
 ";
@@ -22,6 +34,7 @@ Usage: tyr [CONFIG] [options]
 #[derive(Clone, PartialEq, Debug)]
 pub enum Command {
     Run(Args),
+    Replay(ReplayArgs),
     Help,
     Version,
 }
@@ -33,7 +46,19 @@ pub struct Args {
     /// `None` leaves it to the configuration.
     pub teams: Option<Teams>,
     pub record: Record,
-    pub driver: Driver,
+    /// `None` leaves it to the configuration.
+    pub control_port: Option<u16>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct ReplayArgs {
+    /// A session's directory or a league log.
+    pub recording: PathBuf,
+    /// Instead of the recorded configuration.
+    pub config: Option<PathBuf>,
+    pub teams: Option<Teams>,
+    pub record: Option<PathBuf>,
+    pub check: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -43,13 +68,6 @@ pub enum Record {
     Off,
 }
 
-/// Where the inputs and the time come from.
-#[derive(Clone, PartialEq, Debug)]
-pub enum Driver {
-    Live,
-    Replay(PathBuf),
-}
-
 #[derive(Clone, PartialEq, Debug)]
 pub enum Error {
     UnknownOption(String),
@@ -57,7 +75,10 @@ pub enum Error {
     /// Given twice, or together with an option that says the opposite.
     Conflict(&'static str),
     UnknownTeam(String),
+    NotAPort(String),
     ExtraArgument(String),
+    /// `replay` alone.
+    NoRecording,
 }
 
 impl fmt::Display for Error {
@@ -67,7 +88,9 @@ impl fmt::Display for Error {
             Self::MissingValue(option) => write!(f, "`{option}` needs a value"),
             Self::Conflict(option) => write!(f, "`{option}` is given twice or contradicts another option"),
             Self::UnknownTeam(team) => write!(f, "`{team}` is not a team: use yellow, blue or both"),
+            Self::NotAPort(port) => write!(f, "`{port}` is not a port: use a number from 1 to 65535"),
             Self::ExtraArgument(argument) => write!(f, "unexpected argument `{argument}`"),
+            Self::NoRecording => write!(f, "`replay` needs a session or a league log"),
         }
     }
 }
@@ -75,30 +98,25 @@ impl fmt::Display for Error {
 /// Reads the arguments after the program's name. `--help` and `--version` win over whatever
 /// follows them.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error> {
-    let mut args = args.into_iter();
-    let (mut config, mut user, mut teams, mut record, mut replay) = (None, None, None, None, None);
+    let mut args = args.into_iter().peekable();
+    // A configuration file of that name is `./replay`.
+    if args.next_if(|first| first == "replay").is_some() {
+        return parse_replay(args);
+    }
+    let (mut config, mut user, mut teams, mut record, mut control) = (None, None, None, None, None);
     while let Some(arg) = args.next() {
-        // A value that looks like an option is a forgotten value.
-        let mut value = |option| {
-            let value = args.next().filter(|value| !value.is_empty() && !is_option(value));
-            value.ok_or(Error::MissingValue(option))
-        };
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(Command::Help),
             Some("--version") => return Ok(Command::Version),
-            Some("--user") => set(&mut user, "--user", value("--user")?.into())?,
-            Some("--replay") => set(&mut replay, "--replay", value("--replay")?.into())?,
-            Some("--record") => set(&mut record, "--record", Record::To(value("--record")?.into()))?,
+            Some("--user") => set(&mut user, "--user", value(&mut args, "--user")?.into())?,
+            Some("--record") => {
+                set(&mut record, "--record", Record::To(value(&mut args, "--record")?.into()))?;
+            }
             Some("--no-record") => set(&mut record, "--no-record", Record::Off)?,
-            Some("--team") => {
-                let name = value("--team")?;
-                let team = match name.to_str() {
-                    Some("yellow") => Teams::Yellow,
-                    Some("blue") => Teams::Blue,
-                    Some("both") => Teams::Both,
-                    _ => return Err(Error::UnknownTeam(name.to_string_lossy().into())),
-                };
-                set(&mut teams, "--team", team)?;
+            Some("--team") => set(&mut teams, "--team", team(&value(&mut args, "--team")?)?)?,
+            Some("--control-port") => {
+                let number = port(&value(&mut args, "--control-port")?)?;
+                set(&mut control, "--control-port", number)?;
             }
             _ if is_option(&arg) => return Err(Error::UnknownOption(arg.to_string_lossy().into())),
             _ if config.is_none() && !arg.is_empty() => config = Some(PathBuf::from(arg)),
@@ -110,8 +128,51 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
         user: user.unwrap_or_else(|| "user.toml".into()),
         teams,
         record: record.unwrap_or(Record::AsConfigured),
-        driver: replay.map_or(Driver::Live, Driver::Replay),
+        control_port: control,
     }))
+}
+
+fn parse_replay(mut args: impl Iterator<Item = OsString>) -> Result<Command, Error> {
+    let (mut recording, mut config, mut teams, mut record, mut check) = (None, None, None, None, None);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--help" | "-h") => return Ok(Command::Help),
+            Some("--version") => return Ok(Command::Version),
+            Some("--config") => set(&mut config, "--config", value(&mut args, "--config")?.into())?,
+            Some("--record") => set(&mut record, "--record", value(&mut args, "--record")?.into())?,
+            Some("--team") => set(&mut teams, "--team", team(&value(&mut args, "--team")?)?)?,
+            Some("--check") => set(&mut check, "--check", ())?,
+            _ if is_option(&arg) => return Err(Error::UnknownOption(arg.to_string_lossy().into())),
+            _ if recording.is_none() && !arg.is_empty() => recording = Some(PathBuf::from(arg)),
+            _ => return Err(Error::ExtraArgument(arg.to_string_lossy().into())),
+        }
+    }
+    if check.is_some() && config.is_some() {
+        // With other values the results are meant to differ.
+        return Err(Error::Conflict("--check"));
+    }
+    let recording = recording.ok_or(Error::NoRecording)?;
+    Ok(Command::Replay(ReplayArgs { recording, config, teams, record, check: check.is_some() }))
+}
+
+/// The value after `option`. One that looks like an option is a forgotten value.
+fn value(args: &mut impl Iterator<Item = OsString>, option: &'static str) -> Result<OsString, Error> {
+    let value = args.next().filter(|value| !value.is_empty() && !is_option(value));
+    value.ok_or(Error::MissingValue(option))
+}
+
+fn team(name: &OsString) -> Result<Teams, Error> {
+    match name.to_str() {
+        Some("yellow") => Ok(Teams::Yellow),
+        Some("blue") => Ok(Teams::Blue),
+        Some("both") => Ok(Teams::Both),
+        _ => Err(Error::UnknownTeam(name.to_string_lossy().into())),
+    }
+}
+
+fn port(number: &OsString) -> Result<u16, Error> {
+    let port = number.to_str().and_then(|number| number.parse().ok()).filter(|&port| port != 0);
+    port.ok_or_else(|| Error::NotAPort(number.to_string_lossy().into()))
 }
 
 fn is_option(arg: &OsString) -> bool {
@@ -148,20 +209,20 @@ mod tests {
             user: "user.toml".into(),
             teams: None,
             record: Record::AsConfigured,
-            driver: Driver::Live,
+            control_port: None,
         };
         assert_eq!(args(""), expected);
     }
 
     #[test]
     fn every_option() {
-        let all = args("--team blue --user me.toml my.toml --record /tmp/rec --replay old/session");
+        let all = args("--team blue --user me.toml my.toml --record /tmp/rec --control-port 5700");
         let expected = Args {
             config: "my.toml".into(),
             user: "me.toml".into(),
             teams: Some(Teams::Blue),
             record: Record::To("/tmp/rec".into()),
-            driver: Driver::Replay("old/session".into()),
+            control_port: Some(5700),
         };
         assert_eq!(all, expected);
         assert_eq!(args("--team yellow").teams, Some(Teams::Yellow));
@@ -174,9 +235,43 @@ mod tests {
         assert_eq!(parse_line("--help"), Ok(Command::Help));
         assert_eq!(parse_line("my.toml -h --nonsense"), Ok(Command::Help));
         assert_eq!(parse_line("--version"), Ok(Command::Version));
-        for option in ["--user", "--team", "--record", "--no-record", "--replay", "--help", "--version"] {
+        assert_eq!(parse_line("replay --help"), Ok(Command::Help));
+        for option in [
+            "replay",
+            "--user",
+            "--team",
+            "--record",
+            "--no-record",
+            "--control-port",
+            "--config",
+            "--check",
+            "--help",
+            "--version",
+        ] {
             assert!(USAGE.contains(option), "{option}");
         }
+    }
+
+    #[test]
+    fn replay_has_its_own_options() {
+        let mut expected = ReplayArgs {
+            recording: "sessions/a".into(),
+            config: None,
+            teams: None,
+            record: None,
+            check: false,
+        };
+        let replay = |line| parse_line(line).map_err(|error| panic!("{line}: {error}"));
+        assert_eq!(replay("replay sessions/a"), Ok(Command::Replay(expected.clone())));
+        expected.check = true;
+        assert_eq!(replay("replay --check sessions/a"), Ok(Command::Replay(expected.clone())));
+        expected.check = false;
+        expected.config = Some("my.toml".into());
+        expected.teams = Some(Teams::Blue);
+        expected.record = Some("out".into());
+        let line = "replay sessions/a --team blue --config my.toml --record out";
+        assert_eq!(replay(line), Ok(Command::Replay(expected)));
+        assert_eq!(args("./replay").config, PathBuf::from("./replay"));
     }
 
     #[test]
@@ -187,10 +282,20 @@ mod tests {
             ("-v", Error::UnknownOption("-v".into())),
             ("--record", Error::MissingValue("--record")),
             ("--record --no-record", Error::MissingValue("--record")),
-            ("--replay", Error::MissingValue("--replay")),
+            ("replay", Error::NoRecording),
+            ("replay --check", Error::NoRecording),
+            ("replay a b", Error::ExtraArgument("b".into())),
+            ("replay a --config", Error::MissingValue("--config")),
+            ("replay a --no-record", Error::UnknownOption("--no-record".into())),
+            ("replay a --check --check", Error::Conflict("--check")),
+            ("replay a --check --config b", Error::Conflict("--check")),
+            ("--check", Error::UnknownOption("--check".into())),
             ("--user", Error::MissingValue("--user")),
             ("--team", Error::MissingValue("--team")),
             ("--team Yellow", Error::UnknownTeam("Yellow".into())),
+            ("--control-port", Error::MissingValue("--control-port")),
+            ("--control-port 0", Error::NotAPort("0".into())),
+            ("--control-port 65536", Error::NotAPort("65536".into())),
             ("--record x --no-record", Error::Conflict("--no-record")),
             ("--no-record --record x", Error::Conflict("--record")),
             ("--team blue --team yellow", Error::Conflict("--team")),
