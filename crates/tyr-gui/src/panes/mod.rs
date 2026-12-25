@@ -123,6 +123,8 @@ pub enum Action {
     Close,
     /// List the sessions of this directory in the sessions pane.
     SetRoot(PathBuf),
+    /// Ask for a session or a directory of sessions with the system's folder dialog.
+    PickFolder,
     /// Bring a pane to the front.
     Focus(Pane),
     /// Show a call site in the filter pane.

@@ -152,6 +152,7 @@ impl App {
                 Action::Open(dir) => self.open(&dir, ctx),
                 Action::Close => self.source = None,
                 Action::SetRoot(root) => self.root = root,
+                Action::PickFolder => self.pick_folder(ctx),
                 Action::Focus(pane) => layout::focus(&mut self.tree, pane),
                 Action::RevealSite(site) => {
                     panes::filter::reveal(&mut self.panes.filter, site);
