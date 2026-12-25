@@ -10,8 +10,9 @@ use common::ms;
 use referee::{Input, RefereeCfg, State, tick};
 
 /// A match of 2000 ticks from `seed`: commands in any order, some taken back, lost packets,
-/// silences, a ball that jumps about and is not always seen, uneven ticks. Calls `check` after every tick with the newest packet
-/// that got through, if the game controller has not been silent too long since.
+/// silences, a ball that jumps about and is not always seen, uneven ticks. Calls `check` after
+/// every tick with the newest packet that got through, if the game controller has not been
+/// silent too long since.
 fn play(seed: u64, mut check: impl FnMut(Option<&Referee>, &RefereeState, &RefereeState, Timestamp)) {
     let mut rng = Rng::new(seed);
     let cfg = RefereeCfg::default();

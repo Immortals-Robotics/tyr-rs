@@ -88,7 +88,8 @@ are in [io.md](io.md): a missing placement position and an unknown side.
   (`kick_timeout` when there is no countdown). In the shootout stage it is a penalty, so `Stop`
   until the next command. A penalty in normal time that we missed the preparation of does become
   `Running` when its ball moves. A game controller that is started again during a kickoff or a
-  penalty is heard the same way: `Stop` is wrong for the team that kicks, and safe.
+  penalty is heard the same way: `Stop` is wrong for the team that kicks, and keeps us off the
+  ball until it moves.
 - Test: `referee` test `rules::a_normal_start_out_of_nowhere_waits_for_its_kick`
 - Parity: none in a match heard from its start.
 
@@ -179,5 +180,8 @@ are in [io.md](io.md): a missing placement position and an unknown side.
 
 ## Open
 
+- The module trusts two things of vision: that the first place it gives for a ball it has found
+  again is a good one, and that `last_seen` is on our clock. A bad first place makes a kick out of
+  nothing; a clock that runs behind keeps a penalty at `Ready`.
 - The module has run on game logs built in its own tests only. `referee` test
   `gamelog::a_published_log` replays any league log named by `TYR_GAMELOG`.

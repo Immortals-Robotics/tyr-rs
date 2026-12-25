@@ -247,7 +247,8 @@ fn check(
     use GameState::{BallPlacement, FreeKick, Kickoff, Lost, Penalty, Running, Stop, Unknown};
     let (was, is) = (before.game, after.game);
     assert_eq!(is == Lost, silent, "{now}: {is:?}");
-    assert_eq!(is == Unknown, command.is_none(), "{now}: {is:?}");
+    // A goal is no command: when it is all that was heard, there is no state yet.
+    assert_eq!(is == Unknown, command.is_none() && !silent, "{now}: {is:?}");
     if was != is && !command_is_new && !silent {
         let allowed = match (was, is) {
             // Back to the state from before the silence; `fits` has checked it.
