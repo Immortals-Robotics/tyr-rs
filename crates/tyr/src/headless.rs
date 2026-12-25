@@ -16,23 +16,24 @@
 //! to be on time.
 
 use base::hash::Fnv;
-use base::ids::{RobotId, TeamColor};
-use base::msg::Feedback;
+use base::ids::{Module, RobotId, TeamColor};
 use base::msg::shell::Operator;
+use base::msg::{Feedback, WorldFrame};
 use base::schema::to_bytes;
 use base::time::Timestamp;
 use base::{Angle, Record, Vec2};
 use config::Change;
 use jobs::Jobs;
 use proto::{referee, vision};
+use record::reader::Message;
 use record::recorder::Producer;
 
 use crate::modules::Modules;
 #[cfg(feature = "hot-reload")]
 use crate::pipeline::Reloaded;
 use crate::pipeline::{
-    Perception, Team, TeamInput, TeamOutput, World, perception_packet, perception_record, perception_step,
-    team_record, team_step,
+    Perception, PerceptionMemory, Team, TeamInput, TeamMemory, TeamOutput, World, perception_packet,
+    perception_record, perception_step, team_record, team_step,
 };
 #[cfg(feature = "hot-reload")]
 use crate::reload::Code;
@@ -163,6 +164,51 @@ impl Headless {
         }
         hash.add(&out.arbitrated);
         out
+    }
+
+    /// Goes on after a snapshot of perception that was taken after the step `key` at `time`, when `frame`
+    /// was the newest world. See [`Perception::restore`]. This and what is restored for the teams is the
+    /// first that a new recording gets, so that it can be replayed too.
+    pub(crate) fn restore_perception<'r>(
+        &mut self,
+        (key, time): (u64, Timestamp),
+        memory: &PerceptionMemory,
+        frame: &WorldFrame,
+        states: [impl Iterator<Item = Message<'r>>; 2],
+    ) -> [bool; 2] {
+        let restored = self.perception.restore(memory, states);
+        self.world = World {
+            frame: *frame,
+            packet_arrival: memory.packet_arrival,
+            frame_arrival: memory.frame_arrival,
+            published: None,
+        };
+        self.rec();
+        if let Some(rec) = &mut self.rec {
+            if self.world.seen().is_some() {
+                rec.message(Module::Vision as u8, None, frame.id, time, frame);
+            }
+            self.perception.snapshot(key, time, rec);
+        }
+        restored
+    }
+
+    /// The same for a team; see [`Team::restore`].
+    pub(crate) fn restore_team<'r>(
+        &mut self,
+        color: TeamColor,
+        (key, time): (u64, Timestamp),
+        memory: &TeamMemory,
+        states: impl Iterator<Item = Message<'r>>,
+    ) -> bool {
+        self.rec();
+        let mut team = Team::new(color, self.rec.as_ref(), self.modules);
+        let restored = team.restore(memory, states);
+        if let Some(rec) = &mut self.rec {
+            team.snapshot(key, time, rec);
+        }
+        self.teams[color.index()] = Some((team, TeamOutput::default()));
+        restored
     }
 
     /// The team, to resume it at a recorded tick.

@@ -46,7 +46,7 @@ fn producers_do_not_allocate() {
         SegmentSize { bytes: 1 << 20, rows: 1024 },
     )
     .unwrap();
-    let room = Room { records: 8, record_bytes: 256, debug: 2, debug_bytes: 4096 };
+    let room = Room { records: 8, record_bytes: 256, debug: 2, debug_bytes: 4096, states: 0, state_bytes: 0 };
     let (recorder, [mut producer]) = recorder::start(writer, [room], || {}).unwrap();
     let mut buffer = Buffer::new(4096);
     let before = COUNT.get();

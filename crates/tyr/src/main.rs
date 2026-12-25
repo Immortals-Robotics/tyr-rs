@@ -183,8 +183,15 @@ fn run_replay(args: &ReplayArgs, now: Timestamp, log: &Log, modules: Modules) ->
         Some(Some(cfg)) => Some(cfg),
         Some(None) => return false,
     };
-    let options =
-        replay::Options { cfg, teams: args.teams, record: args.record.clone(), created: now, modules };
+    let options = replay::Options {
+        cfg,
+        teams: args.teams,
+        from: args.from,
+        to: args.to,
+        record: args.record.clone(),
+        created: now,
+        modules,
+    };
     match replay::run(&args.recording, &options, workers()) {
         Ok(report) => {
             report.to_string().lines().for_each(|line| log.info(format_args!("{line}")));

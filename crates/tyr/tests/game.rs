@@ -272,7 +272,15 @@ fn a_recorded_game_replays_without_a_mismatch() {
     assert_eq!(panicked, 0);
     assert_eq!((stats.records_dropped, stats.records_too_large, stats.debug_dropped), (0, 0, 0));
 
-    let options = Options { cfg: None, teams: None, record: None, created: START, modules: Modules::Real };
+    let options = Options {
+        cfg: None,
+        teams: None,
+        from: None,
+        to: None,
+        record: None,
+        created: START,
+        modules: Modules::Real,
+    };
     for jobs in [Jobs::inline(), Jobs::new(3, "worker", Some(|_| guard::guard_worker()))] {
         let report = replay::run(&dir, &options, jobs).unwrap();
         assert!(report.passed(), "{report}");

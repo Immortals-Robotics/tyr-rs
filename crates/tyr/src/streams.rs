@@ -14,6 +14,11 @@
 //! | tick `(Vision, no team)` | tick index | start | perception, with vision's debug items |
 //! | tick `(Referee, no team)` | tick index | start | the same tick, with the referee's debug items |
 //! | tick `(Soccer, team)` | tick index | start | one team's tick |
+//! | message `(Vision, no team, vision::State)` | tick index | tick time | snapshot: what vision remembers after that tick |
+//! | message `(Referee, no team, referee::State)` | tick index | tick time | the same of the referee |
+//! | message `(Shell, no team, PerceptionMemory)` | tick index | tick time | the same of the shell; the last part |
+//! | message `(Soccer, team, soccer::State)` | tick index | tick time | snapshot: what one team's AI remembers after that tick |
+//! | message `(Shell, team, TeamMemory)` | tick index | tick time | the same of the shell; the last part |
 //! | config schema, values, change | config version | when it took effect | see [`crate::session`] |
 //!
 //! - **Input numbers** come from one counter over both sources, in the order perception took the
@@ -35,15 +40,23 @@
 //!   time says all, and none means that nothing is switched. A thread goes by it from its next tick
 //!   on. Outputs do not depend on it, so replay neither reads nor copies it: in a session that replay
 //!   records, every site is as declared.
+//! - **Snapshots** are there so that replay can start in the middle. Perception and each team write
+//!   one every [`SNAPSHOT_PERIOD`], at ticks of their own. A session that replay made from the middle of
+//!   another begins with the ones that it started from, and with the world that was the newest then. A
+//!   module that is about to start afresh has no state, which the [`PerceptionMemory`] or [`TeamMemory`]
+//!   says. The type of a state is that of the module that ran, so the stand-ins have others, and so may
+//!   an AI that was loaded.
 //! - **The configuration values** are recorded in full under every version, so replay needs no
 //!   list of changes to know what a tick ran with. The changes are there for people.
 
 use base::Record;
 use base::msg::shell::{Arbitrated, Operator, Sites};
 use base::msg::{Commands, Feedback, WorldFrame};
+use base::time::Duration;
 use record::recorder::Room;
 
 use crate::modules::Roles;
+use crate::pipeline::{PerceptionMemory, TeamMemory};
 
 /// Which socket a packet came from. The numbers are in the recording.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -62,36 +75,61 @@ pub const PERCEPTION_DEBUG: usize = 32 << 10;
 /// The most debug bytes of one tick of a team.
 pub const TEAM_DEBUG: usize = 256 << 10;
 
-/// For the thread that perceives, 24 MB.
+/// How often the state goes into the recording, and so the most that a replay from a moment has to run
+/// before it gets there. A snapshot of everything is 215 kB, most of it vision's.
+pub const SNAPSHOT_PERIOD: Duration = Duration::from_secs(2);
+
+/// For the thread that perceives, 25 MB.
 ///
 /// A step writes its packets, a world and two ticks. With a step per packet at 700 packets a
 /// second (8 cameras at 80 Hz and the game controller), a stalled recorder costs debug items
 /// after 180 ms, and from then on the ticks need this ring too, which is full after another
 /// 250 ms or so. The slots hold any league packet in practice; UDP would allow four times as much,
 /// and such a packet is played but counted as too large to record.
-pub const PERCEPTION_ROOM: Room =
-    Room { records: 1024, record_bytes: 16 << 10, debug: 256, debug_bytes: PERCEPTION_DEBUG };
+pub const PERCEPTION_ROOM: Room = Room {
+    records: 1024,
+    record_bytes: 16 << 10,
+    debug: 256,
+    debug_bytes: PERCEPTION_DEBUG,
+    // Two snapshots.
+    states: 6,
+    state_bytes: largest([vision::State::SIZE, referee::State::SIZE, PerceptionMemory::SIZE]),
+};
 
 /// For the thread of one team, 17 MB.
 ///
 /// A tick writes at most an operator, a feedback, two sets of commands, the roles and itself. At 100 Hz the
 /// recorder may stall for 640 ms, both for the records and for the debug items; at 1000 Hz it is
 /// a tenth of that.
-pub const TEAM_ROOM: Room =
-    Room { records: 320, record_bytes: TEAM_RECORD, debug: 64, debug_bytes: TEAM_DEBUG };
+pub const TEAM_ROOM: Room = Room {
+    records: 320,
+    record_bytes: TEAM_RECORD,
+    debug: 64,
+    debug_bytes: TEAM_DEBUG,
+    states: 4,
+    state_bytes: TEAM_STATE,
+};
 
 /// For the thread that owns the configuration. It must hold all values as text.
-pub const CONFIG_ROOM: Room = Room { records: 8, record_bytes: 512 << 10, debug: 0, debug_bytes: 0 };
+pub const CONFIG_ROOM: Room =
+    Room { records: 8, record_bytes: 512 << 10, debug: 0, debug_bytes: 0, states: 0, state_bytes: 0 };
 
 /// For the thread that owns the switched debug sites, 330 kB. It records them at most once per turn of
 /// 5 ms, so the recorder may stall for 80 ms while somebody switches sites as fast as they can. After
 /// that the newest set waits for the recorder.
-pub const SITES_ROOM: Room = Room { records: 16, record_bytes: Sites::SIZE, debug: 0, debug_bytes: 0 };
+pub const SITES_ROOM: Room =
+    Room { records: 16, record_bytes: Sites::SIZE, debug: 0, debug_bytes: 0, states: 0, state_bytes: 0 };
 
-/// For a driver that does everything on one thread and waits for the recorder, 25 MB. Half of it
+/// For a driver that does everything on one thread and waits for the recorder, 28 MB. Half of it
 /// has room for the packet, the steps and the configuration between two waits.
-pub const HEADLESS_ROOM: Room =
-    Room { records: 32, record_bytes: 512 << 10, debug: 32, debug_bytes: TEAM_DEBUG };
+pub const HEADLESS_ROOM: Room = Room {
+    records: 32,
+    record_bytes: 512 << 10,
+    debug: 32,
+    debug_bytes: TEAM_DEBUG,
+    states: 16,
+    state_bytes: largest([PERCEPTION_ROOM.state_bytes, TEAM_STATE]),
+};
 
 const TEAM_RECORD: usize = largest([
     Operator::SIZE,
@@ -102,6 +140,9 @@ const TEAM_RECORD: usize = largest([
     // Descriptions of call sites go through the same slots.
     4096,
 ]);
+
+/// Twice what the AI has now, for one that is loaded into the running stack and remembers more.
+const TEAM_STATE: usize = largest([2 * soccer::State::SIZE, TeamMemory::SIZE]);
 
 const _: () = assert!(WorldFrame::SIZE <= PERCEPTION_ROOM.record_bytes);
 

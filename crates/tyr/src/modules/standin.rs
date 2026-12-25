@@ -14,7 +14,7 @@ use base::msg::{
     WorldFrame,
 };
 use base::time::{Duration, Timestamp};
-use base::{Angle, RobotArray, Vec2};
+use base::{Angle, Record, RobotArray, Vec2};
 use jobs::Jobs;
 use record::{Color, draw, log, plot};
 
@@ -27,7 +27,7 @@ pub const PANIC_CAMERA: u32 = u32::MAX;
 /// The same for the referee, on a packet with this `command_counter`.
 pub const PANIC_COUNTER: u32 = u32::MAX;
 
-#[derive(Default)]
+#[derive(Record, Default)]
 pub struct Vision {
     world: WorldFrame,
 }
@@ -86,7 +86,7 @@ pub fn see(state: &mut Vision, input: &VisionInput<'_>, _cfg: &Cfg, out: &mut Wo
     *out = WorldFrame { id: out.id, referee: out.referee, ..*world };
 }
 
-#[derive(Default)]
+#[derive(Record, Default)]
 pub struct Referee {
     state: RefereeState,
     /// Arrival of the newest packet.
@@ -120,7 +120,7 @@ pub fn obey(referee: &mut Referee, input: &referee::Input<'_>, _cfg: &Cfg, out: 
 }
 
 /// The state of soccer and nav for one team.
-#[derive(Default)]
+#[derive(Record, Default)]
 pub struct Ai {
     ticks: u64,
 }

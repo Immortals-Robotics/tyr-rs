@@ -209,7 +209,7 @@ pub(super) fn run(shared: &Shared, packets: Packets, mut rec: Option<Producer>) 
             }
             Err(panic) => {
                 // Of the two it is vision's that is reported.
-                let who = if perception.panicked[0] { "vision" } else { "the referee" };
+                let who = if perception.panicked()[0] { "vision" } else { "the referee" };
                 shared.tick_panicked(who, &panic, &mut panics, &cfg.value.shell.safety);
             }
         }
