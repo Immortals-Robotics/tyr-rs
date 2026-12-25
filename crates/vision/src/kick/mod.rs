@@ -304,7 +304,8 @@ impl Kicks {
         }
     }
 
-    fn fit(&self, kind: Kind) -> Option<&KickFit> {
+    /// What one of the estimators has come to, believed or not.
+    pub fn fit(&self, kind: Kind) -> Option<&KickFit> {
         match kind {
             Kind::Flat => self.flat.as_ref()?.fit(),
             Kind::Chip => self.chip.as_ref()?.fit(),

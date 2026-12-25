@@ -404,6 +404,11 @@ fn show(state: &State, event: Option<&KickEvent>, fit: Option<&KickFit>, model: 
     plot!("cameras", state.cameras.len() as f32);
 }
 
+/// The estimators that follow the current kick.
+pub fn kicks(state: &State) -> &Kicks {
+    &state.kicks
+}
+
 /// Where the camera with this id hangs, if vision has been told.
 pub fn camera_position(state: &State, id: u32) -> Option<Vec3> {
     kick::camera_position(&state.calibrations, id)

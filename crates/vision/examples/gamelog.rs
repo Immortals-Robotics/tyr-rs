@@ -37,6 +37,7 @@ use io::gamelog::{self, MessageType};
 use proto::Message as _;
 use proto::tracker::TrackerWrapperPacket;
 use vision::clock::Beat;
+use vision::kick::Kind;
 use vision::{Config, Input, State};
 
 /// A ball or robot further than this from where its own velocity put it has jumped, mm.
@@ -233,9 +234,12 @@ struct Stats {
     flying: u64,
     flights: Vec<(f64, f64, f32)>,
     flight: Option<(Timestamp, f32)>,
+    /// How the two kick fits compared in each tick of our flights.
+    flight_fits: Vec<(f64, Vec<String>)>,
     sliding: u64,
     slides: u64,
     was_sliding: bool,
+    was_flying: bool,
     too_fast: u64,
     fastest: f32,
     last_ball: Option<(Timestamp, BallState)>,
@@ -306,6 +310,7 @@ fn run(path: &Path, division: Division, mut stats: Stats) -> Result<(String, Vec
                     vision::tick(&mut state, &input, &cfg, &mut world);
                     stats.tick_ns.push(before.elapsed().as_nanos() as u64);
                     stats.world(&world, start);
+                    stats.fits(&state, &world, start);
                 }
             }
             MessageType::Tracker => {
@@ -464,6 +469,39 @@ impl Stats {
                 }
             }
         }
+    }
+
+    /// Notes the two kick fits while the ball is in the air, and in the tick after.
+    fn fits(&mut self, state: &State, world: &WorldFrame, start: Timestamp) {
+        let flying = world.ball.is_some_and(|ball| ball.position.z > 0.0);
+        let kicks = vision::kicks(state);
+        let of = |kind| {
+            kicks.fit(kind).map_or("-".to_owned(), |fit| {
+                format!(
+                    "{:.1}/{:.0}ms/{:.0}/{:.0}",
+                    fit.error,
+                    seconds(fit.time, world.time) * 1e3,
+                    fit.kick.velocity.truncate().length(),
+                    fit.kick.velocity.z
+                )
+            })
+        };
+        let line = || format!("{} {}", of(Kind::Flat), of(Kind::Chip));
+        if flying {
+            if !self.was_flying {
+                self.flight_fits.push((seconds(start, world.time), Vec::new()));
+            }
+            if let Some((_, lines)) = self.flight_fits.last_mut()
+                && lines.len() < 6
+            {
+                lines.push(line());
+            }
+        } else if self.was_flying
+            && let Some((_, lines)) = self.flight_fits.last_mut()
+        {
+            lines.push(format!("end {:?} {}", kicks.best(), line()));
+        }
+        self.was_flying = flying;
     }
 
     fn traced(&self, at: f64) -> bool {
@@ -877,6 +915,11 @@ impl Stats {
             .map(|(at, lasted, height)| format!("{at:.2} ({:.0} ms, {height:.0} mm)", lasted * 1e3))
             .collect();
         line(format!("    the short ones: {}", blips.join(", ")));
+        line("    fits in the first ticks of each flight, flat then chip: error/age/speed/climb".to_owned());
+        self.flights.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for ((at, lines), (_, lasted, height)) in self.flight_fits.iter().zip(&self.flights) {
+            line(format!("    F {at:.2} {:.0}ms {height:.0}mm: {}", lasted * 1e3, lines.join(" | ")));
+        }
 
         line(String::new());
         for team in TeamColor::BOTH {
