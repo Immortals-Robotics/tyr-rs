@@ -2,13 +2,13 @@
 //!
 //! See `docs/sim/design.md` §7.
 
+use std::fmt;
 use std::io::Write as _;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand};
 use config::{Config, Problem};
 
 use sim::field::Division;
@@ -16,135 +16,77 @@ use sim::params::{BallParams, Realism, RobotLimits, SimConfig};
 use sim_net::endpoints::{BLUE_PORT, CONTROL_PORT, EndpointPorts, YELLOW_PORT};
 use sim_net::legacy::LEGACY_COMMAND_PORT;
 use sim_net::log::{Level, Log};
-use sim_net::runner::{Mode, RunOptions, Runner};
+use sim_net::runner::{RunOptions, Runner};
 
-/// Headless RoboCup SSL simulator speaking the standard simulation protocol.
-#[derive(Debug, Parser)]
-#[command(name = "sim", version, about, long_about = None)]
-struct Cli {
-    #[command(subcommand)]
-    command: Command,
+use crate::args::{Command, RunArgs};
+
+mod args;
+
+/// Why the program stops.
+#[derive(Debug)]
+enum Error {
+    /// The command line asks for something that does not exist. One line for the user.
+    Usage(String),
+    Read {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+    /// A settings file with mistakes in it: all of them.
+    Settings {
+        path: PathBuf,
+        problems: Vec<Problem>,
+    },
+    Run(sim_net::Error),
 }
 
-#[derive(Debug, Subcommand)]
-enum Command {
-    /// Run the simulator.
-    // Boxed: `RunArgs` dwarfs the other variants.
-    Run(Box<RunArgs>),
-    /// Print the built-in defaults (field, robot specs, realism) as TOML.
-    Presets(PresetArgs),
-}
-
-#[derive(Debug, Args)]
-struct RunArgs {
-    /// TOML file with a `SimConfig`; missing keys fall back to the defaults.
-    #[arg(long, value_name = "FILE")]
-    config: Option<PathBuf>,
-
-    /// Field size preset.
-    #[arg(long, value_name = "a|b")]
-    division: Option<String>,
-
-    /// Robots per team at start (0..=16).
-    #[arg(long, value_name = "N")]
-    robots: Option<u8>,
-
-    /// Stepping mode.
-    #[arg(long, value_name = "realtime|fast|sync")]
-    mode: Option<Mode>,
-
-    /// Real-time scaling; 0 pauses the simulation.
-    #[arg(long, value_name = "X")]
-    speed: Option<f64>,
-
-    /// Physics substep in milliseconds.
-    #[arg(long = "step-ms", value_name = "MS")]
-    step_ms: Option<f64>,
-
-    /// Realism preset name or a TOML file with a `Realism` table. `realistic`
-    /// (the default) is the pooled 2026 measurement; `go26` / `rc26` are the
-    /// two venues it pools; the `erforce_*` presets are ER-Force's own values.
-    #[arg(
-        long,
-        value_name = "none|realistic|go26|rc26|erforce_friendly|erforce_realistic|erforce_rc2021|FILE"
-    )]
-    realism: Option<String>,
-
-    /// Ball physics preset (`sim presets` lists them).
-    #[arg(long = "ball-preset", value_name = "default|go26|rc26|erforce|tigers|grsim")]
-    ball_preset: Option<String>,
-
-    /// Firmware movement limits applied to both teams' default robot specs.
-    #[arg(long = "robot-limits", value_name = "default|tigers|erforce|kiks|immortals|fast|grsim")]
-    robot_limits: Option<String>,
-
-    /// Cameras to auto-place (1, 2 or 4). Overrides any `[[vision.cameras]]`
-    /// in the config file. Real division-A rigs used 2 (`docs/sim/calibration/vision.md` §2).
-    #[arg(long, value_name = "N")]
-    cameras: Option<u32>,
-
-    /// RNG seed, or `random` for a wall-clock derived seed.
-    #[arg(long, value_name = "N|random")]
-    seed: Option<String>,
-
-    /// Vision multicast destination.
-    #[arg(long = "vision-addr", value_name = "HOST:PORT")]
-    vision_addr: Option<String>,
-
-    /// Publish vision to 127.0.0.1 instead of the multicast group.
-    #[arg(long)]
-    localhost: bool,
-
-    /// Also publish the ground-truth tracker stream on port 10010.
-    #[arg(long)]
-    truth: bool,
-
-    /// Do not listen for legacy grSim packets on 20011.
-    #[arg(long = "no-legacy-grsim")]
-    no_legacy_grsim: bool,
-
-    /// Stop after this many seconds (default: run forever).
-    #[arg(long, value_name = "SECS")]
-    duration: Option<f64>,
-
-    /// The least severe log lines to print on stderr; `trace` is the same as `debug`.
-    #[arg(
-        long = "log-level",
-        value_name = "error|warn|info|debug|trace",
-        default_value = "info",
-        value_parser = parse_level
-    )]
-    log_level: Level,
-}
-
-#[derive(Debug, Args)]
-struct PresetArgs {
-    /// Accepted as in `run`, without effect: this command logs nothing.
-    #[arg(
-        long = "log-level",
-        value_name = "error|warn|info|debug|trace",
-        default_value = "warn",
-        value_parser = parse_level
-    )]
-    log_level: Level,
-}
-
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-    match cli.command {
-        Command::Run(args) => run(*args),
-        Command::Presets(args) => presets(args),
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Usage(message) => f.write_str(message),
+            Error::Read { path, error } => write!(f, "cannot read {}: {error}", path.display()),
+            Error::Settings { path, problems } => {
+                write!(f, "{} has mistakes:", path.display())?;
+                problems.iter().try_for_each(|problem| write!(f, "\n  {problem}"))
+            }
+            Error::Run(error) => error.fmt(f),
+        }
     }
 }
 
-fn parse_level(s: &str) -> Result<Level, String> {
-    match s.to_ascii_lowercase().as_str() {
-        "error" => Ok(Level::Error),
-        "warn" => Ok(Level::Warn),
-        "info" => Ok(Level::Info),
-        "debug" | "trace" => Ok(Level::Debug),
-        _ => Err("expected error, warn, info, debug or trace".to_owned()),
+fn usage<T>(message: impl Into<String>) -> Result<T, Error> {
+    Err(Error::Usage(message.into()))
+}
+
+fn main() -> ExitCode {
+    let done =
+        args::parse(std::env::args_os().skip(1)).map_err(Error::Usage).and_then(|command| match command {
+            Command::Run(args) => run(&args),
+            Command::Presets => {
+                presets();
+                Ok(())
+            }
+            Command::Help(text) => {
+                print(text);
+                Ok(())
+            }
+            Command::Version => {
+                print(concat!("sim ", env!("CARGO_PKG_VERSION"), "\n"));
+                Ok(())
+            }
+        });
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            // When stderr is gone, the exit code still says it.
+            let _ = writeln!(std::io::stderr().lock(), "Error: {error}");
+            ExitCode::from(if matches!(error, Error::Usage(_)) { 2 } else { 1 })
+        }
     }
+}
+
+#[allow(clippy::print_stdout)] // what the user asked to see
+fn print(text: &str) {
+    print!("{text}");
 }
 
 fn write_log(level: Level, text: std::fmt::Arguments<'_>) {
@@ -154,15 +96,11 @@ fn write_log(level: Level, text: std::fmt::Arguments<'_>) {
     let _ = std::io::stderr().lock().write_all(line.as_bytes());
 }
 
-fn run(args: RunArgs) -> Result<()> {
-    let log = Log { least: args.log_level, write: write_log };
+fn run(args: &RunArgs) -> Result<(), Error> {
+    let log = Log { least: args.log_level.unwrap_or(Level::Info), write: write_log };
 
     let mut config = match &args.config {
-        Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("reading config {}", path.display()))?;
-            parse_toml::<SimConfig>(path, &text)?
-        }
+        Some(path) => load_settings::<SimConfig>(path)?,
         None => SimConfig::default(),
     };
 
@@ -173,13 +111,13 @@ fn run(args: RunArgs) -> Result<()> {
     };
     if let Some(n) = args.robots {
         if n > 16 {
-            bail!("--robots must be 0..=16");
+            return usage("`--robots` takes a whole number from 0 to 16");
         }
         config.initial_robots_per_team = n;
     }
     if let Some(ms) = args.step_ms {
         if !(ms.is_finite() && ms > 0.0) {
-            bail!("--step-ms must be a positive number of milliseconds");
+            return usage("`--step-ms` takes a number of milliseconds above 0");
         }
         config.substep = ms / 1000.0;
     }
@@ -187,18 +125,21 @@ fn run(args: RunArgs) -> Result<()> {
         config.realism = load_realism(spec)?;
     }
     if let Some(name) = &args.ball_preset {
-        config.ball = BallParams::preset(name)
-            .with_context(|| format!("unknown --ball-preset `{name}` ({})", preset_names(BALL)))?;
+        let Some(ball) = BallParams::preset(name) else {
+            return usage(format!("`{name}` is not a ball preset ({})", preset_names(BALL)));
+        };
+        config.ball = ball;
     }
     if let Some(name) = &args.robot_limits {
-        let limits = RobotLimits::preset(name)
-            .with_context(|| format!("unknown --robot-limits `{name}` ({})", preset_names(LIMITS)))?;
+        let Some(limits) = RobotLimits::preset(name) else {
+            return usage(format!("`{name}` is not a set of robot limits ({})", preset_names(LIMITS)));
+        };
         config.blue_specs.limits = limits;
         config.yellow_specs.limits = limits;
     }
     if let Some(n) = args.cameras {
         if ![1, 2, 4].contains(&n) {
-            bail!("--cameras must be 1, 2 or 4");
+            return usage("`--cameras` takes 1, 2 or 4");
         }
         // An explicit rig in the config file would win over the count, so drop
         // it and let the auto-placement run.
@@ -212,8 +153,12 @@ fn run(args: RunArgs) -> Result<()> {
     let mode = args.mode.unwrap_or_default();
     let speed = args.speed.unwrap_or(1.0);
     if !(speed.is_finite() && speed >= 0.0) {
-        bail!("--speed must be >= 0");
+        return usage("`--speed` takes a number, 0 or more");
     }
+    // `Duration` has no negative lengths.
+    let Ok(max_duration) = args.duration.map(Duration::try_from_secs_f64).transpose() else {
+        return usage("`--duration` takes a number of seconds, 0 or more");
+    };
 
     let mut vision_addr = match &args.vision_addr {
         Some(a) => parse_addr(a)?,
@@ -231,16 +176,8 @@ fn run(args: RunArgs) -> Result<()> {
         localhost: false,
     };
 
-    let options = RunOptions {
-        mode,
-        speed,
-        division,
-        ports,
-        vision_addr,
-        truth: args.truth,
-        max_duration: args.duration.map(Duration::from_secs_f64),
-        log,
-    };
+    let options =
+        RunOptions { mode, speed, division, ports, vision_addr, truth: args.truth, max_duration, log };
 
     log.info(format_args!(
         "starting sim: division {division:?}, robots {}, substep {} ms, seed {}",
@@ -249,8 +186,7 @@ fn run(args: RunArgs) -> Result<()> {
         config.seed,
     ));
 
-    Runner::run(config, options)?;
-    Ok(())
+    Runner::run(config, options).map_err(Error::Run)
 }
 
 /// `(name, one-line description)` for every `--realism` preset.
@@ -301,7 +237,7 @@ fn print_preset_table(title: &str, flag: &str, list: &[(&str, &str)]) {
 }
 
 #[allow(clippy::print_stdout)] // the TOML on stdout is the result of the command
-fn presets(_: PresetArgs) -> Result<()> {
+fn presets() {
     let text = config::to_text(&SimConfig::default());
     println!("# sim default configuration (`sim presets`)");
     println!("# Save this to a file and pass it with `sim run --config <file>`.");
@@ -318,18 +254,17 @@ fn presets(_: PresetArgs) -> Result<()> {
     println!("# whole tables. Measurements and their evidence: docs/sim/calibration/.");
     println!();
     print!("{text}");
-    Ok(())
 }
 
-fn parse_division(s: &str) -> Result<Division> {
+fn parse_division(s: &str) -> Result<Division, Error> {
     match s.to_ascii_lowercase().as_str() {
         "a" | "diva" | "div_a" => Ok(Division::A),
         "b" | "divb" | "div_b" => Ok(Division::B),
-        other => bail!("unknown division `{other}` (expected `a` or `b`)"),
+        other => usage(format!("`{other}` is not a division: `--division` takes a or b")),
     }
 }
 
-fn parse_seed(s: &str) -> Result<u64> {
+fn parse_seed(s: &str) -> Result<u64, Error> {
     if s.eq_ignore_ascii_case("random") {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -344,52 +279,47 @@ fn parse_seed(s: &str) -> Result<u64> {
         x ^= x >> 31;
         return Ok(x);
     }
-    s.parse::<u64>().with_context(|| format!("`{s}` is not a seed (expected a number or `random`)"))
+    s.parse().or_else(|_| usage(format!("`{s}` is not a seed: `--seed` takes a whole number or `random`")))
 }
 
-fn load_realism(spec: &str) -> Result<Realism> {
+fn load_realism(spec: &str) -> Result<Realism, Error> {
     if let Some(preset) = Realism::preset(spec) {
         return Ok(preset);
     }
-    let path = PathBuf::from(spec);
+    let path = Path::new(spec);
     if !path.exists() {
-        bail!("`{spec}` is neither a realism preset ({}) nor an existing file", preset_names(REALISM));
+        return usage(format!("`{spec}` is neither a realism preset ({}) nor a file", preset_names(REALISM)));
     }
-    let text =
-        std::fs::read_to_string(&path).with_context(|| format!("reading realism file {}", path.display()))?;
-    parse_toml::<Realism>(&path, &text)
+    load_settings(path)
+}
+
+fn load_settings<T: Config + Default>(path: &Path) -> Result<T, Error> {
+    let text = std::fs::read_to_string(path).map_err(|error| Error::Read { path: path.into(), error })?;
+    parse_toml(path, &text)
 }
 
 /// The settings in `text`, or every problem in it. `path` is for the messages.
-fn parse_toml<T: Config + Default>(path: &Path, text: &str) -> Result<T> {
+fn parse_toml<T: Config + Default>(path: &Path, text: &str) -> Result<T, Error> {
     let (settings, problems) = config::from_text::<T>(text);
-    if problems.is_empty() {
-        return Ok(settings);
-    }
-    let problems: Vec<String> = problems.iter().map(Problem::to_string).collect();
-    bail!("parsing {}:\n  {}", path.display(), problems.join("\n  "))
+    if problems.is_empty() { Ok(settings) } else { Err(Error::Settings { path: path.into(), problems }) }
 }
 
-fn parse_addr(s: &str) -> Result<SocketAddr> {
+fn parse_addr(s: &str) -> Result<SocketAddr, Error> {
     if let Ok(addr) = s.parse::<SocketAddr>() {
         return Ok(addr);
     }
-    s.to_socket_addrs()
-        .with_context(|| format!("resolving `{s}`"))?
-        .next()
-        .with_context(|| format!("`{s}` did not resolve to an address"))
+    // A host name: the first address it has.
+    match s.to_socket_addrs().map(|mut addrs| addrs.next()) {
+        Ok(Some(addr)) => Ok(addr),
+        Ok(None) => usage(format!("`{s}` has no address")),
+        Err(error) => usage(format!("`{s}` is not an address: {error}")),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory as _;
     use sim::params::{CameraPhase, DriveModel};
-
-    #[test]
-    fn cli_definition_is_valid() {
-        Cli::command().debug_assert();
-    }
 
     /// Every name the `presets` command advertises must actually resolve, and
     /// every preset the core knows must be advertised.
@@ -428,26 +358,6 @@ mod tests {
         assert_eq!(v.default_camera_count, 2);
         assert!((v.frame_rate - 73.3).abs() < 1e-9);
         assert!(v.cameras.is_empty(), "auto-placed by default");
-    }
-
-    #[test]
-    fn camera_flag_overrides_an_explicit_rig() {
-        let cli = Cli::try_parse_from(["sim", "run", "--cameras", "4"]).expect("parse");
-        let Command::Run(args) = cli.command else { panic!("expected run") };
-        assert_eq!(args.cameras, Some(4));
-        assert!(Cli::try_parse_from(["sim", "run", "--cameras", "x"]).is_err());
-    }
-
-    #[test]
-    fn log_level_parsing() {
-        let level = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
-            Ok(Command::Run(args)) => Some(args.log_level),
-            _ => None,
-        };
-        assert_eq!(level(&["sim", "run"]), Some(Level::Info));
-        assert_eq!(level(&["sim", "run", "--log-level", "DEBUG"]), Some(Level::Debug));
-        assert_eq!(level(&["sim", "run", "--log-level", "trace"]), Some(Level::Debug));
-        assert_eq!(level(&["sim", "run", "--log-level", "sim_net=debug"]), None);
     }
 
     #[test]

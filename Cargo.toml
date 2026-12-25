@@ -39,11 +39,6 @@ syn = { version = "3.0.10", default-features = false, features = ["derive", "par
 quote = "1.0.47"
 proc-macro2 = "1.0.107"
 
-# The simulator crates only (`sim*`), as they came from the Simulator repository. Nothing else
-# may name them, and they go when the simulator moves to our own code: see docs/sim/README.md.
-anyhow = "1.0.105"
-clap = { version = "4.6.10", features = ["derive"] }
-
 # tests only
 prost-build = "=0.14.6"
 protox = "=0.10.0"

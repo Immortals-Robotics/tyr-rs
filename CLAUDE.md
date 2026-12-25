@@ -70,9 +70,9 @@ recording, recorded time) and the in-process simulator (virtual time).
 `tyr-gui` will link `base`, `config`, `record` and `proto` only, never a module crate.
 
 No module crate depends on a simulator crate; the in-process driver in `tyr` does. The
-simulator came from its own repository and is not yet written to the rules below: it has its
-own units (converted in `sim::adapter` and `sim-net` and nowhere else) and third-party crates
-that nothing else may use. `docs/sim/README.md` lists what is left to change.
+simulator came from its own repository and is not yet written to all the rules below: it has
+its own units (converted in `sim::adapter` and `sim-net` and nowhere else), its own ids and
+field, and a step that allocates. `docs/sim/README.md` lists what is left to change.
 
 ## Conventions
 
@@ -118,8 +118,7 @@ Every third-party crate is listed once in `[workspace.dependencies]`. Adding one
 in its tree, no process-global state if a module crate links it, and `cargo deny check`
 passing. Not used by our code, by decision: serde, async runtimes, tracing, anyhow,
 thiserror, clap, rand, rayon, nalgebra, crossbeam, notify, criterion, proptest.
-The simulator crates (`sim*`) still use some of these, as they came; only they may, and
-only until they are moved to our own code.
+`deny.toml` bans those that have ever been in the tree.
 
 ## Module crates
 

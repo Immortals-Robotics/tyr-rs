@@ -429,14 +429,17 @@ handling: on the same inputs the `sim` binary sends the same replies and the sam
 packets, byte for byte, as the old `ssl-sim` did. The geometry packet is the one exception.
 It now carries five fields the old bindings did not have (centre circle radius, line
 thickness, goal height, ball radius, boundary width at the goal line), so it is 17 bytes
-longer. Left for the follow-up:
+longer. Since then the simulator's code has moved off the third-party crates it came with
+(`serde`, `toml`, `rand`, `thiserror`, `anyhow`, `tracing`, `clap`, `crossbeam-channel`,
+`serde_json`) onto what the stack has: `#[derive(Config)]`, `base::rng`, plain error enums,
+`std::sync::mpsc`, a log function handed to the runner, and command lines parsed by hand.
+What is left:
 
-- **Third-party crates the rest of the workspace does not use.** PLACEHOLDER
 - **Its own ids and field.** `sim::Team`, `sim::RobotId` and `sim::FieldGeometry` exist beside
   those of `base`; the adapter converts.
 - **Allocation.** A step allocates: robots live in a map and camera frames in vectors.
 - **Doc comments.** The core writes units in square brackets (`[m]`, `[s]`), which rustdoc
-  reads as links and warns about, some 180 times in `sim` and `sim-logtool`.
+  reads as links and warns about, some 130 times in `sim` and `sim-logtool`.
 - **Maths functions.** The simulator calls `f64::sin` and friends directly, so its results
   are the same on one platform and not bit for bit across platforms.
 

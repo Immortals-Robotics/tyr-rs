@@ -13,8 +13,6 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
-anyhow.workspace = true
-clap.workspace = true
 config.workspace = true
 sim.workspace = true
 sim-net.workspace = true

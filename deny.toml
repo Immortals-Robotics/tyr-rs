@@ -18,20 +18,19 @@ deny = [
   { crate = "bindgen", reason = "needs libclang" },
   { crate = "openssl-sys", reason = "needs OpenSSL" },
   { crate = "tokio", reason = "no async runtime" },
+  # Not used by our code, by decision (CLAUDE.md, "Dependencies"). A wrapper is a
+  # third-party crate that may depend on one.
   { crate = "rand", reason = "base::rng" },
   { crate = "rand_core", reason = "base::rng" },
+  { crate = "serde", reason = "the config and record derives" },
+  { crate = "serde_json", reason = "a tool that writes JSON writes it itself" },
   { crate = "toml", reason = "the config crate, on toml_edit" },
-  { crate = "crossbeam-channel", reason = "std::sync::mpsc" },
+  { crate = "clap", reason = "a binary parses its own command line" },
   { crate = "tracing", reason = "no global logger" },
   { crate = "tracing-subscriber", reason = "no global logger" },
-  # Not used by our code. The simulator crates came with them and are the only ones of ours
-  # that may name them, until they are moved to our own code: docs/sim/README.md. The other
-  # wrappers are third-party crates that depend on them.
-  { crate = "serde", reason = "the config and record derives" },
-  { crate = "serde_json", reason = "sim-logtool writes its JSON itself" },
+  { crate = "crossbeam-channel", reason = "std::sync::mpsc" },
   { crate = "thiserror", wrappers = ["protox", "protox-parse"] },
-  { crate = "anyhow", wrappers = ["sim-cli", "prost-derive"] },
-  { crate = "clap", wrappers = ["sim-cli"] },
+  { crate = "anyhow", wrappers = ["prost-derive"] },
 ]
 
 [advisories]
