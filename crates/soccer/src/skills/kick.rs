@@ -1,8 +1,9 @@
 //! Skills that put the robot behind the ball and kick it.
 
+use base::ball;
 use base::geom::Line;
-use base::msg::Kick;
-use base::{Angle, Duration, Vec2};
+use base::msg::{BallState, Kick};
+use base::{Angle, Duration, Vec2, Vec3};
 use config::Config as ConfigDerive;
 use nav::BallKeepOut;
 use nav::traj::Profile;
@@ -172,6 +173,29 @@ fn redirect_facing(cfg: &Cfg, incoming: Vec2, kick_speed: f32, to_target: Angle)
 /// From this much misalignment on, a robot that turns with the ball drives its whole offset
 /// to the outside of the turn. [`turn_and_shoot`] leaves the turn to [`kick_ball`] below it.
 const ALIGNED_DEG: f32 = 8.0;
+
+/// The speed of a flat kick that would roll `distance` before it stops, by the ball model,
+/// and `most` when even that is too little.
+pub fn speed_to_roll(ctx: &Ctx<'_>, distance: f32, most: f32) -> f32 {
+    let rolls = |speed: f32| {
+        let kicked = BallState { velocity: Vec3::new(speed, 0.0, 0.0), ..BallState::default() };
+        ball::rest_position(&kicked, &ctx.world.ball_model).x
+    };
+    if rolls(most) <= distance {
+        return most;
+    }
+    // The distance grows with the speed, so halving finds it: to a millimetre per second.
+    let (mut low, mut high) = (0.0, most);
+    for _ in 0..14 {
+        let middle = 0.5 * (low + high);
+        if rolls(middle) < distance {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    high
+}
 
 /// Take the ball on the dribbler, turn with it until the robot faces `angle`, then kick.
 pub fn turn_and_shoot(ctx: &Ctx<'_>, me: &Me, angle: Angle, kick: Kick, order: &mut Order) {

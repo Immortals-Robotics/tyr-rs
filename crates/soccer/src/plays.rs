@@ -52,7 +52,7 @@ pub fn formation(ctx: &Ctx<'_>, know: &Know) -> Formation {
         Formation::of(&[goal_and_defenders[0], goal_and_defenders[1], goal_and_defenders[2], fourth])
     };
 
-    match ctx.game {
+    let mut formation = match ctx.game {
         // Nobody may move, or the robots are being worked on: no roles, every robot stands.
         Game::Halt | Game::Timeout { .. } => Formation::default(),
         Game::Running => {
@@ -120,6 +120,33 @@ pub fn formation(ctx: &Ctx<'_>, know: &Know) -> Formation {
             let mut formation = with(Role::StopWall);
             support(&mut formation, know, robots, false);
             formation
+        }
+    };
+    make_room_for_the_ball(&mut formation, robots);
+    formation
+}
+
+/// With too few robots for the required roles, a play that has the ball to play gives up
+/// its defenders, the second before the first. A restart that nobody takes is lost anyway,
+/// and a team that never goes for the ball in open play cannot score; the goalkeeper stays.
+fn make_room_for_the_ball(formation: &mut Formation, robots: usize) {
+    let plays_ball = |role: &Role| {
+        matches!(
+            role,
+            Role::Attacker { .. } | Role::CircleBall { .. } | Role::BallPlacer { .. } | Role::PenaltyKicker
+        )
+    };
+    if !formation.roles[..formation.required].iter().any(plays_ball) {
+        return;
+    }
+    for slot in [2, 1] {
+        if formation.required <= robots {
+            return;
+        }
+        let defender = |role: &Role| *role == Role::Defender { slot };
+        if let Some(index) = formation.roles[..formation.required].iter().position(defender) {
+            formation.roles.remove(index);
+            formation.required -= 1;
         }
     }
 }
@@ -290,6 +317,43 @@ mod tests {
             for (index, role) in formation.roles.iter().enumerate() {
                 let twice = formation.roles.iter().skip(index + 1).any(|other| other.key() == role.key());
                 assert!(!twice, "{:?} twice with {robots} robots", role.key());
+            }
+        }
+    }
+
+    #[test]
+    fn with_few_robots_the_ball_is_still_played() {
+        let target = Vec2::new(1000.0, 1000.0);
+        let games = [
+            GameState::Running,
+            GameState::Kickoff { team: US, ready: true },
+            GameState::FreeKick { team: US },
+            GameState::BallPlacement { team: US, target },
+        ];
+        for game in games {
+            for robots in 2..=3 {
+                let mut scene = full_field();
+                scene.game(game);
+                let formation = formation_of(&scene, robots);
+                let required = &formation.roles[..formation.required];
+                let on_ball = |role: &Role| {
+                    matches!(role, Role::Attacker { .. } | Role::CircleBall { .. } | Role::BallPlacer { .. })
+                };
+                assert!(required.iter().any(on_ball), "{game:?} with {robots} robots: {required:?}");
+                assert!(required.contains(&Role::Goalie), "{game:?} with {robots} robots: {required:?}");
+                // No defender takes a robot that the ball needs.
+                let defenders = required.iter().filter(|role| matches!(role, Role::Defender { .. })).count();
+                assert!(
+                    defenders == 0 || required.len() <= robots,
+                    "{game:?} with {robots} robots: {required:?}"
+                );
+            }
+            // With enough robots both defenders are there.
+            let mut scene = full_field();
+            scene.game(game);
+            let formation = formation_of(&scene, 6);
+            for slot in [1, 2] {
+                assert!(formation.roles.contains(&Role::Defender { slot }), "{game:?}");
             }
         }
     }

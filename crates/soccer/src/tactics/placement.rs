@@ -78,9 +78,13 @@ pub struct Cfg {
     /// Distance from the ball at which the two robots line up before they carry it
     #[config(default = 250.0, unit = "mm", range = 170.0..=500.0, step = 10.0)]
     pub line_up_distance: f32,
-    /// Speed of the pass to the robot at the target
-    #[config(default = 2000.0, unit = "mm/s", range = 0.0..=6500.0, step = 100.0)]
+    /// The most the pass to the robot at the target is kicked with
+    #[config(default = 5000.0, unit = "mm/s", range = 0.0..=6500.0, step = 100.0)]
     pub pass_speed: f32,
+    /// How far behind the target a pass would roll if nobody received it. More makes the ball
+    /// arrive faster
+    #[config(default = 800.0, unit = "mm", range = 0.0..=3000.0, step = 100.0)]
+    pub pass_beyond: f32,
     /// Speed of the kick that brings the ball off a wall or out of a goal
     #[config(default = 3000.0, unit = "mm/s", range = 0.0..=6500.0, step = 100.0)]
     pub wall_kick_speed: f32,
@@ -390,8 +394,14 @@ impl Scene<'_> {
         }
         let ready =
             self.partner.is_some_and(|robot| robot.position.distance(receive_at(&robot)) < RECEIVER_READY);
-        let kick = if ready { Kick::Flat { speed: self.cfg().pass_speed } } else { Kick::None };
+        let kick = if ready { Kick::Flat { speed: self.pass_speed() } } else { Kick::None };
         circle_ball::tick(self.ctx, self.me, Angle::from_vec(-self.way()), kick, circle, order);
+    }
+
+    /// Hard enough for the ball to get to the receiver, and no harder than it can stop.
+    fn pass_speed(&self) -> f32 {
+        let distance = self.ball.distance(self.target) + self.cfg().pass_beyond;
+        skills::kick::speed_to_roll(self.ctx, distance, self.cfg().pass_speed)
     }
 
     fn kick_off_wall(&self, away_from: Angle, circle: &mut circle_ball::State, order: &mut Order) {
@@ -531,6 +541,7 @@ impl Scene<'_> {
 
 #[cfg(test)]
 mod tests {
+    use base::Vec3;
     use base::msg::GameState;
     use base::rng::Rng;
     use testkit::assert_close;
@@ -744,6 +755,29 @@ mod tests {
             scene.world.time += Duration::from_millis(10);
         }
         assert_eq!(state.phase, Phase::Done);
+    }
+
+    #[test]
+    fn a_pass_is_kicked_hard_enough_to_arrive() {
+        for distance in [4500.0, 6000.0, 9000.0] {
+            let ball = Vec2::new(-4500.0, 0.0);
+            let target = ball + Vec2::new(distance, 0.0);
+            let scene = scene(target, ball, [target, ball]);
+            let ctx = scene.ctx();
+            let me = scene.me(2);
+            let placement = Scene { ctx: &ctx, me: &me, slot: 2, target, ball, partner: None };
+            let speed = placement.pass_speed();
+            let kicked = base::msg::BallState {
+                position: ball.extend(0.0),
+                velocity: Vec3::new(speed, 0.0, 0.0),
+                ..Default::default()
+            };
+            let rest = base::ball::rest_position(&kicked, &ctx.world.ball_model);
+            assert!(speed <= scene.cfg.tactics.placement.pass_speed);
+            assert!(rest.x >= target.x, "{distance} mm at {speed} mm/s stops {} mm short", target.x - rest.x);
+            // And not much harder than that: the receiver has to stop it.
+            assert!(rest.x <= target.x + scene.cfg.tactics.placement.pass_beyond + 10.0, "{speed} mm/s");
+        }
     }
 
     #[test]

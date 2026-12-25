@@ -599,3 +599,17 @@ fn another_robot_at_the_ball_frees_the_kicker_of_a_restart() {
     sim.step(&mut jobs);
     assert_eq!(sim.state.restart_kicker, None);
 }
+
+#[test]
+fn with_three_robots_one_still_goes_for_the_ball() {
+    testkit::for_seeds(5, |seed| {
+        let mut sim = Sim::new(seed, 3, 0);
+        sim.put_ball(Vec2::new(500.0, -1000.0));
+        sim.game(GameState::Running);
+        sim.play(2.0, |_, out, _| {
+            let attacks = |role: &Role| matches!(role, Role::Attacker { .. });
+            assert!(out.roles.iter().flatten().any(attacks), "seed {seed}: nobody is on the ball");
+            assert!(out.roles.iter().flatten().any(|role| *role == Role::Goalie), "seed {seed}: no keeper");
+        });
+    });
+}

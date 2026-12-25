@@ -384,6 +384,21 @@ In the order of the layers: the frame, knowledge, skills, tactics.
 - Test: `soccer::plays::tests::no_two_supporters_share_a_zone`
 - Parity: only with more supporters than usable zones.
 
+### With few robots nobody played the ball
+- Kind: bug
+- TyrSharp: `Soccer/Role/Defender.cs:15`, `Soccer/Role/Attacker.cs:22`,
+  `Soccer/Role/CircleBall.cs:11`, `Soccer/RoleAssignment/RoleAssignmentSolver.cs:67-68` at
+  568d84c
+- What C# does: every play requires the keeper and two defenders, and a required role left
+  empty costs by its importance: defender 10, attacker 5, restart kicker 1. With three
+  robots or fewer the defenders are filled and nobody attacks, takes our kickoff or takes
+  our free kick.
+- What Rust does: when there are too few robots for the required roles, a play that has the
+  ball to play gives up the second defender, then the first. The keeper stays.
+- Test: `soccer::plays::tests::with_few_robots_the_ball_is_still_played`,
+  `soccer/tests/game.rs::with_three_robots_one_still_goes_for_the_ball`
+- Parity: only with three robots or fewer.
+
 ### At our kickoff the ninth to eleventh robot had no role
 - Kind: bug
 - TyrSharp: `Soccer/Plays/OurKickoff.cs:42-51` at 568d84c
@@ -935,6 +950,17 @@ In the order of the layers: the frame, knowledge, skills, tactics.
 - Test: `soccer::tactics::placement::tests::the_ball_is_not_carried_through_a_goal`
 - Parity: only behind the goal lines.
 
+### A placement pass fell short
+- Kind: bug
+- TyrSharp: `Soccer/Tactics/BallPlacement.cs:388-389` at 568d84c
+- What C# does: passes with a fixed 2000, which by the ball model rolls about 3.8 m. Passes
+  are used above 4 m, so every one stops short and is finished by a second pass or a carry.
+- What Rust does: kicks with the speed that would roll the ball 800 mm past the target
+  (`tactics.placement.pass_beyond`), found from the ball model, up to
+  `tactics.placement.pass_speed` (5000 mm/s).
+- Test: `soccer::tactics::placement::tests::a_pass_is_kicked_hard_enough_to_arrive`
+- Parity: placement passes are faster the longer they are.
+
 ## Open questions
 
 Kept as in TyrSharp, for the team to decide. None blocks the port.
@@ -950,14 +976,10 @@ Kept as in TyrSharp, for the team to decide. None blocks the port.
   tick before the tick that first uses it, and the AI cannot tell how long, so the
   predicted position is off by up to that much travel (20 mm at 2 m/s and 100 Hz). The
   frame's arrival time in the tick's input would remove it.
-- **Three robots or fewer.** The keeper and the two defenders come before the attacker in
-  every play, so with up to three robots nobody goes for the ball. Same in C#.
 - **A restart with an opponent at the ball.** The kicker circles at 244 mm and waits for
   room. An opponent that stands there (against the rules) blocks it until the referee acts.
 - **Two margins to our penalty area.** `know.receive.penalty_area_margin` is 110 mm and
   `skills.defend.penalty_area_margin` 100 mm, as the two C# settings they come from.
-- **Placement pass speed.** At 2000 mm/s the ball model rolls about 3.8 m, but passes start
-  above 4 m, so every pass falls short and is finished by a second pass or a carry.
 - **`PenaltyAreaMark`.** On, as in `config.toml`, every goal-side marker stands at the edge
   of our area on the opponent-to-goal line and the marking distance is ignored.
   `skills.defend.mark_at_penalty_area = false` gives "at the distance, moved to the edge if
