@@ -20,7 +20,8 @@
 //! - **[`Operator`] and [`Feedback`]** are recorded when they differ from the last one recorded for
 //!   that team. The ranges `manual` and `feedback` of a tick record hold one number, that of the
 //!   value the tick used, also when it was recorded long before.
-//! - **The `world` of a perception tick** is the frame it published, and `None` when it panicked.
+//! - **The `world` of a perception tick** is the frame it published, and `None` when vision or the
+//!   referee panicked.
 //!   Of a team's tick it is the frame it used, and `None` before the first one.
 //! - **`Commands`** are missing for a tick in which the AI had no world, panicked, or was switched
 //!   off with no order of a person to carry out. `Arbitrated` is there for every tick.

@@ -41,9 +41,9 @@ fn replay(path: &Path, options: &Options) -> Report {
     run(path, options, Jobs::inline()).unwrap()
 }
 
-/// World, commands and arbitrated commands. Perception panics once; the AI of yellow panics
+/// World, commands and arbitrated commands. Vision and the referee panic once each; the AI of yellow panics
 /// once, and that of blue is off for 300 ms.
-const OUTPUTS: u64 = (STEPS - 1) + (TICKS - 1) + (TICKS - 30) + 2 * TICKS;
+const OUTPUTS: u64 = (STEPS - 2) + (TICKS - 1) + (TICKS - 30) + 2 * TICKS;
 
 #[test]
 fn a_recorded_game_comes_out_the_same() {
@@ -56,7 +56,7 @@ fn a_recorded_game_comes_out_the_same() {
     assert_eq!((report.perception_ticks, report.team_ticks), (STEPS, [TICKS; 2]));
     assert_eq!((report.compared, report.mismatches), (OUTPUTS, 0));
     assert_eq!(report.hash, hash);
-    assert_eq!(report.panics, 2);
+    assert_eq!(report.panics, 3);
     assert_eq!(report.packets.undecodable, [10; 2]);
     assert_eq!((report.state, report.damage.as_deref()), (Some(State::Closed), None));
     assert_eq!(report.config_problems, Vec::<String>::new());
@@ -89,7 +89,7 @@ fn the_recorded_game_has_everything_in_it() {
         }
     }
     use GameState::{Halt, Lost, Running, Stop, Unknown};
-    // Perception forgets nothing in its panic, or there would be an `Unknown` at the end.
+    // The referee forgets nothing in a panic, its own or that of vision, or there would be an `Unknown` at the end.
     assert_eq!(games, [Unknown, Stop, Running, Halt, Running, Lost, Running]);
     assert_eq!(halves.len(), 2);
 
@@ -128,8 +128,7 @@ fn the_recorded_game_has_everything_in_it() {
                 assert!(site.is_some_and(|site| site.file.contains("tyr/src/")), "{module} {index}");
             }
             // The rest of the ticks has something to say.
-            let silent = (team == Some(TeamColor::Blue) && (450..480).contains(&index))
-                || (module == Module::Referee && index == 1140);
+            let silent = team == Some(TeamColor::Blue) && (450..480).contains(&index);
             assert_eq!(tick.debug.is_empty(), silent, "{module} {index}");
             versions.insert(tick.record.config_version);
             index += 1;

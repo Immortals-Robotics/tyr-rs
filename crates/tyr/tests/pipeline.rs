@@ -12,10 +12,11 @@ use common::{BLUE, YELLOW, at, detections, id, play};
 use jobs::Jobs;
 use proto::Message as _;
 use proto::referee::{Command, Stage};
+use record::buffer::Buffer;
 use record::item::{Body, Shape, decode};
 use tyr::guard;
 use tyr::headless::{Headless, referee_packet, vision_packet};
-use tyr::modules::PANIC_CAMERA;
+use tyr::modules::{PANIC_CAMERA, PANIC_COUNTER};
 use tyr::pipeline::{
     MAX_FRAMES, MAX_REFEREE, Perception, Team, TeamInput, TeamOutput, World, perception_packet,
     perception_step, team_step,
@@ -332,11 +333,7 @@ fn the_ai_starts_afresh_after_a_panic_a_switch_and_a_change_of_sides() {
             config_version: 1,
         };
         team_step(&mut team, &input, &mut Jobs::inline(), &mut TeamOutput::default());
-        let text = decode(team.debug.as_bytes()).find_map(|item| match item.body {
-            Body::Log { text, .. } => Some(text.to_owned()),
-            _ => None,
-        });
-        text.unwrap_or_default()
+        logged(&team.debug)
     };
     let playing = Operator::playing(BLUE);
     assert_eq!(tick(&world, &playing), "tick 1 with 6 robots");
@@ -364,7 +361,7 @@ fn the_ai_starts_afresh_after_a_panic_a_switch_and_a_change_of_sides() {
 }
 
 #[test]
-fn a_panic_in_perception_keeps_the_last_world_and_the_referee() {
+fn a_panic_in_vision_keeps_the_last_world_and_the_referee() {
     guard::install_hook();
     let mut h = headless();
     show(&mut h, 0, BLUE);
@@ -374,19 +371,72 @@ fn a_panic_in_perception_keeps_the_last_world_and_the_referee() {
 
     let packet = vision_packet(PANIC_CAMERA, 1, at(10), &[Vec2::ONE], &[]);
     h.feed(Source::Vision, at(10), &packet.encode_to_vec());
+    h.feed(Source::Referee, at(10), &referee(Command::Halt, 2, 10));
     let panic = h.perceive(at(10)).err().unwrap();
-    assert!(panic.message.contains("asked perception to panic"), "{panic}");
+    assert!(panic.message.contains("asked vision to panic"), "{panic}");
     assert_eq!(to_bytes(&h.world.frame), to_bytes(&before.frame));
+    assert_eq!(logged(&h.perception.debug.vision).matches("the tick panicked").count(), 1);
+    assert_eq!(logged(&h.perception.debug.referee), "1 packets, Halt, ball true");
 
-    // The next step has fresh state, but knows the field and that a referee was heard.
+    // Vision has fresh state then, but knows the field. The referee went on without a break.
     let after = *h.perceive(at(20)).unwrap();
     assert_eq!(after.frame.id, before.frame.id + 1);
     assert_eq!(after.frame.field, before.frame.field);
-    assert_eq!(after.frame.referee.game, GameState::Running);
-    assert_eq!(after.frame.referee.positive_half, BLUE);
+    assert_eq!((after.frame.referee.game, after.frame.referee.since), (GameState::Halt, at(10)));
+    assert_eq!(logged(&h.perception.debug.referee), "0 packets, Halt, ball false");
     assert_eq!(after.frame.time, before.frame.time, "time does not go back");
     assert!(after.frame.ball.is_none());
-    assert_eq!(h.perceive(at(1001)).unwrap().frame.referee.game, GameState::Lost, "heard at 0");
+    assert_eq!(h.perceive(at(1010)).unwrap().frame.referee.game, GameState::Halt);
+    assert_eq!(h.perceive(at(1011)).unwrap().frame.referee.game, GameState::Lost, "heard at 10");
+}
+
+#[test]
+fn a_panic_in_the_referee_keeps_vision() {
+    guard::install_hook();
+    let mut h = headless();
+    show(&mut h, 0, BLUE);
+    let before = *h.perceive(at(0)).unwrap();
+
+    let ball = vision_packet(0, 2, at(10), &[Vec2::splat(7.0)], &[]);
+    h.feed(Source::Vision, at(10), &ball.encode_to_vec());
+    h.feed(Source::Referee, at(10), &referee(Command::Halt, PANIC_COUNTER, 10));
+    let panic = h.perceive(at(10)).err().unwrap();
+    assert!(panic.message.contains("asked the referee to panic"), "{panic}");
+    assert_eq!(to_bytes(&h.world.frame), to_bytes(&before.frame));
+    assert_eq!(logged(&h.perception.debug.vision), "1 frames");
+    assert!(logged(&h.perception.debug.referee).starts_with("the tick panicked: a test asked the referee"));
+
+    // What vision saw in that step is there. The referee has fresh state and knows the last packet
+    // that it got through, but not the one that it did not.
+    let after = h.perceive(at(20)).unwrap().frame;
+    assert_eq!((after.ball.unwrap().position.x, after.time), (7.0, at(10)));
+    assert_eq!(after.team(BLUE).len(), 6);
+    assert_eq!((after.referee.game, after.referee.positive_half), (GameState::Running, BLUE));
+
+    // Both at once: each says what happened to it.
+    show(&mut h, 30, BLUE);
+    let packet = vision_packet(PANIC_CAMERA, 1, at(30), &[], &[]);
+    h.feed(Source::Vision, at(30), &packet.encode_to_vec());
+    h.feed(Source::Referee, at(30), &referee(Command::Halt, PANIC_COUNTER, 30));
+    assert!(h.perceive(at(30)).err().unwrap().message.contains("vision"));
+    assert!(logged(&h.perception.debug.vision).contains("asked vision"));
+    assert!(logged(&h.perception.debug.referee).contains("asked the referee"));
+    assert_eq!(h.perceive(at(40)).unwrap().frame.referee.game, GameState::Running);
+}
+
+fn referee(command: Command, counter: u32, ms: i64) -> Vec<u8> {
+    let mut packet = referee_packet(command, Stage::NormalFirstHalf, counter, at(ms), at(ms));
+    packet.blue_team_on_positive_half = Some(true);
+    packet.encode_to_vec()
+}
+
+/// The log lines of a tick.
+fn logged(buffer: &Buffer) -> String {
+    let lines = decode(buffer.as_bytes()).filter_map(|item| match item.body {
+        Body::Log { text, .. } => Some(text.to_owned()),
+        _ => None,
+    });
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 fn geometry_packet() -> Vec<u8> {

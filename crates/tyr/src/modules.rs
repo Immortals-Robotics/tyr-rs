@@ -2,7 +2,7 @@
 //!
 //! **What is here now are stand-ins.** They filter nothing and play nothing: they exist so that
 //! the pipeline, the drivers and the recording could be built and tested before the modules.
-//! The `vision` and `referee` crates replace [`perceive`], and `soccer` with `nav` replaces
+//! The `vision` crate replaces [`see`], `referee` replaces [`obey`], and `soccer` with `nav` replaces
 //! [`think`]. The types that the drivers see have the shape the real modules need, so only this
 //! file changes then. (With hot reload, `think` becomes the call through the function table.)
 //!
@@ -10,7 +10,7 @@
 //! workers. And what a driver hands them shows in what they make, the step, the index and the
 //! feedback too, so that a replay that gets one of them wrong gives other outputs.
 
-use base::ids::{Module, RobotId, TeamColor};
+use base::ids::{RobotId, TeamColor};
 use base::msg::raw::{self, Command};
 use base::msg::{
     BallState, Commands, Dribbler, Facing, Feedback, GameState, Manual, ManualOrder, RefereeState,
@@ -21,31 +21,27 @@ use base::{Angle, RobotArray, Vec2};
 use bumpalo::Bump;
 use jobs::Jobs;
 use record::buffer::Buffer;
-use record::sink::{Context, install};
 use record::{Color, draw, log, plot};
 
 use crate::shell_cfg::Cfg;
 
-/// The stand-in for perception panics when this camera sends a frame, so that tests can see what
-/// a panic does. The real modules have nothing like it.
+/// The stand-in for vision panics when this camera sends a frame, so that tests can see what a
+/// panic does. The real modules have nothing like it.
 pub const PANIC_CAMERA: u32 = u32::MAX;
+/// The same for the referee, on a packet with this `command_counter`.
+pub const PANIC_COUNTER: u32 = u32::MAX;
 
-/// The state of vision and referee.
 #[derive(Default)]
-pub struct Perception {
+pub struct Vision {
     world: WorldFrame,
-    /// Arrival of the newest referee packet.
-    referee_heard: Option<Timestamp>,
 }
 
-pub struct PerceptionInput<'a> {
+pub struct VisionInput<'a> {
     pub tick: TickInfo,
     /// Oldest first.
     pub frames: &'a [raw::CameraFrame],
     /// The newest in this step, if there was one.
     pub geometry: Option<&'a raw::Geometry>,
-    /// Oldest first.
-    pub referee: &'a [raw::Referee],
 }
 
 /// Two modules run in perception, and each has a tick record with its own debug items.
@@ -54,37 +50,11 @@ pub struct PerceptionDebug {
     pub referee: Buffer,
 }
 
-/// One step of vision, then of the referee on what vision made of it. Everything in `world` is
-/// overwritten but the `id`, which the pipeline counts.
-pub fn perceive(
-    state: &mut Perception,
-    input: &PerceptionInput<'_>,
-    _cfg: &Cfg,
-    _jobs: &mut Jobs,
-    debug: &mut PerceptionDebug,
-    world: &mut WorldFrame,
-) {
-    let ctx = |module| Context {
-        module: module as u8,
-        team: None,
-        tick: input.tick.index,
-        time: input.tick.time,
-        mirror: false,
-    };
-    {
-        let _sink = install(&mut debug.vision, ctx(Module::Vision));
-        see(&mut state.world, input);
-    }
-    {
-        let _sink = install(&mut debug.referee, ctx(Module::Referee));
-        obey(&mut state.world.referee, &mut state.referee_heard, input);
-    }
-    *world = state.world;
-}
-
 /// Every robot and the ball are where they were last detected, and a robot moves as fast as that
-/// changed over the step.
-fn see(world: &mut WorldFrame, input: &PerceptionInput<'_>) {
+/// changed over the step. Everything in `out` is overwritten but the `id`, which the pipeline
+/// counts, and the referee's state, which [`obey`] makes.
+pub fn see(state: &mut Vision, input: &VisionInput<'_>, _cfg: &Cfg, _jobs: &mut Jobs, out: &mut WorldFrame) {
+    let world = &mut state.world;
     let before = world.robots;
     // Half of it on odd ticks, for the index to show.
     let quality = if input.tick.index.is_multiple_of(2) { 1.0 } else { 0.5 };
@@ -92,7 +62,7 @@ fn see(world: &mut WorldFrame, input: &PerceptionInput<'_>) {
         world.field = geometry.field;
     }
     for frame in input.frames {
-        assert!(frame.camera != PANIC_CAMERA, "a test asked perception to panic");
+        assert!(frame.camera != PANIC_CAMERA, "a test asked vision to panic");
         // As if the packet took no time to get here.
         let age = frame.sent - frame.captured;
         let captured = (frame.arrival - age).min(frame.arrival);
@@ -131,13 +101,31 @@ fn see(world: &mut WorldFrame, input: &PerceptionInput<'_>) {
     log::info!("{} frames", input.frames.len());
     let ball = world.ball.map_or(Vec2::ZERO, |ball| ball.position.truncate());
     draw::circle(ball, world.ball_model.radius, Color::ORANGE);
+    *out = WorldFrame { id: out.id, referee: out.referee, ..*world };
+}
+
+#[derive(Default)]
+pub struct Referee {
+    state: RefereeState,
+    /// Arrival of the newest packet.
+    heard: Option<Timestamp>,
+}
+
+pub struct RefereeInput<'a> {
+    pub tick: TickInfo,
+    /// Oldest first.
+    pub packets: &'a [raw::Referee],
+    /// Where vision sees the ball in this step, or saw it before when it panicked in this one.
+    pub ball: Option<BallState>,
 }
 
 /// The newest command is the state of the game.
-fn obey(state: &mut RefereeState, heard: &mut Option<Timestamp>, input: &PerceptionInput<'_>) {
+pub fn obey(referee: &mut Referee, input: &RefereeInput<'_>, _cfg: &Cfg, out: &mut RefereeState) {
     const SILENCE: Duration = Duration::from_secs(1);
+    let Referee { state, heard } = referee;
     let now = input.tick.time;
-    if let Some(packet) = input.referee.last() {
+    if let Some(packet) = input.packets.last() {
+        assert!(packet.command_counter != PANIC_COUNTER, "a test asked the referee to panic");
         let game = match packet.command {
             Command::Halt => GameState::Halt,
             Command::NormalStart | Command::ForceStart => GameState::Running,
@@ -153,7 +141,8 @@ fn obey(state: &mut RefereeState, heard: &mut Option<Timestamp>, input: &Percept
     if heard.is_some_and(|heard| now - heard > SILENCE) {
         state.set_game(GameState::Lost, now);
     }
-    log::info!("{} packets, {:?}", input.referee.len(), state.game);
+    log::info!("{} packets, {:?}, ball {}", input.packets.len(), state.game, input.ball.is_some());
+    *out = *state;
 }
 
 /// The state of soccer and nav for one team.
