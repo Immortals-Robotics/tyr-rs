@@ -325,6 +325,9 @@ fn schema_lists_every_value_in_order() {
         (entry("slow.speed").default.as_str(), entry("normal.speed").default.as_str()),
         ("450.0", "3000.0")
     );
+    let groups = ["int", "slow.speed", "normal.speed"].map(|path| entry(path).groups.join("/"));
+    assert_eq!(groups, ["", "A group with its own defaults", ""]);
+    assert_eq!((entry("int").groups.len(), entry("normal.speed").groups.len()), (0, 1));
     let Kind::Array { len: 2, item } = &entry("statuses").kind else { panic!() };
     let Kind::Struct(fields) = &**item else { panic!() };
     assert_eq!((fields[1].path.as_str(), fields[1].unit.as_str()), ("reach", "mm"));
