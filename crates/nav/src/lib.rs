@@ -48,7 +48,7 @@ pub struct Config {
 #[derive(ConfigDerive, Clone, Copy, PartialEq, Debug)]
 pub struct BrakeCfg {
     /// Brake when the planned trajectory hits a robot, the ball or a goal wall
-    #[config(default = false)]
+    #[config(default = true)]
     pub enabled: bool,
     /// A collision below this speed is accepted: the robot brakes only above it and only
     /// down to it

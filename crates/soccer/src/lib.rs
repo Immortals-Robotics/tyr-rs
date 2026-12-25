@@ -33,9 +33,9 @@ pub mod tactics;
 pub(crate) mod testing;
 
 use base::msg::{CommandOwner, Commands, Feedback, Kick, Manual, RobotCommand, TickInfo, WorldFrame};
-use base::{Angle, MAX_ROBOTS, Record, RobotArray, RobotId, TeamColor, Timestamp, Vec2};
+use base::{Angle, Duration, MAX_ROBOTS, Record, RobotArray, RobotId, TeamColor, Timestamp, Vec2};
 use jobs::Jobs;
-use nav::Request;
+use nav::{BallKeepOut, Request};
 use record::draw;
 use record::item::Align;
 use record::{Color, Style};
@@ -109,7 +109,19 @@ pub struct RobotMemory {
     pub tactic: Tactic,
     /// Where it was last told to face.
     pub facing: Option<Angle>,
+    /// While the ball is at the robot's hull.
+    pub carry: Option<Carry>,
     pub manual: manual::Memory,
+}
+
+/// How a robot has the ball.
+#[derive(Record, Clone, Copy, PartialEq, Debug)]
+#[repr(C)]
+pub struct Carry {
+    /// Where the ball was when the robot came to it.
+    pub from: Vec2,
+    /// Since when the robot gets away from it.
+    pub let_go_since: Option<Timestamp>,
 }
 
 impl State {
@@ -187,6 +199,7 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
         roles: &previous_roles,
         ball_moving: state.ball_moving,
         restart_kicker: state.restart_kicker,
+        placement_pass: state.team.placement.passing(),
     };
     // The kicker of a restart is free again once another robot is at the ball. There is no
     // time limit: the rule has none, and the kicker that stays out costs little, because
@@ -227,12 +240,14 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
     }
     // Whoever takes our kickoff or free kick is remembered into open play, from when it is
     // at the ball: a robot that was only on its way there when play began has touched
-    // nothing.
+    // nothing. Here a robot that may have touched it counts.
     if our_restart {
+        /// More than vision is off by, mm: between two frames the robot and the ball move.
+        const ROOM: f32 = 30.0;
         let kicks = |role: &Option<Role>| matches!(role, Some(Role::CircleBall { .. }));
         let kicker = assignment.roles.iter().position(kicks).map(RobotId::from_index);
         let kicker =
-            kicker.filter(|id| ctx.own().get(*id).is_some_and(|robot| at_ball(&ctx, robot.position)));
+            kicker.filter(|id| ctx.own().get(*id).is_some_and(|robot| at_ball(&ctx, robot.position, ROOM)));
         state.restart_kicker = kicker.or(state.restart_kicker);
     }
     out.roles = assignment.roles;
@@ -268,6 +283,7 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
             _ => {
                 memory.manual = manual::Memory::default();
                 play(&ctx, &know, &mut state.team, &me, assignment.roles[robot], memory, &mut order);
+                let_the_ball_go(&ctx, &me, &mut memory.carry, &mut order);
                 if !ctx.game.may_touch_ball() {
                     order.kick = Kick::None;
                 }
@@ -298,16 +314,23 @@ pub fn tick(state: &mut State, input: &Input<'_>, cfg: &Config, jobs: &mut Jobs,
     show_ball(&ctx);
 }
 
-/// A robot at `position` is close enough to the ball to have touched it.
-fn at_ball(ctx: &Ctx<'_>, position: Vec2) -> bool {
-    // A little more than contact, for what vision is off by.
-    position.distance(ctx.ball_pos()) < ctx.robot_radius() + ctx.ball_radius() + 30.0
+/// The ball is no more than `room` mm away from the hull of a robot at `position`.
+fn at_ball(ctx: &Ctx<'_>, position: Vec2, room: f32) -> bool {
+    position.distance(ctx.ball_pos()) < ctx.robot_radius() + ctx.ball_radius() + room
 }
 
-/// A robot other than `kicker` is close enough to the ball to have touched it.
+/// A robot other than `kicker` has most likely touched the ball. In doubt it has not: a ball
+/// that only passes by another robot, or over it, does not free the kicker.
 fn touched_by_another(ctx: &Ctx<'_>, kicker: RobotId) -> bool {
-    let ours = ctx.own().iter().any(|(id, robot)| id != kicker && at_ball(ctx, robot.position));
-    ours || ctx.opp().iter().any(|(_, robot)| at_ball(ctx, robot.position))
+    /// What vision is off by, mm.
+    const ROOM: f32 = 10.0;
+    /// The rules allow no higher robot, mm.
+    const ROBOT_HEIGHT: f32 = 150.0;
+    if ctx.ball.position.z > ROBOT_HEIGHT {
+        return false;
+    }
+    let ours = ctx.own().iter().any(|(id, robot)| id != kicker && at_ball(ctx, robot.position, ROOM));
+    ours || ctx.opp().iter().any(|(_, robot)| at_ball(ctx, robot.position, ROOM))
 }
 
 /// One tick of a robot the AI drives: its role's tactic, or standing still without one.
@@ -330,7 +353,9 @@ fn play(
             // where it is does not: navigation moves it out of whatever the game state
             // closes.
             order.look_at(me, ctx.ball_pos());
-            stay_in_own_half(ctx, skills::go_to_point(me.position, ctx.cfg.profiles.calm, order));
+            let drive = skills::go_to_point(me.position, ctx.cfg.profiles.calm, order);
+            stay_in_own_half(ctx, drive);
+            leave_room_at_the_ball(ctx, drive);
         }
         return;
     };
@@ -348,10 +373,26 @@ fn play(
     memory.role = Some(role);
     tactics::tick(ctx, know, team, me, &role, &mut memory.tactic, order);
 
-    if !matches!(role, Role::CircleBall { .. })
+    if !matches!(role, Role::CircleBall { .. } | Role::BallPlacer { .. })
         && let Request::Move(drive) = &mut order.drive
     {
         stay_in_own_half(ctx, drive);
+        leave_room_at_the_ball(ctx, drive);
+    }
+}
+
+/// At our restart or ball placement navigation lets every robot near the ball, as one or two
+/// have to play it. The others go round it, and round those that play it.
+fn leave_room_at_the_ball(ctx: &Ctx<'_>, drive: &mut nav::Move) {
+    /// From the ball to the hull of another robot, mm: the kicker's circle and its own hull.
+    const ROOM: f32 = 230.0;
+    match ctx.game {
+        Game::Kickoff { ours: true, .. } | Game::FreeKick { ours: true } => {}
+        Game::Placement { ours: true, .. } => drive.avoid_placement_line = true,
+        _ => return,
+    }
+    if drive.ball == BallKeepOut::Rules {
+        drive.ball = BallKeepOut::AtLeast { radius: ROOM };
     }
 }
 
@@ -361,6 +402,41 @@ fn stay_in_own_half(ctx: &Ctx<'_>, drive: &mut nav::Move) {
     if tactics::must_stay_in_own_half(&ctx.game) {
         drive.avoid_opp_half = true;
     }
+}
+
+/// The rules let a robot dribble the ball for 1 m. Shortly before that it backs off, whatever it
+/// was up to, and the ball rolls away from it. A kick that it was about to make gets rid of the
+/// ball too, so that stays.
+fn let_the_ball_go(ctx: &Ctx<'_>, me: &Me, carry: &mut Option<Carry>, order: &mut Order) {
+    /// The rest is for the way it takes until the ball is free, mm.
+    const FAR_ENOUGH: f32 = 600.0;
+    /// What vision is off by, mm, and how far the ball is behind while it is pushed.
+    const ROOM: f32 = 30.0;
+    /// Where to back off to, from where the robot is, mm.
+    const BACK: f32 = 200.0;
+    /// A robot that is still at the ball after this long cannot get away from it. It goes on with
+    /// what it does, rather than stand there for good.
+    const GIVE_UP: Duration = Duration::from_secs(1);
+    // At a ball placement the robots carry the ball as far as they have to.
+    if ctx.game != Game::Running || !at_ball(ctx, me.position, ROOM) {
+        *carry = None;
+        return;
+    }
+    let ball = ctx.ball_pos();
+    let Carry { from, let_go_since } = carry.get_or_insert(Carry { from: ball, let_go_since: None });
+    if let_go_since.is_none() && from.distance(ball) <= FAR_ENOUGH {
+        return;
+    }
+    if ctx.now - *let_go_since.get_or_insert(ctx.now) > GIVE_UP {
+        *carry = None;
+        return;
+    }
+    let own_area = matches!(order.drive, Request::Move(drive) if drive.enter_own_penalty_area);
+    let away = (me.position - ball).normalize_or(-me.angle.to_vec());
+    let drive = order.go(me.position + away * BACK, ctx.cfg.profiles.normal);
+    drive.ball = BallKeepOut::Never;
+    drive.enter_own_penalty_area = own_area;
+    order.dribbler = None;
 }
 
 /// The command for one robot, with what the robot cannot do left out.

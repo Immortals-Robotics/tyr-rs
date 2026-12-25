@@ -25,6 +25,7 @@ pub(crate) struct Scene {
     pub(crate) roles: [Option<Role>; MAX_ROBOTS],
     pub(crate) ball_moving: bool,
     pub(crate) restart_kicker: Option<RobotId>,
+    pub(crate) placement_pass: bool,
 }
 
 impl Scene {
@@ -43,6 +44,7 @@ impl Scene {
             roles: [None; MAX_ROBOTS],
             ball_moving: false,
             restart_kicker: None,
+            placement_pass: false,
         }
     }
 
@@ -108,6 +110,7 @@ impl Scene {
             roles: &self.roles,
             ball_moving: self.ball_moving,
             restart_kicker: self.restart_kicker,
+            placement_pass: self.placement_pass,
         }
     }
 
