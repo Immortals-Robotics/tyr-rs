@@ -1010,7 +1010,7 @@ In the order of the layers: the frame, knowledge, skills, tactics.
   (`source/soccer/tactics/attacker.cpp`, `findKickerOpp`).
 - What Rust does: goes for the ball when an opponent within 500 mm has it, which means that
   the ball is no faster than 1 m/s relative to that opponent. C++ looked at the distance
-  alone, so a pass of ours that rolled by an opponent was not received any more. The robot
+  alone, so a pass of ours that rolled by an opponent could be missed. The robot
   goes on until the opponent is 600 mm from the ball or the ball 1.5 m/s faster; C++ changed
   between the two states every tick while the ball rolled.
 - Test: `soccer::tactics::attacker::tests::an_opponent_that_has_the_ball_is_challenged`,
