@@ -75,8 +75,8 @@ pub const PERCEPTION_DEBUG: usize = 32 << 10;
 /// The most debug bytes of one tick of a team.
 pub const TEAM_DEBUG: usize = 256 << 10;
 
-/// How often the state goes into the recording, and so the most that a replay from a moment has to run
-/// before it gets there. A snapshot of everything is 215 kB, most of it vision's.
+/// How often the state goes into the recording, and so about the most that a replay from a moment has to
+/// run before it gets there. A snapshot of everything is 215 kB, most of it vision's.
 pub const SNAPSHOT_PERIOD: Duration = Duration::from_secs(2);
 
 /// For the thread that perceives, 25 MB.

@@ -227,6 +227,9 @@ fn parse_replay(mut args: impl Iterator<Item = OsString>) -> Result<Command, Err
         // One answers with its exit code and the other does not end.
         return Err(Error::Conflict("--watch"));
     }
+    if to.is_some_and(|to| from.is_some_and(|from| to < from)) {
+        return Err(Error::Conflict("--to"));
+    }
     let recording = recording.ok_or(Error::NoRecording)?;
     let (check, watch) = (check.is_some(), watch.is_some());
     Ok(Command::Replay(ReplayArgs { recording, config, teams, from, to, record, check, watch }))
@@ -469,6 +472,7 @@ mod tests {
             ("replay", Error::NoRecording),
             ("replay --check", Error::NoRecording),
             ("replay a b", Error::ExtraArgument("b".into())),
+            ("replay a --from 6 --to 5", Error::Conflict("--to")),
             ("replay a --from", Error::MissingValue("--from")),
             ("replay a --from 1:30", Error::NotATime("1:30".into())),
             ("replay a --to NaN", Error::NotATime("NaN".into())),

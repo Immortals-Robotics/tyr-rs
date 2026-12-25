@@ -16,7 +16,7 @@
 //! to be on time.
 
 use base::hash::Fnv;
-use base::ids::{Module, RobotId, TeamColor};
+use base::ids::{RobotId, TeamColor};
 use base::msg::shell::Operator;
 use base::msg::{Feedback, WorldFrame};
 use base::schema::to_bytes;
@@ -167,8 +167,8 @@ impl Headless {
     }
 
     /// Goes on after a snapshot of perception that was taken after the step `key` at `time`, when `frame`
-    /// was the newest world. See [`Perception::restore`]. This and what is restored for the teams is the
-    /// first that a new recording gets, so that it can be replayed too.
+    /// was the newest world. See [`Perception::restore`]. A new recording gets the snapshot too, so that it
+    /// can be replayed. The world has to be in it already.
     pub(crate) fn restore_perception<'r>(
         &mut self,
         (key, time): (u64, Timestamp),
@@ -185,9 +185,6 @@ impl Headless {
         };
         self.rec();
         if let Some(rec) = &mut self.rec {
-            if self.world.seen().is_some() {
-                rec.message(Module::Vision as u8, None, frame.id, time, frame);
-            }
             self.perception.snapshot(key, time, rec);
         }
         restored

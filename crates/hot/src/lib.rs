@@ -139,7 +139,7 @@ pub struct Table {
     start: unsafe fn(state: *mut u8, seed: u64) -> Option<Failure>,
     /// What a state looks like in a recording.
     state_desc: &'static TypeDesc,
-    /// Encodes a state that `start` has made into `state_desc.size` bytes.
+    /// Encodes a state that `start` or `restore` has made into `state_desc.size` bytes.
     save: unsafe fn(state: *const u8, out: &mut [u8]),
     /// Makes a state of such bytes in memory of that size and alignment, unless they are none.
     restore: unsafe fn(state: *mut u8, bytes: &[u8]) -> bool,
@@ -250,7 +250,8 @@ unsafe fn start<C: Code>(state: *mut u8, seed: u64) -> Option<Failure> {
 unsafe fn save<C: Code>(state: *const u8, out: &mut [u8]) {
     // SAFETY: by contract.
     let state = unsafe { &*state.cast::<C::State>() };
-    // `out` has the right size. If it still panics, there is no state in the bytes.
+    // Derived code cannot fail, since `out` has the right size. A panic of any other must not get out,
+    // and leaves a damaged state in the recording.
     let _ = caught(|| state.write(out));
 }
 

@@ -27,8 +27,8 @@ use proto::Message as _;
 use proto::referee::{Command, Stage};
 use record::item::decode;
 use record::reader::{Body, Entry, Message, Reader, State, StreamId};
-use record::recorder::Producer;
-use record::store::{ConfigPart, TickRecord, Writer};
+use record::recorder::{self, Producer, Room};
+use record::store::{ConfigPart, SegmentSize, TickRecord, Writer};
 use tyr::headless::{referee_packet, vision_packet};
 use tyr::modules::standin::{self, PANIC_CAMERA, PANIC_COUNTER};
 use tyr::modules::{Modules, Roles};
@@ -39,7 +39,7 @@ use tyr::pipeline::{
 use tyr::replay::{Error, Options, Place, Report, run};
 use tyr::session;
 use tyr::shell_cfg::{Cfg, Teams};
-use tyr::streams::{HEADLESS_ROOM, Source};
+use tyr::streams::{HEADLESS_ROOM, PERCEPTION_ROOM, Source};
 
 /// A replay with the stand-in modules, which is what most of these tests are about.
 fn stand_ins() -> Options {
@@ -847,6 +847,14 @@ fn the_command_reports_and_checks() {
     let config = root.0.join("my.toml");
     fs::write(&config, "shell.safety.manual_timeout = '70ms'").unwrap();
     let tyr = |recording: &Path, options: &[&str]| {
+        // With the stack that a main thread has on Windows.
+        #[cfg(unix)]
+        let mut process = {
+            let mut shell = Process::new("sh");
+            shell.args(["-c", "ulimit -s 1024 && exec \"$0\" \"$@\"", env!("CARGO_BIN_EXE_tyr")]);
+            shell
+        };
+        #[cfg(not(unix))]
         let mut process = Process::new(env!("CARGO_BIN_EXE_tyr"));
         let output = process.arg("replay").arg(recording).args(options).output().unwrap();
         (output.status.code(), String::from_utf8(output.stderr).unwrap())
@@ -858,7 +866,6 @@ fn the_command_reports_and_checks() {
     assert!(text.contains(&format!("all {outputs} outputs are the same")), "{text}");
     assert!(text.contains(&format!("{hash:016x}")), "{text}");
 
-    // As the GUI does it. The states of the real modules are large, and a main thread's stack is small.
     let record = root.0.join("part");
     let part = ["--from", "4.500000001", "--to", "5", "--check", "--record", record.to_str().unwrap()];
     let (code, text) = tyr(&dir, &part);
@@ -1005,7 +1012,7 @@ fn without_a_snapshot_it_starts_at_the_beginning() {
     let report = from(4500, "state", &|entry| is_message(entry, "Ai") && entry.team == Some(YELLOW));
     assert_eq!(report.afresh, [(Module::Soccer, Some(YELLOW))]);
     assert!(report.to_string().contains("soccer yellow started afresh"), "{report}");
-    assert_eq!(report.missing, 0);
+    assert_eq!((report.missing, report.passed()), (0, false));
 }
 
 /// Prevents: what waits for a module after its panic is not in the snapshot of just that step: the field
@@ -1063,6 +1070,116 @@ fn a_snapshot_can_come_right_after_a_panic() {
         assert!(report.passed(), "{ms}: {report}");
         assert_eq!((report.began, report.afresh.len()), (secs(ms), 0), "{ms}");
         assert_eq!(snapshots(&report.recorded.unwrap().0, at(ms)), snapshots(&dir, at(ms)), "{ms}");
+    }
+}
+
+/// Yellow stops ticking after five seconds, as it does live when nobody plays it, and perception begins
+/// after the teams, so that its snapshots are never at the same time as theirs.
+fn record_quiet_team(root: &Path) -> PathBuf {
+    let (mut h, recorder, dir) = recording(root, Jobs::inline(), Modules::StandIn);
+    for ms in (0..9000).step_by(5) {
+        let now = at(ms);
+        if ms >= 15 {
+            let frame = vision_packet(0, ms as u32 / 5, now, &[], &detections(ms));
+            h.feed(Source::Vision, now, &frame.encode_to_vec());
+            h.perceive(now).unwrap();
+        }
+        for team in TeamColor::BOTH {
+            if ms % 10 == 0 && (team == TeamColor::Blue || ms < 5000) {
+                h.tick_team(team, now, &Operator::playing(team), &Feedback { team, ..Feedback::default() });
+            }
+        }
+    }
+    recorder.stop().1.unwrap();
+    dir
+}
+
+/// Prevents: a replay goes back to the last ticks of a team that has not played for a while, or a team
+/// that starts before perception misses its first worlds, also in what the replay records.
+#[test]
+fn a_team_can_start_before_perception() {
+    let root = Dir::new("replay-quiet");
+    let dir = record_quiet_team(&root.0);
+    // The world of the tick after the snapshot of a team is older than the snapshot of perception.
+    for (from, to, perceived) in
+        [(4016, None, 996), (8500, None, 196), (8500, secs(8600), 117), (4000, secs(4003), 397)]
+    {
+        let options = Options { from: secs(from), to, record: Some(root.0.join("part")), ..stand_ins() };
+        let report = replay(&dir, &options);
+        assert!(report.passed(), "{from}: {report}");
+        assert_eq!(report.perception_ticks, perceived, "{from}: {report}");
+        // Its last snapshot is from 4 s, and it plays on from there to 5 s.
+        assert_eq!(report.team_ticks[0], if from == 4000 { 0 } else { 99 }, "{from}");
+        let (part, _) = report.recorded.unwrap();
+        let again = replay(&part, &stand_ins());
+        assert!(again.passed(), "{from}: {again}");
+        assert_eq!((again.hash, again.compared), (report.hash, report.compared), "{from}");
+    }
+    // Nothing is left of perception but its snapshot.
+    let options =
+        Options { from: secs(4016), to: secs(4018), record: Some(root.0.join("part")), ..stand_ins() };
+    let report = replay(&dir, &options);
+    assert_eq!((report.perception_ticks, report.passed()), (0, true), "{report}");
+    let again = replay(&report.recorded.unwrap().0, &stand_ins());
+    assert!(again.passed(), "{again}");
+}
+
+/// Prevents: a snapshot that found no room is given up, or a part of one counts as a whole.
+#[test]
+fn a_snapshot_that_finds_no_room_is_tried_again() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static GO: AtomicBool = AtomicBool::new(false);
+    fn stall() {
+        while !GO.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+    }
+    let root = Dir::new("replay-snapshot-room");
+    let dir = root.0.join("a");
+    let writer = Writer::create(&dir, START, START, "tyr test", SegmentSize::default()).unwrap();
+    // For one snapshot of each and the first part of the next.
+    let room = |states| Room { records: 8000, states, ..PERCEPTION_ROOM };
+    let (recorder, [mut for_perception, mut for_team]) =
+        recorder::start(writer, [room(4), room(3)], stall).unwrap();
+    let mut perception = Perception::new(Some(&for_perception), Modules::StandIn);
+    let mut team = Team::new(YELLOW, Some(&for_team), Modules::StandIn);
+    let (mut world, mut out) = (World::default(), TeamOutput::default());
+    let (cfg, operator) = (Cfg::default(), Operator::playing(YELLOW));
+    let feedback = Feedback { team: YELLOW, ..Feedback::default() };
+    for tick in 0..=450 {
+        let now = at(10 * tick);
+        if tick == 420 {
+            GO.store(true, Ordering::Release);
+            for_perception.wait_for_room();
+            for_team.wait_for_room();
+            // The last slot is free when a whole ring was waited for.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        perception_step(&mut perception, now, now, &cfg, 1, &mut world).unwrap();
+        perception_record(&mut perception, now, Some(&mut for_perception));
+        let input = TeamInput {
+            start: now,
+            now,
+            world: world.seen(),
+            operator: &operator,
+            feedback: &feedback,
+            cfg: &cfg,
+            config_version: 1,
+        };
+        team_step(&mut team, &input, &mut Jobs::inline(), &mut out);
+        team_record(&mut team, &input, &out, now, Some(now), Some(&mut for_team));
+    }
+    let (stats, result) = recorder.stop();
+    result.unwrap();
+    assert_eq!((stats.records_dropped, stats.records_too_large), (0, 0));
+    let parts = snapshots(&dir, START);
+    let keys =
+        |name: &str| -> Vec<u64> { parts.iter().filter(|part| part.1 == name).map(|part| part.0).collect() };
+    for part in ["PerceptionMemory", "TeamMemory"] {
+        assert_eq!(keys(part), [200, 420], "{part}: the second was due at 400");
+    }
+    for first in ["Vision", "Ai"] {
+        assert_eq!(keys(first), [200, 400, 420], "{first}");
     }
 }
 
