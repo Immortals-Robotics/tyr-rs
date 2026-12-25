@@ -1,0 +1,159 @@
+//! The simulator in the stack's process against the simulator behind the network: a robot
+//! gets the same command either way, and the stack gets the same camera frames.
+
+#![allow(clippy::unwrap_used)]
+
+use base::msg::{Commands, Dribbler, Kick, RobotCommand};
+use base::rng::Rng;
+use base::{Angle, Duration, RobotId, TeamColor, Timestamp, Vec2};
+use io::convert::LinkCfg;
+use sim::adapter::{self, Input, Link, Output, Sim};
+use sim::field::Division;
+use sim::params::{Realism, SimConfig};
+use sim::{MoveCommand, World};
+use sim_net::datagrams::{self, Datagrams};
+
+/// What the driver does: the link's configuration, as the simulated robots need it.
+fn link(cfg: &LinkCfg) -> Link {
+    Link {
+        max_speed: cfg.max_speed,
+        max_angular_speed: cfg.max_angular_speed,
+        max_dribbler_speed: cfg.max_dribbler_speed,
+        max_kick_speed: cfg.max_kick_speed,
+        chip_angle: cfg.chip_angle,
+        turn_gain: cfg.sim.turn_gain,
+        dribbler_radius: cfg.sim.dribbler_radius,
+    }
+}
+
+#[test]
+fn the_defaults_are_the_links() {
+    assert_eq!(link(&LinkCfg::default()), Link::default());
+}
+
+/// A number that is now and then one a command must survive: zero, negative, huge, not a number.
+fn number(rng: &mut Rng, scale: f32) -> f32 {
+    match rng.below(40) {
+        0 => 0.0,
+        1 => f32::NAN,
+        2 => f32::INFINITY,
+        3 => f32::MAX,
+        4 => -scale,
+        _ => rng.range(-0.2, 1.5) * scale,
+    }
+}
+
+fn a_command(rng: &mut Rng) -> RobotCommand {
+    let angle = |rng: &mut Rng| Angle::from_rad(rng.range(-4.0, 4.0));
+    RobotCommand {
+        halt: rng.below(10) == 0,
+        velocity: Vec2::new(number(rng, 5000.0), number(rng, 5000.0)),
+        angle: angle(rng),
+        target_angle: angle(rng),
+        kick: match rng.below(3) {
+            0 => Kick::None,
+            1 => Kick::Flat { speed: number(rng, 6000.0) },
+            _ => Kick::Chip { distance: number(rng, 4000.0) },
+        },
+        dribbler: (rng.below(2) == 0)
+            .then(|| Dribbler { speed: number(rng, 9000.0), force: number(rng, 15.0) }),
+        ..RobotCommand::HALT
+    }
+}
+
+#[test]
+fn a_robot_gets_the_same_command_in_process_and_over_the_network() {
+    testkit::for_seeds(300, |seed| {
+        let mut rng = Rng::new(seed);
+        let mut cfg = LinkCfg::default();
+        if seed % 3 == 1 {
+            cfg.max_speed = rng.range(0.0, 8000.0);
+            cfg.max_angular_speed = rng.range(0.0, 30.0);
+            cfg.max_dribbler_speed = rng.range(0.0, 10000.0);
+            cfg.max_kick_speed = rng.range(0.0, 8000.0);
+            cfg.chip_angle = Angle::from_deg(rng.range(10.0, 80.0));
+            cfg.sim.turn_gain = rng.range(0.0, 20.0);
+            cfg.sim.dribbler_radius = rng.range(1.0, 30.0);
+        }
+        let mut commands = Commands { team: TeamColor::Blue, ..Commands::default() };
+        for id in RobotId::all() {
+            if rng.below(8) != 0 {
+                commands.robots.insert(id, a_command(&mut rng));
+            }
+        }
+
+        let mut packet = proto::sim::RobotControl::default();
+        io::convert::sim_control(&commands, u16::MAX, &cfg, &mut packet);
+        assert_eq!(packet.robot_commands.len(), 16);
+        for (id, wire) in RobotId::all().zip(&packet.robot_commands) {
+            let over_the_network = sim_net::convert::robot_command_from_proto(wire);
+            let in_process = adapter::robot_command(&commands, id, &link(&cfg));
+            assert_eq!(in_process, over_the_network, "robot {id}: {:?}", commands.robots.get(id));
+            assert!(in_process.is_finite());
+            assert!(matches!(in_process.movement, Some(MoveCommand::LocalVelocity { .. })));
+        }
+    });
+}
+
+const START: Timestamp = Timestamp::from_nanos(1_700_000_000_000_000_000);
+
+fn a_match(seed: u64, realism: Realism) -> Sim {
+    let config = SimConfig { seed, realism, ..SimConfig::default() };
+    Sim::new(World::new(config, Division::A), START)
+}
+
+/// Both teams drive in circles and dribble.
+fn commands(team: TeamColor, tick: i64) -> Commands {
+    let mut commands = Commands { team, ..Commands::default() };
+    for id in RobotId::all().take(11) {
+        let phase = Angle::from_rad(tick as f32 * 0.02 + id.index() as f32);
+        let command = RobotCommand {
+            halt: false,
+            velocity: phase.to_vec() * 1200.0,
+            target_angle: phase,
+            dribbler: Some(Dribbler { speed: 4000.0, force: 5.0 }),
+            ..RobotCommand::HALT
+        };
+        commands.robots.insert(id, command);
+    }
+    commands
+}
+
+#[test]
+fn the_packets_decode_to_the_frames_of_the_adapter() {
+    for (seed, realism) in [(1, Realism::none()), (2, Realism::realistic())] {
+        let (mut direct, mut wired) = (a_match(seed, realism.clone()), a_match(seed, realism));
+        let (mut frames, mut out) = (Output::default(), Output::default());
+        let mut packets = Datagrams::default();
+        let (mut seen, mut geometries) = (0, 0);
+        for tick in 1..=150 {
+            let commands = TeamColor::BOTH.map(|team| commands(team, tick));
+            let input = Input { until: START + Duration::from_millis(10 * tick), commands: &commands };
+            adapter::step(&mut direct, &input, &Link::default(), &mut frames);
+            datagrams::step(&mut wired, &input, &Link::default(), &mut out, &mut packets);
+
+            assert!(out.frames.is_empty() && out.geometry.is_none());
+            assert_eq!(
+                (out.time, &out.feedback, &out.events),
+                (frames.time, &frames.feedback, &frames.events)
+            );
+            assert_eq!(packets.len(), frames.frames.len());
+            assert_eq!(packets.is_empty(), frames.frames.is_empty());
+            let mut geometry = None;
+            for ((arrival, bytes), frame) in packets.iter().zip(&frames.frames) {
+                let packet = proto::vision::decode(bytes).unwrap();
+                let detection = packet.detection.as_ref().expect("every packet has one camera's frame");
+                assert_eq!(io::convert::camera_frame(detection, arrival).unwrap(), *frame);
+                if let Some(data) = &packet.geometry {
+                    geometry = Some(io::convert::geometry(data, base::field::Division::A).unwrap());
+                }
+                seen += 1;
+            }
+            assert_eq!(geometry, frames.geometry);
+            geometries += usize::from(geometry.is_some());
+        }
+        assert_eq!(direct.world.state_hash(), wired.world.state_hash());
+        assert!(seen > 150, "{seen} packets in 1.5 s");
+        assert!(geometries >= 1, "the geometry goes out about once a second");
+    }
+}

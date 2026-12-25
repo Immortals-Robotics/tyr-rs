@@ -872,11 +872,14 @@ name = "sim-net"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base",
  "crossbeam-channel",
+ "io",
  "prost",
  "prost-types",
  "proto",
  "sim",
+ "testkit",
  "tracing",
 ]
 

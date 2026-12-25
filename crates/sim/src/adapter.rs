@@ -38,7 +38,7 @@ use crate::rng::chance;
 use crate::types::{
     Event as CoreEvent, MoveCommand, RobotCommand, RobotId, Team, TeleportBall, TeleportRobot,
 };
-use crate::vision::{DetectionFrame, GeometryData};
+use crate::vision::{DetectionFrame, GeometryData, VisionOutput};
 use crate::world::World;
 
 const MM_PER_M: f64 = 1000.0;
@@ -278,34 +278,57 @@ impl Sim {
 /// every millisecond on the way.
 pub fn step(sim: &mut Sim, input: &Input<'_>, link: &Link, out: &mut Output) {
     out.frames.clear();
-    out.events.clear();
     out.geometry = None;
-
-    for commands in input.commands {
-        send(sim, commands, link);
-    }
-
-    let substep = sim.substep();
-    collect_vision(sim, out);
-    while sim.time() + substep <= input.until {
-        sim.world.step();
-        collect_vision(sim, out);
-    }
-
-    out.events.extend(sim.world.take_events().iter().filter_map(event));
-    out.time = sim.time();
-    out.feedback = sim.feedback;
-}
-
-/// Moves the frames that vision has sent by now into `out`.
-fn collect_vision(sim: &mut Sim, out: &mut Output) {
-    let arrival = sim.time();
-    for output in sim.world.drain_vision() {
+    advance(sim, input, link, |output, arrival| {
         out.frames.push(camera_frame(&output.frame, arrival));
         if let Some(data) = &output.geometry {
             out.geometry = Some(geometry(data));
         }
+    });
+    finish(sim, out);
+}
+
+/// [`step`] for a caller that wants the cameras' output as the simulator made it: `vision`
+/// gets every capture whose packet went out during the step, oldest first, with the stack
+/// time at which a receiver would have had it. `out.frames` and `out.geometry` stay empty.
+///
+/// `sim-net` turns the captures into the bytes of league packets this way.
+pub fn step_raw(
+    sim: &mut Sim,
+    input: &Input<'_>,
+    link: &Link,
+    out: &mut Output,
+    vision: impl FnMut(&VisionOutput, Timestamp),
+) {
+    out.frames.clear();
+    out.geometry = None;
+    advance(sim, input, link, vision);
+    finish(sim, out);
+}
+
+fn advance(sim: &mut Sim, input: &Input<'_>, link: &Link, mut vision: impl FnMut(&VisionOutput, Timestamp)) {
+    for commands in input.commands {
+        send(sim, commands, link);
     }
+    let substep = sim.substep();
+    let mut collect = |sim: &mut Sim| {
+        let arrival = sim.time();
+        for output in sim.world.drain_vision() {
+            vision(&output, arrival);
+        }
+    };
+    collect(sim);
+    while sim.time() + substep <= input.until {
+        sim.world.step();
+        collect(sim);
+    }
+}
+
+fn finish(sim: &mut Sim, out: &mut Output) {
+    out.events.clear();
+    out.events.extend(sim.world.take_events().iter().filter_map(event));
+    out.time = sim.time();
+    out.feedback = sim.feedback;
 }
 
 /// One radio packet to the robots of a team, and their reply. Either can get lost, as the

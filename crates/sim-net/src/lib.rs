@@ -22,11 +22,14 @@
 //! * [`sync`] — lock-step `SimulationSyncRequest` handling.
 //! * [`vision`] — multicast vision and ground-truth publisher.
 //! * [`runner`] — the sim thread that owns the [`sim::World`].
+//! * [`datagrams`] — the simulator in the same process: a step that gives the vision packets
+//!   as bytes, with no socket.
 
 #![forbid(unsafe_code)]
 
 pub mod control;
 pub mod convert;
+pub mod datagrams;
 pub mod endpoints;
 pub mod legacy;
 pub mod robot_control;
