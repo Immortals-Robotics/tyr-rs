@@ -5,7 +5,7 @@ use crate::containers::Ring;
 use crate::time::{Duration, Timestamp};
 
 const HISTORY: usize = 100;
-/// Once the history is full only every tenth frame is taken, so that it spans ten seconds
+/// Once the history is full only every tenth frame received is taken, so that it spans ten seconds
 /// at 100 Hz.
 const STRIDE: u32 = 10;
 
@@ -21,6 +21,8 @@ struct Sample {
 #[repr(C)]
 pub struct FrameTimes {
     samples: Ring<Sample, HISTORY>,
+    /// Frames passed over since the newest sample.
+    skipped: u32,
 }
 
 impl FrameTimes {
@@ -29,9 +31,12 @@ impl FrameTimes {
     }
 
     pub fn add(&mut self, frame: u32, time: Timestamp) {
-        if !self.samples.is_full() || frame.is_multiple_of(STRIDE) {
-            self.samples.push(Sample { time, frame });
+        if self.samples.is_full() && self.skipped + 1 < STRIDE {
+            self.skipped += 1;
+            return;
         }
+        self.skipped = 0;
+        self.samples.push(Sample { time, frame });
     }
 
     /// The mean time per frame, missing frames accounted for: the slope of a straight line
@@ -110,6 +115,32 @@ mod tests {
         let mut times = FrameTimes::new();
         for frame in [100, 99, 101, 102, 103, 104] {
             times.add(frame, capture(frame as i64));
+        }
+        assert_eq!(times.interval(), Some(DT));
+    }
+
+    #[test]
+    fn keeps_up_with_a_camera_that_never_sends_a_multiple_of_ten() {
+        // Odd numbers only. TyrSharp keeps the first hundred samples for ever.
+        let mut times = FrameTimes::new();
+        for i in 0..100 {
+            times.add(2 * i + 1, START + DT * i as i64);
+        }
+        let slower = START + DT * 100;
+        for i in 100..1100 {
+            times.add(2 * i + 1, slower + DT * 2 * (i as i64 - 100));
+        }
+        assert_eq!(times.interval(), Some(DT));
+    }
+
+    #[test]
+    fn recovers_from_a_restarted_counter_within_a_history() {
+        let mut times = FrameTimes::new();
+        for frame in 0..5000 {
+            times.add(frame, capture(frame as i64));
+        }
+        for frame in 0..1000 {
+            times.add(frame, capture(5000 + frame as i64));
         }
         assert_eq!(times.interval(), Some(DT));
     }
