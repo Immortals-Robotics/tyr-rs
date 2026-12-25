@@ -7,16 +7,17 @@
 //! - This file is the pane: input, texts, hover, the menu and the toolbar.
 
 use base::field::FieldGeometry;
-use base::{Angle, RobotId, TeamColor, Timestamp, Vec2};
+use base::{Angle, TeamColor, Timestamp, Vec2};
 use eframe::{egui_glow, glow};
 use egui::{Color32, FontId, Key, Modifiers, PointerButton, Pos2, Rect, RichText, Sense, Stroke, Ui};
 use record::item::SiteKind;
 use record::reader::Body;
 use toml_edit::{Array, Table, value};
 
-use super::{Action, Cx, Session};
+use super::robots::orders;
+use super::{Action, Cx, Robot, Session};
 use crate::widgets::copy_item;
-use crate::{settings, sites, timefmt};
+use crate::{ops, settings, sites, timefmt};
 
 pub mod camera;
 pub mod render;
@@ -25,7 +26,7 @@ pub mod world;
 
 use camera::Camera;
 use render::{Instance, Renderer};
-use scene::{Freshness, Origin, Scene, Shape, TextView, TickLayer, WorldLayer};
+use scene::{Freshness, Held, Origin, Scene, Shape, TextView, TickLayer, WorldLayer};
 use world::World;
 
 /// How far from a thin line the pointer may be to mean it, in points.
@@ -38,8 +39,6 @@ const DEFAULT_MIN_TEXT: f32 = 11.0;
 const PANEL: Color32 = Color32::from_rgba_premultiplied(10, 14, 12, 200);
 
 pub struct State {
-    /// The robot that was clicked.
-    pub selected: Option<(TeamColor, RobotId)>,
     camera: Camera,
     /// The camera shows the whole field and keeps doing so when the pane changes its size.
     /// Ends when the user moves the camera.
@@ -64,7 +63,6 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            selected: None,
             camera: Camera::default(),
             fitted: true,
             fitted_to: None,
@@ -106,7 +104,8 @@ struct Shown {
     ticks: Vec<(u16, u64, Freshness)>,
     sites: u64,
     world_layer: bool,
-    selected: Option<(TeamColor, RobotId)>,
+    selected: Option<Robot>,
+    held: Vec<Held>,
 }
 
 /// A line under the toolbar about something that is missing or old.
@@ -157,11 +156,20 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
         let point = state.camera.to_field(view, pos);
         let robot = robot_at(state, point);
         if response.clicked_by(PointerButton::Primary) {
-            state.selected = robot.map(|robot| (robot.team, robot.id));
+            // A point that is asked for comes first, also on a robot. Then a robot is chosen,
+            // whatever is drawn over it; drawings have the menu.
+            match cx.pick.want.take() {
+                Some(want) => cx.pick.got = Some((want, on_field(state, point))),
+                None => *cx.selected = robot.map(|robot| (robot.team, robot.id)),
+            }
             state.ruler = None;
             ui.ctx().request_repaint();
         }
-        if !response.dragged() && !ui.input(|input| input.modifiers.shift) {
+        if let Some(want) = &cx.pick.want {
+            ui.set_cursor_icon(egui::CursorIcon::Crosshair);
+            let text = format!("Click the {} (Esc cancels)", want.label());
+            label(&painter, pos + egui::vec2(14.0, -8.0), egui::Align2::LEFT_BOTTOM, &text);
+        } else if !response.dragged() && !ui.input(|input| input.modifiers.shift) {
             hover(ui, &response, &session, state, point);
         }
         if ui.input(|input| input.modifiers.shift) {
@@ -172,14 +180,21 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     if let Some(ends) = state.ruler {
         paint_ruler(&painter, view, &state.camera, ends);
     }
+    let mut used = false;
     if response.secondary_clicked()
         && let Some(pos) = response.interact_pointer_pos()
     {
         let point = state.camera.to_field(view, pos);
         let site = drawing_at(state, point).map(|(site, _)| site);
         state.menu = MenuAt { point, site };
+        let shift = ui.input(|input| input.modifiers.shift);
+        used = cx.pick.want.take().is_some() || (!shift && send_there(cx, on_field(state, point)));
+        ui.ctx().request_repaint();
     }
-    response.context_menu(|ui| menu(ui, &session, cx, state));
+    // A click that was an answer or an order opens no menu.
+    if !used {
+        response.context_menu(|ui| menu(ui, &session, cx, state));
+    }
     toolbar(ui, view, state, &notices);
 }
 
@@ -280,7 +295,8 @@ fn gather(session: &Session<'_>, cx: &Cx<'_>, state: &State) -> (Shown, Vec<Noti
         ticks,
         sites: cx.sites.generation,
         world_layer: state.world_layer,
-        selected: state.selected,
+        selected: *cx.selected,
+        held: held_at(cx),
     };
     (shown, notices)
 }
@@ -312,8 +328,41 @@ fn rebuild(session: &Session<'_>, cx: &Cx<'_>, state: &mut State, shown: Shown) 
         let Body::Tick(tick) = session.reader.get(record).ok()?.body else { return None };
         Some(TickLayer { stream, debug: tick.debug, freshness })
     });
-    state.scene.rebuild(&state.field, layer, ticks, cx.sites);
+    state.scene.rebuild(&state.field, layer, ticks, &shown.held, cx.sites);
     state.shown = Some(shown);
+}
+
+/// The orders by hand that are current at the cursor. Those of a team whose commands stopped
+/// coming go with its other drawings.
+fn held_at(cx: &Cx<'_>) -> Vec<Held> {
+    let mut all = Vec::new();
+    for (team, ops) in TeamColor::BOTH.into_iter().zip(cx.ops) {
+        let Some(commanded) = ops.commanded else { continue };
+        let freshness = Freshness::of(world::age(commanded, cx.transport.cursor));
+        if freshness == Freshness::Gone {
+            continue;
+        }
+        all.extend(ops::held(ops).map(|(id, order)| Held {
+            robot: (team, id),
+            freshness,
+            target: order.target,
+            // What it faces matters only for an order that does not kick at something.
+            aim: order.aim.or(order.faces),
+        }));
+    }
+    all
+}
+
+/// Sends the chosen robot to a point, when it is held with "go to" and the view is live.
+fn send_there(cx: &mut Cx<'_>, point: Vec2) -> bool {
+    let robot = cx.selected.filter(|_| cx.stack.live);
+    robot.is_some_and(|robot| orders::go_there(cx.stack.held, robot, point))
+}
+
+/// The nearest point that is not behind the walls, in whole mm.
+fn on_field(state: &State, point: Vec2) -> Vec2 {
+    let walls = state.field.walled_area(0.0);
+    point.clamp(walls.min, walls.max).round()
 }
 
 /// Wheel, drag, double-click and `F`, and the ruler, which is a drag with Shift.
@@ -382,7 +431,7 @@ fn paint_texts(painter: &egui::Painter, view: Rect, state: &State) {
         let corner = pos - galley.size() * egui::vec2(anchor.x, anchor.y);
         // A shadow of the opposite brightness, or a text over a line of its own colour is
         // lost. Not for the ids of the world layer, which stand on a plain robot.
-        if matches!(prim.origin, Origin::Drawing { .. } | Origin::Ball) {
+        if matches!(prim.origin, Origin::Drawing { .. } | Origin::Ball | Origin::Held) {
             let bright = u32::from(ink.r) + u32::from(ink.g) + u32::from(ink.b) > 384;
             let shadow =
                 if bright { Color32::from_black_alpha(ink.a) } else { Color32::from_white_alpha(ink.a) };

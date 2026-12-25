@@ -10,12 +10,13 @@ use std::sync::Arc;
 
 use base::msg::Manual;
 use base::msg::control::{Request, Status};
-use base::{TeamColor, Timestamp};
+use base::{RobotId, TeamColor, Timestamp, Vec2};
 use eframe::glow;
 use record::reader::{Reader, State as SessionState, StreamId};
 
 use crate::index::Index;
 use crate::link::Link;
+use crate::ops::TeamOps;
 use crate::sites::SiteFilter;
 use crate::transport::Transport;
 use crate::widgets::centred_note;
@@ -26,6 +27,7 @@ pub mod filter;
 pub mod inspector;
 pub mod logs;
 pub mod plots;
+pub mod robots;
 pub mod sessions;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -37,11 +39,20 @@ pub enum Pane {
     Config,
     Inspector,
     Sessions,
+    Robots,
 }
 
 impl Pane {
-    pub const ALL: [Self; 7] =
-        [Self::Field, Self::Plots, Self::Logs, Self::Filter, Self::Config, Self::Inspector, Self::Sessions];
+    pub const ALL: [Self; 8] = [
+        Self::Field,
+        Self::Plots,
+        Self::Logs,
+        Self::Filter,
+        Self::Config,
+        Self::Inspector,
+        Self::Sessions,
+        Self::Robots,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -52,6 +63,7 @@ impl Pane {
             Self::Config => "Config",
             Self::Inspector => "Inspector",
             Self::Sessions => "Sessions",
+            Self::Robots => "Robots",
         }
     }
 
@@ -65,6 +77,7 @@ impl Pane {
             Self::Config => "config",
             Self::Inspector => "inspector",
             Self::Sessions => "sessions",
+            Self::Robots => "robots",
         }
     }
 
@@ -84,6 +97,7 @@ pub struct Panes {
     pub config: config::State,
     pub inspector: inspector::State,
     pub sessions: sessions::State,
+    pub robots: robots::State,
 }
 
 /// The open session, as a pane sees it for one frame.
@@ -168,11 +182,56 @@ impl<'a> Stack<'a> {
     }
 }
 
+/// One robot of either team.
+pub type Robot = (TeamColor, RobotId);
+
+/// Which point of an order by hand a click on the field gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointOf {
+    Target,
+    Facing,
+    Aim,
+}
+
+/// A point that is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Want {
+    pub robot: Robot,
+    pub what: PointOf,
+}
+
+impl Want {
+    /// `target of blue 3`.
+    pub fn label(&self) -> String {
+        let (team, id) = self.robot;
+        let what = match self.what {
+            PointOf::Target => "target of",
+            PointOf::Facing => "point to face for",
+            PointOf::Aim => "point to aim at for",
+        };
+        format!("{what} {team} {id}")
+    }
+}
+
+/// How a pane gets a point from the field: it says what it wants, and the next click on the
+/// field answers. Esc or a click with the right button takes the question back.
+#[derive(Default, Debug)]
+pub struct Pick {
+    pub want: Option<Want>,
+    /// The answer, in mm in the world frame, until the pane that asked takes it.
+    pub got: Option<(Want, Vec2)>,
+}
+
 pub struct Cx<'a> {
     /// `None` while no session is open.
     pub session: Option<Session<'a>>,
     pub stack: Stack<'a>,
     pub transport: &'a mut Transport,
+    /// What the shell recorded about people and robots at the cursor, by [`TeamColor::index`].
+    pub ops: &'a [TeamOps; 2],
+    /// The one robot that is chosen in the whole window.
+    pub selected: &'a mut Option<Robot>,
+    pub pick: &'a mut Pick,
     /// The stream whose ticks the step keys go by. `None` steps by the first stream.
     pub step_by: &'a mut Option<(u8, Option<TeamColor>)>,
     pub sites: &'a mut SiteFilter,

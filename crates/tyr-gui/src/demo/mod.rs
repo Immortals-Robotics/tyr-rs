@@ -458,7 +458,7 @@ fn feedback(team: TeamColor, world: &WorldFrame, seconds: f32, time: Timestamp) 
             ball.is_some_and(|ball| ball.z < 100.0 && ball.truncate().distance(robot.position) < 150.0);
         // Batteries run down at different rates, and one robot's is nearly empty.
         let battery =
-            16.6 - 0.25 * n - seconds * (0.0008 + 0.0002 * n) - if id.index() == 5 { 2.2 } else { 0.0 };
+            24.9 - 0.25 * n - seconds * (0.0008 + 0.0002 * n) - if id.index() == 5 { 2.6 } else { 0.0 };
         let charging = (seconds + n * 1.3) % 11.0 < 1.5;
         let speed = robot.velocity.length() / 40.0;
         let dribbler = if near { Motor { target: 80.0, actual: 71.0 } } else { Motor::default() };

@@ -535,7 +535,7 @@ mod tests {
         let index = recording.index();
         let ops = read(&recording.session(&index), BLUE, at(0.95));
         let report = ops.robots[2].feedback.as_ref().unwrap();
-        assert!(report.battery.is_some_and(|volts| (15.0..17.0).contains(&volts)));
+        assert!(report.battery.is_some_and(|volts| (23.0..26.0).contains(&volts)));
         assert!(report.temperature.is_some() && report.ball_contact.is_some());
         let kicker = report.kicker.as_ref().unwrap();
         assert!(kicker.fault);

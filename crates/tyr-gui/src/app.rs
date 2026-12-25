@@ -17,7 +17,8 @@ use toml_edit::{DocumentMut, Item, Table};
 use crate::controls::{self, Notices};
 use crate::demo;
 use crate::link::{Link, View};
-use crate::panes::{self, Action, Cx, Pane, Panes, STALE, Session, Stack};
+use crate::ops;
+use crate::panes::{self, Action, Cx, Pane, Panes, Pick, Robot, STALE, Session, Stack};
 use crate::sites::SiteFilter;
 use crate::source::Source;
 use crate::transport::{Mode, Transport};
@@ -49,6 +50,11 @@ pub struct App {
     /// Whether the last frame told the stack about held robots, so that the frame after the
     /// last one is let go still says so.
     holding: bool,
+    /// The robot that is chosen, in the field or in the robots pane.
+    selected: Option<Robot>,
+    /// A point of the field that the robots pane asks for.
+    pick: Pick,
+    ops: ops::Cache,
     /// The recording directory the stack last reported, to notice when it starts another.
     stack_session: String,
     notices: Notices,
@@ -88,6 +94,7 @@ impl App {
                 config: panes::config::load(&table(Pane::Config.key())),
                 inspector: panes::inspector::load(&table(Pane::Inspector.key())),
                 sessions: panes::sessions::load(&table(Pane::Sessions.key())),
+                robots: panes::robots::load(&table(Pane::Robots.key())),
             },
             timeline: timeline::State::default(),
             actions: Vec::new(),
@@ -99,6 +106,9 @@ impl App {
             link: None,
             held: Manual::default(),
             holding: false,
+            selected: None,
+            pick: Pick::default(),
+            ops: ops::Cache::default(),
             stack_session: String::new(),
             notices: Notices::default(),
         };
@@ -292,10 +302,14 @@ impl eframe::App for App {
                 live,
                 held: &mut self.held,
             };
+            let ops = self.ops.update(session.as_ref(), self.transport.cursor);
             let mut cx = Cx {
                 session,
                 stack,
                 transport: &mut self.transport,
+                ops,
+                selected: &mut self.selected,
+                pick: &mut self.pick,
                 step_by: &mut self.step_by,
                 sites: &mut self.sites,
                 actions: &mut self.actions,
@@ -305,6 +319,8 @@ impl eframe::App for App {
             if !ctx.egui_wants_keyboard_input() {
                 shortcuts(&ctx, &mut cx, &mut menu);
             }
+            // Before the emergency stop, which has the same key.
+            pick_keys(&ctx, cx.pick);
             controls::keys(&ctx, &cx.stack);
             egui::Panel::top("top").show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
@@ -333,6 +349,8 @@ impl eframe::App for App {
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                 self.tree.ui(&mut Dock { cx: &mut cx, panes: &mut self.panes }, ui);
             });
+            // Also in a frame in which the pane is not drawn, and before the orders go out.
+            panes::robots::settle(&mut cx, &mut self.panes.robots);
         }
 
         if menu.open {
@@ -367,6 +385,7 @@ impl eframe::App for App {
         put(&mut doc, Pane::Config.key(), |table| panes::config::save(&panes.config, table));
         put(&mut doc, Pane::Inspector.key(), |table| panes::inspector::save(&panes.inspector, table));
         put(&mut doc, Pane::Sessions.key(), |table| panes::sessions::save(&panes.sessions, table));
+        put(&mut doc, Pane::Robots.key(), |table| panes::robots::save(&panes.robots, table));
         storage.set_string(settings::KEY, doc.to_string());
     }
 
@@ -440,7 +459,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Home End", "The start or the end of the session"),
     ("[ ]", "Play slower or faster"),
     ("Ctrl+O", "Open a session"),
-    ("Esc", "Emergency stop of the connected stack"),
+    ("Esc", "Emergency stop of the connected stack (first takes back a pick on the field)"),
     ("F", "Fit the field to its pane (pointer over the field)"),
 ];
 
@@ -475,6 +494,17 @@ fn shortcuts(ctx: &egui::Context, cx: &mut Cx<'_>, menu: &mut Menu) {
         if pressed(Modifiers::NONE, key) {
             cx.transport.change_speed(faster);
         }
+    }
+}
+
+/// Esc takes back a question for a point of the field, and does nothing else then.
+fn pick_keys(ctx: &egui::Context, pick: &mut Pick) {
+    let elsewhere = ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx);
+    if pick.want.is_some()
+        && !elsewhere
+        && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+    {
+        pick.want = None;
     }
 }
 
@@ -566,6 +596,7 @@ impl egui_tiles::Behavior<Pane> for Dock<'_, '_> {
             Pane::Config => panes::config::ui(ui, self.cx, &mut self.panes.config),
             Pane::Inspector => panes::inspector::ui(ui, self.cx, &mut self.panes.inspector),
             Pane::Sessions => panes::sessions::ui(ui, self.cx, &mut self.panes.sessions),
+            Pane::Robots => panes::robots::ui(ui, self.cx, &mut self.panes.robots),
         });
         UiResponse::None
     }
