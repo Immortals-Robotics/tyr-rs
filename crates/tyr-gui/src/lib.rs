@@ -42,6 +42,8 @@ Usage: tyr-gui [PATH] [options]
 
   PATH          a recorded session, or a directory of sessions (default: sessions)
   --demo        show a made-up session that keeps growing, as a running stack's does
+  --write-demo DIR
+                write two minutes of the made-up session into the new directory DIR
   --help, -h    show this text
   --version     show the version
 ";
@@ -49,13 +51,25 @@ Usage: tyr-gui [PATH] [options]
 /// Runs the viewer with the arguments of the command line, the program name left out.
 pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
     let mut start = Start::Nothing;
-    for arg in args {
+    let mut args = args;
+    while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => return say(USAGE.trim_end(), ExitCode::SUCCESS),
             Some("--version") => {
                 return say(concat!("tyr-gui ", env!("CARGO_PKG_VERSION")), ExitCode::SUCCESS);
             }
             Some("--demo") => start = Start::Demo,
+            Some("--write-demo") => {
+                let Some(dir) = args.next().map(PathBuf::from) else {
+                    return say("tyr-gui: --write-demo needs a directory", ExitCode::from(2));
+                };
+                return match demo::write(&dir, demo::now(), 120.0) {
+                    Ok(()) => say(&format!("wrote {}", dir.display()), ExitCode::SUCCESS),
+                    Err(error) => {
+                        say(&format!("tyr-gui: cannot write {}: {error}", dir.display()), ExitCode::FAILURE)
+                    }
+                };
+            }
             Some(option) if option.starts_with('-') => {
                 return say(
                     &format!("tyr-gui: unknown option {option}\n\n{}", USAGE.trim_end()),

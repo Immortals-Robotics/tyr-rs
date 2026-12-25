@@ -6,15 +6,21 @@ all-features = false
 allow = ["MIT", "Apache-2.0", "Zlib", "ISC", "BSD-2-Clause", "BSD-3-Clause", "Unicode-3.0"]
 # Our own crates carry no licence until one is chosen.
 private = { ignore = true }
+# The fonts that egui draws with.
+exceptions = [{ crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] }]
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 deny = [
-  { crate = "cc", reason = "no vendored C" },
+  # Named exceptions for the window under `tyr-gui`, on Linux only. The Wayland client
+  # compiles one small C file for its log callback. The Wayland and X11 bindings have
+  # pkg-config as a build dependency but link nothing: both load their libraries at run
+  # time, if they are there.
+  { crate = "cc", reason = "no vendored C", wrappers = ["wayland-backend"] },
   { crate = "cmake", reason = "needs CMake" },
-  { crate = "pkg-config", reason = "needs system libraries" },
+  { crate = "pkg-config", reason = "needs system libraries", wrappers = ["wayland-sys", "x11-dl"] },
   { crate = "bindgen", reason = "needs libclang" },
   { crate = "openssl-sys", reason = "needs OpenSSL" },
   { crate = "tokio", reason = "no async runtime" },

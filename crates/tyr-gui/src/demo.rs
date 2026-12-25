@@ -446,6 +446,32 @@ pub fn write(dir: &Path, start: Timestamp, seconds: f64) -> Result<(), Error> {
     Ok(())
 }
 
+/// The time of the system clock.
+pub fn now() -> Timestamp {
+    let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos() as i64);
+    Timestamp::from_nanos(unix)
+}
+
+const LIVE_PREFIX: &str = "tyr-gui-demo-";
+
+/// Deletes the live demos that viewers left in `temp` because they were killed. One that a
+/// viewer may still be showing is kept: its writer is alive, or it is from the last hour.
+fn remove_leftovers(temp: &Path) {
+    let Ok(sessions) = record::sessions::list(temp) else { return };
+    let old = now() - Duration::from_secs(3600);
+    for session in sessions {
+        let ours = session
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(LIVE_PREFIX));
+        if ours && !session.live && session.created < old {
+            // Somebody else's files in the way are not worth a complaint.
+            let _ = std::fs::remove_dir_all(&session.path);
+        }
+    }
+}
+
 /// A demo session that is being written by a thread, in real time.
 pub struct Live {
     pub dir: PathBuf,
@@ -469,9 +495,11 @@ impl Drop for Live {
 /// Starts a session in the temp directory that grows in real time until [`Live`] is
 /// dropped. It begins with some history already written.
 pub fn start_live() -> io::Result<Live> {
-    let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos() as i64);
-    let now = Timestamp::from_nanos(unix);
-    let dir = std::env::temp_dir().join(format!("tyr-gui-demo-{}-{}", std::process::id(), unix / 1_000_000));
+    let now = now();
+    let temp = std::env::temp_dir();
+    remove_leftovers(&temp);
+    let name = format!("{LIVE_PREFIX}{}-{}", std::process::id(), now.as_nanos() / 1_000_000);
+    let dir = temp.join(name);
     let failed = |error: Error| io::Error::other(error.to_string());
     let mut demo = Demo::create(&dir, now - PREROLL).map_err(failed)?;
     demo.run(now).map_err(failed)?;

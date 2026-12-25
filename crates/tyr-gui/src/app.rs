@@ -381,9 +381,9 @@ fn status(ui: &mut Ui, cx: &Cx<'_>, problem: Option<&str>) {
     let (color, label) = match (session.state, cx.transport.mode) {
         (SessionState::Live, Mode::Follow) => (LIVE, "LIVE".to_string()),
         (SessionState::Live, _) => (BEHIND, format!("{} BEHIND LIVE", timefmt::span(behind).to_uppercase())),
-        (SessionState::Closed, _) => (RECORDED, "RECORDING".to_string()),
-        (SessionState::Crashed, _) => (RECORDED, "RECORDING (its writer crashed)".to_string()),
-        (SessionState::Damaged, _) => (BEHIND, "RECORDING (damaged)".to_string()),
+        (SessionState::Closed, _) => (RECORDED, "RECORDED".to_string()),
+        (SessionState::Crashed, _) => (RECORDED, "RECORDED (its writer crashed)".to_string()),
+        (SessionState::Damaged, _) => (BEHIND, "RECORDED (damaged)".to_string()),
     };
     let (dot, _) =
         ui.allocate_exact_size(egui::vec2(10.0, ui.spacing().interact_size.y), egui::Sense::hover());
