@@ -117,7 +117,7 @@ sim presets
 | `--truth` | off | Also publish the ground-truth tracker stream on port 10010. |
 | `--no-legacy-grsim` | off | Do not bind the legacy grSim port 20011. |
 | `--duration` | — | Stop after N seconds (handy for benchmarks and CI). |
-| `--log-level` | `info` | `error`/`warn`/`info`/`debug`/`trace` or an `RUST_LOG`-style filter. `RUST_LOG` wins if set. |
+| `--log-level` | `info` | The least severe lines to print on stderr: `error`, `warn`, `info` or `debug` (`trace` is the same as `debug`). |
 
 `sim presets` writes the full default `SimConfig` as TOML on stdout, with
 every preset name and a one-line description of it in the header comment.
@@ -430,12 +430,7 @@ It now carries five fields the old bindings did not have (centre circle radius, 
 thickness, goal height, ball radius, boundary width at the goal line), so it is 17 bytes
 longer. Left for the follow-up:
 
-- **Third-party crates the rest of the workspace does not use.** `serde`, `rand`,
-  `rand_xoshiro`, `thiserror`, `anyhow`, `tracing`, `clap`, `crossbeam-channel` and
-  `serde_json` are in `[workspace.dependencies]` for the simulator crates only. They go as the
-  code moves to what the stack already has: `#[derive(Config)]`, `base::rng`, plain error
-  enums, `std::sync::mpsc`, the shell's logging and command line. `sim` links into `tyr`
-  through the in-process driver, so its four come first.
+- **Third-party crates the rest of the workspace does not use.** PLACEHOLDER
 - **Its own ids and field.** `sim::Team`, `sim::RobotId` and `sim::FieldGeometry` exist beside
   those of `base`; the adapter converts.
 - **Allocation.** A step allocates: robots live in a map and camera frames in vectors.

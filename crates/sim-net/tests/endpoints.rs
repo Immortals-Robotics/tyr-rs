@@ -14,7 +14,7 @@ use proto::{grsim, sim as wire};
 use sim::field::Division;
 use sim::params::{Realism, SimConfig};
 use sim_net::endpoints::EndpointPorts;
-use sim_net::{Mode, RunOptions, Runner};
+use sim_net::{Log, Mode, RunOptions, Runner};
 
 mod common;
 
@@ -36,6 +36,7 @@ impl Harness {
             vision_addr: format!("127.0.0.1:{vision_port}").parse().unwrap(),
             truth: false,
             max_duration: Some(Duration::from_secs(20)),
+            log: Log::none(),
         };
         let config =
             SimConfig { realism: Realism::none(), initial_robots_per_team: 6, ..SimConfig::default() };

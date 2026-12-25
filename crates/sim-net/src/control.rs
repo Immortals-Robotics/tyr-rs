@@ -117,7 +117,6 @@ fn apply_config(world: &mut World, config: &wire::SimulatorConfig, out: &mut Con
     if let Some(realism) = &config.realism_config {
         let (merged, ignored) = convert::merge_realism(world.config().realism.clone(), realism);
         for type_url in ignored {
-            tracing::warn!(%type_url, "ignoring unknown realism custom message");
             out.errors
                 .push(convert::error("UNSUPPORTED", format!("unknown realism custom message {type_url}")));
         }

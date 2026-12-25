@@ -2,6 +2,7 @@
 //!
 //! See `docs/sim/design.md` §7.
 
+use std::io::Write as _;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,6 +15,7 @@ use sim::field::Division;
 use sim::params::{BallParams, Realism, RobotLimits, SimConfig};
 use sim_net::endpoints::{BLUE_PORT, CONTROL_PORT, EndpointPorts, YELLOW_PORT};
 use sim_net::legacy::LEGACY_COMMAND_PORT;
+use sim_net::log::{Level, Log};
 use sim_net::runner::{Mode, RunOptions, Runner};
 
 /// Headless RoboCup SSL simulator speaking the standard simulation protocol.
@@ -105,17 +107,26 @@ struct RunArgs {
     #[arg(long, value_name = "SECS")]
     duration: Option<f64>,
 
-    /// Log level (`error`, `warn`, `info`, `debug`, `trace`, or an
-    /// `RUST_LOG`-style filter).
-    #[arg(long = "log-level", default_value = "info")]
-    log_level: String,
+    /// The least severe log lines to print on stderr; `trace` is the same as `debug`.
+    #[arg(
+        long = "log-level",
+        value_name = "error|warn|info|debug|trace",
+        default_value = "info",
+        value_parser = parse_level
+    )]
+    log_level: Level,
 }
 
 #[derive(Debug, Args)]
 struct PresetArgs {
-    /// Log level for the presets command.
-    #[arg(long = "log-level", default_value = "warn")]
-    log_level: String,
+    /// Accepted as in `run`, without effect: this command logs nothing.
+    #[arg(
+        long = "log-level",
+        value_name = "error|warn|info|debug|trace",
+        default_value = "warn",
+        value_parser = parse_level
+    )]
+    log_level: Level,
 }
 
 fn main() -> Result<()> {
@@ -126,16 +137,25 @@ fn main() -> Result<()> {
     }
 }
 
-fn init_logging(filter: &str) {
-    use tracing_subscriber::EnvFilter;
-    let env = EnvFilter::try_from_default_env()
-        .or_else(|_| EnvFilter::try_new(filter))
-        .unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(env).with_target(false).try_init();
+fn parse_level(s: &str) -> Result<Level, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "error" => Ok(Level::Error),
+        "warn" => Ok(Level::Warn),
+        "info" => Ok(Level::Info),
+        "debug" | "trace" => Ok(Level::Debug),
+        _ => Err("expected error, warn, info, debug or trace".to_owned()),
+    }
+}
+
+fn write_log(level: Level, text: std::fmt::Arguments<'_>) {
+    // Formatted first, because stderr is not buffered and would get the line in pieces.
+    let line = format!("{level:>5} {text}\n");
+    // When stderr is gone there is nowhere left to say so, and the simulation goes on.
+    let _ = std::io::stderr().lock().write_all(line.as_bytes());
 }
 
 fn run(args: RunArgs) -> Result<()> {
-    init_logging(&args.log_level);
+    let log = Log { least: args.log_level, write: write_log };
 
     let mut config = match &args.config {
         Some(path) => {
@@ -219,17 +239,18 @@ fn run(args: RunArgs) -> Result<()> {
         vision_addr,
         truth: args.truth,
         max_duration: args.duration.map(Duration::from_secs_f64),
+        log,
     };
 
-    tracing::info!(
-        division = ?division,
-        robots = config.initial_robots_per_team,
-        substep_ms = config.substep * 1000.0,
-        seed = config.seed,
-        "starting sim"
-    );
+    log.info(format_args!(
+        "starting sim: division {division:?}, robots {}, substep {} ms, seed {}",
+        config.initial_robots_per_team,
+        config.substep * 1000.0,
+        config.seed,
+    ));
 
-    Runner::run(config, options)
+    Runner::run(config, options)?;
+    Ok(())
 }
 
 /// `(name, one-line description)` for every `--realism` preset.
@@ -280,8 +301,7 @@ fn print_preset_table(title: &str, flag: &str, list: &[(&str, &str)]) {
 }
 
 #[allow(clippy::print_stdout)] // the TOML on stdout is the result of the command
-fn presets(args: PresetArgs) -> Result<()> {
-    init_logging(&args.log_level);
+fn presets(_: PresetArgs) -> Result<()> {
     let text = config::to_text(&SimConfig::default());
     println!("# sim default configuration (`sim presets`)");
     println!("# Save this to a file and pass it with `sim run --config <file>`.");
@@ -416,6 +436,18 @@ mod tests {
         let Command::Run(args) = cli.command else { panic!("expected run") };
         assert_eq!(args.cameras, Some(4));
         assert!(Cli::try_parse_from(["sim", "run", "--cameras", "x"]).is_err());
+    }
+
+    #[test]
+    fn log_level_parsing() {
+        let level = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
+            Ok(Command::Run(args)) => Some(args.log_level),
+            _ => None,
+        };
+        assert_eq!(level(&["sim", "run"]), Some(Level::Info));
+        assert_eq!(level(&["sim", "run", "--log-level", "DEBUG"]), Some(Level::Debug));
+        assert_eq!(level(&["sim", "run", "--log-level", "trace"]), Some(Level::Debug));
+        assert_eq!(level(&["sim", "run", "--log-level", "sim_net=debug"]), None);
     }
 
     #[test]
