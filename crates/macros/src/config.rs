@@ -67,7 +67,7 @@ fn derive_enum(ident: &Ident, data: &DataEnum) -> Result<TokenStream> {
 
 fn derive_struct(ident: &Ident, fields: &[&Field]) -> Result<TokenStream> {
     let (mut defaults, mut checks, mut loads) = (vec![], vec![], vec![]);
-    let (mut saves, mut describes, mut names) = (vec![], vec![], vec![]);
+    let (mut saves, mut holds, mut describes, mut names) = (vec![], vec![], vec![], vec![]);
     for field in fields {
         let id = field.ident.as_ref().expect("the caller passes named fields");
         let ty = &field.ty;
@@ -92,7 +92,7 @@ fn derive_struct(ident: &Ident, fields: &[&Field]) -> Result<TokenStream> {
         let unit = unit.unwrap_or_default();
         let range = option(range);
         let step = option(step);
-        let restart = match restart {
+        let restart_class = match restart {
             None => quote!(Live),
             Some(Restart::Module) => quote!(Module),
             Some(Restart::Process) => quote!(Process),
@@ -100,10 +100,14 @@ fn derive_struct(ident: &Ident, fields: &[&Field]) -> Result<TokenStream> {
         defaults.push(quote!(#id: #default));
         loads.push(quote!(loader.field(item, #name, &mut self.#id, #range);));
         saves.push(quote!((#name, ::config::Config::to_toml(&self.#id))));
+        holds.push(match restart {
+            None => quote!(::config::Config::hold_restart(&mut self.#id, &startup.#id);),
+            Some(_) => quote!(::core::clone::Clone::clone_from(&mut self.#id, &startup.#id);),
+        });
         describes.push(quote! {
             ::config::describe(&self.#id, path, #name, ::config::Meta {
                 doc: #doc, unit: #unit, range: #range, step: #step, user: #user,
-                restart: ::config::Restart::#restart,
+                restart: ::config::Restart::#restart_class,
             }, out);
         });
         names.push(name);
@@ -130,6 +134,9 @@ fn derive_struct(ident: &Ident, fields: &[&Field]) -> Result<TokenStream> {
             }
             fn to_toml(&self) -> ::config::toml::Value {
                 ::config::inline_table([#(#saves),*])
+            }
+            fn hold_restart(&mut self, startup: &Self) {
+                #(#holds)*
             }
             fn describe(&self, path: &str, out: &mut ::std::vec::Vec<::config::Entry>) {
                 #(#describes)*
@@ -193,8 +200,20 @@ impl FieldAttrs {
         let twice = match key.as_str() {
             "default" => self.default.replace(expression(meta.value()?)?).is_some(),
             "unit" => self.unit.replace(meta.value()?.parse::<LitStr>()?.value()).is_some(),
-            "range" => self.range.replace(expression(meta.value()?)?).is_some(),
-            "step" => self.step.replace(expression(meta.value()?)?).is_some(),
+            "range" => {
+                let range = expression(meta.value()?)?;
+                if is_inverted(&range) {
+                    return Err(meta.error("Config: the start of the range is above its end"));
+                }
+                self.range.replace(range).is_some()
+            }
+            "step" => {
+                let step = expression(meta.value()?)?;
+                if literal(step.clone()).is_some_and(|step| step <= 0.0) {
+                    return Err(meta.error("Config: a step has to be above zero"));
+                }
+                self.step.replace(step).is_some()
+            }
             "user" => std::mem::replace(&mut self.user, true),
             "restart" => {
                 let class: LitStr = meta.value()?.parse()?;
@@ -234,7 +253,8 @@ fn option(tokens: Option<TokenStream>) -> TokenStream {
 }
 
 /// The tokens up to the next comma. `syn` without `full` cannot parse every expression, and
-/// need not: rustc does. Only a turbofish can hide a comma outside brackets.
+/// need not: rustc does. A comma between angle brackets is recognised in a turbofish only, so
+/// `<FixedVec<f32, 4>>::new()` has to be written `FixedVec::<f32, 4>::new()`.
 fn expression(input: ParseStream<'_>) -> Result<TokenStream> {
     let mut out = TokenStream::new();
     while !input.is_empty() && !input.peek(Token![,]) {
@@ -247,6 +267,27 @@ fn expression(input: ParseStream<'_>) -> Result<TokenStream> {
         }
     }
     if out.is_empty() { Err(input.error("Config: expected an expression")) } else { Ok(out) }
+}
+
+/// The value of a number literal. Anything else, such as a constant or a `Duration`, is not
+/// known here; a range that rejects its default is then reported when the store opens.
+fn literal(tokens: TokenStream) -> Option<f64> {
+    match syn::parse2(tokens).ok()? {
+        Lit::Int(number) => number.base10_digits().parse().ok(),
+        Lit::Float(number) => number.base10_digits().parse().ok(),
+        _ => None,
+    }
+}
+
+fn is_inverted(range: &TokenStream) -> bool {
+    let tokens: Vec<TokenTree> = range.clone().into_iter().collect();
+    let is = |token: &TokenTree, c| matches!(token, TokenTree::Punct(punct) if punct.as_char() == c);
+    let operator = tokens.windows(3).position(|t| is(&t[0], '.') && is(&t[1], '.') && is(&t[2], '='));
+    let end = |tokens: &[TokenTree]| literal(tokens.iter().cloned().collect());
+    operator.is_some_and(|i| match (end(&tokens[..i]), end(&tokens[i + 3..])) {
+        (Some(lo), Some(hi)) => lo > hi,
+        _ => false,
+    })
 }
 
 /// `#[config(...)]` belongs on fields; anywhere else it would be silently ignored.
@@ -272,7 +313,7 @@ mod tests {
 
     #[test]
     fn bad_input_is_explained() {
-        let cases: [(DeriveInput, &str); 15] = [
+        let cases: [(DeriveInput, &str); 18] = [
             (
                 parse_quote!(
                     struct A {
@@ -346,6 +387,33 @@ mod tests {
                     }
                 ),
                 "expected an expression",
+            ),
+            (
+                parse_quote!(
+                    struct A {
+                        #[config(default = 1.0, range = 2.0..=-1.5)]
+                        x: f32,
+                    }
+                ),
+                "above its end",
+            ),
+            (
+                parse_quote!(
+                    struct A {
+                        #[config(default = 1, step = 0)]
+                        x: i32,
+                    }
+                ),
+                "above zero",
+            ),
+            (
+                parse_quote!(
+                    struct A {
+                        #[config(default = 1.0, step = -0.5)]
+                        x: f32,
+                    }
+                ),
+                "above zero",
             ),
             (
                 parse_quote!(

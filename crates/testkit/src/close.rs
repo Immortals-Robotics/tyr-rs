@@ -1,5 +1,7 @@
 /// Asserts that two floats, both `f32` or both `f64`, differ by at most `tol`. NaN is close
-/// to nothing, and an infinity only to itself. Takes an optional message like `assert!`.
+/// to nothing, and an infinity only to itself. The tolerance is absolute, so choose it for the
+/// size of the values: neighbouring `f32`s near 1e7 are 1 apart. Takes an optional message
+/// like `assert!`.
 ///
 /// ```
 /// testkit::assert_close!(0.1_f32 + 0.2, 0.3, 1e-6);
@@ -13,9 +15,15 @@ macro_rules! assert_close {
     ($a:expr, $b:expr, $tol:expr, $($message:tt)+) => {{
         // The array gives all three one type, so literals take the type of the other side.
         let [a, b, tol] = [$a, $b, $tol];
+        let max_diff = f64::from(tol);
+        assert!(
+            max_diff.is_finite() && max_diff >= 0.0,
+            "the tolerance {} must be finite and not negative: {tol:?}",
+            stringify!($tol),
+        );
         let diff = (f64::from(a) - f64::from(b)).abs();
         // The equality covers infinities, whose difference is NaN.
-        if !(a == b || diff <= f64::from(tol)) {
+        if !(a == b || diff <= max_diff) {
             panic!(
                 "{} is not close to {}: {}\n  left: {a:?}\n right: {b:?}\n  diff: {diff:e}\n   tol: {tol:e}",
                 stringify!($a),
@@ -68,15 +76,21 @@ mod tests {
 
     #[test]
     fn far_values_and_nan_fail() {
-        let failing: [fn(); 8] = [
+        let failing: [fn(); 13] = [
             || assert_close!(1.0_f32, 1.6, 0.5),
             || assert_close!(1.6_f64, 1.0, 0.5),
             || assert_close!(f32::NAN, f32::NAN, 1.0),
-            || assert_close!(f32::NAN, 0.0, f32::INFINITY),
+            || assert_close!(f32::NAN, 0.0, f32::MAX),
             || assert_close!(1.0_f32, 2.0, f32::NAN),
             || assert_close!(f64::INFINITY, f64::NEG_INFINITY, 1.0),
             || assert_close!(f32::MAX, f32::MIN, f32::MAX),
             || assert_slice_close!([1.0_f32], [1.0, 2.0], 1.0),
+            // A tolerance that makes the comparison meaningless.
+            || assert_close!(f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY),
+            || assert_close!(f32::INFINITY, 1.0, f32::INFINITY),
+            || assert_close!(1.0_f32, 2.0, f32::INFINITY),
+            || assert_close!(1.0_f32, 1.0, f32::NAN),
+            || assert_close!(1.0_f32, 1.0, -1.0),
         ];
         for (i, f) in failing.into_iter().enumerate() {
             assert!(catch_unwind(f).is_err(), "case {i} passed");
