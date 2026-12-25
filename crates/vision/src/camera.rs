@@ -156,6 +156,7 @@ impl Camera {
                 let gone = trackers.get(id).is_some_and(|tracker| {
                     time - tracker.last_seen() > cfg.robot.invisible_lifetime
                         || !area.contains(tracker.position_at(time))
+                        || !cfg.roi.contains(tracker.position_at(time), scene.field.robot_radius)
                 });
                 if gone {
                     trackers.remove(id);
@@ -168,7 +169,7 @@ impl Camera {
                 let position = detection.position;
                 // Beyond the walls is a robot on its way to or from the field, in someone's
                 // hands.
-                if cfg.ignored_half.ignores(position) || !area.contains(position) {
+                if !cfg.roi.contains(position, 0.0) || !area.contains(position) {
                     continue;
                 }
                 let reach = scene.field.robot_radius * SAME_ROBOT_RADII;
@@ -199,7 +200,10 @@ impl Camera {
 
     fn track_balls(&mut self, frame: &CameraFrame, scene: &Scene<'_>, cfg: &Config) {
         let time = self.time;
-        self.balls.retain(|tracker| !tracker.is_lost(time, &cfg.ball));
+        self.balls.retain(|tracker| {
+            !tracker.is_lost(time, &cfg.ball)
+                && cfg.roi.contains(tracker.position_at(time), scene.field.robot_radius)
+        });
 
         let mut obstacles = FixedVec::<Obstacle, { 2 * MAX_ROBOTS }>::new();
         let flies_over = scene.ball.is_some_and(|ball| ball.position.z > cfg.ball.collision.max_height);
@@ -217,7 +221,7 @@ impl Camera {
         }
 
         let mut detections = FixedVec::<BallDetection, MAX_BALL_DETECTIONS>::new();
-        for detection in frame.balls.iter().filter(|ball| !cfg.ignored_half.ignores(ball.position)) {
+        for detection in frame.balls.iter().filter(|ball| cfg.roi.contains(ball.position, 0.0)) {
             let pushed = detections.push(*detection);
             debug_assert!(pushed, "no more than the frame holds");
         }
@@ -614,16 +618,44 @@ mod tests {
     }
 
     #[test]
-    fn an_ignored_half_has_no_detections() {
-        let mut world = World::new();
-        world.cfg.ignored_half = crate::IgnoredHalf::Positive;
-        let mut camera = Camera::new(0);
+    fn what_is_outside_the_region_of_interest_is_not_seen() {
         let mut packet = with_ball(with_ball(frame(0), Vec2::new(500.0, 0.0)), Vec2::new(-500.0, 0.0));
-        packet =
-            with_robot(with_robot(packet, BLUE, 1, Vec2::new(1000.0, 0.0)), BLUE, 2, Vec2::new(-1000.0, 0.0));
-        assert!(world.see(&mut camera, &packet));
+        packet = with_robot(packet, BLUE, 1, Vec2::new(1000.0, 0.0));
+        packet = with_robot(packet, BLUE, 2, Vec2::new(-1000.0, 0.0));
+        packet = with_robot(packet, BLUE, 3, Vec2::new(-1000.0, 2000.0));
+        let see = |enabled, area| {
+            let mut world = World::new();
+            world.cfg.roi = crate::RoiCfg { enabled, area };
+            let mut camera = Camera::new(0);
+            assert!(world.see(&mut camera, &packet));
+            let robots = [1, 2, 3].map(|id| camera.robot(BLUE, RobotId::from_index(id)).is_some());
+            (camera.balls(None).trackers.len(), robots)
+        };
+        let corners = [Vec2::new(-3000.0, -1000.0), Vec2::new(0.0, 1000.0)];
+        assert_eq!(see(true, corners), (1, [false, true, false]));
+        assert_eq!(see(true, [corners[1], corners[0]]), (1, [false, true, false]), "in either order");
+        assert_eq!(see(false, corners), (2, [true; 3]), "switched off");
+    }
+
+    #[test]
+    fn what_was_tracked_outside_a_new_region_of_interest_is_dropped_at_once() {
+        let packet = |ms| {
+            let packet = with_ball(with_ball(frame(ms), Vec2::new(500.0, 0.0)), Vec2::new(50.0, 0.0));
+            let packet = with_robot(packet, BLUE, 1, Vec2::new(1000.0, 0.0));
+            with_robot(packet, BLUE, 2, Vec2::new(50.0, 2000.0))
+        };
+        let (mut world, mut camera) = (World::new(), Camera::new(0));
+        for step in 0..5 {
+            assert!(world.see(&mut camera, &packet(step * 10)));
+        }
+        assert_eq!(camera.balls(None).trackers.len(), 2);
+        let area = [Vec2::new(-6000.0, -4500.0), Vec2::new(0.0, 4500.0)];
+        world.cfg.roi = crate::RoiCfg { enabled: true, area };
+        assert!(world.see(&mut camera, &packet(50)));
+        let robot = |camera: &Camera, id| camera.robot(BLUE, RobotId::from_index(id)).is_some();
+        // What stands on the edge does not come and go with the noise: it is carried on for as
+        // long as any robot or ball that is out of sight.
+        assert_eq!((robot(&camera, 1), robot(&camera, 2)), (false, true));
         assert_eq!(camera.balls(None).trackers.len(), 1);
-        assert!(camera.robot(BLUE, RobotId::from_index(1)).is_none());
-        assert!(camera.robot(BLUE, RobotId::from_index(2)).is_some());
     }
 }

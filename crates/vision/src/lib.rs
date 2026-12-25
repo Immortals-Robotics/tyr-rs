@@ -21,6 +21,7 @@ pub mod kick;
 pub mod robot;
 
 use base::field::FieldGeometry;
+use base::geom::Rect;
 use base::msg::raw::{BallHints, CameraCalibration, CameraFrame, Geometry, MAX_CAMERAS};
 use base::msg::{BallModel, BallState, WorldFrame};
 use base::{Duration, FixedVec, RobotId, TeamColor, Timestamp, Vec2, Vec3};
@@ -29,38 +30,43 @@ use record::{Color, draw, log, plot};
 use camera::{Camera, Scene};
 use kick::{KickEvent, KickFit, Kicks, Robots};
 
-/// A half of the field, by the sign of x.
-#[derive(config::Config, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IgnoredHalf {
-    None,
-    Negative,
-    Positive,
-}
-
-impl IgnoredHalf {
-    fn ignores(self, position: Vec2) -> bool {
-        match self {
-            Self::None => false,
-            Self::Negative => position.x < 0.0,
-            Self::Positive => position.x > 0.0,
-        }
-    }
-}
-
 #[derive(config::Config, Clone, Copy, Debug, PartialEq)]
 pub struct Config {
-    /// Detections on this half of the field are dropped, for when two teams test on one
-    /// field with a half each
-    #[config(default = IgnoredHalf::None, user)]
-    pub ignored_half: IgnoredHalf,
     /// A camera that has sent nothing for this long is forgotten with all it tracks
     #[config(default = Duration::from_secs(1), range = Duration::from_millis(50)..=Duration::from_secs(60))]
     pub camera_timeout: Duration,
+    pub roi: RoiCfg,
     pub clock: clock::ClockCfg,
     pub robot: robot::RobotCfg,
     pub ball: ball::BallCfg,
     pub ball_model: BallModelCfg,
     pub kick: kick::KickCfg,
+}
+
+/// The region of interest: the part of the field that is looked at. For when teams share a
+/// field, or a camera sees what it should not. The GUI reads these two by name to show and
+/// place the region.
+#[derive(config::Config, Clone, Copy, Debug, PartialEq)]
+pub struct RoiCfg {
+    /// Ignore every detection outside the region
+    #[config(default = false, user)]
+    pub enabled: bool,
+    /// Two opposite corners of the region
+    #[config(
+        default = [Vec2::new(-6700.0, -5200.0), Vec2::new(6700.0, 5200.0)],
+        unit = "mm",
+        range = -20000.0..=20000.0,
+        user
+    )]
+    pub area: [Vec2; 2],
+}
+
+impl RoiCfg {
+    /// Whether `position` is looked at, or is no further than `margin` from what is.
+    fn contains(&self, position: Vec2, margin: f32) -> bool {
+        let [a, b] = self.area;
+        !self.enabled || Rect::from_corners(a, b).expanded(margin).contains(position)
+    }
 }
 
 /// How the ball moves. Published with every frame, for whoever predicts the ball.
