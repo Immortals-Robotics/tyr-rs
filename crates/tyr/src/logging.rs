@@ -5,28 +5,33 @@
 //! wait for may hang on that. The other threads only put lines into a queue; if it is full,
 //! lines are lost and counted.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
+use base::containers::FixedStr;
 use base::ids::Module;
 use base::time::Duration;
 use record::item::Sites;
-use record::log::{Level, write_lines};
+use record::log::{Level, MAX_LINE, write_lines};
 use record::sink::Context;
 
 use crate::clock::Clock;
 use crate::sync::{Receiver, RecvTimeoutError, Sender, queue};
 
-/// Enough for a burst. Each entry can hold all the lines of one tick.
+/// Lines. Enough for a burst.
 const ROOM: usize = 1024;
 
-/// Clone one for every thread.
+/// One line without its end, cut to fit. `record`'s longest text and what stands before it have
+/// room. It has a fixed size so that logging is a copy and allocates nothing.
+type Line = FixedStr<{ MAX_LINE + 200 }>;
+
+/// Clone one for every thread. Logging never waits and does not allocate.
 #[derive(Clone)]
 pub struct Log {
-    lines: Sender<Vec<u8>>,
+    lines: Sender<Line>,
     clock: Clock,
     least: Level,
 }
@@ -45,20 +50,47 @@ impl Log {
     /// In the form that `write_lines` gives to a module's lines.
     fn line(&self, level: Level, name: &str, text: fmt::Arguments<'_>) {
         if level <= self.least {
-            self.lines.push(format!("{} {name} {} {text}\n", self.clock.now(), Module::Shell).into_bytes());
+            let mut line = Line::new();
+            // Writing to a `FixedStr` cannot fail.
+            let _ = write!(line, "{} {name} {} {text}", self.clock.now(), Module::Shell);
+            self.lines.push(line);
         }
     }
 
-    /// Copies the log lines among the debug bytes of one tick. `sites` is the table of the
-    /// thread that emitted them, with the tick's new sites already added. Allocates only if
-    /// there are any lines.
-    pub fn mirror(&self, debug: &[u8], sites: &Sites, module: Module, ctx: &Context) {
-        let mut lines = Vec::new();
-        // Writing to a vector cannot fail.
-        let _ = write_lines(&mut lines, debug, sites, module.name(), ctx, self.least);
-        if !lines.is_empty() {
-            self.lines.push(lines);
+    /// Copies the log lines among the debug bytes of one tick to the terminal. `sites` is the
+    /// table of the thread that emitted them, with the tick's new sites already added.
+    ///
+    /// It decodes everything the tick emitted, so it belongs on the recorder's or the
+    /// housekeeping thread, and not on the one that ticks.
+    pub fn module_lines(&self, debug: &[u8], sites: &Sites, module: Module, ctx: &Context) {
+        let mut out = Lines { queue: &self.lines, line: Line::new() };
+        // Nor can writing to a queue.
+        let _ = write_lines(&mut out, debug, sites, module.name(), ctx, self.least);
+    }
+}
+
+/// Puts each line written to it into the queue.
+struct Lines<'a> {
+    queue: &'a Sender<Line>,
+    line: Line,
+}
+
+impl Write for Lines<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let (part, end) = match bytes.iter().position(|&byte| byte == b'\n') {
+            Some(end) => (&bytes[..end], true),
+            None => (bytes, false),
+        };
+        // `write!` hands over whole `str`s, and a line break never splits a character.
+        let _ = self.line.push_str(str::from_utf8(part).unwrap_or("?"));
+        if end {
+            self.queue.push(std::mem::take(&mut self.line));
         }
+        Ok(part.len() + usize::from(end))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -84,7 +116,7 @@ pub fn start_to(clock: Clock, least: Level, out: impl Write + Send + 'static) ->
     Ok((Log { lines, clock, least }, Printer { thread, stop }))
 }
 
-fn print(queue: &Receiver<Vec<u8>>, stop: &AtomicBool, mut out: impl Write) {
+fn print(queue: &Receiver<Line>, stop: &AtomicBool, mut out: impl Write) {
     let mut reported = 0;
     loop {
         // Read before the queue, so that what was logged before the stop is still written.
@@ -92,7 +124,7 @@ fn print(queue: &Receiver<Vec<u8>>, stop: &AtomicBool, mut out: impl Write) {
         let wait = if stopping { Duration::ZERO } else { Duration::from_millis(100) };
         // Errors are ignored: a terminal that is gone must not end the stack.
         match queue.pop(wait) {
-            Ok(lines) => _ = out.write_all(&lines),
+            Ok(line) => _ = writeln!(out, "{line}"),
             Err(RecvTimeoutError::Timeout) if !stopping => {}
             Err(_) => break,
         }
@@ -173,27 +205,43 @@ mod tests {
     }
 
     #[test]
-    fn module_lines_are_mirrored() {
+    fn module_lines_are_copied() {
         let page = Page::default();
         let (log, printer) = start_to(Clock::start(), Level::Info, page.clone()).unwrap();
         let time = Timestamp::from_nanos(12_500_000_000);
         let ctx = Context { module: 4, team: Some(TeamColor::Blue), tick: 7, time, mirror: false };
         let mut buffer = Buffer::new(4096);
         let mut sites = Sites::default();
-        log.mirror(buffer.as_bytes(), &sites, Module::Soccer, &ctx);
+        log.module_lines(buffer.as_bytes(), &sites, Module::Soccer, &ctx);
         {
             let _sink = record::sink::install(&mut buffer, ctx);
             record::log::info!("role {} unfilled", 3);
+            record::log::debug!("off");
+            record::log::warn!("{}", "é".repeat(MAX_LINE));
         }
         sites.add(buffer.sites());
-        log.mirror(buffer.as_bytes(), &sites, Module::Soccer, &ctx);
+        log.module_lines(buffer.as_bytes(), &sites, Module::Soccer, &ctx);
         printer.finish();
         let text = page.text();
         assert!(
-            text.starts_with("12.500000s INFO soccer blue ") && text.ends_with(": role 3 unfilled\n"),
+            text.starts_with("12.500000s INFO soccer blue ") && text.contains(": role 3 unfilled\n"),
             "{text}"
         );
-        assert_eq!(text.lines().count(), 1);
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.ends_with("éé…\n"), "the longest line has room: {text}");
+    }
+
+    #[test]
+    fn a_line_that_is_too_long_is_cut() {
+        let page = Page::default();
+        let (log, printer) = start_to(Clock::start(), Level::Info, page.clone()).unwrap();
+        log.info(format_args!("{}", "é".repeat(Line::CAPACITY)));
+        log.info(format_args!("next"));
+        printer.finish();
+        let text = page.text();
+        let lengths: Vec<_> = text.lines().map(str::len).collect();
+        assert!(lengths[0] > Line::CAPACITY - 2 && lengths[0] <= Line::CAPACITY, "{lengths:?}");
+        assert!(text.ends_with(" INFO shell next\n"));
     }
 
     #[test]

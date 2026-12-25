@@ -1,14 +1,18 @@
-//! What a real-time thread does in the shell on every tick must not allocate.
+//! What a real-time thread does in the shell on every tick must not allocate, nor may logging.
 
 use base::RobotId;
-use base::ids::TeamColor;
+use base::ids::{Module, TeamColor};
 use base::msg::{Commands, Manual, ManualOrder, WorldFrame};
 use base::time::{Duration, Timestamp};
+use record::buffer::Buffer;
+use record::item::Sites;
+use record::log::Level;
+use record::sink::Context;
 use tyr::safety::{AiTick, SharedLatch, Sources, arbitrate, check_at_link};
 use tyr::shell_cfg::SafetyCfg;
 use tyr::sync::{Slot, queue};
 use tyr::ticker::Ticker;
-use tyr::{clock::Clock, guard};
+use tyr::{clock::Clock, guard, logging};
 
 #[global_allocator]
 static ALLOC: testkit::CountingAlloc = testkit::CountingAlloc;
@@ -47,4 +51,26 @@ fn a_tick_of_the_shell_does_not_allocate() {
         }
     });
     assert!(world.time > Timestamp::ZERO);
+}
+
+#[test]
+fn logging_does_not_allocate() {
+    let (log, printer) = logging::start_to(Clock::start(), Level::Info, std::io::sink()).unwrap();
+    let ctx = Context { module: 4, team: None, tick: 1, time: Timestamp::ZERO, mirror: false };
+    let mut buffer = Buffer::new(4096);
+    {
+        let _sink = record::sink::install(&mut buffer, ctx);
+        record::log::warn!("role {} unfilled", 3);
+        record::log::info!("role {} filled", 4);
+    }
+    let mut sites = Sites::default();
+    sites.add(buffer.sites());
+
+    testkit::assert_no_alloc(|| {
+        for i in 0..100 {
+            log.warn(format_args!("tick {i} overran"));
+            log.module_lines(buffer.as_bytes(), &sites, Module::Soccer, &ctx);
+        }
+    });
+    printer.finish();
 }
