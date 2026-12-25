@@ -43,28 +43,28 @@ impl Echo {
 
 /// The entries that are being edited, by path. Times are in seconds of any one clock.
 #[derive(Debug, Default)]
-pub(super) struct Echoes(Vec<Echo>);
+pub(in crate::panes) struct Echoes(Vec<Echo>);
 
 /// The TOML text to send for a path.
-pub(super) type Send = (String, String);
+pub(in crate::panes) type Send = (String, String);
 
 impl Echoes {
     /// The value to show in place of the recorded one.
-    pub(super) fn value(&self, path: &str) -> Option<&Toml> {
+    pub(in crate::panes) fn value(&self, path: &str) -> Option<&Toml> {
         self.0.iter().find(|echo| echo.path == path).map(|echo| &echo.value)
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(in crate::panes) fn len(&self) -> usize {
         self.0.len()
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(in crate::panes) fn clear(&mut self) {
         self.0.clear();
     }
 
     /// Takes in what a widget did in this frame: the value it changed to, and whether it is
     /// held. Not to be called for a widget that is neither.
-    pub(super) fn edit(&mut self, path: &str, changed: Option<Toml>, held: bool, now: f64) {
+    pub(in crate::panes) fn edit(&mut self, path: &str, changed: Option<Toml>, held: bool, now: f64) {
         let at = self.0.iter().position(|echo| echo.path == path);
         let echo = match (at, changed) {
             (Some(at), None) => &mut self.0[at],
@@ -94,7 +94,7 @@ impl Echoes {
 
     /// Ends the frame, after every widget had its say. A drag whose widget said nothing is
     /// over. Returns what is to be sent.
-    pub(super) fn end_frame<'a>(
+    pub(in crate::panes) fn end_frame<'a>(
         &mut self,
         now: f64,
         recorded: impl Fn(&str) -> Option<&'a Toml>,
@@ -116,7 +116,7 @@ impl Echoes {
     }
 
     /// In how many seconds the next frame is needed though nothing else happens.
-    pub(super) fn next_frame(&self, now: f64) -> Option<f64> {
+    pub(in crate::panes) fn next_frame(&self, now: f64) -> Option<f64> {
         let wait = |echo: &Echo| if echo.held { PERIOD } else { (echo.ended + WAIT - now).max(0.0) };
         self.0.iter().map(wait).reduce(f64::min)
     }

@@ -192,6 +192,20 @@ tool, config edits and call-site switches.
   and its release are two buttons at two places. Command state is per robot, and robots of
   one team are held at a time.
 
+### The region that vision looks at is placed on the field
+- Kind: design
+- TyrSharp: `Vision/Vision.cs:17`
+- What C# does: a value in the config window ignores one half of the field, and the field does
+  not show it.
+- What Rust does: the ROI button of the field pane opens the controls of `vision.roi`. While it
+  is in force the rest of the field is dimmed, the button has its colour and a line says so,
+  also in a recording and with the controls closed. It is dragged by its sides, corners and
+  middle, only while the controls are open, so that moving the view cannot move it. A drag is
+  sent where it ends and not on the way, where a side can pass over robots. It is a config
+  value like any other, saved from the config pane. Esc stays the emergency stop during a
+  drag.
+- `panes::field::grab` does the dragging and knows nothing of regions.
+
 ### Controls act on what is shown only when that is now
 - Kind: design
 - What C# does: config edits, manual control and the bench act on the live stack while the

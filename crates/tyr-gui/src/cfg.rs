@@ -408,7 +408,7 @@ mod tests {
         let mut recorded = Recorded::default();
         assert!(!recorded.update(reader, 1, at(1.0)));
         assert_eq!(recorded.problems().count(), 0, "{:?}", recorded.problems().collect::<Vec<_>>());
-        assert_eq!(recorded.entries.len(), 14);
+        assert_eq!(recorded.entries.len(), 16);
         assert!(recorded.values.iter().all(Option::is_some));
 
         let notch = recorded.find("soccer.goalie.box_notch").unwrap();
@@ -426,7 +426,7 @@ mod tests {
         assert_eq!(value(&recorded, "soccer.kick.calibration"), "{ 3 = 1.05 }", "a table of its own");
         assert_eq!(value(&recorded, "soccer.goalie.box_notch"), "600.0");
         assert_eq!(recorded.version, Some(1));
-        let modified: Vec<_> = (0..14)
+        let modified: Vec<_> = (0..16)
             .filter(|index| recorded.is_modified(*index))
             .map(|index| recorded.entries[index].path.as_str())
             .collect();
