@@ -88,6 +88,8 @@ impl RobotCommand {
         ]
     }
 
+    /// Sends every finite number as given, however large. The limits on `shoot` and `chip` live in
+    /// `io::convert`, for both links.
     pub fn encode(&self, out: &mut [u8]) -> usize {
         let mut command = *self;
         if command.numbers().iter().any(|v| !v.is_finite()) {

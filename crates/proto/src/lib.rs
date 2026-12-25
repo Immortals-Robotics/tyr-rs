@@ -7,7 +7,10 @@
 //!
 //! Receive packets with [`vision::decode`], [`referee::decode`] and [`sim::decode_feedback`], not
 //! with `prost::Message::decode`: prost reads a missing required field as its default, so an empty
-//! packet would be a valid referee message with the command HALT.
+//! packet would be a valid referee message with the command HALT. The [`tracker`] types, the
+//! [`grsim`] status and the other simulator replies ([`sim::SimulatorResponse`],
+//! [`sim::SimulationSyncResponse`]) are send-only or unused for now and have no such decoder: add one
+//! before receiving them.
 //!
 //! Everything here is in wire units. Conversion belongs to `io`.
 
