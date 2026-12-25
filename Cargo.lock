@@ -487,6 +487,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "referee"
+version = "0.1.0"
+dependencies = [
+ "base",
+ "config",
+ "io",
+ "proto",
+ "record",
+ "testkit",
+]
+
+[[package]]
 name = "regex"
 version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -549,10 +561,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "sim"
+version = "0.1.0"
+dependencies = [
+ "base",
+ "config",
+ "glam",
+ "testkit",
+]
+
+[[package]]
+name = "sim-cli"
+version = "0.1.0"
+dependencies = [
+ "config",
+ "sim",
+ "sim-net",
+]
+
+[[package]]
+name = "sim-logtool"
+version = "0.1.0"
+dependencies = [
+ "io",
+ "proto",
+]
+
+[[package]]
+name = "sim-net"
+version = "0.1.0"
+dependencies = [
+ "base",
+ "io",
+ "prost",
+ "prost-types",
+ "proto",
+ "sim",
+ "testkit",
+]
+
+[[package]]
 name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
+name = "soccer"
+version = "0.1.0"
+dependencies = [
+ "base",
+ "config",
+ "jobs",
+ "nav",
+ "record",
+ "testkit",
+]
 
 [[package]]
 name = "socket2"
