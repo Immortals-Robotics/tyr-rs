@@ -3,14 +3,13 @@
 //! The league types come from the `.proto` files in `proto/` (see `proto/SOURCES.md`). The
 //! generated code is committed; `tests/drift.rs` checks it and says how to rewrite it. The files
 //! declare no package, so each goes to the module below that fits it, and names lose their `SSL_`
-//! and `grSim_` prefixes: `SSL_DetectionFrame` is [`vision::DetectionFrame`].
+//! prefix: `SSL_DetectionFrame` is [`vision::DetectionFrame`].
 //!
 //! Receive packets with [`vision::decode`], [`referee::decode`] and [`sim::decode_feedback`], not
 //! with `prost::Message::decode`: prost reads a missing required field as its default, so an empty
-//! packet would be a valid referee message with the command HALT. The [`tracker`] types, the
-//! [`grsim`] status and the other simulator replies ([`sim::SimulatorResponse`],
-//! [`sim::SimulationSyncResponse`]) are send-only or unused for now and have no such decoder: add one
-//! before receiving them.
+//! packet would be a valid referee message with the command HALT. The [`tracker`] types and
+//! the other simulator replies ([`sim::SimulatorResponse`], [`sim::SimulationSyncResponse`]) are
+//! unused for now and have no such decoder: add one before receiving them.
 //!
 //! Everything here is in wire units. Conversion belongs to `io`.
 
@@ -23,14 +22,13 @@ pub mod sim;
 pub mod vision;
 mod wire;
 
-pub use generated::{common, grsim, tracker};
+pub use generated::{common, tracker};
 
 #[path = "gen"]
 #[rustfmt::skip]
 #[allow(clippy::all, unreachable_pub)]
 mod generated {
     pub mod common;
-    pub mod grsim;
     pub mod referee;
     pub mod sim;
     pub mod tracker;
