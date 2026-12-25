@@ -21,6 +21,9 @@ jobs = { path = "crates/jobs" }
 testkit = { path = "crates/testkit" }
 io = { path = "crates/io" }
 nav = { path = "crates/nav" }
+vision = { path = "crates/vision" }
+referee = { path = "crates/referee" }
+soccer = { path = "crates/soccer" }
 sim = { path = "crates/sim" }
 sim-net = { path = "crates/sim-net" }
 

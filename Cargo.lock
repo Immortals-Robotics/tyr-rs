@@ -2765,6 +2765,8 @@ dependencies = [
  "proto",
  "record",
  "referee",
+ "sim",
+ "sim-net",
  "soccer",
  "testkit",
  "vision",
