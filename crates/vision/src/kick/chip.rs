@@ -31,9 +31,9 @@ pub struct ChipCfg {
     /// Detections needed for the first fit
     #[config(default = 8, range = 4..=50)]
     pub min_records: u32,
-    /// The estimator is dropped after more failed fits than this
-    #[config(default = 12, range = 0..=1000)]
-    pub max_failures: u32,
+    /// The estimator is dropped when no fit has worked for this long
+    #[config(default = Duration::from_millis(150), range = Duration::ZERO..=Duration::from_secs(10))]
+    pub max_time_failing: Duration,
     /// The estimator is dropped when the detections are further than this from the fit, on
     /// average over all of them or over the newest ten
     #[config(default = 100.0, unit = "mm", range = 1.0..=1000.0)]
@@ -74,7 +74,8 @@ pub struct ChipEstimator {
     fit: Option<KickFit>,
     /// Like the error of the fit, over the newest detections.
     latest_error: f64,
-    failures: u32,
+    /// Since when every fit has failed.
+    failing_since: Option<Timestamp>,
 }
 
 #[derive(base::Record, Clone, Copy, Debug, Default, PartialEq)]
@@ -138,9 +139,10 @@ impl ChipEstimator {
             }
         };
         let Some(fit) = &self.fit else {
-            self.failures += 1;
+            self.failing_since.get_or_insert(ball.captured);
             return;
         };
+        self.failing_since = None;
         self.latest_error =
             mean_error(&fit.kick, fit.time, &samples[samples.len().saturating_sub(10)..], ctx.model);
     }
@@ -157,8 +159,8 @@ impl ChipEstimator {
         if age < MIN_AGE {
             return false;
         }
-        if self.failures > ctx.cfg.chip.max_failures {
-            return true;
+        if let Some(since) = self.failing_since {
+            return ctx.time - since > ctx.cfg.chip.max_time_failing;
         }
         let Some(fit) = &self.fit else {
             return age > MAX_AGE_WITHOUT_FIT;
@@ -541,7 +543,7 @@ mod tests {
             let end = scene.landing() + Duration::from_millis(200);
             let estimator = scene.run(&scene.balls(end, &mut rng, 0.0));
             let fit = estimator.fit().unwrap();
-            assert_eq!((fit.solver, estimator.failures), (Solver::ChipBounces, 0));
+            assert_eq!((fit.solver, estimator.failing_since), (Solver::ChipBounces, None));
             assert!(scene.miss(fit, end) < 15.0 && fit.error < 5.0, "{fit:?} {:?}", scene.truth);
         });
     }
@@ -633,7 +635,7 @@ mod tests {
         assert!(estimator.fit().unwrap().error < 0.5);
         assert!(estimator.records.as_slice().iter().all(|ball| ball.camera == 1));
         let blind = scene.run(&seen_by(2));
-        assert_eq!((blind.fit(), blind.failures), (None, 0));
+        assert_eq!((blind.fit(), blind.failing_since), (None, None));
     }
 
     #[test]
@@ -642,7 +644,7 @@ mod tests {
         // Steeper than 60°.
         let steep = scene.run(&scene.balls(T0 + Duration::from_millis(400), &mut Rng::new(1), 0.0));
         assert_eq!(steep.fit(), None);
-        assert!(steep.failures > 0);
+        assert!(steep.failing_since.is_some());
         // Standing still, going back, nonsense.
         let mut balls = scene.balls(T0 + Duration::from_millis(400), &mut Rng::new(1), 0.0);
         for motion in [
@@ -696,10 +698,15 @@ mod tests {
         assert!(taken.is_done(&no_robots(), &scene.ctx(end)));
 
         scene.cfg.chip.max_error = 100.0;
-        let mut failed = good;
-        failed.failures = scene.cfg.chip.max_failures;
+        // One fit that fails does not end a kick, however old it is. TyrSharp counts the
+        // failures of the whole kick, and after a second drops it at the first one.
+        let mut failed = ChipEstimator { fit: None, failing_since: Some(end), ..good };
+        let late = T0 + Duration::from_secs(2);
+        assert!(!ChipEstimator { failing_since: Some(late), ..failed }.is_done(&no_robots(), &scene.ctx(late)));
+        let patience = scene.cfg.chip.max_time_failing;
+        failed.failing_since = Some(end - patience);
         assert!(!failed.is_done(&no_robots(), &scene.ctx(end)));
-        failed.failures += 1;
+        failed.failing_since = Some(end - patience - Duration::from_millis(1));
         assert!(failed.is_done(&no_robots(), &scene.ctx(end)));
         assert!(!failed.is_done(&no_robots(), &scene.ctx(T0 + Duration::from_millis(90))), "too early");
     }
