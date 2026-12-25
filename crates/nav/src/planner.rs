@@ -10,9 +10,9 @@
 //! it is working on and drops it once it can no longer win. The answer is the same to the
 //! last bit as without the bounds, which the tests check against [`plan_unpruned`].
 
-use base::math::TAU;
+use base::math::{PI, TAU, sin_cos};
 use base::rng::Rng;
-use base::{Angle, Duration, Record, Vec2};
+use base::{Duration, Record, Vec2};
 use config::Config;
 
 use crate::map::{Map, Mask};
@@ -117,55 +117,48 @@ pub struct Plan {
     pub stats: Stats,
 }
 
-/// Where a robot at `start`, last commanded `velocity`, drives now to get to `target`.
-pub fn plan(
-    map: &Map,
-    memory: &mut Memory,
-    start: Vec2,
-    velocity: Vec2,
-    target: Vec2,
-    profile: Profile,
-    cfg: &PlannerCfg,
-) -> Plan {
-    plan_with(map, memory, start, velocity, target, profile, cfg, best_detour)
+/// One question to the planner: a robot at `start`, last commanded `velocity`, wants to get
+/// to `target`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Query {
+    pub start: Vec2,
+    pub velocity: Vec2,
+    pub target: Vec2,
+    pub profile: Profile,
+    /// The true radius of the robot. The map's margin is this grown with the robot's speed.
+    pub robot_radius: f32,
+}
+
+/// Where the robot drives now.
+pub fn plan(map: &Map, memory: &mut Memory, query: &Query, cfg: &PlannerCfg) -> Plan {
+    plan_with(map, memory, query, cfg, best_detour)
 }
 
 /// [`plan`] with every detour worked out in full, in TyrSharp's order. The same answer for
 /// much more work: the reference for the tests and the benchmark.
 #[doc(hidden)]
-pub fn plan_unpruned(
-    map: &Map,
-    memory: &mut Memory,
-    start: Vec2,
-    velocity: Vec2,
-    target: Vec2,
-    profile: Profile,
-    cfg: &PlannerCfg,
-) -> Plan {
-    plan_with(map, memory, start, velocity, target, profile, cfg, best_detour_unpruned)
+pub fn plan_unpruned(map: &Map, memory: &mut Memory, query: &Query, cfg: &PlannerCfg) -> Plan {
+    plan_with(map, memory, query, cfg, best_detour_unpruned)
 }
 
 /// A point to go round by and the way through it.
 type Detour = (Vec2, Chained);
 
-#[allow(clippy::too_many_arguments)]
 fn plan_with(
     map: &Map,
     memory: &mut Memory,
-    start: Vec2,
-    velocity: Vec2,
-    mut target: Vec2,
-    profile: Profile,
+    query: &Query,
     cfg: &PlannerCfg,
     choose: impl FnOnce(&Search<'_>, &Candidates, &mut Stats) -> Option<Detour>,
 ) -> Plan {
+    let Query { start, velocity, mut target, profile, robot_radius } = *query;
     let mut mask = Mask::All;
     if map.blocked(start, 0.0, Mask::All) {
         // Get out first. The rules do not count on the way out of an area they close.
-        target = nearest_free(map, memory, start, cfg.escape_margin, &cfg.nearest_free);
+        target = nearest_free(map, memory, start, cfg.escape_margin, robot_radius, &cfg.nearest_free);
         mask = Mask::Physical;
     } else if map.blocked(target, 0.0, Mask::All) {
-        target = nearest_free(map, memory, target, 0.0, &cfg.nearest_free);
+        target = nearest_free(map, memory, target, 0.0, robot_radius, &cfg.nearest_free);
     }
 
     let search = Search {
@@ -196,7 +189,14 @@ fn plan_with(
 
 /// The free point closest to `point` that a coarse search finds, at least `margin` from
 /// every obstacle. Without one it is `point` itself.
-fn nearest_free(map: &Map, memory: &mut Memory, point: Vec2, margin: f32, cfg: &NearestFreeCfg) -> Vec2 {
+fn nearest_free(
+    map: &Map,
+    memory: &mut Memory,
+    point: Vec2,
+    margin: f32,
+    robot_radius: f32,
+    cfg: &NearestFreeCfg,
+) -> Vec2 {
     let area = map.area();
     let point = area.nearest_inside(point);
     if !map.blocked(point, 0.0, Mask::All) {
@@ -221,15 +221,17 @@ fn nearest_free(map: &Map, memory: &mut Memory, point: Vec2, margin: f32, cfg: &
 
     let accept_d2 = cfg.accept_distance * cfg.accept_distance;
     // Not below a millimetre, with which the rings would not end.
-    let spacing = cfg.ring_spacing.max(margin + map.margin()).max(1.0);
-    let max_radius = area.max.length() * 2.0;
+    let spacing = cfg.ring_spacing.max(margin + robot_radius).max(1.0);
+    // Rings larger than the field is long find little. The random points are for what is
+    // further away.
+    let max_radius = area.max.max_element() + robot_radius;
     let mut radius = spacing;
     'rings: while radius <= max_radius && radius * radius < min_d2 {
         let samples = ((TAU * radius / spacing).ceil() as u32).max(8);
         let angle_offset = memory.rng.range(0.0, TAU);
         for i in 0..samples {
-            let angle = Angle::from_rad(angle_offset + i as f32 * TAU / samples as f32);
-            let candidate = area.nearest_inside(point + angle.to_vec() * radius);
+            let direction = unit(angle_offset + i as f32 * TAU / samples as f32);
+            let candidate = area.nearest_inside(point + direction * radius);
             if try_point(candidate, &mut min_d2) && min_d2 <= accept_d2 {
                 break 'rings;
             }
@@ -248,6 +250,17 @@ fn nearest_free(map: &Map, memory: &mut Memory, point: Vec2, margin: f32, cfg: &
     }
     memory.nearest_free = Some(result);
     result
+}
+
+/// The unit vector at `angle`, radians, which may be more than a turn.
+///
+/// Not through [`base::Angle`], which wraps the angle first: that moves the last bits, and
+/// points of one ring are as far from its centre as each other but for those bits, so they
+/// decide which one is the nearest. The reference data from TyrSharp is matched with this.
+#[inline]
+fn unit(angle: f32) -> Vec2 {
+    let (sin, cos) = sin_cos(angle);
+    Vec2::new(cos, sin)
 }
 
 /// The points to go round by.
@@ -281,9 +294,9 @@ impl Candidates {
             let radius = cfg.min_radius + cfg.ring_step * ring as f32 + radius_offset;
             let angle_offset = rng.range(0.0, angle_step);
             for i in 0..per_ring {
-                let angle = Angle::from_deg(i as f32 * angle_step + angle_offset);
+                let direction = unit((i as f32 * angle_step + angle_offset) * PI / 180.0);
                 points[ring * per_ring + i] =
-                    Candidate { point: start + angle.to_vec() * radius, offset: rng.range(0.0, chain_step) };
+                    Candidate { point: start + direction * radius, offset: rng.range(0.0, chain_step) };
             }
         }
         let last = memory.waypoint.map(|point| Candidate { point, offset: rng.range(0.0, chain_step) });
@@ -667,8 +680,12 @@ mod tests {
         bytes
     }
 
+    fn query(start: Vec2, velocity: Vec2, target: Vec2, profile: Profile) -> Query {
+        Query { start, velocity, target, profile, robot_radius: ROBOT }
+    }
+
     fn rest_to_rest(map: &Map, memory: &mut Memory, start: Vec2, target: Vec2) -> Plan {
-        plan(map, memory, start, Vec2::ZERO, target, NORMAL, &cfg())
+        plan(map, memory, &query(start, Vec2::ZERO, target, NORMAL), &cfg())
     }
 
     #[test]
@@ -753,7 +770,7 @@ mod tests {
             let mut cfg = cfg();
             cfg.nearest_free.accept_distance = 1000.0;
             cfg.nearest_free.ring_spacing = 1000.0;
-            let round = super::plan(&map, &mut memory, start, Vec2::ZERO, Vec2::ZERO, NORMAL, &cfg);
+            let round = super::plan(&map, &mut memory, &query(start, Vec2::ZERO, Vec2::ZERO, NORMAL), &cfg);
             let detour = round.detour.expect("the robot is in the way");
             assert_eq!(map.first_collision(&detour, 3.0, Mask::Physical), None);
             assert!(map.first_collision(&detour, 3.0, Mask::All).is_some());
@@ -892,11 +909,11 @@ mod tests {
 
         fn run(&mut self, plan: PlanFn) -> Plan {
             let Self { map, memory, start, velocity, target, profile, cfg } = self;
-            plan(map, memory, *start, *velocity, *target, *profile, cfg)
+            plan(map, memory, &query(*start, *velocity, *target, *profile), cfg)
         }
     }
 
-    type PlanFn = fn(&Map, &mut Memory, Vec2, Vec2, Vec2, Profile, &PlannerCfg) -> Plan;
+    type PlanFn = fn(&Map, &mut Memory, &Query, &PlannerCfg) -> Plan;
 
     /// The proof that dropping detours early does not change the answer.
     #[test]
@@ -993,7 +1010,7 @@ mod tests {
             let (mut pos, mut vel) = (start, Vec2::ZERO);
             let (mut closest, mut arrived) = (f32::MAX, None);
             for tick in 0..1000 {
-                let plan = plan(&map, &mut memory, pos, vel, target, NORMAL, &cfg());
+                let plan = plan(&map, &mut memory, &query(pos, vel, target, NORMAL), &cfg());
                 vel = bang_bang(pos, vel, plan.waypoint, NORMAL).vel(DT);
                 let next = pos + vel * DT;
                 for &robot in &robots {

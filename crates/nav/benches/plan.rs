@@ -10,7 +10,7 @@ use base::geom::{Circle, Rect};
 use base::math::TAU;
 use base::rng::Rng;
 use nav::map::{Kind, Map, Shape, TraceCfg};
-use nav::planner::{Memory, Plan, PlannerCfg, Stats, plan, plan_unpruned};
+use nav::planner::{Memory, Plan, PlannerCfg, Query, Stats, plan, plan_unpruned};
 use nav::traj::Profile;
 
 const ROBOT: f32 = 90.0;
@@ -88,7 +88,7 @@ fn scenes() -> [Scene; 7] {
     ]
 }
 
-type PlanFn = fn(&Map, &mut Memory, Vec2, Vec2, Vec2, Profile, &PlannerCfg) -> Plan;
+type PlanFn = fn(&Map, &mut Memory, &Query, &PlannerCfg) -> Plan;
 
 fn run(scene: &Scene, warm: bool, how: &str, plan: PlanFn) {
     let cfg = PlannerCfg::default();
@@ -97,7 +97,14 @@ fn run(scene: &Scene, warm: bool, how: &str, plan: PlanFn) {
         if !warm {
             *memory = Memory::new(memory.rng);
         }
-        plan(&scene.map, memory, scene.start, scene.velocity, scene.target, PROFILE, &cfg)
+        let query = Query {
+            start: scene.start,
+            velocity: scene.velocity,
+            target: scene.target,
+            profile: PROFILE,
+            robot_radius: ROBOT,
+        };
+        plan(&scene.map, memory, &query, &cfg)
     };
 
     let mut memory = new_memory();

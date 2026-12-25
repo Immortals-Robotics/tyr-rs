@@ -289,8 +289,14 @@ fn drive(
         profile.speed = profile.speed.min(cfg.slow_speed);
     }
 
-    let plan =
-        planner::plan(&map, &mut nav.memory, position, nav.motion, order.target, profile, &cfg.planner);
+    let query = planner::Query {
+        start: position,
+        velocity: nav.motion,
+        target: order.target,
+        profile,
+        robot_radius: input.world.field.robot_radius,
+    };
+    let plan = planner::plan(&map, &mut nav.memory, &query, &cfg.planner);
     let waypoint = map.area().nearest_inside(plan.waypoint);
     let mut trajectory = bang_bang(position, nav.motion, waypoint, profile);
 
