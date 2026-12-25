@@ -96,6 +96,7 @@ fn commands() -> Commands {
         let flat = id.index() % 2 == 0;
         let command = RobotCommand {
             halt: false,
+            discharge: false,
             velocity: Vec2::new(1000.0, -500.0),
             angle: Angle::from_deg(30.0),
             target_angle: Angle::from_deg(60.0),
