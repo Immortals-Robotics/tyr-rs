@@ -112,10 +112,7 @@ fn ownership(
         let take = off.or(other.as_deref()).or(elsewhere.as_deref());
         let hint = "Take it from the AI. It stands still until it gets an order.";
         if button(ui, held.is_some() && !on_bench, "Hold", HAND, hint, take) && (held.is_none() || on_bench) {
-            let seen = state.world.iter().flat_map(|world| &world.robots);
-            let pose = seen.into_iter().find(|at| (at.team, at.id) == robot);
-            let pose = pose.map(|at| (at.position, at.angle));
-            state.hands.hold(cx.stack.held, robot, pose);
+            state.hands.hold(cx.stack.held, robot, super::pose(state.world.as_ref(), robot));
         }
         let hint = "Command it directly, without the AI and without vision. It starts halted.";
         if button(ui, on_bench, "Bench", BENCH, hint, take) && !on_bench {

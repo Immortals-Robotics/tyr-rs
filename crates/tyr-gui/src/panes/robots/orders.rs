@@ -395,18 +395,20 @@ impl Hands {
     /// Takes robots that the stack has as held by somebody else, each as `on_bench` says:
     /// on the bench and halted, or standing still. A robot of another team than the ones
     /// held here is left, since taking it would give those back.
-    pub fn take_over(&mut self, held: &mut Manual, robots: impl Iterator<Item = (Robot, bool)>) {
-        for (robot, on_bench) in robots {
+    /// Each comes with where it is, if that is known.
+    pub fn take_over(
+        &mut self,
+        held: &mut Manual,
+        robots: impl Iterator<Item = (Robot, bool, Option<(Vec2, Option<Angle>)>)>,
+    ) {
+        for (robot, on_bench, pose) in robots {
             if order_of(held, robot).is_some() || other_team_held(held, robot.0).is_some() {
                 continue;
             }
             if on_bench {
                 self.put_on_bench(held, robot);
             } else {
-                put(held, robot, ManualOrder::Hold);
-                // What was being put together for it stays, to be sent again: this window
-                // may have held it before.
-                self.of(robot).synced = Some(ManualOrder::Hold);
+                self.hold(held, robot, pose);
             }
         }
     }
@@ -501,18 +503,16 @@ mod tests {
 
         held.orders.clear();
         hands.settle(&mut held, Some(THREE));
-        hands.take_over(&mut held, [(THREE, true), (FOUR, false)].into_iter());
+        hands.take_over(&mut held, [(THREE, true, None), (FOUR, false, None)].into_iter());
         assert_eq!(order_of(&held, FOUR), Some(ManualOrder::Hold));
         assert_eq!(command(&held, THREE), RobotCommand::HALT);
         assert_eq!(hands.driving, None);
         // Tending the bench as before does not move it: the halt has to be released.
         hands.tend(&mut held, THREE, AHEAD);
         assert_eq!(command(&held, THREE), RobotCommand::HALT);
-        // What was put together is still there, and one Send away.
+        // Nor is where it went before one Send away: somebody else may have moved it since.
         hands.sync(&held, FOUR);
-        assert_eq!(hands.of(FOUR).draft.kind, Kind::GoTo);
-        hands.send(&mut held, FOUR);
-        assert!(matches!(order_of(&held, FOUR), Some(ManualOrder::GoTo { .. })));
+        assert_eq!(hands.of(FOUR).draft.target, None);
     }
 
     #[test]
@@ -520,7 +520,10 @@ mod tests {
         let (mut hands, mut held) = (Hands::default(), Manual::default());
         let robot = |id| (TeamColor::Blue, RobotId::from_index(id));
         let other = (TeamColor::Yellow, RobotId::from_index(1));
-        hands.take_over(&mut held, [(robot(2), false), (robot(5), true), (other, false)].into_iter());
+        hands.take_over(
+            &mut held,
+            [(robot(2), false, None), (robot(5), true, None), (other, false, None)].into_iter(),
+        );
         assert_eq!((held.team, held.orders.mask()), (TeamColor::Blue, 1 << 2 | 1 << 5));
         assert_eq!(order_of(&held, robot(2)), Some(ManualOrder::Hold));
         assert!(is_on_bench(&held, robot(5)) && command(&held, robot(5)).halt);
@@ -529,7 +532,7 @@ mod tests {
         hands.of(robot(2)).draft = Draft { target: Some(Vec2::new(100.0, 0.0)), ..Draft::default() };
         hands.send(&mut held, robot(2));
         let driving = order_of(&held, robot(2));
-        hands.take_over(&mut held, [(robot(2), false), (robot(7), false)].into_iter());
+        hands.take_over(&mut held, [(robot(2), false, None), (robot(7), false, None)].into_iter());
         assert_eq!(order_of(&held, robot(2)), driving);
         assert_eq!(held.orders.mask(), 1 << 2 | 1 << 5 | 1 << 7);
     }

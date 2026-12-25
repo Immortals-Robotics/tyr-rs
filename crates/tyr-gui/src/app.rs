@@ -52,11 +52,7 @@ pub struct App {
     port: u16,
     /// `None` when its thread could not be started.
     link: Option<Link>,
-    /// The robots held by hand, repeated to the stack in every frame.
-    held: Manual,
-    /// Whether the last frame told the stack about held robots, so that the frame after the
-    /// last one is let go still says so.
-    holding: bool,
+    mine: Mine,
     /// The robot that is chosen, in the field or in the robots pane.
     selected: Option<Robot>,
     /// A point of the field that the robots pane asks for.
@@ -70,7 +66,6 @@ pub struct App {
     epoch: u64,
     /// When the stack that is connected last gave every held robot back for this window.
     gave_back: Option<base::Timestamp>,
-    released: Released,
     /// The point of the field that is asked for, and since when.
     pick_asked: Option<(Want, Instant)>,
     row: controls::Row,
@@ -132,8 +127,7 @@ impl App {
             gl: cc.gl.clone(),
             port,
             link: None,
-            held: Manual::default(),
-            holding: false,
+            mine: Mine::default(),
             selected: None,
             pick: Pick::default(),
             ops: ops::Cache::default(),
@@ -141,7 +135,6 @@ impl App {
             stack_session: String::new(),
             epoch: 0,
             gave_back: None,
-            released: Released::default(),
             pick_asked: None,
             row: controls::Row::default(),
             live_dir: SameDir::default(),
@@ -209,21 +202,13 @@ impl App {
     /// Looks for a stack on `port` from now on, and forgets the one before.
     fn connect(&mut self, port: u16, ctx: &egui::Context) {
         self.link = None;
-        self.lose_held();
+        self.mine.lose();
         self.stack_session.clear();
         let ctx = ctx.clone();
         match Link::start(port, move || ctx.request_repaint()) {
             Ok(link) => self.link = Some(link),
             Err(error) => self.problem = Some(format!("Cannot start the connection to the stack: {error}")),
         }
-    }
-
-    /// Forgets the held robots without giving them back: the stack goes on taking them for
-    /// held, and halts them. So they count as held elsewhere from now on.
-    fn lose_held(&mut self) {
-        self.held.orders.clear();
-        self.holding = false;
-        self.released = Released::default();
     }
 
     /// Takes in what the link has learnt since the last frame.
@@ -238,15 +223,15 @@ impl App {
             // A stack that comes back is not handed robots it never heard of, also when this
             // window was not drawn while it was away. And one that refused the orders is not
             // asked again until somebody takes a robot anew.
-            if !self.held.orders.is_empty() {
-                let team = self.held.team;
+            if !self.mine.held.orders.is_empty() {
+                let team = self.mine.held.team;
                 self.notices.say(format!(
                     "This window does not hold {} any more: its connection to the stack ended, or \
                      the stack refused the orders. The top row shows who is held now.",
-                    controls::names(self.held.orders.ids().map(|id| (team, id)))
+                    controls::names(self.mine.held.orders.ids().map(|id| (team, id)))
                 ));
             }
-            self.lose_held();
+            self.mine.lose();
             self.epoch = view.epoch;
         }
         self.gave_back = self.gave_back.max(view.gave_back);
@@ -272,15 +257,16 @@ impl App {
     /// Repeats the held robots to the stack. Once per frame, after the panes had their say.
     fn hold(&mut self, ctx: &egui::Context) {
         let Some(link) = &self.link else { return };
-        if !renew(link, &self.held, &mut self.holding, self.epoch) {
-            self.lose_held();
+        if !self.mine.renew(link, self.epoch) {
+            // The top row was drawn before this and still shows them as this window's.
+            ctx.request_repaint();
             self.notices.say(
                 "This window was not drawn for a moment, so the robots held by hand are halted. \
                  Take them over again, or give them back to the AI, in the top row."
                     .into(),
             );
         }
-        if self.holding {
+        if self.mine.holding {
             ctx.request_repaint_after(HOLD_FRAME);
         }
     }
@@ -385,13 +371,13 @@ impl eframe::App for App {
                     .config
                     .value(panes::robots::IGNORES_HALT)
                     .is_some_and(|value| value.value.as_bool() == Some(true));
-            if self.released.update(&self.held, Instant::now()) {
+            if self.mine.released.update(&self.mine.held, Instant::now()) {
                 ctx.request_repaint_after(RECORDING_LAG);
             }
             let mut elsewhere = Vec::new();
             if live {
-                elsewhere = held_elsewhere(ops, &self.held, self.transport.cursor, self.gave_back);
-                elsewhere.retain(|robot| !self.released.has(*robot));
+                elsewhere = held_elsewhere(ops, &self.mine.held, self.transport.cursor, self.gave_back);
+                elsewhere.retain(|robot| !self.mine.released.has(*robot));
             }
             let stack = Stack {
                 link: self.link.as_ref(),
@@ -399,7 +385,7 @@ impl eframe::App for App {
                 status: view.status,
                 live,
                 demo: self.demo.is_some(),
-                held: &mut self.held,
+                held: &mut self.mine.held,
                 elsewhere: &elsewhere,
             };
             let mut cx = Cx {
@@ -520,16 +506,40 @@ impl eframe::App for App {
     }
 }
 
-/// Says to the stack what is held by hand in this frame, and once more after the last robot
-/// was let go. Returns `false` when the orders before had lapsed: the window was not drawn
-/// for so long that the stack halted the robots. Then nothing was said, and the window holds
-/// nobody any more. It does not know what became of its robots meanwhile, nor whom somebody
-/// else has taken, and orders for its own ones alone would hand those to the AI.
-fn renew(link: &Link, held: &Manual, holding: &mut bool, epoch: u64) -> bool {
-    let any = !held.orders.is_empty();
-    let kept = !(any || *holding) || link.hold(held, epoch) != Hold::Lapsed;
-    *holding = any && kept;
-    kept
+/// The robots this window holds by hand.
+#[derive(Default)]
+struct Mine {
+    /// Repeated to the stack in every frame. The panes change it.
+    held: Manual,
+    /// Whether the last frame told the stack about held robots, so that the frame after the
+    /// last one is let go still says so.
+    holding: bool,
+    released: Released,
+}
+
+impl Mine {
+    /// Forgets the robots without giving them back: the stack goes on taking them for held,
+    /// and halts them. So they count as held elsewhere from now on, without exception.
+    fn lose(&mut self) {
+        self.held.orders.clear();
+        self.holding = false;
+        self.released = Released::default();
+    }
+
+    /// Says to the stack what is held in this frame, and once more after the last robot was
+    /// let go. Returns `false` when the orders before had lapsed: the window was not drawn
+    /// for so long that the stack halted the robots. Then nothing is said and the robots are
+    /// lost. The window does not know what became of them meanwhile, nor whom somebody else
+    /// has taken, and orders for its own ones alone would hand those to the AI.
+    fn renew(&mut self, link: &Link, epoch: u64) -> bool {
+        let any = !self.held.orders.is_empty();
+        if (any || self.holding) && link.hold(&self.held, epoch) == Hold::Lapsed {
+            self.lose();
+            return false;
+        }
+        self.holding = any;
+        true
+    }
 }
 
 /// Whether two paths name one directory. Paths that cannot be resolved are compared as they
@@ -948,14 +958,14 @@ mod tests {
         let link = Link::start(server.local_port(), || {}).unwrap();
         serve(&mut server, Wall::from_secs(5), || link.view().connected);
         let epoch = link.view().epoch;
-        let mut held = Manual { team: TeamColor::Blue, ..Manual::default() };
-        held.orders.insert(THREE, ManualOrder::Intercept);
-        let mut holding = false;
+        let mut mine = Mine::default();
+        mine.held.team = TeamColor::Blue;
+        mine.held.orders.insert(THREE, ManualOrder::Intercept);
 
         // Frames as a window draws them while it holds a robot.
         let mut orders = Vec::new();
         for _ in 0..8 {
-            assert!(renew(&link, &held, &mut holding, epoch));
+            assert!(mine.renew(&link, epoch));
             orders.extend(serve(&mut server, Wall::from_millis(20), || false));
         }
         assert!(!orders.is_empty());
@@ -964,24 +974,43 @@ mod tests {
         // No frame for a while, and then frames again. Neither the old orders are sent, nor
         // empty ones, which would give the robot to the AI: a person decides.
         serve(&mut server, HELD_FRESH * 2, || false);
-        assert!(!renew(&link, &held, &mut holding, epoch), "the stall went unnoticed");
-        held.orders.clear();
+        assert!(!mine.renew(&link, epoch), "the stall went unnoticed");
+        assert!(mine.held.orders.is_empty(), "the window still shows the robot as its own");
         let mut after = Vec::new();
         for _ in 0..8 {
-            assert!(renew(&link, &held, &mut holding, epoch));
+            assert!(mine.renew(&link, epoch));
             after.extend(serve(&mut server, Wall::from_millis(20), || false));
         }
         assert_eq!(after, [], "the window spoke for robots it had lost");
 
         // Taken over again, they are held as before, and given back as before.
-        held.orders.insert(THREE, ManualOrder::Hold);
-        assert!(renew(&link, &held, &mut holding, epoch));
+        mine.held.orders.insert(THREE, ManualOrder::Hold);
+        assert!(mine.renew(&link, epoch));
         let taken = serve(&mut server, HELD_FRESH / 2, || false);
         assert!(!taken.is_empty());
-        held.orders.clear();
-        assert!(renew(&link, &held, &mut holding, epoch));
+        mine.held.orders.clear();
+        assert!(mine.renew(&link, epoch));
         let given_back = serve(&mut server, HELD_FRESH, || false);
         assert!(given_back.last().is_some_and(|manual| manual.orders.is_empty()), "{given_back:?}");
+    }
+
+    #[test]
+    fn a_robot_that_was_lost_is_news_also_when_this_window_gave_it_back_before() {
+        let robot = (TeamColor::Blue, THREE);
+        let mut mine = Mine::default();
+        mine.held.team = TeamColor::Blue;
+        mine.held.orders.insert(THREE, ManualOrder::Hold);
+        let now = Instant::now();
+        mine.released.update(&mine.held, now);
+        // Given back, taken again and lost, all within the time the recording may be behind.
+        mine.held.orders.clear();
+        mine.released.update(&mine.held, now);
+        assert!(mine.released.has(robot));
+        mine.held.orders.insert(THREE, ManualOrder::Hold);
+        mine.released.update(&mine.held, now);
+        mine.lose();
+        assert!(!mine.released.update(&mine.held, now), "a loss was taken for a giving back");
+        assert!(!mine.released.has(robot) && mine.held.orders.is_empty() && !mine.holding);
     }
 
     #[test]

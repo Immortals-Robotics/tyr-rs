@@ -176,11 +176,13 @@ tool, config edits and call-site switches.
   does not know what became of its robots, nor whom another window has taken since. The same
   holds for a machine that slept, which the clock on the wall shows.
 - A window that was closed, was not drawn or lost its connection leaves its robots halted.
-  Any window, itself included, shows them as held elsewhere, also while their team's AI is off, and offers two things in
-  the top row: Take over, which holds every one of them from this window as it was (standing
-  still, or on the bench and halted), and Give all back to the AI. Until one of the two is
-  done no robot can be taken by hand. The stack takes the orders of a new holder as the
-  whole set, so taking one robot would hand the others to the AI without a word.
+  Any window whose view is live, itself included, shows them as held elsewhere, also while
+  their team's AI is off, and offers two things in the top row: Take over, which holds every
+  one of them from this window as it was (standing still, or on the bench and halted), and
+  Give all back to the AI. Until one of the two is done no robot can be taken by hand. The
+  stack takes the orders of a new holder as the whole set, so taking one robot would hand
+  the others to the AI without a word. While the view is not live the row says that it does
+  not know who is held, and offers only to give all back.
 - Orders belong to one connection: a stack that restarts is not handed what the one before
   held, and orders the stack refuses, because another window holds robots, are dropped and
   not tried again. The window says which robots it does not hold any more.

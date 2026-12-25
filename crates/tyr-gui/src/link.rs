@@ -141,9 +141,12 @@ pub struct Link {
     running: Receiver<()>,
 }
 
-/// How long a link that is dropped waits for its thread, which may have a stop to send. It
-/// needs a moment for that; more would be a connection attempt, which nothing waits for.
+/// How long a link that is dropped waits for its thread, which may have been handed a stop
+/// just now.
 const LAST_WORDS: Duration = Duration::from_millis(100);
+/// The same while a stop is known to wait. The thread can be in the middle of a connection
+/// attempt to a stack that hangs, and writes the stop to it after that.
+const LAST_STOP: Duration = Duration::from_millis(400);
 
 impl Link {
     /// Starts looking for a stack on `port` of this machine. `changed` is called, from the
@@ -172,6 +175,9 @@ impl Link {
     /// Sends `request` as soon as possible. Without a stack it is refused, unless it is a
     /// stop, which waits for one.
     pub fn send(&self, request: Request) {
+        if request == Request::Stop {
+            lock(&self.shared).view.stop_unanswered = true;
+        }
         // The thread ends only when the link is dropped.
         let _ = self.orders.send(Order::Request(Box::new(request)));
     }
@@ -199,7 +205,8 @@ impl Link {
 impl Drop for Link {
     fn drop(&mut self) {
         let _ = self.orders.send(Order::Quit);
-        let _ = self.running.recv_timeout(LAST_WORDS);
+        let stop = lock(&self.shared).view.stop_unanswered;
+        let _ = self.running.recv_timeout(if stop { LAST_STOP } else { LAST_WORDS });
     }
 }
 
@@ -433,9 +440,11 @@ fn run(port: u16, shared: &Mutex<Shared>, orders: &Receiver<Order>, changed: imp
         let mut state = lock(shared);
         state.view = View { connected: false, problem, status: None, ..state.view.clone() };
         state.held = None;
+        // The stack may have done these and not come to say so.
+        let unsaid = format!("the connection ended before the stack answered: {}", state.view.problem);
         let lost = owed.into_iter().filter_map(|owed| match owed {
-            Owed::Asked(what) => Some(Refusal { what, why: why.clone() }),
-            Owed::GiveBack => Some(Refusal { what: GIVE_BACK.into(), why: why.clone() }),
+            Owed::Asked(what) => Some(Refusal { what, why: unsaid.clone() }),
+            Owed::GiveBack => Some(Refusal { what: GIVE_BACK.into(), why: unsaid.clone() }),
             // The stop is tried again; the others were the thread's own.
             Owed::Stop | Owed::Status | Owed::Manual => None,
         });
@@ -480,7 +489,8 @@ fn refuse_for(
     }
 }
 
-/// Sends what is due and takes in the replies.
+/// Takes in the replies and sends what is due. In this order, because a send that fails
+/// takes the replies with it, and what the stack has done would be reported as lost.
 fn step(
     conn: &mut Conn,
     waiting: &mut Waiting,
@@ -489,7 +499,10 @@ fn step(
 ) -> Result<(), Ended> {
     let now = Instant::now();
     let failed = |error: Error| Ended::Failed(error.to_string());
-    let mut news = false;
+    take_replies(conn, waiting, shared, changed).map_err(failed)?;
+    if !conn.owed.is_empty() && now.duration_since(conn.waiting_since) > SILENCE {
+        return Err(Ended::Silent);
+    }
     if waiting.stop.is_some() && !conn.stop_sent {
         conn.send(&Request::Stop, Owed::Stop).map_err(failed)?;
         conn.stop_sent = true;
@@ -529,12 +542,22 @@ fn step(
         conn.next_status = now + STATUS_PERIOD;
         conn.send(&Request::Status, Owed::Status).map_err(failed)?;
     }
+    Ok(())
+}
 
+/// Takes in what the stack has answered, also when the connection ended after that.
+fn take_replies(
+    conn: &mut Conn,
+    waiting: &mut Waiting,
+    shared: &Mutex<Shared>,
+    changed: &impl Fn(),
+) -> Result<(), Error> {
+    let mut news = false;
     let mut replies = Vec::new();
     let owed = &mut conn.owed;
     let result = conn.client.replies(|reply| replies.extend(owed.pop_front().map(|owed| (owed, reply))));
     if !replies.is_empty() {
-        conn.waiting_since = now;
+        conn.waiting_since = Instant::now();
         let mut state = lock(shared);
         let before = state.view.status;
         for (owed, reply) in replies {
@@ -581,11 +604,7 @@ fn step(
     if news {
         changed();
     }
-    result.map_err(failed)?;
-    if !conn.owed.is_empty() && now.duration_since(conn.waiting_since) > SILENCE {
-        return Err(Ended::Silent);
-    }
-    Ok(())
+    result.map(|_| ())
 }
 
 #[cfg(test)]
@@ -897,14 +916,15 @@ mod tests {
         while !link.view().stop_unanswered && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
         }
-        // Time for the stop to be written, and less than it takes to look for a stack again.
-        std::thread::sleep(Duration::from_millis(50));
+        // The window closes, wherever the link is in its attempts to connect. The stop is
+        // written by then.
+        drop(link);
 
         // It wakes, and finds the stop where it left off, before any new connection.
         stack.serve(Duration::from_millis(20), |asked| asked.len() > 1);
         assert_eq!(stack.asked[1], Request::Stop, "{:?}", stack.asked);
         assert_eq!(stack.on[1], stack.on[0], "the stop came on another connection");
-        assert!(stack.serve(LONG, |_| !link.view().stop_unanswered));
+        stack.serve(Duration::from_millis(100), |_| false);
         // Only the stop: switching a team on is not something to do late.
         assert!(stack.asked[1..].iter().all(|request| *request == Request::Stop), "{:?}", stack.asked);
     }
@@ -926,7 +946,9 @@ mod tests {
         link.send(Request::Rearm { stop: Timestamp::from_nanos(1) });
         assert!(stack.serve(LONG, |asked| {
             link.hold(&holding(1), 1);
-            !manuals(asked).is_empty() && asked.len() > 1
+            // More than one, so that the link has had the time to read that the first request
+            // was carried out.
+            manuals(asked).len() >= 3 && asked.len() > 3
         }));
         // Asked of a stack that will never answer it.
         link.send(Request::Team { team: TeamColor::Yellow, run: true });

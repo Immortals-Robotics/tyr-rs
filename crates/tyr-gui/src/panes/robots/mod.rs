@@ -138,8 +138,15 @@ pub fn take_over(cx: &mut Cx<'_>, state: &mut State) {
         let robot = &recorded[team.index()].robots[id.index()];
         robot.owner == Some(Owner::Bench) || robot.order.as_ref().is_some_and(|order| order.kind == "Bench")
     };
-    let robots = cx.stack.elsewhere.iter().map(|robot| (*robot, on_bench(*robot)));
+    let world = state.world.as_ref();
+    let robots = cx.stack.elsewhere.iter().map(|robot| (*robot, on_bench(*robot), pose(world, *robot)));
     state.hands.take_over(cx.stack.held, robots);
+}
+
+/// Where vision sees a robot.
+fn pose(world: Option<&World>, robot: Robot) -> Option<(base::Vec2, Option<base::Angle>)> {
+    let seen = world?.robots.iter().find(|at| (at.team, at.id) == robot)?;
+    Some((seen.position, seen.angle))
 }
 
 /// Ends the pane's part of a frame, also of one in which it was not drawn: whatever moves only

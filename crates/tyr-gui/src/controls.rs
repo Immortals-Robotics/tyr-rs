@@ -41,7 +41,9 @@ const REARM_WIDTH: f32 = 64.0;
 /// without being asked. Each for as long as it is shown.
 #[derive(Default)]
 pub struct Notices {
-    shown: Vec<(String, Instant)>,
+    /// Each with the time it came on the screen, which is not when it came up in a window
+    /// that is not drawn.
+    shown: Vec<(String, Option<Instant>)>,
     /// The pointer is over them, so none goes: a click that is aimed at one must not land
     /// on what lies beneath it.
     pointed_at: bool,
@@ -51,7 +53,7 @@ impl Notices {
     /// Shows `text`. One that is on the screen already is not shown twice; it stays longer.
     pub fn say(&mut self, text: String) {
         self.shown.retain(|(shown, _)| *shown != text);
-        self.shown.push((text, Instant::now()));
+        self.shown.push((text, None));
         let extra = self.shown.len().saturating_sub(MOST_NOTICES);
         self.shown.drain(..extra);
     }
@@ -69,8 +71,10 @@ impl Notices {
             // The pointer leaving is a reason to draw by itself.
             return None;
         }
-        self.shown.retain(|(_, since)| since.elapsed() < NOTICE_TIME);
-        self.shown.first().map(|(_, since)| NOTICE_TIME.saturating_sub(since.elapsed()))
+        self.shown.retain(|(_, since)| since.is_none_or(|since| since.elapsed() < NOTICE_TIME));
+        self.shown
+            .first()
+            .map(|(_, since)| since.map_or(NOTICE_TIME, |since| NOTICE_TIME.saturating_sub(since.elapsed())))
     }
 }
 
@@ -328,23 +332,31 @@ pub fn why_not_taken(held: &Manual, elsewhere: &[Robot]) -> Option<&'static str>
     }
 }
 
+const NOT_LIVE: &str = "The recording says which robots are held elsewhere, and the screen does not show \
+                        what the stack records now. Open its session and press L to follow it.";
+
 /// The part for the robots held by hand. Returns the places of the button that gives them
 /// back and of the one that takes over, which are there, and first, whoever is held, and
 /// whether the second was clicked.
 fn held_part(ui: &mut Ui, stack: &mut Stack<'_>) -> (egui::Rect, egui::Rect, bool) {
     let mine = !stack.held.orders.is_empty();
     let elsewhere = stack.elsewhere;
-    let give_back = ui.add_enabled(mine || !elsewhere.is_empty(), Button::new("Give all back to the AI"));
-    let give_back = give_back.on_disabled_hover_text("No robot is held by hand");
+    // Who is held elsewhere is read from the recording. Giving all back works without it.
+    let unknown = stack.connected && !stack.live;
+    let any = mine || !elsewhere.is_empty() || unknown;
+    let give_back = ui.add_enabled(any, Button::new("Give all back to the AI"));
+    let give_back = give_back
+        .on_hover_text("The AI commands every robot again that is held by hand, in this window or elsewhere")
+        .on_disabled_hover_text("No robot is held by hand");
     if give_back.clicked() {
         stack.held.orders.clear();
-        if !elsewhere.is_empty() {
+        if unknown || !elsewhere.is_empty() {
             // Robots this window does not hold are not let go by its silence. With nobody
             // in them, the orders take every robot of either team back.
             stack.send(Request::Manual { manual: Manual::default() });
         }
     }
-    let why_not = why_not_taken(stack.held, elsewhere);
+    let why_not = if unknown { Some(NOT_LIVE) } else { why_not_taken(stack.held, elsewhere) };
     let take_over = ui.add_enabled(why_not.is_none(), Button::new("Take over"));
     let take_over = take_over
         .on_hover_text(
@@ -369,7 +381,9 @@ fn held_part(ui: &mut Ui, stack: &mut Stack<'_>) -> (egui::Rect, egui::Rect, boo
              be taken by hand: the stack would give these back to the AI for it.",
         );
     }
-    if !mine && elsewhere.is_empty() && stack.connected {
+    if !mine && unknown {
+        ui.weak("Who is held by hand is not known: the view is not live.").on_hover_text(NOT_LIVE);
+    } else if !mine && elsewhere.is_empty() && stack.connected {
         ui.weak("No robot is held by hand.");
     }
     (give_back.rect, take_over.rect, take_over.clicked())
@@ -379,7 +393,11 @@ fn held_part(ui: &mut Ui, stack: &mut Stack<'_>) -> (egui::Rect, egui::Rect, boo
 /// of them and moves nothing.
 pub fn notices(ctx: &egui::Context, top: f32, notices: &mut Notices) {
     if notices.shown.is_empty() {
+        notices.pointed_at = false;
         return;
+    }
+    for (_, since) in &mut notices.shown {
+        since.get_or_insert_with(Instant::now);
     }
     let mut closed = None;
     let area = egui::Area::new(egui::Id::unique("notices"))
@@ -449,6 +467,8 @@ mod tests {
         elsewhere: usize,
         unanswered: bool,
         demo: bool,
+        /// The screen does not show what happens now.
+        behind: bool,
     }
 
     /// Draws the row once and returns where its buttons are.
@@ -468,6 +488,7 @@ mod tests {
         let mut output = ctx.run_ui(input, |ui| {
             let mut stack = Stack {
                 connected: case.connected,
+                live: case.connected && !case.behind,
                 status: case.connected.then_some(status),
                 demo: case.demo,
                 elsewhere: &elsewhere,
@@ -496,11 +517,12 @@ mod tests {
         assert!(!first.give_back.intersects(first.take_over), "{first:?}");
         for (stop, demo) in [(false, false), (true, false), (true, true)] {
             for held_robots in [0, 1, 16] {
-                for elsewhere in [0, 3] {
+                for (elsewhere, behind) in [(0, false), (3, false), (0, true)] {
                     for (connected, unanswered) in
                         [(true, false), (true, true), (false, true), (false, false)]
                     {
-                        let case = Case { connected, stop, held: held_robots, elsewhere, unanswered, demo };
+                        let case =
+                            Case { connected, stop, held: held_robots, elsewhere, unanswered, demo, behind };
                         // Twice: a text that came new may move what follows it one frame later.
                         row(&ctx, &mut state, case, &mut held);
                         let placed = row(&ctx, &mut state, case, &mut held);
