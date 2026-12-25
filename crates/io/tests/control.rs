@@ -565,6 +565,50 @@ fn a_client_that_leaves_takes_its_requests_along() {
     assert_eq!(server.connections(), 0);
 }
 
+/// Prevents: a person stops the robots while the stack hangs, their GUI gives up on the silent
+/// stack and closes, and the stack comes back, throws the stop away with the connection and plays on.
+#[test]
+fn a_stop_outlives_its_connection() {
+    let mut server = Server::bind(0).unwrap();
+    let mut raw = greeted(&mut server);
+    for request in [site(1), Request::Stop, site(2)] {
+        raw.say(&to_bytes(&request));
+    }
+    drop(raw);
+    thread::sleep(std::time::Duration::from_millis(50));
+    let mut seen = Vec::new();
+    let handled = server.poll(NOW, |_, request| {
+        seen.push(*request);
+        answer(request)
+    });
+    assert_eq!(seen, [Request::Stop], "the stop and nothing else of a client that left");
+    assert_eq!((handled, server.connections()), (0, 0));
+}
+
+/// The same for a tool that connects, sends a stop and exits before the stack has accepted it.
+#[test]
+fn a_stop_right_behind_the_handshake_outlives_its_connection() {
+    let mut server = Server::bind(0).unwrap();
+    let mut raw = Raw::connect(&server);
+    raw.say(&hello(VERSION));
+    raw.say(&to_bytes(&site(1)));
+    raw.say(&to_bytes(&Request::Stop));
+    drop(raw);
+    let mut seen = Vec::new();
+    wait_until(|| {
+        server.poll(NOW, |_, request| {
+            seen.push(*request);
+            answer(request)
+        });
+        !seen.is_empty()
+    });
+    assert_eq!(seen, [Request::Stop]);
+    wait_until(|| {
+        server.poll(NOW, reply);
+        server.connections() == 0
+    });
+}
+
 #[test]
 fn an_open_connection_does_not_use_the_heap() {
     let mut server = Server::bind(0).unwrap();

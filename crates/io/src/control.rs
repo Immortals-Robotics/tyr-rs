@@ -98,20 +98,31 @@ impl Server {
     /// second stop well**.
     ///
     /// Requests of a client that has closed its connection are dropped, not handled: nobody waits
-    /// for them, and they can be old. The poll looks for the end of the connection before it handles
-    /// anything, but not again until the next poll, so at worst [`REQUESTS_PER_POLL`] are handled
-    /// for a client that leaves meanwhile. Only a peer that has more than [`MAX_UNANSWERED`]
-    /// outstanding, which [`Client`] never has, can hide its end behind them. Then as many are
-    /// handled as it is over that.
+    /// for them, and they can be old. The exception is a stop, which `handle` gets all the same: a
+    /// GUI that gave up on a hanging stack and closed must not take the stop it sent with it.
+    ///
+    /// The poll looks for the end of the connection before it handles anything, but not again until
+    /// the next poll, so at worst [`REQUESTS_PER_POLL`] are handled for a client that leaves
+    /// meanwhile. Only a peer that has more than [`MAX_UNANSWERED`] outstanding, which [`Client`]
+    /// never has, can hide its end behind them. Then as many are handled as it is over that.
     ///
     /// Only accepting and closing a connection use the heap. `now` is for [`Arrived::time`] and
     /// limits the time for a handshake. It may come from any clock that moves forward, and must not be
     /// later than the call.
     pub fn poll(&mut self, now: Timestamp, mut handle: impl FnMut(Arrived, &Request) -> Reply) -> usize {
-        // An error is the end of the connection, and whatever came before it is dropped with it.
-        self.conns.retain_mut(|conn| conn.receive(now).is_ok());
-        if let Some(conn) = self.conns.iter().find(|conn| conn.has_stop()) {
-            handle(conn.arrived, &Request::Stop);
+        // An error is the end of the connection, and whatever came before it is dropped with it,
+        // except a stop: the person who pressed it meant it, however long ago and whatever became
+        // of their program since.
+        let mut stop = None;
+        self.conns.retain_mut(|conn| {
+            let open = conn.receive(now).is_ok();
+            if stop.is_none() && conn.has_stop() {
+                stop = Some(conn.arrived);
+            }
+            open
+        });
+        if let Some(arrived) = stop {
+            handle(arrived, &Request::Stop);
         }
         let mut handled = 0;
         let mut count = |arrived: Arrived, request: &Request| {
@@ -189,23 +200,35 @@ impl Conn {
         if self.inbox.unread().is_empty() {
             self.arrived.time = self.emptied;
         }
+        let mut end = Ok(());
         while !self.inbox.is_full() {
-            if !self.inbox.fill(&self.stream)? {
-                self.emptied = now;
-                break;
+            match self.inbox.fill(&self.stream) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.emptied = now;
+                    break;
+                }
+                Err(error) => {
+                    end = Err(error);
+                    break;
+                }
             }
         }
+        // Also at the end of the connection, so that a stop sent right behind the handshake by a
+        // client that then left is still found.
         if !self.greeted {
             match self.inbox.take(HELLO) {
-                Some(hello) => check_hello(hello)?,
+                Some(hello) => {
+                    check_hello(hello)?;
+                    self.greeted = true;
+                }
                 None if now - self.opened > HANDSHAKE_LIMIT => {
                     return Err(Error::Protocol("the client did not finish the handshake in time"));
                 }
-                None => return Ok(()),
+                None => {}
             }
-            self.greeted = true;
         }
-        Ok(())
+        end
     }
 
     fn has_stop(&self) -> bool {
@@ -251,10 +274,13 @@ impl Conn {
 ///
 /// Any error closes the connection, because the stream may be cut inside a frame. Every later call
 /// returns [`Error::NotConnected`]; connect again to go on. What was sent and not yet answered may
-/// or may not have been carried out. If the stack has not begun with it, it never will.
+/// or may not have been carried out. If the stack has not begun with it, it never will, unless it
+/// is a [`Request::Stop`]: a stop that reached the stack's socket is carried out even when the
+/// connection has ended since.
 ///
 /// The same holds for dropping a client: only a reply proves that a request was carried out. A tool
-/// that sends one order and exits uses [`Client::request`], also for [`Request::Stop`].
+/// that sends one order and exits uses [`Client::request`], also for [`Request::Stop`], since a stop
+/// that is still in this process when it exits reaches nobody.
 pub struct Client {
     link: Option<Link>,
 }
