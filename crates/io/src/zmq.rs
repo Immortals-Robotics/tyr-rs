@@ -2,17 +2,23 @@
 //! status. Both connect over TCP and speak ZMTP 3.0 with no encryption (the `NULL` mechanism).
 //!
 //! ZeroMQ libraries queue behind a dead peer and deliver the backlog when it returns. A robot must
-//! not drive on old commands, so nothing here queues: a send either hands the message to the
-//! connection now or fails. Both types connect again by themselves after an error, and every wait
-//! is limited by the timeout given at the start.
+//! not drive on old commands. We keep no queue, but TCP does: the OS holds what the robot has not
+//! acknowledged and sends it again when the network returns. [`Push`] keeps that queue short in
+//! bytes and in time, and closing a connection throws it away.
+//!
+//! One case is out of reach: a robot whose program hangs while its TCP stack still acknowledges
+//! collects commands in its own receive buffer, and we cannot see that.
+//!
+//! Both types connect again by themselves after an error.
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, SocketAddrV4, TcpStream};
+use std::time::Instant;
 
 use base::{Duration, FixedVec, Timestamp};
 use socket2::{SockRef, TcpKeepalive};
 
-use crate::net::{Error, is_timeout, os, wait};
+use crate::net::{Error, is_timeout, limit_unacknowledged, os, wait};
 
 /// The most frames in one message. The robots use two: a topic byte and a payload.
 pub const MAX_PARTS: usize = 16;
@@ -28,33 +34,48 @@ const GREETING_LEN: usize = 64;
 const MAX_BUFFERED: usize = 1 << 20;
 const FIRST_BUFFER: usize = 16 * 1024;
 
-/// How many reads one call makes at most. Each waits for up to the timeout, so without a limit a
-/// peer that sends a byte at a time could hold the caller for ever.
-const MAX_READS: usize = 16;
-
-/// What the OS may hold of our commands when a robot stops answering: a fraction of a second at 100
-/// commands per second. When it is full, the send times out and the backlog is thrown away.
+/// What the OS may hold of our commands when a robot stops answering. Linux counts its own overhead,
+/// so this is 10 to 14 commands of 45 bytes: 50 to 70 ms at two per tick of 10 ms. At that rate it is
+/// enough for a round trip of 40 ms and too little for one of 60 ms.
 const SEND_QUEUE_BYTES: usize = 4096;
 
 /// Sends messages to a peer's PULL socket.
+///
+/// Opening a connection blocks, so **every robot needs a thread of its own**, or one that is switched
+/// off holds up the others. Before each send the thread takes the newest command from a latest-value
+/// slot.
 pub struct Push {
     link: Link,
     retry_at: Timestamp,
 }
 
 impl Push {
-    /// Does not connect yet; the first send does.
-    pub fn new(addr: SocketAddrV4, timeout: Duration) -> Self {
-        let link = Link { addr, timeout, hello: hello(b"PUSH"), conn: None };
+    /// Does not connect yet; the first send does. `timeout` is for opening a connection, all of it.
+    ///
+    /// `max_age` limits how long a message may wait in the OS for the robot to acknowledge it. After
+    /// that the OS drops the connection and everything in it. This matters when the sends stop: while
+    /// they go on, the short queue fills up first. The OS only looks when it is about to send again,
+    /// which on Linux is after 200 ms at the earliest, so a message can arrive about that old even
+    /// under a shorter limit. macOS and Windows count in whole seconds, rounded up here. To stop
+    /// sending and be sure that nothing arrives any more, drop the `Push`.
+    pub fn new(addr: SocketAddrV4, timeout: Duration, max_age: Duration) -> Self {
+        let link = Link::new(addr, timeout, Role::Push { max_age }, &[]);
         Self { link, retry_at: Timestamp::from_nanos(i64::MIN) }
     }
 
-    /// Sends one message made of `parts`, at least one and at most [`MAX_PARTS`].
+    /// Sends one message made of `parts`, at least one and at most [`MAX_PARTS`]. It is written at
+    /// once or not at all, so it has to fit the send queue: keep it below 1 KiB.
     ///
-    /// Connects first when there is no connection. If that fails, sends return
-    /// [`Error::NotConnected`] at once until twice the timeout after `now`, so a robot that is
-    /// switched off costs its thread at most about half its time. After any error the message is
-    /// lost and the next send starts over.
+    /// On an open connection this never waits. A write that does not fit means that the robot has
+    /// stopped answering; it closes the connection, which discards the queue.
+    ///
+    /// Without a connection it opens one first, which blocks for at most `timeout`. If that took
+    /// longer than `max_age`, the message is not sent and the result is [`Error::Stale`]. Attempts
+    /// are at least twice the timeout apart, from the end of one to the start of the next, and sends
+    /// in between return [`Error::NotConnected`] at once. So a dead robot blocks its thread for a
+    /// third of the time, `timeout` at a stretch.
+    ///
+    /// After any error the message is lost.
     pub fn send(&mut self, now: Timestamp, parts: &[&[u8]]) -> Result<(), Error> {
         assert!((1..=MAX_PARTS).contains(&parts.len()));
         // A peer that restarted has closed the old connection. Writing would still succeed once,
@@ -64,16 +85,21 @@ impl Push {
         {
             self.link.conn = None;
         }
-        if self.link.conn.is_none() && now < self.retry_at {
-            return Err(Error::NotConnected);
-        }
-        let conn = match self.link.connected() {
-            Ok(conn) => conn,
-            Err(error) => {
-                self.retry_at = now + self.link.timeout * 2;
-                return Err(error);
+        if self.link.conn.is_none() {
+            if now < self.retry_at {
+                return Err(Error::NotConnected);
             }
-        };
+            let start = Instant::now();
+            let opened = self.link.connected().map(|_| ());
+            let took = Duration::from_nanos(start.elapsed().as_nanos() as i64);
+            // Also after a success, for a peer that accepts and then hangs up every time.
+            self.retry_at = now + took + self.link.timeout * 2;
+            opened?;
+            if matches!(self.link.role, Role::Push { max_age } if took > max_age) {
+                return Err(Error::Stale);
+            }
+        }
+        let conn = self.link.connected()?;
         conn.out.clear();
         for (i, part) in parts.iter().enumerate() {
             put_frame(&mut conn.out, if i + 1 < parts.len() { MORE } else { 0 }, part);
@@ -91,24 +117,22 @@ impl Sub {
     /// Subscribes to every message whose first part starts with one of `topics`. An empty topic is
     /// all messages. Does not connect yet; the first receive does.
     pub fn new(addr: SocketAddrV4, topics: &[&[u8]], timeout: Duration) -> Self {
-        let mut hello = hello(b"SUB");
-        for topic in topics {
-            put_frame(&mut hello, 0, &[b"\x01", *topic].concat());
-        }
-        Self { link: Link { addr, timeout, hello, conn: None } }
+        Self { link: Link::new(addr, timeout, Role::Sub, topics) }
     }
 
     /// Waits for one message. `None` means that none was complete within the timeout.
     ///
     /// Connects first when there is no connection. An error closes the connection and is returned
-    /// only after waiting for the timeout, so a loop around this never spins.
+    /// only after waiting for the timeout, so a loop around this never spins. In the worst case a
+    /// call takes three timeouts: to connect, to receive, and to wait after an error.
     pub fn recv(&mut self) -> Result<Option<Message<'_>>, Error> {
-        match self.link.connected().and_then(Conn::receive) {
+        let timeout = self.link.timeout;
+        match self.link.connected().and_then(|conn| conn.receive(timeout)) {
             Ok(false) => Ok(None),
             Ok(true) => Ok(self.link.conn.as_ref().map(|conn| conn.inbox.message())),
             Err(error) => {
                 self.link.conn = None;
-                std::thread::sleep(wait(self.link.timeout));
+                std::thread::sleep(wait(timeout));
                 Err(error)
             }
         }
@@ -123,32 +147,45 @@ pub struct Message<'a> {
 }
 
 impl<'a> Message<'a> {
-    pub fn parts(self) -> impl ExactSizeIterator<Item = &'a [u8]> {
-        self.parts.iter().map(move |&(start, end)| &self.buf[start as usize..end as usize])
-    }
-
     /// The topic and the payload, when the message has exactly these two parts as a robot's do.
     pub fn pair(self) -> Option<(&'a [u8], &'a [u8])> {
-        let mut parts = self.parts();
-        let pair = (parts.next()?, parts.next()?);
-        parts.next().is_none().then_some(pair)
+        let &[topic, payload] = self.parts else { return None };
+        Some((self.part(topic), self.part(payload)))
     }
+
+    fn part(self, (start, end): (u32, u32)) -> &'a [u8] {
+        &self.buf[start as usize..end as usize]
+    }
+}
+
+/// Our socket type.
+enum Role {
+    Push { max_age: Duration },
+    Sub,
 }
 
 /// A peer and the connection to it, if there is one.
 struct Link {
     addr: SocketAddrV4,
     timeout: Duration,
-    /// All we say to open a connection: the greeting, READY and the subscriptions.
-    hello: Vec<u8>,
+    role: Role,
+    subscriptions: Vec<u8>,
     conn: Option<Conn>,
 }
 
 impl Link {
+    fn new(addr: SocketAddrV4, timeout: Duration, role: Role, topics: &[&[u8]]) -> Self {
+        let mut subscriptions = Vec::new();
+        for topic in topics {
+            put_frame(&mut subscriptions, 0, &[b"\x01", *topic].concat());
+        }
+        Self { addr, timeout, role, subscriptions, conn: None }
+    }
+
     fn connected(&mut self) -> Result<&mut Conn, Error> {
         let conn = match self.conn.take() {
             Some(conn) => conn,
-            None => Conn::open(self.addr, &self.hello, self.timeout)?,
+            None => Conn::open(self)?,
         };
         Ok(self.conn.insert(conn))
     }
@@ -163,61 +200,89 @@ struct Conn {
 }
 
 impl Conn {
-    fn open(addr: SocketAddrV4, hello: &[u8], timeout: Duration) -> Result<Self, Error> {
-        let timeout = wait(timeout);
-        let stream = TcpStream::connect_timeout(&SocketAddr::V4(addr), timeout).map_err(os("connect"))?;
+    /// Connects and shakes hands, both within the one timeout.
+    fn open(link: &Link) -> Result<Self, Error> {
+        let timeout = wait(link.timeout);
+        let until = Instant::now() + timeout;
+        let stream =
+            TcpStream::connect_timeout(&SocketAddr::V4(link.addr), timeout).map_err(os("connect"))?;
         let set = os("set up the connection");
         stream.set_nodelay(true).map_err(&set)?;
-        stream.set_read_timeout(Some(timeout)).map_err(&set)?;
+        // For a receiver's answers to pings, should the peer never read them.
         stream.set_write_timeout(Some(timeout)).map_err(&set)?;
-        let socket = SockRef::from(&stream);
-        socket.set_send_buffer_size(SEND_QUEUE_BYTES).map_err(&set)?;
-        // A robot that loses power says nothing, and a receiver would wait for it for ever.
-        let second = std::time::Duration::from_secs(1);
-        let probe = TcpKeepalive::new().with_time(second).with_interval(second).with_retries(3);
-        socket.set_tcp_keepalive(&probe).map_err(&set)?;
 
         let mut conn = Self { stream, inbox: Inbox::new(), out: Vec::with_capacity(256) };
-        let (greeting, rest) = hello.split_at(GREETING_LEN);
-        conn.out.extend_from_slice(greeting);
-        conn.flush()?;
-        let mut greeted = false;
-        for _ in 0..MAX_READS {
-            if !greeted && conn.inbox.take_greeting()? {
-                greeted = true;
-                conn.out.clear();
-                conn.out.extend_from_slice(rest);
-                conn.flush()?;
-            }
-            if greeted {
-                match conn.inbox.next()? {
-                    Step::Incomplete => {}
-                    Step::Command(command) if command.starts_with(b"\x05READY") => return Ok(conn),
-                    _ => return Err(Error::Protocol("the peer refused the handshake")),
-                }
-            }
-            if !conn.fill()? {
-                break;
+        let (ours, theirs): (&[u8], &[&[u8]]) = match link.role {
+            Role::Push { .. } => (b"PUSH", &[b"PULL"]),
+            Role::Sub => (b"SUB", &[b"PUB", b"XPUB"]),
+        };
+        let hello = hello(ours);
+        let (greeting, ready) = hello.split_at(GREETING_LEN);
+        conn.say(greeting)?;
+        let late = || Error::Protocol("the peer did not finish the handshake in time");
+        while !conn.inbox.take_greeting()? {
+            if !conn.fill(until)? {
+                return Err(late());
             }
         }
-        Err(Error::Protocol("the peer did not finish the handshake in time"))
+        conn.say(ready)?;
+        loop {
+            match conn.inbox.next()? {
+                Step::Incomplete => {}
+                Step::Command(command) => {
+                    let Some(metadata) = command.strip_prefix(b"\x05READY") else {
+                        return Err(Error::Protocol("the peer refused the handshake"));
+                    };
+                    if !socket_type(metadata).is_some_and(|name| theirs.contains(&name)) {
+                        return Err(Error::Protocol("the peer has the wrong socket type"));
+                    }
+                    break;
+                }
+                Step::Message => return Err(Error::Protocol("the peer refused the handshake")),
+            }
+            if !conn.fill(until)? {
+                return Err(late());
+            }
+        }
+        // Not before the peer's READY: only then does the handshake end.
+        conn.say(&link.subscriptions)?;
+        let socket = SockRef::from(&conn.stream);
+        match link.role {
+            // From here on no call waits, the OS queues little and not for long, and closing throws
+            // the queue away instead of delivering it.
+            Role::Push { max_age } => {
+                socket.set_linger(Some(std::time::Duration::ZERO)).map_err(&set)?;
+                socket.set_send_buffer_size(SEND_QUEUE_BYTES).map_err(&set)?;
+                limit_unacknowledged(&conn.stream, wait(max_age)).map_err(&set)?;
+                conn.stream.set_nonblocking(true).map_err(&set)?;
+            }
+            // A robot that loses power says nothing, and we would wait for it for ever.
+            Role::Sub => {
+                let second = std::time::Duration::from_secs(1);
+                let probe = TcpKeepalive::new().with_time(second).with_interval(second).with_retries(3);
+                socket.set_tcp_keepalive(&probe).map_err(&set)?;
+            }
+        }
+        Ok(conn)
     }
 
-    /// Writes `out`. One call to the OS, so that the timeout covers all of it.
+    fn say(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.out.clear();
+        self.out.extend_from_slice(bytes);
+        self.flush()
+    }
+
+    /// Writes `out` with one call to the OS. A part of it is as good as nothing.
     fn flush(&mut self) -> Result<(), Error> {
-        let error = match self.stream.write(&self.out) {
-            Ok(len) if len == self.out.len() => return Ok(()),
-            Ok(_) => io::ErrorKind::TimedOut.into(),
-            Err(error) => error,
-        };
-        // Closing normally would let the OS go on delivering what is queued, and a robot that comes
-        // back into range would get old commands. With no linger time the queue is thrown away.
-        let _ = SockRef::from(&self.stream).set_linger(Some(std::time::Duration::ZERO));
-        Err(Error::Os("send", error))
+        match self.stream.write(&self.out) {
+            Ok(len) if len == self.out.len() => Ok(()),
+            Ok(_) => Err(Error::Os("send", io::ErrorKind::WouldBlock.into())),
+            Err(error) => Err(Error::Os("send", error)),
+        }
     }
 
-    /// Reads what has arrived, waiting for up to the timeout. `false` when nothing came.
-    fn fill(&mut self) -> Result<bool, Error> {
+    /// Reads once. `false` when nothing came.
+    fn read(&mut self) -> Result<bool, Error> {
         match self.stream.read(self.inbox.room()?) {
             Ok(0) => Err(Error::Os("receive", io::ErrorKind::UnexpectedEof.into())),
             Ok(len) => {
@@ -229,28 +294,34 @@ impl Conn {
         }
     }
 
+    /// Reads what has arrived, waiting until `until`. `false` when nothing came by then.
+    fn fill(&mut self, until: Instant) -> Result<bool, Error> {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        // `std` refuses zero, and the OS counts in microseconds or milliseconds.
+        let left = left.max(std::time::Duration::from_millis(1));
+        self.stream.set_read_timeout(Some(left)).map_err(os("set the read timeout"))?;
+        self.read()
+    }
+
     /// Waits until the inbox holds a whole message. `false` when it did not get there in time; what
     /// has arrived is kept.
-    fn receive(&mut self) -> Result<bool, Error> {
-        for _ in 0..MAX_READS {
-            if self.next_message()? {
-                return Ok(true);
-            }
-            if !self.fill()? {
+    fn receive(&mut self, timeout: Duration) -> Result<bool, Error> {
+        let until = Instant::now() + wait(timeout);
+        while !self.next_message()? {
+            if !self.fill(until)? {
                 return Ok(false);
             }
         }
-        self.next_message()
+        Ok(true)
     }
 
     /// For a sender: answers what the peer sent, without waiting. An error means that the
     /// connection is gone.
     fn answer_pings(&mut self) -> Result<(), Error> {
-        let set = os("receive");
-        self.stream.set_nonblocking(true).map_err(&set)?;
-        let filled = self.fill();
-        self.stream.set_nonblocking(false).map_err(&set)?;
-        if filled? && self.next_message()? {
+        if self.read()? && self.next_message()? {
             return Err(Error::Protocol("a PULL socket sent a message"));
         }
         Ok(())
@@ -289,6 +360,21 @@ fn hello(socket_type: &[u8]) -> Vec<u8> {
     let len = (socket_type.len() as u32).to_be_bytes();
     put_frame(&mut out, COMMAND, &[b"\x05READY\x0bSocket-Type", &len[..], socket_type].concat());
     out
+}
+
+/// Finds the peer's socket type in the metadata of its READY: names with a 1-byte length, each
+/// followed by a value with a 4-byte length.
+fn socket_type(mut metadata: &[u8]) -> Option<&[u8]> {
+    loop {
+        let (&len, rest) = metadata.split_first()?;
+        let (name, rest) = rest.split_at_checked(len.into())?;
+        let (len, rest) = rest.split_first_chunk()?;
+        let (value, rest) = rest.split_at_checked(u32::from_be_bytes(*len) as usize)?;
+        if name.eq_ignore_ascii_case(b"Socket-Type") {
+            return Some(value);
+        }
+        metadata = rest;
+    }
 }
 
 fn put_frame(out: &mut Vec<u8>, flags: u8, body: &[u8]) {
@@ -434,12 +520,15 @@ mod tests {
         (listener, addr)
     }
 
+    const PUSH_READY: &[u8] = b"\x04\x1a\x05READY\x0bSocket-Type\0\0\0\x04PUSH";
+    const SUB_READY: &[u8] = b"\x04\x19\x05READY\x0bSocket-Type\0\0\0\x03SUB";
+
     /// The other side of a connection, written out byte by byte and not with the code under test.
     struct Peer(TcpStream);
 
     impl Peer {
         /// Accepts and shakes hands as libzmq does: the greeting comes in two pieces and claims 3.1.
-        fn accept(listener: &TcpListener, ready: &[u8]) -> Self {
+        fn accept(listener: &TcpListener, ready: &[u8], socket_type: &[u8]) -> Self {
             let mut peer = Self(listener.accept().unwrap().0);
             peer.0.set_read_timeout(Some(wait(LONG))).unwrap();
             peer.0.set_nodelay(true).unwrap();
@@ -449,16 +538,25 @@ mod tests {
             peer.say(b"\x03\x01NULL");
             peer.say(&[0; 48]);
             peer.expect(ready);
-            peer.say(b"\x04\x19\x05READY\x0bSocket-Type\0\0\0\x03PUB");
+            // Nothing may follow our READY before we have theirs.
+            peer.0.set_nonblocking(true).unwrap();
+            thread::sleep(wait(Duration::from_millis(5)));
+            let early = peer.0.read(&mut [0]);
+            assert_eq!(early.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            peer.0.set_nonblocking(false).unwrap();
+            // libzmq also names itself; the socket type need not come first.
+            let len = socket_type.len() as u8;
+            let property = [b"\x08Identity\0\0\0\0\x0bSocket-Type\0\0\0", &[len][..], socket_type].concat();
+            peer.say(&[&[4, 6 + property.len() as u8], &b"\x05READY"[..], &property].concat());
             peer
         }
 
         fn pull(listener: &TcpListener) -> Self {
-            Self::accept(listener, b"\x04\x1a\x05READY\x0bSocket-Type\0\0\0\x04PUSH")
+            Self::accept(listener, PUSH_READY, b"PULL")
         }
 
         fn publish(listener: &TcpListener) -> Self {
-            Self::accept(listener, b"\x04\x19\x05READY\x0bSocket-Type\0\0\0\x03SUB")
+            Self::accept(listener, SUB_READY, b"PUB")
         }
 
         fn say(&mut self, bytes: &[u8]) {
@@ -480,13 +578,13 @@ mod tests {
     }
 
     fn collect(message: Message<'_>) -> Vec<Vec<u8>> {
-        message.parts().map(<[u8]>::to_vec).collect()
+        message.parts.iter().map(|&range| message.part(range).to_vec()).collect()
     }
 
     #[test]
     fn push_puts_the_right_bytes_on_the_wire() {
         let (listener, addr) = listen();
-        let large = vec![7; 300_000];
+        let large = [7; 1000];
         thread::scope(|scope| {
             scope.spawn(|| {
                 let mut peer = Peer::pull(&listener);
@@ -494,10 +592,10 @@ mod tests {
                 peer.expect(b"\0\0");
                 peer.expect(&[&b"\0\xff"[..], &[7; 255]].concat());
                 peer.expect(&[&b"\x02\0\0\0\0\0\0\x01\0"[..], &[7; 256]].concat());
-                peer.expect(&[&b"\x01\x01a\x01\x01b\x02\0\0\0\0\0\x04\x93\xe0"[..], &large].concat());
+                peer.expect(&[&b"\x01\x01a\x01\x01b\x02\0\0\0\0\0\0\x03\xe8"[..], &large].concat());
                 peer.expect_end();
             });
-            let mut push = Push::new(addr, LONG);
+            let mut push = Push::new(addr, LONG, LONG);
             push.send(NOW, &[b"\x05", b"hello"]).unwrap();
             push.send(NOW, &[b""]).unwrap();
             push.send(NOW, &[&large[..255]]).unwrap();
@@ -544,7 +642,8 @@ mod tests {
             let peer = scope.spawn(|| Peer::publish(&listener));
             let mut sub = Sub::new(addr, &[b""], LONG);
             // Short only now: a loaded machine must have time for the handshake.
-            sub.link.connected().unwrap().stream.set_read_timeout(Some(wait(SHORT))).unwrap();
+            sub.link.connected().unwrap();
+            sub.link.timeout = SHORT;
             assert!(sub.recv().unwrap().is_none());
             let mut peer = peer.join().unwrap();
             peer.expect(b"\0\x01\x01");
@@ -573,7 +672,7 @@ mod tests {
         let (listener, addr) = listen();
         thread::scope(|scope| {
             let peer = scope.spawn(|| Peer::pull(&listener));
-            let mut push = Push::new(addr, LONG);
+            let mut push = Push::new(addr, LONG, LONG);
             push.send(NOW, &[b"a"]).unwrap();
             let mut peer = peer.join().unwrap();
             peer.expect(b"\0\x01a");
@@ -587,11 +686,13 @@ mod tests {
     #[test]
     fn push_reconnects_to_a_restarted_peer_without_losing_a_message() {
         let (listener, addr) = listen();
-        let mut push = Push::new(addr, LONG);
+        let mut push = Push::new(addr, LONG, LONG);
         for n in 0..5u8 {
+            // Lives at least as long as the pause between two attempts.
+            let now = NOW + Duration::from_secs(60) * i64::from(n);
             thread::scope(|scope| {
                 scope.spawn(|| Peer::pull(&listener).expect(&[0, 1, n]));
-                push.send(NOW, &[&[n]]).unwrap();
+                push.send(now, &[&[n]]).unwrap();
             });
             // The peer is gone. Give its goodbye time to arrive, as two ticks would.
             thread::sleep(wait(SHORT));
@@ -620,13 +721,13 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_robot_fails_fast_and_nothing_queues() {
+    fn a_robot_that_is_off_fails_fast() {
         // Bound but not listening, so the port refuses and nobody else gets it.
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
         socket.bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into()).unwrap();
         let addr = socket.local_addr().unwrap().as_socket_ipv4().unwrap();
 
-        let mut push = Push::new(addr, LONG);
+        let mut push = Push::new(addr, LONG, LONG);
         assert!(matches!(push.send(NOW, &[b"old"]), Err(Error::Os("connect", _))));
         let start = Instant::now();
         for tick in 0..500 {
@@ -640,57 +741,188 @@ mod tests {
         let listener = TcpListener::from(socket);
         thread::scope(|scope| {
             let peer = scope.spawn(|| Peer::pull(&listener));
-            push.send(NOW + LONG * 2, &[b"new"]).unwrap();
+            push.send(NOW + LONG * 3, &[b"new"]).unwrap();
             peer.join().unwrap().expect(b"\0\x03new");
         });
     }
 
-    #[test]
-    fn a_peer_that_stops_reading_ends_in_an_error() {
+    /// A listener whose connections take in little when nobody reads.
+    fn listen_narrow() -> (TcpListener, SocketAddrV4) {
         let (listener, addr) = listen();
+        SockRef::from(&listener).set_recv_buffer_size(1024).unwrap();
+        (listener, addr)
+    }
+
+    /// Large enough that the peer's window closes after a few and the rest stays with us.
+    fn numbered(n: u32) -> Vec<u8> {
+        [&n.to_be_bytes()[..], &[0; 396]].concat()
+    }
+
+    /// Connects, and sends `limit` numbered messages or as many as go out. Returns how many did.
+    fn fill_up(listener: &TcpListener, push: &mut Push, limit: u32) -> (Peer, u32) {
         thread::scope(|scope| {
-            let peer = scope.spawn(|| Peer::pull(&listener));
-            let mut push = Push::new(addr, LONG);
-            push.link.connected().unwrap().stream.set_write_timeout(Some(wait(SHORT))).unwrap();
-            let payload = [0; 100_000];
-            // Loopback buffers a few megabytes at the receiver.
-            let error = (0..1000).find_map(|_| push.send(NOW, &[&payload]).err());
-            assert!(matches!(error, Some(Error::Os("send", _))), "{error:?}");
-            drop(peer);
-        });
+            let peer = scope.spawn(|| Peer::pull(listener));
+            let mut sent = 0;
+            while sent < limit && push.send(NOW, &[&numbered(sent)]).is_ok() {
+                sent += 1;
+            }
+            (peer.join().unwrap(), sent)
+        })
+    }
+
+    /// Reads numbered messages until the connection ends, and returns how many there were.
+    fn drain(mut peer: Peer) -> u32 {
+        let mut got = Vec::new();
+        let _ = peer.0.read_to_end(&mut got); // Ends in a reset.
+        let messages = got.as_chunks::<409>().0;
+        for (n, message) in messages.iter().enumerate() {
+            assert_eq!(message[9..], numbered(n as u32));
+        }
+        messages.len() as u32
     }
 
     #[test]
-    fn a_peer_that_never_answers_times_out() {
-        let (_listener, addr) = listen(); // The OS accepts for it.
+    fn a_peer_that_stops_reading_ends_in_an_error_at_once() {
+        let (listener, addr) = listen_narrow();
+        let mut push = Push::new(addr, LONG, LONG);
         let start = Instant::now();
-        let mut push = Push::new(addr, SHORT);
-        assert!(matches!(push.send(NOW, &[b"a"]), Err(Error::Protocol(_))));
+        let (peer, sent) = fill_up(&listener, &mut push, u32::MAX);
+        assert!(start.elapsed() < wait(LONG) / 2, "a send waited");
         assert!(matches!(push.send(NOW, &[b"a"]), Err(Error::NotConnected)));
-        assert!(Sub::new(addr, &[b""], SHORT).recv().is_err());
-        assert!(start.elapsed() < wait(LONG));
+        let got = drain(peer);
+        assert!(got < sent, "the queue was delivered: {got} of {sent}");
     }
 
     #[test]
-    fn a_peer_that_sends_a_byte_at_a_time_does_not_hold_the_caller() {
+    fn dropping_a_push_discards_the_queue() {
+        let (listener, addr) = listen_narrow();
+        let (_, most) = fill_up(&listener, &mut Push::new(addr, LONG, LONG), u32::MAX);
+        let mut push = Push::new(addr, LONG, LONG);
+        let (peer, sent) = fill_up(&listener, &mut push, most - 1);
+        assert_eq!(sent, most - 1);
+        drop(push);
+        let got = drain(peer);
+        assert!(got < sent, "the queue was delivered: {got} of {sent}");
+    }
+
+    // The other systems count in whole seconds, and nobody has tried them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_idle_push_does_not_deliver_its_queue_late() {
+        let (listener, addr) = listen_narrow();
+        let (_, most) = fill_up(&listener, &mut Push::new(addr, LONG, LONG), u32::MAX);
+        let mut push = Push::new(addr, LONG, Duration::from_millis(100));
+        let (peer, sent) = fill_up(&listener, &mut push, most - 1);
+        assert_eq!(sent, most - 1);
+        thread::sleep(std::time::Duration::from_secs(1));
+        let got = drain(peer);
+        assert!(got < sent, "the queue was delivered: {got} of {sent}");
+        assert!(push.send(NOW, &[b"a"]).is_err());
+    }
+
+    #[test]
+    fn the_pause_starts_when_the_attempt_has_ended() {
+        let (_listener, addr) = listen(); // The OS accepts for it, and nobody answers.
+        let timeout = Duration::from_millis(50);
+        let mut push = Push::new(addr, timeout, LONG);
+        assert!(matches!(push.send(NOW, &[b"a"]), Err(Error::Protocol(_))));
+        // The call took one timeout of these three.
+        let almost = NOW + timeout * 3 - Duration::from_millis(1);
+        assert!(matches!(push.send(almost, &[b"a"]), Err(Error::NotConnected)));
+        assert!(matches!(push.send(NOW + LONG, &[b"a"]), Err(Error::Protocol(_))));
+        assert!(matches!(Sub::new(addr, &[b""], timeout).recv(), Err(Error::Protocol(_))));
+    }
+
+    #[test]
+    fn a_peer_that_hangs_up_after_the_handshake_is_not_called_at_every_send() {
+        let (listener, addr) = listen();
+        let mut push = Push::new(addr, LONG, LONG);
+        let mut send = |now| {
+            thread::scope(|scope| {
+                scope.spawn(|| Peer::pull(&listener).expect(b"\0\x01a"));
+                push.send(now, &[b"a"]).unwrap();
+            });
+            thread::sleep(wait(SHORT)); // For its goodbye to arrive.
+            assert!(matches!(push.send(now + LONG, &[b"a"]), Err(Error::NotConnected)));
+        };
+        send(NOW);
+        send(NOW + LONG * 4);
+    }
+
+    #[test]
+    fn a_message_that_waited_for_the_connection_is_not_sent() {
         let (listener, addr) = listen();
         thread::scope(|scope| {
             scope.spawn(|| {
-                let mut stream = listener.accept().unwrap().0;
-                stream.set_nodelay(true).unwrap();
-                stream.write_all(&hello(b"PUB")[..GREETING_LEN]).unwrap();
-                stream.write_all(b"\x06\0\0\0\0\0\x0f\0\0").unwrap(); // A command of almost 1 MiB.
-                while stream.write_all(b"x").is_ok() {
-                    thread::sleep(std::time::Duration::from_millis(5));
-                }
+                thread::sleep(wait(SHORT));
+                let mut peer = Peer::pull(&listener);
+                peer.expect(b"\0\x03new");
+                peer.expect_end();
             });
-            assert!(matches!(Sub::new(addr, &[b""], LONG).link.connected(), Err(Error::Protocol(_))));
+            let mut push = Push::new(addr, LONG, SHORT);
+            assert!(matches!(push.send(NOW, &[b"old"]), Err(Error::Stale)));
+            push.send(NOW, &[b"new"]).unwrap();
         });
+    }
+
+    #[test]
+    fn the_wrong_socket_type_is_refused() {
+        for (theirs, for_sub) in [(b"PUB", true), (b"REP", false)] {
+            let (listener, addr) = listen();
+            let results = thread::scope(|scope| {
+                scope.spawn(|| {
+                    Peer::accept(&listener, PUSH_READY, theirs);
+                    Peer::accept(&listener, SUB_READY, theirs);
+                });
+                let mut push = Push::new(addr, LONG, LONG);
+                let first = push.send(NOW, &[b"a"]);
+                let mut sub = Sub::new(addr, &[], LONG);
+                (first, push.send(NOW, &[b"a"]), sub.link.connected().is_ok())
+            });
+            assert!(matches!(results.0, Err(Error::Protocol(_))), "{results:?}");
+            assert!(matches!(results.1, Err(Error::NotConnected)), "{results:?}");
+            assert_eq!(results.2, for_sub);
+        }
+        // Names compare without case, and damaged metadata names nothing.
+        assert_eq!(socket_type(b"\x01x\0\0\0\x01y\x0bsocket-TYPE\0\0\0\x04PULL"), Some(&b"PULL"[..]));
+        for bad in
+            [&b""[..], b"\x0bSocket-Type", b"\x0bSocket-Type\0\0\0\x05PULL", b"\xffx", b"\0\xff\xff\xff\xff"]
+        {
+            assert_eq!(socket_type(bad), None);
+        }
+    }
+
+    #[test]
+    fn a_peer_that_sends_a_byte_at_a_time_holds_the_caller_for_one_timeout() {
+        let (listener, addr) = listen();
+        let timeout = Duration::from_millis(200);
+        let (push, sub, took) = thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let mut stream = listener.accept().unwrap().0;
+                    stream.set_nodelay(true).unwrap();
+                    stream.write_all(&hello(b"PUB")[..GREETING_LEN]).unwrap();
+                    stream.write_all(b"\x06\0\0\0\0\0\x0f\0\0").unwrap(); // A command of almost 1 MiB.
+                    for _ in 0..30 {
+                        let _ = stream.write_all(b"x");
+                        thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                });
+            }
+            // Every read gets a byte well within the timeout, so only the sum can end the call.
+            let start = Instant::now();
+            let push = Push::new(addr, timeout, LONG).send(NOW, &[b"a"]);
+            let sub = Sub::new(addr, &[b""], timeout).link.connected().map(|_| ());
+            (push, sub, start.elapsed())
+        });
+        assert!(matches!(push, Err(Error::Protocol(_))), "{push:?}");
+        assert!(matches!(sub, Err(Error::Protocol(_))), "{sub:?}");
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
     }
 
     #[test]
     fn a_hostile_handshake_is_an_error() {
-        let good = hello(b"PUB");
+        let good = hello(b"PULL");
         let changed = |at: usize, value: u8| {
             let mut bytes = good.clone();
             bytes[at] = value;
@@ -719,7 +951,7 @@ mod tests {
                     let _ = stream.shutdown(std::net::Shutdown::Write);
                     let _ = stream.read_to_end(&mut Vec::new());
                 });
-                let mut push = Push::new(addr, LONG);
+                let mut push = Push::new(addr, LONG, LONG);
                 assert!(push.send(NOW, &[b"a"]).is_err(), "{bytes:?}");
             });
         }

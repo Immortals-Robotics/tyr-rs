@@ -21,6 +21,9 @@ use crate::time::{Duration, Timestamp};
 ///
 /// Only two times of the same sender can be subtracted. Comparing one with the stack's clock
 /// needs an estimate of the offset between the two, so there is no operator for it.
+///
+/// From the wire it is from 0 to 9e18 ns, which is the year 2255. The arithmetic saturates, as
+/// that of [`Timestamp`] does.
 #[derive(Record, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(C)]
 pub struct SourceTime {
@@ -38,7 +41,7 @@ impl SourceTime {
     /// What has to be added to this time to get `stack`. With the arrival time of a packet it
     /// is the clock offset plus the delay of that packet.
     pub fn offset_to(self, stack: Timestamp) -> Duration {
-        Duration::from_nanos(stack.as_nanos() - self.ns)
+        Duration::from_nanos(stack.as_nanos().saturating_sub(self.ns))
     }
 
     /// This moment on the stack's clock, given the `offset` between the clocks.
@@ -50,7 +53,7 @@ impl SourceTime {
 impl core::ops::Sub for SourceTime {
     type Output = Duration;
     fn sub(self, rhs: Self) -> Duration {
-        Duration::from_nanos(self.ns - rhs.ns)
+        Duration::from_nanos(self.ns.saturating_sub(rhs.ns))
     }
 }
 
@@ -109,7 +112,8 @@ pub struct RobotDetection {
 #[derive(Record, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct Dropped {
-    /// A number that is not finite or is far outside any field, or a robot id above 15.
+    /// A number that is not finite, a position far outside any field, an orientation beyond two
+    /// turns, a confidence outside 0 to 1, or a robot id above 15.
     pub invalid: u32,
     /// Robots whose id vision could not read.
     pub unidentified: u32,
@@ -197,7 +201,7 @@ pub struct Referee {
     pub designated_position: Option<Vec2>,
     /// The team whose goal is on the +x side.
     pub positive_half: Option<TeamColor>,
-    /// Time left for the current action. Negative once it has run out.
+    /// Time left for the current action. Negative once it has run out. At most a day either way.
     pub action_time_left: Option<Duration>,
     /// Indexed by [`TeamColor::index`]. `None` when the operator entered an id no robot has.
     pub goalkeepers: [Option<RobotId>; 2],
@@ -276,6 +280,15 @@ mod tests {
         let offset = sent.offset_to(arrival);
         assert_eq!(offset, Duration::from_secs(85) - Duration::from_millis(4));
         assert_eq!(captured.on_stack_clock(offset), arrival - Duration::from_millis(4));
+    }
+
+    #[test]
+    fn source_time_arithmetic_saturates() {
+        let (low, high) = (SourceTime::from_nanos(i64::MIN), SourceTime::from_nanos(i64::MAX));
+        assert_eq!(high - low, Duration::MAX);
+        assert_eq!((low - high).as_nanos(), i64::MIN);
+        assert_eq!(low.offset_to(Timestamp::MAX), Duration::MAX);
+        assert_eq!(high.on_stack_clock(Duration::from_millis(5)), Timestamp::MAX);
     }
 
     #[test]

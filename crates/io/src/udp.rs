@@ -3,6 +3,7 @@
 //! Every function hands out a plain [`UdpSocket`] with a read timeout set, so the thread that
 //! owns it can look at a stop flag. Send with [`UdpSocket::send_to`].
 
+use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 
 use base::Duration;
@@ -31,7 +32,8 @@ pub fn bind(addr: SocketAddrV4, timeout: Duration) -> Result<UdpSocket, Error> {
 pub fn bind_shared(addr: SocketAddrV4, timeout: Duration) -> Result<UdpSocket, Error> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(os("open a socket"))?;
     socket.set_reuse_address(true).map_err(os("share the port"))?;
-    #[cfg(target_os = "macos")]
+    // A program that sets only one of the two options shares only with sockets that set it too.
+    #[cfg(unix)]
     socket.set_reuse_port(true).map_err(os("share the port"))?;
     // The OS may have a lower limit. A shorter queue still works.
     let _ = socket.set_recv_buffer_size(QUEUE_BYTES);
@@ -48,6 +50,10 @@ pub fn set_multicast_interface(socket: &UdpSocket, interface: Ipv4Addr) -> Resul
 
 /// Waits for one datagram and returns its length and sender, or `None` when the timeout ran out.
 ///
+/// Windows also reports here that nobody listened to something we sent earlier. That says nothing
+/// about what arrives, but it is a `None` as well, before the timeout: a socket that keeps sending to
+/// a closed port could otherwise wait for ever.
+///
 /// [`Error::Truncated`] reports a datagram that filled `buf`. Only Windows says whether more
 /// followed, so give a small buffer one byte more than the largest valid datagram. With
 /// [`MAX_DATAGRAM`] bytes it cannot happen.
@@ -56,17 +62,12 @@ pub fn recv(socket: &UdpSocket, buf: &mut [u8]) -> Result<Option<(usize, SocketA
     const TOO_LONG: i32 = windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE;
     #[cfg(unix)]
     const TOO_LONG: i32 = libc::EMSGSIZE;
-    loop {
-        return match socket.recv_from(buf) {
-            Ok((len, _)) if len == buf.len() => Err(Error::Truncated),
-            Ok(received) => Ok(Some(received)),
-            Err(error) if is_timeout(&error) => Ok(None),
-            Err(error) if error.raw_os_error() == Some(TOO_LONG) => Err(Error::Truncated),
-            // Windows reports here that nobody listened to something we sent earlier. That says
-            // nothing about what arrives.
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => continue,
-            Err(error) => Err(Error::Os("receive", error)),
-        };
+    match socket.recv_from(buf) {
+        Ok((len, _)) if len == buf.len() => Err(Error::Truncated),
+        Ok(received) => Ok(Some(received)),
+        Err(error) if is_timeout(&error) || error.kind() == ErrorKind::ConnectionReset => Ok(None),
+        Err(error) if error.raw_os_error() == Some(TOO_LONG) => Err(Error::Truncated),
+        Err(error) => Err(Error::Os("receive", error)),
     }
 }
 
@@ -80,7 +81,8 @@ pub struct Receiver {
 
 impl Receiver {
     /// Listens to `addr`, a multicast group and port, on the interface called `only` or on every
-    /// one including loopback. A unicast `addr` is one of our own, to listen to without a group.
+    /// one including loopback. An `addr` that is not multicast is an error; for that there is
+    /// [`bind_shared`].
     ///
     /// Having no usable interface is not an error, because one can appear later: see
     /// [`Receiver::joined`] and [`Receiver::rejoin`].
@@ -91,11 +93,13 @@ impl Receiver {
     }
 
     fn open_unjoined(addr: SocketAddrV4, only: Option<&str>, timeout: Duration) -> Result<Self, Error> {
+        if !addr.ip().is_multicast() {
+            return Err(Error::Os("join the multicast group", ErrorKind::InvalidInput.into()));
+        }
         // A Unix socket bound to all addresses also gets the groups that other programs joined on
         // the same port. Binding to the group stops that. Windows cannot bind to a group, and does
         // not mix them.
-        let any = cfg!(windows) && addr.ip().is_multicast();
-        let local = if any { Ipv4Addr::UNSPECIFIED } else { *addr.ip() };
+        let local = if cfg!(windows) { Ipv4Addr::UNSPECIFIED } else { *addr.ip() };
         let socket = bind_shared(SocketAddrV4::new(local, addr.port()), timeout)?;
         // By default Linux delivers a group from every interface that any program joined it on, so
         // naming one interface would not keep the other field's vision out.
@@ -105,11 +109,9 @@ impl Receiver {
     }
 
     /// Follows the machine's interfaces: joins the group on new ones and forgets those that went
-    /// away. Call it every second or so. Returns whether [`Receiver::joined`] changed.
+    /// away. One whose cable was pulled or plugged in is left and joined again, which announces us to
+    /// the switch. Call it every second or so. Returns whether [`Receiver::joined`] changed.
     pub fn rejoin(&mut self) -> Result<bool, Error> {
-        if !self.group.is_multicast() {
-            return Ok(false);
-        }
         Ok(self.follow(interfaces()?))
     }
 
@@ -179,6 +181,29 @@ mod tests {
         interfaces().unwrap().into_iter().filter(|i| i.loopback).collect()
     }
 
+    /// Whether this machine does not hand multicast sent on loopback back to a listener, found
+    /// out with plain `std` sockets and none of our code. Linux always does. A macOS machine
+    /// may not (the hosted CI runners do not), and the tests that need it then say so and pass,
+    /// so that they fail only where the plain way works and ours does not.
+    fn no_multicast() -> bool {
+        static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let works = *WORKS.get_or_init(|| {
+            let group = Ipv4Addr::new(239, 83, 1, 250);
+            let listener = UdpSocket::bind(("0.0.0.0", 0)).unwrap();
+            listener.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+            if listener.join_multicast_v4(&group, &Ipv4Addr::LOCALHOST).is_err() {
+                return false;
+            }
+            let to = SocketAddrV4::new(group, addr_of(&listener).port());
+            loopback_sender().send_to(b"probe", to).is_ok() && listener.recv_from(&mut [0; 8]).is_ok()
+        });
+        assert!(works || !cfg!(target_os = "linux"), "Linux lost a multicast datagram on loopback");
+        if !works {
+            eprintln!("skipped: this machine does not deliver multicast on loopback");
+        }
+        !works
+    }
+
     fn receive(socket: &UdpSocket) -> Option<Vec<u8>> {
         let mut buf = vec![0; MAX_DATAGRAM];
         recv(socket, &mut buf).unwrap().map(|(len, _)| buf[..len].to_vec())
@@ -186,6 +211,9 @@ mod tests {
 
     #[test]
     fn two_receivers_share_a_group_and_port() {
+        if no_multicast() {
+            return;
+        }
         let to = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 1), free_port());
         let a = Receiver::open(to, None, LONG).unwrap();
         let b = Receiver::open(to, None, LONG).unwrap();
@@ -205,6 +233,9 @@ mod tests {
 
     #[test]
     fn one_named_interface() {
+        if no_multicast() {
+            return;
+        }
         let to = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 2), free_port());
         let name = &loopback()[0].name;
         let receiver = Receiver::open(to, Some(name), LONG).unwrap();
@@ -219,6 +250,9 @@ mod tests {
 
     #[test]
     fn an_interface_that_appears_later_is_joined() {
+        if no_multicast() {
+            return;
+        }
         let to = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 3), free_port());
         let mut receiver = Receiver::open_unjoined(to, None, LONG).unwrap();
         assert!(receiver.follow(loopback()));
@@ -234,8 +268,27 @@ mod tests {
         assert_eq!(receive(&receiver.socket).unwrap(), b"two");
     }
 
+    /// A simulator on this machine sends through the card with the default route, plugged in or not.
     #[test]
-    fn a_link_that_is_down_is_not_joined() {
+    fn a_card_without_a_cable_is_joined_and_joined_again_when_it_gets_one() {
+        if no_multicast() {
+            return;
+        }
+        let to = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 8), free_port());
+        let mut receiver = Receiver::open_unjoined(to, None, LONG).unwrap();
+        let unplugged: Vec<_> = loopback().into_iter().map(|i| Interface { carrier: false, ..i }).collect();
+        assert!(receiver.follow(unplugged.clone()));
+        assert!(!receiver.follow(unplugged));
+        let sender = loopback_sender();
+        sender.send_to(b"one", to).unwrap();
+        assert_eq!(receive(&receiver.socket).unwrap(), b"one");
+        assert!(receiver.follow(loopback()), "plugged in");
+        sender.send_to(b"two", to).unwrap();
+        assert_eq!(receive(&receiver.socket).unwrap(), b"two");
+    }
+
+    #[test]
+    fn an_interface_that_is_switched_off_is_not_joined() {
         let to = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 4), free_port());
         let mut receiver = Receiver::open_unjoined(to, None, SHORT).unwrap();
         let down: Vec<_> = loopback().into_iter().map(|i| Interface { up: false, ..i }).collect();
@@ -245,6 +298,9 @@ mod tests {
 
     #[test]
     fn another_group_on_the_same_port_is_not_heard() {
+        if no_multicast() {
+            return;
+        }
         let port = free_port();
         let ours = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 5), port);
         let theirs = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 6), port);
@@ -259,6 +315,9 @@ mod tests {
 
     #[test]
     fn the_group_on_another_interface_is_not_heard() {
+        if no_multicast() {
+            return;
+        }
         let to = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 7), free_port());
         let elsewhere = Receiver::open(to, Some("no such card"), SHORT).unwrap();
         let here = Receiver::open(to, None, LONG).unwrap();
@@ -268,11 +327,24 @@ mod tests {
     }
 
     #[test]
-    fn a_unicast_address_needs_no_group() {
-        let mut receiver = Receiver::open(LOCAL, None, LONG).unwrap();
-        assert!(!receiver.rejoin().unwrap());
-        loopback_sender().send_to(b"direct", addr_of(&receiver.socket)).unwrap();
-        assert_eq!(receive(&receiver.socket).unwrap(), b"direct");
+    fn a_unicast_address_is_refused() {
+        assert!(matches!(Receiver::open(LOCAL, None, LONG), Err(Error::Os(_, _))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_port_is_shared_with_programs_that_set_either_option() {
+        for port_option in [false, true] {
+            let other = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+            if port_option {
+                other.set_reuse_port(true).unwrap();
+            } else {
+                other.set_reuse_address(true).unwrap();
+            }
+            other.bind(&LOCAL.into()).unwrap();
+            let addr = other.local_addr().unwrap().as_socket_ipv4().unwrap();
+            assert!(bind_shared(addr, SHORT).is_ok(), "SO_REUSEPORT: {port_option}");
+        }
     }
 
     #[test]
@@ -332,6 +404,26 @@ mod tests {
         let gone = addr_of(&bind(LOCAL, SHORT).unwrap());
         a.send_to(b"anyone?", gone).unwrap();
         b.send_to(b"here", addr_of(&a)).unwrap();
-        assert_eq!(receive(&a).unwrap(), b"here");
+        // Windows reports the closed port first.
+        assert_eq!(receive(&a).or_else(|| receive(&a)).unwrap(), b"here");
+    }
+
+    #[test]
+    fn a_socket_that_keeps_sending_to_a_closed_port_still_times_out() {
+        let socket = bind(LOCAL, Duration::from_millis(200)).unwrap();
+        let gone = addr_of(&bind(LOCAL, SHORT).unwrap());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let start = std::time::Instant::now();
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    assert!(start.elapsed() < wait(LONG), "a receive never returned");
+                    let _ = socket.send_to(b"anyone?", gone);
+                    std::thread::sleep(wait(Duration::from_millis(1)));
+                }
+            });
+            assert_eq!(receive(&socket), None);
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
     }
 }
