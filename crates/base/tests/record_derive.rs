@@ -1,7 +1,9 @@
 //! `#[derive(Record)]` against the encoding that `base::schema` describes.
 
-use base::schema::{FieldDesc, Kind, TypeDesc, layout_hash, to_bytes};
-use base::{Angle, Duration, FixedStr, FixedVec, Record, RobotArray, RobotId, TeamColor, Timestamp, Vec2};
+use base::schema::{FieldDesc, Kind, TypeDesc, layout_hash, state_hash, to_bytes};
+use base::{
+    Angle, Duration, FixedStr, FixedVec, Record, Ring, RobotArray, RobotId, TeamColor, Timestamp, Vec2,
+};
 
 /// Encodes, checks that every byte is written and that the description agrees with the
 /// size, decodes, and returns the bytes.
@@ -251,4 +253,86 @@ fn layout_hash_changes_with_the_layout() {
             }
         )
     );
+}
+
+/// `(layout_hash, state_hash)` of a type named `T`.
+macro_rules! hashes_of {
+    ($($item:tt)*) => {{
+        #[derive(Record)]
+        #[allow(dead_code)]
+        $($item)*
+        (layout_hash(T::DESC), state_hash::<T>())
+    }};
+}
+
+#[test]
+fn state_hash_sees_the_layout_in_memory() {
+    let plain = hashes_of!(
+        #[repr(C)]
+        struct T {
+            a: u8,
+            b: u32,
+        }
+    );
+    let same = hashes_of!(
+        #[repr(C)]
+        struct T {
+            a: u8,
+            b: u32,
+        }
+    );
+    let aligned = hashes_of!(
+        #[repr(C, align(16))]
+        struct T {
+            a: u8,
+            b: u32,
+        }
+    );
+    assert_eq!(plain, same);
+    assert_eq!(plain.0, aligned.0, "the encoding is the same");
+    assert_ne!(plain.1, aligned.1);
+}
+
+#[test]
+fn state_hash_sees_a_change_that_padding_hides() {
+    macro_rules! hashes_around {
+        ($repr:meta) => {{
+            #[derive(Record, Clone, Copy, Default)]
+            #[$repr]
+            struct Inner(u8);
+            #[derive(Record, Clone, Copy, Default)]
+            #[allow(dead_code)]
+            #[repr(C)]
+            struct InStruct {
+                big: u64,
+                inner: Inner,
+            }
+            #[derive(Record)]
+            #[allow(dead_code)]
+            #[repr(C, u8)]
+            enum InEnum {
+                None,
+                Some { big: u64, inner: Inner },
+            }
+            assert_eq!((size_of::<InStruct>(), size_of::<InEnum>()), (16, 24));
+            (
+                [layout_hash(InStruct::DESC), layout_hash(InEnum::DESC)],
+                [
+                    state_hash::<InStruct>(),
+                    state_hash::<InEnum>(),
+                    state_hash::<[InStruct; 2]>(),
+                    state_hash::<Option<InStruct>>(),
+                    state_hash::<FixedVec<InStruct, 2>>(),
+                    state_hash::<Ring<InStruct, 2>>(),
+                    state_hash::<RobotArray<InStruct>>(),
+                ],
+            )
+        }};
+    }
+    let (layout, state) = hashes_around!(repr(C));
+    let (aligned_layout, aligned_state) = hashes_around!(repr(C, align(4)));
+    assert_eq!(layout, aligned_layout);
+    for (index, (a, b)) in state.iter().zip(&aligned_state).enumerate() {
+        assert_ne!(a, b, "type {index}");
+    }
 }

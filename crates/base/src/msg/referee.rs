@@ -28,10 +28,13 @@ pub struct RefereeState {
 #[derive(Record, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(u8)]
 pub enum GameState {
-    /// No referee heard yet, or none for too long. Robots stay still, except under manual
-    /// control, which must work in a lab without a game controller.
+    /// No referee heard since the start. Robots stay still, except under manual control,
+    /// which must work in a lab without a game controller.
     #[default]
     Unknown,
+    /// A referee was heard and then went silent. Acted on as [`Halt`](Self::Halt) by
+    /// everything, manual control included: losing the cable must not lift a halt.
+    Lost,
     /// Every robot stops.
     Halt,
     /// Robots keep away from the ball and drive slowly.
@@ -45,10 +48,10 @@ pub enum GameState {
         team: TeamColor,
         ready: bool,
     },
-    /// `ready` once the referee has given the normal start.
+    /// Stays a penalty until the referee's next command: it never becomes `Running`.
     Penalty {
         team: TeamColor,
-        ready: bool,
+        phase: PenaltyPhase,
     },
     FreeKick {
         team: TeamColor,
@@ -60,11 +63,25 @@ pub enum GameState {
     },
 }
 
+/// How far a penalty kick has got.
+#[derive(Record, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PenaltyPhase {
+    /// Robots take their places.
+    #[default]
+    Prepare,
+    /// The referee has given the normal start: the kicker may shoot.
+    Ready,
+    /// The ball has moved. The keeper may leave its line; every other robot still keeps
+    /// behind the ball until the referee's next command.
+    InPlay,
+}
+
 impl GameState {
     /// The team the state belongs to, for the states that have one.
     pub fn team(&self) -> Option<TeamColor> {
         match *self {
-            Self::Unknown | Self::Halt | Self::Stop | Self::Running => None,
+            Self::Unknown | Self::Lost | Self::Halt | Self::Stop | Self::Running => None,
             Self::Timeout { team }
             | Self::Kickoff { team, .. }
             | Self::Penalty { team, .. }
@@ -73,9 +90,10 @@ impl GameState {
         }
     }
 
-    /// Kickoff, penalty or free kick: the game resumes when `team` moves the ball.
+    /// Kickoff or free kick: the state becomes `Running` when `team` moves the ball. A
+    /// penalty is not one of these; see [`PenaltyPhase`].
     pub fn is_restart(&self) -> bool {
-        matches!(self, Self::Kickoff { .. } | Self::Penalty { .. } | Self::FreeKick { .. })
+        matches!(self, Self::Kickoff { .. } | Self::FreeKick { .. })
     }
 }
 
@@ -103,7 +121,7 @@ mod tests {
     const SIDED: [GameState; 5] = [
         GameState::Timeout { team: TeamColor::Blue },
         GameState::Kickoff { team: TeamColor::Blue, ready: false },
-        GameState::Penalty { team: TeamColor::Blue, ready: true },
+        GameState::Penalty { team: TeamColor::Blue, phase: PenaltyPhase::InPlay },
         GameState::FreeKick { team: TeamColor::Blue },
         GameState::BallPlacement { team: TeamColor::Blue, target: Vec2::ZERO },
     ];
@@ -113,11 +131,14 @@ mod tests {
         for game in SIDED {
             assert_eq!(game.team(), Some(TeamColor::Blue));
         }
-        for game in [GameState::Unknown, GameState::Halt, GameState::Stop, GameState::Running] {
+        for game in
+            [GameState::Unknown, GameState::Lost, GameState::Halt, GameState::Stop, GameState::Running]
+        {
             assert_eq!(game.team(), None);
             assert!(!game.is_restart());
         }
-        assert_eq!(SIDED.map(|game| game.is_restart()), [false, true, true, true, false]);
+        // A penalty never turns into `Running` by itself, so it is not a restart.
+        assert_eq!(SIDED.map(|game| game.is_restart()), [false, true, false, true, false]);
     }
 
     #[test]

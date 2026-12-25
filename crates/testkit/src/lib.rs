@@ -1,6 +1,6 @@
 //! Test tools: allocation counter, float comparison, seeded loops, benchmark harness.
 //!
-//! # Proving that code does not allocate
+//! # Proving that code does not use the heap
 //!
 //! Install the counting allocator once in a test binary (a file in `tests/`), then wrap the
 //! code under test:
@@ -43,6 +43,6 @@ mod bench;
 mod close;
 mod seeds;
 
-pub use alloc::{CountingAlloc, assert_no_alloc, count_allocs};
+pub use alloc::{CountingAlloc, HeapCalls, assert_no_alloc, count_allocs, heap_calls};
 pub use bench::{Timing, bench};
 pub use seeds::for_seeds;

@@ -3,12 +3,18 @@
 //! The mirror is a half turn about the field centre, not a reflection. Left and right stay
 //! what they are, so wheel directions, spin and angular velocity need no special case.
 //!
+//! Mirroring twice gives positions and velocities back exactly, and headings within one
+//! rounding step of a half turn (2⁻²² rad): π added to an `f32` below 2 rad has to round.
+//!
 //! The driver mirrors the frame and the manual input for a team that
 //! [defends +x](RefereeState::defends_positive_x), and mirrors the commands back.
 
 use glam::{Vec2, Vec3};
 
-use super::{Aim, BallState, Commands, Facing, GameState, Manual, ManualOrder, RefereeState, WorldFrame};
+use super::{
+    Aim, BallState, Commands, Facing, GameState, Manual, ManualOrder, RefereeState, RobotCommand, RobotState,
+    WorldFrame,
+};
 use crate::ids::TeamColor;
 
 fn half_turn_xy(v: Vec3) -> Vec3 {
@@ -28,7 +34,8 @@ impl RefereeState {
 }
 
 impl WorldFrame {
-    /// Turns the world by half a turn. Doing it twice gives the original back.
+    /// Turns the world by half a turn. Doing it twice gives the original back, headings
+    /// within 2⁻²² rad.
     pub fn mirror(&mut self) {
         // Destructured so that a new field cannot be forgotten here.
         let Self { id: _, time: _, ball, robots, referee, field: _, ball_model: _ } = self;
@@ -38,9 +45,11 @@ impl WorldFrame {
             half_turn_point(spin);
         }
         for (_, robot) in robots.iter_mut().flat_map(|team| team.iter_mut()) {
-            half_turn_point(&mut robot.position);
-            half_turn_point(&mut robot.velocity);
-            robot.angle = robot.angle.opposite();
+            let RobotState { position, velocity, angle, angular_velocity: _, last_seen: _, quality: _ } =
+                robot;
+            half_turn_point(position);
+            half_turn_point(velocity);
+            *angle = angle.opposite();
         }
         let RefereeState {
             game,
@@ -58,19 +67,21 @@ impl WorldFrame {
 }
 
 impl Commands {
-    /// Turns the commands by half a turn. Doing it twice gives the original back.
+    /// Turns the commands by half a turn. Doing it twice gives the original back, headings
+    /// within 2⁻²² rad.
     pub fn mirror(&mut self) {
         for (_, command) in self.robots.iter_mut() {
-            half_turn_point(&mut command.velocity);
-            command.angle = command.angle.opposite();
-            command.target_angle = command.target_angle.opposite();
+            let RobotCommand { halt: _, velocity, angle, target_angle, kick: _, dribbler: _ } = command;
+            half_turn_point(velocity);
+            *angle = angle.opposite();
+            *target_angle = target_angle.opposite();
         }
     }
 }
 
 impl Manual {
     /// Turns the orders by half a turn, except bench commands, which bypass the AI and are
-    /// never mirrored. Doing it twice gives the original back.
+    /// never mirrored. Doing it twice gives the original back, headings within 2⁻²² rad.
     pub fn mirror(&mut self) {
         for (_, order) in self.orders.iter_mut() {
             match order {
@@ -106,10 +117,10 @@ mod tests {
     use crate::angle::Angle;
     use crate::ids::RobotId;
     use crate::math::PI;
-    use crate::msg::{Dribbler, Kick, RobotCommand, RobotState};
+    use crate::msg::{Dribbler, Kick};
     use crate::time::Timestamp;
 
-    /// The spacing of `f32` between 2 and 4.
+    /// The spacing of `f32` between 2 and 4, so one rounding step of a half turn.
     const GRID: f32 = 1.0 / 4_194_304.0;
 
     /// Xorshift. The state must not be zero.
@@ -128,6 +139,10 @@ mod tests {
         fn vec(&mut self, scale: f32) -> Vec2 {
             Vec2::new(self.unit(), self.unit()) * scale
         }
+        fn angle(&mut self) -> Angle {
+            Angle::from_rad(self.unit() * PI)
+        }
+        /// A heading that survives two half turns exactly.
         fn grid_angle(&mut self) -> Angle {
             Angle::from_rad((self.unit() * PI / GRID).round() * GRID)
         }
@@ -151,7 +166,7 @@ mod tests {
                 let robot = RobotState {
                     position: rng.vec(6000.0),
                     velocity: rng.vec(3000.0),
-                    angle: rng.grid_angle(),
+                    angle: rng.angle(),
                     angular_velocity: rng.unit() * 10.0,
                     last_seen: Timestamp::from_nanos(100),
                     quality: 1.0,
@@ -160,6 +175,14 @@ mod tests {
             }
         }
         frame
+    }
+
+    /// Checks that `angle` came back from two half turns, then takes the rounding out so that
+    /// everything else can be compared exactly.
+    #[track_caller]
+    fn settle(angle: &mut Angle, original: Angle) {
+        assert!(angle.distance(original) <= GRID, "{:e} came back as {:e}", original.rad(), angle.rad());
+        *angle = original;
     }
 
     /// Every float in the frame that mirroring touches, as bits, so that -0.0 is not 0.0.
@@ -180,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn mirroring_a_frame_twice_is_exact() {
+    fn mirroring_a_frame_twice_gives_it_back() {
         for seed in 1..200 {
             let mut rng = Rng::new(seed);
             let original = random_frame(&mut rng);
@@ -188,6 +211,11 @@ mod tests {
             frame.mirror();
             assert_ne!(frame, original, "seed {seed}");
             frame.mirror();
+            for (team, original) in frame.robots.iter_mut().zip(&original.robots) {
+                for ((_, robot), (_, original)) in team.iter_mut().zip(original.iter()) {
+                    settle(&mut robot.angle, original.angle);
+                }
+            }
             assert_eq!(frame, original, "seed {seed}");
             assert_eq!(bits(&frame), bits(&original), "seed {seed}");
         }
@@ -259,8 +287,8 @@ mod tests {
                 let command = RobotCommand {
                     halt: false,
                     velocity: rng.vec(3000.0),
-                    angle: rng.grid_angle(),
-                    target_angle: rng.grid_angle(),
+                    angle: rng.angle(),
+                    target_angle: rng.angle(),
                     kick: Kick::Chip { distance: 2000.0 },
                     dribbler: Some(Dribbler { speed: 2000.0, force: 2.0 }),
                 };
@@ -276,6 +304,10 @@ mod tests {
             assert!(own_frame(before).distance(own_frame(after)) < 0.01, "seed {seed}");
             assert_eq!((after.kick, after.dribbler), (before.kick, before.dribbler));
             commands.mirror();
+            for ((_, command), (_, original)) in commands.robots.iter_mut().zip(original.robots.iter()) {
+                settle(&mut command.angle, original.angle);
+                settle(&mut command.target_angle, original.target_angle);
+            }
             assert_eq!(commands, original, "seed {seed}");
         }
     }

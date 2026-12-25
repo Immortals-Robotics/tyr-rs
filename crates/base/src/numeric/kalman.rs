@@ -16,6 +16,10 @@ const MAX_EXTRAPOLATION: Duration = Duration::from_secs(1);
 /// covariance and never correlate. This is the usual 2N-state filter without the zeros.
 ///
 /// Noise is given per call and not stored, so a changed setting applies at once.
+///
+/// `correct` skips a measurement that is not finite, or whose variance is not positive and
+/// finite. The values given to `new` and `set_velocity` are not checked: a filter that starts
+/// with NaN keeps it.
 #[derive(Clone, Copy, PartialEq, Debug, Record)]
 #[repr(C)]
 pub struct PosVelFilter<const N: usize> {
@@ -80,16 +84,23 @@ impl<const N: usize> PosVelFilter<N> {
     }
 
     /// Applies a measurement that differs from the state by `innovation`.
-    /// `variance` is that of the measurement and must be positive.
+    /// `variance` is that of the measurement.
     fn update(&mut self, innovation: [f64; N], variance: f64) {
+        // One NaN in the state would never leave it again.
+        let usable = variance > 0.0 && variance.is_finite() && innovation.iter().all(|i| i.is_finite());
+        if !usable {
+            return;
+        }
         let [pp, pv, vv] = self.cov;
         let (pos_gain, vel_gain) = (pp / (pp + variance), pv / (pp + variance));
         for (i, innovation) in innovation.into_iter().enumerate() {
             self.pos[i] += pos_gain * innovation;
             self.vel[i] += vel_gain * innovation;
         }
-        // (1 - pos_gain)·[pp, pv], written so that it cannot lose digits or go negative.
-        self.cov = [pos_gain * variance, vel_gain * variance, vv - vel_gain * pv];
+        // The first two are (1 - pos_gain)·[pp, pv], written so that they cannot lose digits or
+        // go negative. The third can cancel to below zero when a very short step, which makes
+        // `vv` huge, is followed by a long one.
+        self.cov = [pos_gain * variance, vel_gain * variance, (vv - vel_gain * pv).max(0.0)];
     }
 
     fn extrapolate(&self, time: Timestamp) -> [f64; N] {
@@ -109,7 +120,7 @@ impl PositionFilter {
         }
     }
 
-    /// `variance` is that of the measurement along one axis and must be positive.
+    /// `variance` is that of the measurement along one axis.
     pub fn correct(&mut self, measured: Vec2, variance: f64) {
         let measured = measured.as_dvec2().to_array();
         self.update(core::array::from_fn(|i| measured[i] - self.pos[i]), variance);
@@ -138,8 +149,9 @@ impl HeadingFilter {
         Self { pos: [heading.rad() as f64], vel: [rate as f64], cov: [pos_variance, 0.0, vel_variance], time }
     }
 
-    /// Turns towards the measurement the short way round.
-    /// `variance` is that of the measurement and must be positive.
+    /// Turns towards the measurement the short way round. `variance` is that of the
+    /// measurement. [`Angle::from_rad`] turns NaN into zero, so a heading from the wire must
+    /// be checked before it becomes an `Angle`: here it is too late.
     pub fn correct(&mut self, measured: Angle, variance: f64) {
         self.update([wrap(measured.rad() as f64 - self.pos[0])], variance);
         // Counting turns would cost precision in a long match and tell nobody anything.
@@ -295,8 +307,8 @@ mod tests {
         filter.predict(T0 + Duration::from_millis(10), 0.1);
         filter.correct(Angle::from_deg(-179.0), 2.0);
         assert!(filter.heading().distance(Angle::from_deg(-179.0)) < 0.01, "{}", filter.heading());
-        // Two degrees in 10 ms are 3.5 rad/s; 358° would be 600.
-        assert!(filter.rate().abs() < 4.0, "{}", filter.rate());
+        // The two degrees barely change the rate. A step of -358° makes it -0.88 rad/s.
+        assert!((filter.rate() - 0.1).abs() < 0.02, "{}", filter.rate());
     }
 
     #[test]
@@ -321,11 +333,74 @@ mod tests {
 
     #[test]
     fn reset_covariance_trusts_the_next_measurements() {
-        let mut filter = PositionFilter::new(Vec2::ZERO, Vec2::X * 1000.0, 1.0, 1.0, T0);
-        filter.reset_covariance(1e3, 1e6);
-        assert_eq!((filter.pos_std(), filter.vel_std()), (1e3f32.sqrt(), 1e3));
-        assert_eq!(filter.velocity(), Vec2::X * 1000.0);
+        // A ball bounces off a robot: 3 m/s one way, then 1 m/s back.
+        let speed_after_bounce = |reset: Option<(f64, f64)>| {
+            let mut filter = PositionFilter::new(Vec2::ZERO, Vec2::X * 3000.0, 1000.0, 1000.0, T0);
+            let mut x = 0.0;
+            for frame in 1..=110 {
+                if let (101, Some((pos_variance, vel_variance))) = (frame, reset) {
+                    filter.reset_covariance(pos_variance, vel_variance);
+                    assert!((filter.velocity().x - 3000.0).abs() < 1.0, "the state stays");
+                }
+                x += if frame <= 100 { 30.0 } else { -10.0 };
+                filter.predict(T0 + Duration::from_millis(10) * frame, 0.1);
+                filter.correct(Vec2::X * x, 100.0);
+            }
+            filter.velocity().x
+        };
+        let speed = speed_after_bounce(Some((1e3, 1e6)));
+        assert!((speed + 1000.0).abs() < 100.0, "{speed}");
+        // Neither no reset nor TyrSharp's number without its square is enough.
+        for reset in [None, Some((1e3, 1e3))] {
+            let speed = speed_after_bounce(reset);
+            assert!(speed > -600.0, "{reset:?}: {speed}");
+        }
+
+        let mut filter = PositionFilter::new(Vec2::ZERO, Vec2::ZERO, 1.0, 1.0, T0);
+        filter.reset_covariance(1e4, 1e6);
+        assert_eq!((filter.pos_std(), filter.vel_std()), (1e2, 1e3));
         filter.set_velocity(Vec2::Y * 500.0);
         assert_eq!(filter.velocity(), Vec2::Y * 500.0);
+    }
+
+    #[test]
+    fn unusable_measurements_are_skipped() {
+        let mut filter = PositionFilter::new(Vec2::ZERO, Vec2::X, 1000.0, 1000.0, T0);
+        filter.predict(T0 + Duration::from_millis(10), 0.1);
+        let before = filter;
+        for bad in [Vec2::new(f32::NAN, 1.0), Vec2::new(1.0, f32::INFINITY)] {
+            filter.correct(bad, 100.0);
+            assert_eq!(filter, before, "{bad}");
+        }
+        for variance in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            filter.correct(Vec2::ONE, variance);
+            assert_eq!(filter, before, "{variance}");
+        }
+        filter.correct(Vec2::ONE, 100.0);
+        assert!(filter.position().distance(Vec2::ONE) < 0.2);
+
+        let mut turning = HeadingFilter::new(Angle::ZERO, 0.0, 1.0, 1.0, T0);
+        let before = turning;
+        for variance in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            turning.correct(Angle::from_deg(5.0), variance);
+            assert_eq!(turning, before, "{variance}");
+        }
+    }
+
+    #[test]
+    fn variances_stay_positive_when_the_time_step_varies_wildly() {
+        let seed = 17;
+        let mut rng = Rng::new(seed);
+        let mut filter = PositionFilter::new(Vec2::ZERO, Vec2::ZERO, 1000.0, 1000.0, T0);
+        let mut time = T0;
+        for step in 0..100_000 {
+            // From 1 ns to 2 s, as many short steps as long ones.
+            time += Duration::from_nanos(2e9f64.powf(rng.f64()) as i64);
+            filter.predict(time, 0.1);
+            filter.correct(rng.in_circle(Vec2::ZERO, 5.0), 20.0);
+            let [pp, _, vv] = filter.cov;
+            assert!(pp > 0.0 && vv >= 0.0, "seed {seed} step {step}: {:?}", filter.cov);
+        }
+        assert!(filter.position().is_finite() && filter.velocity().is_finite());
     }
 }

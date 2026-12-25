@@ -1,7 +1,7 @@
 //! A direction in the plane.
 
 use core::fmt;
-use core::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
+use core::ops::{Add, AddAssign, Neg, Sub, SubAssign};
 
 use glam::Vec2;
 
@@ -26,7 +26,8 @@ impl Angle {
     pub const QUARTER_TURN: Self = Self(PI / 2.0);
 
     /// Wraps into `[-π, π)`. NaN and infinities become zero so one bad input cannot poison
-    /// every later sum.
+    /// every later sum. That hides them, so whoever must not act on a bad heading checks
+    /// before converting: the robot link halts a robot whose command is not finite.
     #[inline]
     pub fn from_rad(rad: f32) -> Self {
         if !rad.is_finite() {
@@ -36,15 +37,9 @@ impl Angle {
         if (-PI..PI).contains(&rad) {
             return Self(rad);
         }
-        let wrapped = rad - TAU * ((rad + PI) / TAU).floor();
-        // Rounding can land one step outside the range on either side.
-        Self(if wrapped >= PI {
-            wrapped - TAU
-        } else if wrapped < -PI {
-            -PI
-        } else {
-            wrapped
-        })
+        let wrapped = (rad + PI).rem_euclid(TAU) - PI;
+        // `rem_euclid` can round up to a whole turn.
+        Self(if wrapped < PI { wrapped } else { -PI })
     }
 
     #[inline]
@@ -74,7 +69,9 @@ impl Angle {
     #[inline]
     pub fn deg_positive(self) -> f32 {
         let deg = self.deg();
-        if deg < 0.0 { deg + 360.0 } else { deg }
+        let positive = if deg < 0.0 { deg + 360.0 } else { deg };
+        // A heading just below zero rounds up to a whole turn.
+        if positive < 360.0 { positive } else { 0.0 }
     }
 
     #[inline]
@@ -171,20 +168,6 @@ impl Neg for Angle {
         Self::from_rad(-self.0)
     }
 }
-impl Mul<f32> for Angle {
-    type Output = Self;
-    #[inline]
-    fn mul(self, rhs: f32) -> Self {
-        Self::from_rad(self.0 * rhs)
-    }
-}
-impl Div<f32> for Angle {
-    type Output = Self;
-    #[inline]
-    fn div(self, rhs: f32) -> Self {
-        Self::from_rad(self.0 / rhs)
-    }
-}
 
 impl fmt::Display for Angle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -228,6 +211,16 @@ mod tests {
                 assert!((-PI..PI).contains(&a));
             }
         }
+        // Every magnitude up to the largest: a garbage wire heading is still an angle.
+        for bits in (PI.to_bits()..=f32::MAX.to_bits()).step_by(4099) {
+            for rad in [f32::from_bits(bits), -f32::from_bits(bits)] {
+                let a = Angle::from_rad(rad).rad();
+                assert!((-PI..PI).contains(&a), "{rad:e} gave {a}");
+            }
+        }
+        for rad in [f32::MAX, f32::MIN, -2.108_337_6e8, 1e15, 1e30] {
+            assert!((-PI..PI).contains(&Angle::from_rad(rad).rad()), "{rad:e}");
+        }
     }
 
     #[test]
@@ -258,6 +251,10 @@ mod tests {
         let v = Angle::from_deg(30.0).to_vec();
         assert!(close(v.x, 0.866_025_4) && close(v.y, 0.5));
         assert!(close(Angle::from_deg(-90.0).deg_positive(), 270.0));
+        for rad in [-1e-8, -1e-7, -2.6e-7, -1e-6, -0.0, 0.0] {
+            let deg = Angle::from_rad(rad).deg_positive();
+            assert!((0.0..360.0).contains(&deg), "{rad:e} gave {deg}");
+        }
         assert!(close(Angle::from_deg(45.0).opposite().deg(), -135.0));
         assert_eq!(format!("{}", Angle::from_deg(12.345)), "12.35°");
     }

@@ -35,7 +35,7 @@ fn steps_per_job() -> u64 {
 /// Time from the call until a worker runs its first job, with the pool idle for the rest of
 /// a 10 ms tick. Each of the two jobs waits for the other, so one of them needs the worker.
 fn wake_up() {
-    let jobs = Jobs::new(1, "bench-", None);
+    let mut jobs = Jobs::new(1, "bench-", None);
     let mut samples: Vec<Duration> = (0..500)
         .map(|_| {
             std::thread::sleep(Duration::from_millis(9));
@@ -58,12 +58,12 @@ fn wake_up() {
 fn main() {
     let steps = steps_per_job();
     for workers in [0, 1, 3] {
-        let jobs = Jobs::new(workers, "bench-", None);
+        let mut jobs = Jobs::new(workers, "bench-", None);
         let mut items = [0.0_f32; 16];
-        testkit::bench(&format!("empty, {workers} workers"), || {
+        testkit::bench(&format!("empty on {workers} workers"), || {
             jobs.for_each(&mut items, |i, item| *item = i as f32);
         });
-        testkit::bench(&format!("16 x 0.4 ms, {workers} workers"), || {
+        testkit::bench(&format!("16 x 0.4 ms on {workers} workers"), || {
             jobs.for_each(&mut items, |_, item| *item = busy_work(steps));
         });
     }
