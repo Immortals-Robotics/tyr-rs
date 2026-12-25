@@ -946,10 +946,13 @@ mod tests {
         link.send(Request::Rearm { stop: Timestamp::from_nanos(1) });
         assert!(stack.serve(LONG, |asked| {
             link.hold(&holding(1), 1);
-            // More than one, so that the link has had the time to read that the first request
-            // was carried out.
-            manuals(asked).len() >= 3 && asked.len() > 3
+            !manuals(asked).is_empty() && asked.len() > 1
         }));
+        // Many times what the link needs to read that the first request was carried out.
+        stack.serve(Duration::from_millis(100), |_| {
+            link.hold(&holding(1), 1);
+            false
+        });
         // Asked of a stack that will never answer it.
         link.send(Request::Team { team: TeamColor::Yellow, run: true });
         drop(stack);

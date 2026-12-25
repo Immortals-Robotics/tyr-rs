@@ -60,7 +60,7 @@ impl Notices {
 
     pub fn add(&mut self, refusals: Vec<Refusal>) {
         for Refusal { what, why } in refusals {
-            self.say(format!("Not done: {what} ({why})"));
+            self.say(format!("Failed: {what} ({why})"));
         }
     }
 
@@ -333,7 +333,8 @@ pub fn why_not_taken(held: &Manual, elsewhere: &[Robot]) -> Option<&'static str>
 }
 
 const NOT_LIVE: &str = "The recording says which robots are held elsewhere, and the screen does not show \
-                        what the stack records now. Open its session and press L to follow it.";
+                        what the stack records now. Open its session and press L to follow it. A stack that \
+                        does not record cannot be followed.";
 
 /// The part for the robots held by hand. Returns the places of the button that gives them
 /// back and of the one that takes over, which are there, and first, whoever is held, and
@@ -344,10 +345,11 @@ fn held_part(ui: &mut Ui, stack: &mut Stack<'_>) -> (egui::Rect, egui::Rect, boo
     // Who is held elsewhere is read from the recording. Giving all back works without it.
     let unknown = stack.connected && !stack.live;
     let any = mine || !elsewhere.is_empty() || unknown;
+    let nobody = if stack.connected { "No robot is held by hand" } else { "No stack is connected" };
     let give_back = ui.add_enabled(any, Button::new("Give all back to the AI"));
     let give_back = give_back
         .on_hover_text("The AI commands every robot again that is held by hand, in this window or elsewhere")
-        .on_disabled_hover_text("No robot is held by hand");
+        .on_disabled_hover_text(nobody);
     if give_back.clicked() {
         stack.held.orders.clear();
         if unknown || !elsewhere.is_empty() {
@@ -356,7 +358,11 @@ fn held_part(ui: &mut Ui, stack: &mut Stack<'_>) -> (egui::Rect, egui::Rect, boo
             stack.send(Request::Manual { manual: Manual::default() });
         }
     }
-    let why_not = if unknown { Some(NOT_LIVE) } else { why_not_taken(stack.held, elsewhere) };
+    let why_not = match (stack.connected, unknown) {
+        (false, _) => Some(nobody),
+        (true, true) => Some(NOT_LIVE),
+        (true, false) => why_not_taken(stack.held, elsewhere),
+    };
     let take_over = ui.add_enabled(why_not.is_none(), Button::new("Take over"));
     let take_over = take_over
         .on_hover_text(
@@ -442,10 +448,7 @@ mod tests {
     fn only_the_newest_notices_are_kept() {
         let mut notices = Notices::default();
         notices.add((0..6).map(|n| refusal(&n.to_string())).collect());
-        assert_eq!(
-            shown(&notices),
-            ["Not done: 2 (no)", "Not done: 3 (no)", "Not done: 4 (no)", "Not done: 5 (no)"]
-        );
+        assert_eq!(shown(&notices), ["Failed: 2 (no)", "Failed: 3 (no)", "Failed: 4 (no)", "Failed: 5 (no)"]);
         assert!(notices.expire().is_some_and(|left| left <= NOTICE_TIME));
     }
 
@@ -455,7 +458,7 @@ mod tests {
         notices.add(vec![refusal("orders by hand"), refusal("re-arm")]);
         // As a stack does that refuses the same orders thirty times a second.
         notices.add((0..40).map(|_| refusal("orders by hand")).collect());
-        assert_eq!(shown(&notices), ["Not done: re-arm (no)", "Not done: orders by hand (no)"]);
+        assert_eq!(shown(&notices), ["Failed: re-arm (no)", "Failed: orders by hand (no)"]);
     }
 
     /// What the row is shown: a stop, robots held by this window, robots held elsewhere.

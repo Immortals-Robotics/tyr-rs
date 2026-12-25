@@ -133,6 +133,10 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
 /// Takes the robots that are held by hand elsewhere into this window's hands, as the top
 /// row offers it. One that the recording shows on the bench stays there.
 pub fn take_over(cx: &mut Cx<'_>, state: &mut State) {
+    if let Some(session) = cx.session {
+        // The pane may not have been drawn for long.
+        read_world(state, &session, cx);
+    }
     let recorded = cx.ops;
     let on_bench = |(team, id): Robot| {
         let robot = &recorded[team.index()].robots[id.index()];

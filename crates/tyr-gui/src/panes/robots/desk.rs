@@ -223,9 +223,16 @@ fn no_robot_is_taken_while_others_are_held_elsewhere() {
     desk.click("Hold");
     assert!(desk.held.orders.is_empty(), "blue 4 was taken alone: {:?}", desk.held);
 
-    // Taken over, it stands still, and the stack has heard of it from this window.
+    // Taken over, it stands still, and the stack has heard of it from this window. Where it
+    // is, is looked up then: the pane may be hidden, and have seen it long ago.
+    desk.shown = false;
+    let world = desk.state.world.take().unwrap();
+    desk.state.world_from = None;
     desk.take_over = true;
     desk.frame(&[]);
+    desk.shown = true;
+    let seen = world.robots.iter().find(|at| (at.team, at.id) == FOUR).unwrap();
+    assert_eq!(desk.state.hands.of(FOUR).draft.target, Some(seen.position.round()));
     assert_eq!(desk.held.orders.mask(), 1 << 4);
     assert_eq!(order_of(&desk.held, FOUR), Some(ManualOrder::Hold));
     desk.elsewhere.clear();
