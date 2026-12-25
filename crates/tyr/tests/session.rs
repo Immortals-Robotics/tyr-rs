@@ -60,7 +60,7 @@ fn a_session_holds_the_config_and_what_was_recorded() {
     assert!(started.pruned.is_ok());
 
     let team = TeamColor::Blue;
-    let sent = Arbitrated { commands: halt_all(team, NOW), ..Default::default() };
+    let sent = Arbitrated { commands: halt_all(team, NOW, true), ..Default::default() };
     let [mut producer] = started.producers;
     producer.message(Module::Shell as u8, Some(team), 1, NOW, &sent);
     let (stats, result) = started.recorder.stop();
