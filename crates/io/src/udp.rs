@@ -77,6 +77,7 @@ pub struct Receiver {
     group: Ipv4Addr,
     only: Option<String>,
     joined: Vec<Interface>,
+    refused: bool,
 }
 
 impl Receiver {
@@ -85,10 +86,10 @@ impl Receiver {
     /// [`bind_shared`].
     ///
     /// Having no usable interface is not an error, because one can appear later: see
-    /// [`Receiver::joined`] and [`Receiver::rejoin`].
+    /// [`Receiver::joined`] and [`Receiver::follow`].
     pub fn open(addr: SocketAddrV4, only: Option<&str>, timeout: Duration) -> Result<Self, Error> {
         let mut receiver = Self::open_unjoined(addr, only, timeout)?;
-        receiver.rejoin()?;
+        receiver.follow(&interfaces()?);
         Ok(receiver)
     }
 
@@ -105,14 +106,13 @@ impl Receiver {
         // naming one interface would not keep the other field's vision out.
         #[cfg(target_os = "linux")]
         SockRef::from(&socket).set_multicast_all_v4(false).map_err(os("limit the multicast interfaces"))?;
-        Ok(Self { socket, group: *addr.ip(), only: only.map(str::to_owned), joined: Vec::new() })
-    }
-
-    /// Follows the machine's interfaces: joins the group on new ones and forgets those that went
-    /// away. One whose cable was pulled or plugged in is left and joined again, which announces us to
-    /// the switch. Call it every second or so. Returns whether [`Receiver::joined`] changed.
-    pub fn rejoin(&mut self) -> Result<bool, Error> {
-        Ok(self.follow(interfaces()?))
+        Ok(Self {
+            socket,
+            group: *addr.ip(),
+            only: only.map(str::to_owned),
+            joined: Vec::new(),
+            refused: false,
+        })
     }
 
     /// The interfaces on which the group is joined.
@@ -120,10 +120,23 @@ impl Receiver {
         &self.joined
     }
 
-    fn follow(&mut self, mut now: Vec<Interface>) -> bool {
-        now.retain(|i| {
+    /// Whether the OS refused to join one of the interfaces in the last [`Receiver::follow`]. That
+    /// is not final: another call with the same interfaces tries it again.
+    pub fn refused(&self) -> bool {
+        self.refused
+    }
+
+    /// Follows the machine's interfaces, of which `interfaces` is the newest list: joins the group on
+    /// new ones and forgets those that went away. One whose cable was pulled or plugged in is left and
+    /// joined again, which announces us to the switch. Returns whether [`Receiver::joined`] changed.
+    ///
+    /// It uses the heap and calls the OS for each change. Whoever owns the list, which takes even more
+    /// (see [`interfaces`]), looks every second or so and calls this only when it is another one.
+    pub fn follow(&mut self, interfaces: &[Interface]) -> bool {
+        let usable = |i: &&Interface| {
             i.up && (i.multicast || i.loopback) && self.only.as_ref().is_none_or(|name| *name == i.name)
-        });
+        };
+        let mut now: Vec<_> = interfaces.iter().filter(usable).cloned().collect();
         // The OS joins an interface, not an address.
         now.sort_by_key(|i| i.index);
         now.dedup_by_key(|i| i.index);
@@ -140,13 +153,17 @@ impl Receiver {
             stays
         });
         let mut changed = self.joined.len() != before;
+        self.refused = false;
         for new in now {
-            // A refusal is not final: the interface is not in `joined`, so the next call tries again.
-            if !self.joined.contains(&new)
-                && socket.join_multicast_v4_n(group, &InterfaceIndexOrAddress::Index(new.index)).is_ok()
-            {
-                self.joined.push(new);
-                changed = true;
+            if self.joined.contains(&new) {
+                continue;
+            }
+            match socket.join_multicast_v4_n(group, &InterfaceIndexOrAddress::Index(new.index)) {
+                Ok(()) => {
+                    self.joined.push(new);
+                    changed = true;
+                }
+                Err(_) => self.refused = true,
             }
         }
         changed
@@ -245,7 +262,7 @@ mod tests {
 
         let mut receiver = Receiver::open(to, Some("no such card"), SHORT).unwrap();
         assert!(receiver.joined().is_empty());
-        assert!(!receiver.rejoin().unwrap());
+        assert!(!receiver.follow(&interfaces().unwrap()));
     }
 
     #[test]
@@ -255,15 +272,15 @@ mod tests {
         }
         let to = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 3), free_port());
         let mut receiver = Receiver::open_unjoined(to, None, LONG).unwrap();
-        assert!(receiver.follow(loopback()));
-        assert!(!receiver.follow(loopback()), "nothing new");
+        assert!(receiver.follow(&loopback()));
+        assert!(!receiver.follow(&loopback()), "nothing new");
         let sender = loopback_sender();
         sender.send_to(b"one", to).unwrap();
         assert_eq!(receive(&receiver.socket).unwrap(), b"one");
 
-        assert!(receiver.follow(Vec::new()), "unplugged");
+        assert!(receiver.follow(&[]), "unplugged");
         assert!(receiver.joined().is_empty());
-        assert!(receiver.follow(loopback()), "plugged in again");
+        assert!(receiver.follow(&loopback()), "plugged in again");
         sender.send_to(b"two", to).unwrap();
         assert_eq!(receive(&receiver.socket).unwrap(), b"two");
     }
@@ -277,12 +294,12 @@ mod tests {
         let to = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 8), free_port());
         let mut receiver = Receiver::open_unjoined(to, None, LONG).unwrap();
         let unplugged: Vec<_> = loopback().into_iter().map(|i| Interface { carrier: false, ..i }).collect();
-        assert!(receiver.follow(unplugged.clone()));
-        assert!(!receiver.follow(unplugged));
+        assert!(receiver.follow(&unplugged));
+        assert!(!receiver.follow(&unplugged));
         let sender = loopback_sender();
         sender.send_to(b"one", to).unwrap();
         assert_eq!(receive(&receiver.socket).unwrap(), b"one");
-        assert!(receiver.follow(loopback()), "plugged in");
+        assert!(receiver.follow(&loopback()), "plugged in");
         sender.send_to(b"two", to).unwrap();
         assert_eq!(receive(&receiver.socket).unwrap(), b"two");
     }
@@ -292,8 +309,21 @@ mod tests {
         let to = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 4), free_port());
         let mut receiver = Receiver::open_unjoined(to, None, SHORT).unwrap();
         let down: Vec<_> = loopback().into_iter().map(|i| Interface { up: false, ..i }).collect();
-        assert!(!receiver.follow(down));
+        assert!(!receiver.follow(&down));
         assert!(receiver.joined().is_empty());
+    }
+
+    /// Prevents: one refusal, as while an interface is coming up, keeps the stream out until the next
+    /// time a cable moves.
+    #[test]
+    fn a_refused_interface_is_reported() {
+        let to = SocketAddrV4::new(Ipv4Addr::new(239, 83, 1, 9), free_port());
+        let mut receiver = Receiver::open_unjoined(to, None, SHORT).unwrap();
+        // Listed and already gone again.
+        let ghost: Vec<_> = loopback().into_iter().map(|i| Interface { index: 1 << 20, ..i }).collect();
+        assert!(!receiver.follow(&ghost) && receiver.refused());
+        receiver.follow(&[]);
+        assert!(!receiver.refused());
     }
 
     #[test]

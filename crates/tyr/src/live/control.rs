@@ -6,27 +6,35 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use ::io::control::Arrived;
 use base::containers::FixedStr;
 use base::ids::TeamColor;
 use base::msg::Manual;
 use base::msg::control::{Reply, Request, Status};
-use config::{Problem, Restart, SaveTo, Source};
+use base::time::{Duration, Timestamp};
+use config::{Change, Problem, Restart, SaveTo, Source};
 use record::buffer::{Filter, Override};
 use record::recorder::Producer;
 
-use super::{Shared, retire};
-use crate::safety::StopReason;
+use super::{Count, Shared, retire};
+use crate::safety::{StopReason, is_stale};
 use crate::session::record_config;
-use crate::shell_cfg::{Live, Update};
+use crate::shell_cfg::{Cfg, Live, Update};
+use crate::sync::{Receiver, RecvTimeoutError, Sender};
+
+/// The most debug sites that differ from how they are declared. More than the whole stack has; the
+/// numbers come from outside, and each stays until it is taken back.
+const MAX_SITES: usize = 4096;
 
 pub(super) struct Housekeeper {
     shared: Arc<Shared>,
     live: Live,
-    rec: Option<Producer>,
+    rec: Option<Sender<Version>>,
     /// The directory of the recording, or empty.
     session: String,
-    /// The newest orders by hand, to log what changes.
+    /// The newest orders by hand, and the connection they came from.
     manual: Manual,
+    holder: u64,
     sites: Vec<Override>,
     sites_changed: bool,
     old_filters: VecDeque<Filter>,
@@ -36,7 +44,7 @@ impl Housekeeper {
     pub(super) fn new(
         shared: Arc<Shared>,
         live: Live,
-        rec: Option<Producer>,
+        rec: Option<Sender<Version>>,
         session: Option<&Path>,
     ) -> Self {
         Self {
@@ -45,13 +53,14 @@ impl Housekeeper {
             rec,
             session: session.map(|dir| dir.display().to_string()).unwrap_or_default(),
             manual: Manual::default(),
+            holder: 0,
             sites: vec![],
             sites_changed: false,
             old_filters: VecDeque::new(),
         }
     }
 
-    pub(super) fn handle(&mut self, request: &Request) -> Reply {
+    pub(super) fn handle(&mut self, arrived: Arrived, request: &Request) -> Reply {
         let shared = self.shared.clone();
         let log = &shared.log;
         match request {
@@ -61,21 +70,32 @@ impl Housekeeper {
                 shared.latch.trip(StopReason::Operator, shared.clock.now());
                 match before.stop {
                     None => log.warn(format_args!("EMERGENCY STOP by the operator")),
-                    Some(stop) => log.info(format_args!("stop: it was set already ({:?})", stop.reason)),
+                    Some(stop) => log.info(format_args!("stop: it is set already ({:?})", stop.reason)),
                 }
             }
-            Request::Rearm => {
+            Request::Rearm { stop } => {
                 let before = shared.latch.get();
-                shared.latch.rearm();
-                match before.stop {
-                    None => log.info(format_args!("rearm: no stop was set")),
-                    Some(stop) => {
-                        log.warn(format_args!("the emergency stop is lifted; it was {:?}", stop.reason));
-                    }
+                if !shared.latch.rearm(*stop) {
+                    let why = match before.stop {
+                        None => "no stop is set",
+                        Some(_) => "the stop was set again after the one that this lifts",
+                    };
+                    log.warn(format_args!("rearm: {why}"));
+                    return refuse(why);
                 }
+                let reason = before.stop.map(|stop| stop.reason).unwrap_or_default();
+                log.warn(format_args!("the emergency stop is lifted; it was {reason:?}"));
             }
             Request::Manual { manual } => {
-                let manual = Manual { time: shared.clock.now(), ..*manual };
+                let timeout = shared.cfg.snapshot().value.shell.safety.manual_timeout;
+                let held = !self.manual.orders.is_empty()
+                    && !is_stale(self.manual.time, shared.clock.now(), timeout);
+                if held && self.holder != arrived.connection {
+                    return refuse("another client holds robots by hand");
+                }
+                self.holder = arrived.connection;
+                // Not the time now: orders that waited while we hung are as old as they are.
+                let manual = Manual { time: arrived.time, ..*manual };
                 shared.manual.publish(&manual);
                 let held = |manual: &Manual| (manual.team, manual.orders.mask());
                 // It comes many times a second. What is in the orders is in the recording.
@@ -119,6 +139,9 @@ impl Housekeeper {
             }
             Request::Site { id, on } => {
                 let at = self.sites.iter().position(|site| site.site == *id);
+                if at.is_none() && on.is_some() && self.sites.len() == MAX_SITES {
+                    return refuse("too many debug sites are switched");
+                }
                 let before = at.map(|at| self.sites.swap_remove(at).enabled);
                 self.sites.extend(on.map(|enabled| Override { site: *id, enabled }));
                 self.sites_changed |= before != *on;
@@ -132,7 +155,7 @@ impl Housekeeper {
         Status {
             time: self.shared.clock.now(),
             session: FixedStr::from_str_truncated(&self.session),
-            stopped: self.shared.latch.get().is_set(),
+            stop: self.shared.latch.get().stop.map(|stop| stop.time),
             teams: TeamColor::BOTH.map(|team| self.shared.teams[team.index()].run.load(Ordering::Relaxed)),
             config_version: self.live.version(),
             config_pending: self.live.store().pending().len() as u32,
@@ -156,11 +179,14 @@ impl Housekeeper {
         if update.changes.is_empty() {
             return;
         }
-        if let Some(rec) = &mut self.rec {
-            // Dragging a slider makes many versions, and replay needs all of them.
-            rec.wait_for_room();
-            let cfg = self.live.store().running();
-            record_config(rec, update.version, self.shared.clock.now(), &cfg, &update.changes);
+        if let Some(rec) = &self.rec {
+            let version = Version {
+                number: update.version,
+                time: self.shared.clock.now(),
+                cfg: self.live.store().running(),
+                changes: update.changes.clone(),
+            };
+            self.shared.counts.add(Count::ConfigNotRecorded, u64::from(!rec.push(version)));
         }
         let log = &self.shared.log;
         for change in update.changes.iter().take(MOST) {
@@ -185,8 +211,40 @@ impl Housekeeper {
     }
 }
 
+/// A configuration on its way to the recording.
+pub(super) struct Version {
+    number: u64,
+    time: Timestamp,
+    cfg: Cfg,
+    changes: Vec<Change>,
+}
+
+/// How many can wait. Dragging a slider makes 60 a second.
+pub(super) const VERSIONS: usize = 256;
+
+/// The thread that records the configuration, until the housekeeper is gone and the queue is empty.
+///
+/// Replay needs every version, and the recorder has room for few of them at a time, so somebody has
+/// to wait for it. The thread that hears the stop button must not.
+pub(super) fn record_versions(versions: &Receiver<Version>, mut rec: Producer) {
+    loop {
+        match versions.pop(Duration::from_secs(1)) {
+            Ok(Version { number, time, cfg, changes }) => {
+                rec.wait_for_room();
+                record_config(&mut rec, number, time, &cfg, &changes);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
 fn refused(problem: &Problem) -> Reply {
-    Reply::Refused { why: FixedStr::from_str_truncated(&problem.to_string()) }
+    refuse(&problem.to_string())
+}
+
+fn refuse(why: &str) -> Reply {
+    Reply::Refused { why: FixedStr::from_str_truncated(why) }
 }
 
 /// Robots that a person holds.
@@ -212,5 +270,88 @@ impl fmt::Display for Switch {
             Some(true) => "on",
             Some(false) => "off",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::shared;
+    use super::*;
+    use std::sync::Mutex;
+
+    use crate::streams::CONFIG_ROOM;
+    use crate::sync::queue;
+    use record::recorder;
+    use record::store::{SegmentSize, Writer};
+
+    fn housekeeper() -> Housekeeper {
+        let mut shared = shared();
+        let live = Live::open("no such file", "no such file");
+        shared.cfg = live.shared();
+        assert_eq!(shared.cfg.snapshot().value, Cfg::default());
+        Housekeeper::new(Arc::new(shared), live, None, None)
+    }
+
+    /// Prevents: the disk hangs, somebody drags a slider, and the thread that hears the stop button
+    /// waits for the disk.
+    #[test]
+    fn a_recorder_that_hangs_does_not_hold_up_housekeeping() {
+        let dir = std::env::temp_dir().join(format!("tyr-live-versions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let size = SegmentSize { bytes: 8 << 20, rows: 4096 };
+        let writer =
+            Writer::create(&dir.join("session"), Timestamp::ZERO, Timestamp::ZERO, "", size).unwrap();
+        // The recorder does not write before it gets this lock.
+        static DISK: Mutex<()> = Mutex::new(());
+        let hangs = DISK.lock();
+        let (recorder, [producer]) = recorder::start(writer, [CONFIG_ROOM], || drop(DISK.lock())).unwrap();
+        let (sender, versions) = queue(VERSIONS);
+        let mut housekeeper = Housekeeper { rec: Some(sender), ..housekeeper() };
+        let recording = std::thread::spawn(move || record_versions(&versions, producer));
+
+        // None of these waits, or this would hang: nobody lets the recorder go on yet.
+        let arrived = Arrived { connection: 1, time: Timestamp::ZERO };
+        let mut set = |n: usize| {
+            let (path, value) = ("shell.safety.panic_window".into(), (*format!("'{}ms'", 2000 + n)).into());
+            assert_eq!(housekeeper.handle(arrived, &Request::ConfigSet { path, value }), Reply::Done);
+        };
+        (0..VERSIONS).for_each(&mut set);
+        drop(hangs);
+        let shared = housekeeper.shared.clone();
+        drop(housekeeper);
+        recording.join().unwrap();
+        let (stats, result) = recorder.stop();
+        result.unwrap();
+        assert_eq!((stats.records_dropped, stats.records_written), (0, 2 * VERSIONS as u64));
+        assert_eq!(shared.counts.0[Count::ConfigNotRecorded as usize].load(Ordering::Relaxed), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // One that never comes back costs versions, and says so.
+        let (sender, _versions) = queue(2);
+        let mut housekeeper = Housekeeper { rec: Some(sender), ..self::housekeeper() };
+        for n in 0..5 {
+            let (path, value) = ("shell.safety.panic_window".into(), (*format!("'{}ms'", 2000 + n)).into());
+            assert_eq!(housekeeper.handle(arrived, &Request::ConfigSet { path, value }), Reply::Done);
+        }
+        let lost = &housekeeper.shared.counts.0[Count::ConfigNotRecorded as usize];
+        assert_eq!(lost.load(Ordering::Relaxed), 3);
+    }
+
+    /// Prevents: a client that makes up numbers fills the memory of the stack.
+    #[test]
+    fn the_switched_sites_are_bounded() {
+        let mut housekeeper = housekeeper();
+        let arrived = Arrived { connection: 1, time: housekeeper.shared.clock.now() };
+        let mut switch = |id, on| housekeeper.handle(arrived, &Request::Site { id, on });
+        for id in 0..MAX_SITES as u32 {
+            assert_eq!(switch(id, Some(true)), Reply::Done);
+        }
+        assert!(matches!(switch(99_999, Some(true)), Reply::Refused { .. }));
+        assert_eq!(switch(5, Some(false)), Reply::Done, "a known one can still change");
+        assert_eq!(switch(99_999, None), Reply::Done, "nothing to take back");
+        assert_eq!(switch(5, None), Reply::Done);
+        assert_eq!(switch(99_999, Some(true)), Reply::Done, "there is room again");
+        assert_eq!(housekeeper.sites.len(), MAX_SITES);
     }
 }

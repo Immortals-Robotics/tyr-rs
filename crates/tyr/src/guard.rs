@@ -2,7 +2,9 @@
 //!
 //! [`crate::pipeline`] runs each tick through [`run`]. On an `Err`
 //!
-//! 1. it throws away the tick's output, and the arbiter halts the robots,
+//! 1. it throws away the tick's output. After a panic of the AI the arbiter goes on with the last good
+//!    commands until they are older than `safety.commands_timeout`, and then halts the robots: one bad
+//!    tick should not jerk them. After one of perception the world simply gets older,
 //! 2. it replaces the module's state and the debug buffers of its workers' jobs with fresh ones,
 //!    since the panic may have left any of them half-written. The scratch arena is kept: nothing
 //!    in it outlives a tick, and the next one resets it. The buffer that is installed around the

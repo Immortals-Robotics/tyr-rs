@@ -21,7 +21,7 @@ use tyr::pipeline::{
     MAX_FRAMES, MAX_REFEREE, Perception, Team, TeamInput, TeamOutput, World, perception_packet,
     perception_step, team_step,
 };
-use tyr::safety::{HaltCause, discharges};
+use tyr::safety::HaltCause;
 use tyr::shell_cfg::Cfg;
 use tyr::streams::{Operator, Source};
 
@@ -301,7 +301,6 @@ fn a_panic_in_the_ai_halts_the_team_and_the_next_tick_works() {
         assert_eq!(sent, if cause.is_none() { last } else { RobotCommand::HALT });
         assert_eq!(out.arbitrated.commands.time <= at(0), cause.is_none(), "the link counts their age");
     }
-    assert!(!discharges(HaltCause::StaleCommands));
 
     good.manual.time = at(120);
     let out = h.tick_team(BLUE, at(120), &good, &feedback);
