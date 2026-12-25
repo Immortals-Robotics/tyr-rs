@@ -43,6 +43,10 @@ pub struct State {
     selected: Option<Robot>,
     /// The pane was drawn in this frame.
     shown: bool,
+    /// The robots of each team that have a row, a bit for each, for as long as the view stays
+    /// live. A row that went when vision loses its robot would move everything below it under
+    /// a pointer that is about to click there.
+    rows: [u16; 2],
     world: Option<World>,
     /// The session and the record that `world` was read from.
     world_from: Option<(u64, u64)>,
@@ -58,6 +62,7 @@ impl Default for State {
             hands: Hands::default(),
             selected: None,
             shown: false,
+            rows: [0; 2],
             world: None,
             world_from: None,
             config: Recorded::default(),
@@ -102,12 +107,19 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
 
     let pane = ui.max_rect();
     heading(ui, cx, state);
+    controls::halt_override(ui, cx, state);
     let team = &cx.ops[state.team.index()];
-    let robots = listed(team, state.world.as_ref(), state.team, cx.stack.held);
+    let there = listed(team, state.world.as_ref(), state.team, cx.stack.held);
+    if !cx.stack.live {
+        state.rows = [0; 2];
+    }
+    let rows = &mut state.rows[state.team.index()];
+    *rows |= there;
+    let robots: Vec<RobotId> = RobotId::all().filter(|id| *rows & 1 << id.index() != 0).collect();
     if robots.is_empty() {
         ui.weak(format!("There is no {} robot at this moment.", state.team));
     } else {
-        robot_table(ui, cx, state, &robots);
+        robot_table(ui, cx, state, &robots, there);
     }
     state.selected = *cx.selected;
     ui.separator();
@@ -163,8 +175,8 @@ fn read_world(state: &mut State, session: &Session<'_>, cx: &Cx<'_>) {
 }
 
 /// The robots that exist as far as anybody knows: vision sees them, they report, or somebody
-/// holds them.
-fn listed(ops: &TeamOps, world: Option<&World>, team: TeamColor, held: &Manual) -> Vec<RobotId> {
+/// holds them. A bit for each.
+fn listed(ops: &TeamOps, world: Option<&World>, team: TeamColor, held: &Manual) -> u16 {
     let is_there = |id: &RobotId| {
         let robot = &ops.robots[id.index()];
         let seen =
@@ -174,7 +186,7 @@ fn listed(ops: &TeamOps, world: Option<&World>, team: TeamColor, held: &Manual) 
             || orders::order_of(held, (team, *id)).is_some()
             || seen()
     };
-    RobotId::all().filter(is_there).collect()
+    RobotId::all().filter(is_there).fold(0, |all, id| all | 1 << id.index())
 }
 
 /// The team, and what holds for all of it.
@@ -224,23 +236,24 @@ fn heading(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
 const LOW_BATTERY: std::ops::RangeInclusive<f32> = 5.0..=60.0;
 
 const COLUMNS: [Column; 9] = [
-    Column { title: "Id", width: 30.0 },
-    Column { title: "By", width: 50.0 },
-    Column { title: "State", width: 160.0 },
-    Column { title: "Order", width: 116.0 },
-    Column { title: "Battery", width: 56.0 },
-    Column { title: "Kicker", width: 94.0 },
+    Column { title: "Id", width: 26.0 },
+    Column { title: "By", width: 48.0 },
+    Column { title: "State", width: 172.0 },
+    Column { title: "Order", width: 100.0 },
+    Column { title: "Battery", width: 54.0 },
+    Column { title: "Kicker", width: 90.0 },
     Column { title: "Ball", width: 34.0 },
-    Column { title: "Temp", width: 48.0 },
+    Column { title: "Temp", width: 44.0 },
     Column { title: "Heard", width: 60.0 },
 ];
 
-fn robot_table(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, robots: &[RobotId]) {
+fn robot_table(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, robots: &[RobotId], there: u16) {
     let row_height = ui.text_style_height(&egui::TextStyle::Body) + 3.0;
     let spacing = ui.spacing().item_spacing.y;
     let all = (robots.len() + 1) as f32 * (row_height + spacing) + 6.0;
     // The controls need room too; the table scrolls.
-    let height = all.min((ui.available_height() * 0.55).max(3.0 * row_height));
+    let share = if cx.selected.is_some() { 0.55 } else { 0.85 };
+    let height = all.min((ui.available_height() * share).max(3.0 * row_height));
     let team = state.team;
     let ops = &cx.ops[team.index()];
     let chosen = &mut *cx.selected;
@@ -260,6 +273,17 @@ fn robot_table(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, robots: &[RobotI
             let id = robots[index];
             if *chosen == Some((team, id)) {
                 row.mark(Color32::from_rgba_unmultiplied(0x60, 0xa5, 0xfa, 50));
+            }
+            if there & 1 << id.index() == 0 {
+                let font = egui::TextStyle::Body.resolve(&row.response.ctx.global_style());
+                let weak = row.response.ctx.global_style().visuals.weak_text_color();
+                for text in [&id.to_string(), "", "not seen and not heard"] {
+                    row.text(text, font.clone(), weak);
+                }
+                if row.response.clicked() {
+                    *chosen = Some((team, id));
+                }
+                return;
             }
             let robot = &ops.robots[id.index()];
             let report = robot.feedback.as_ref().map(|report| (report, ops::report_age(robot, cursor)));
@@ -422,25 +446,23 @@ mod tests {
         let (index, reader) = (recording.index(), &recording.reader);
         let session = recording.session(&index);
         let ops = ops::read(&session, BLUE, at(0.9));
-        let ids = |ops: &TeamOps, world: Option<&World>, held: &Manual| {
-            listed(ops, world, BLUE, held).iter().map(|id| id.index()).collect::<Vec<_>>()
-        };
+        let ids = |ops: &TeamOps, world: Option<&World>, held: &Manual| listed(ops, world, BLUE, held);
         let nobody = Manual::default();
-        assert_eq!(ids(&ops, None, &nobody), [0, 1, 2, 3, 4, 5], "they report");
+        assert_eq!(ids(&ops, None, &nobody), 0b11_1111, "they report");
         let empty = TeamOps::default();
-        assert!(ids(&empty, None, &nobody).is_empty());
+        assert!(ids(&empty, None, &nobody) == 0);
         let world = world::read(reader, reader.at(world::stream(reader).unwrap(), at(0.9)).unwrap()).unwrap();
-        assert_eq!(ids(&empty, Some(&world), &nobody), [0, 1, 2, 3, 4, 5], "vision sees them");
+        assert_eq!(ids(&empty, Some(&world), &nobody), 0b11_1111, "vision sees them");
         // One that this window holds although nothing else is heard of it.
         let mut held = Manual { team: BLUE, ..Manual::default() };
         held.orders.insert(RobotId::from_index(9), ManualOrder::Hold);
-        assert_eq!(ids(&empty, None, &held), [9]);
+        assert_eq!(ids(&empty, None, &held), 1 << 9);
         let other = Manual { team: TeamColor::Yellow, ..held };
-        assert!(ids(&empty, None, &other).is_empty());
+        assert!(ids(&empty, None, &other) == 0);
         let mut remote = TeamOps::default();
         remote.robots[7].owner = Some(Owner::Bench);
         remote.robots[8].owner = Some(Owner::Ai);
-        assert_eq!(ids(&remote, None, &nobody), [7]);
+        assert_eq!(ids(&remote, None, &nobody), 1 << 7);
     }
 
     #[test]

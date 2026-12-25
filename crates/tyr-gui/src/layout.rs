@@ -26,7 +26,7 @@ pub fn default() -> Tree<Pane> {
     let left = linear(&mut tiles, LinearDir::Vertical, &[(field, 0.68), (plots, 0.32)]);
     let upper = tiles.insert_tab_tile(vec![logs, inspector]);
     let lower = tiles.insert_tab_tile(vec![sessions, robots, filter, config]);
-    let right = linear(&mut tiles, LinearDir::Vertical, &[(upper, 0.55), (lower, 0.45)]);
+    let right = linear(&mut tiles, LinearDir::Vertical, &[(upper, 0.46), (lower, 0.54)]);
     let root = linear(&mut tiles, LinearDir::Horizontal, &[(left, 0.6), (right, 0.4)]);
     Tree::new(egui::Id::unique(TREE_ID), root, tiles)
 }

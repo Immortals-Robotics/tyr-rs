@@ -35,6 +35,8 @@ struct Desk {
     shown: bool,
     /// Why the recording says that blue 3 halts.
     halted_by: Option<&'static str>,
+    /// Blue 4 is neither seen nor heard.
+    lost_four: bool,
     /// Every text on the screen and where it is.
     texts: Vec<(String, Rect)>,
 }
@@ -57,6 +59,7 @@ impl Desk {
             focused: true,
             shown: true,
             halted_by: None,
+            lost_four: false,
             texts: vec![],
         };
         // The first frames settle the layout.
@@ -86,6 +89,9 @@ impl Desk {
             let session = self.recording.session(&self.index);
             let mut ops = TeamColor::BOTH.map(|team| ops::read(&session, team, self.transport.cursor));
             ops[THREE.0.index()].robots[THREE.1.index()].halted_by = self.halted_by.map(String::from);
+            if self.lost_four {
+                ops[1].robots[4] = RobotOps::default();
+            }
             let status = Status {
                 stopped: self.stopped,
                 session: base::containers::FixedStr::from_str_truncated("somewhere"),
@@ -262,13 +268,14 @@ fn drive_and_kick_act_only_while_the_button_is_down() {
     let kick = desk.find("Kick");
     desk.button(kick, true);
     assert_eq!(desk.command(THREE).kick, base::msg::Kick::Flat { speed: 3000.0 });
-    // Rows above come and go while it is held down: it stays this button.
+    // A note comes and goes while it is held down: it stays this button in this place.
     let command = desk.command(THREE);
+    let place = desk.find("Kick");
     for halted_by in [Some("Referee"), None] {
         desk.halted_by = halted_by;
         desk.frame(&[]);
-        assert_eq!(desk.shows("It does not move"), halted_by.is_some());
-        assert_eq!(desk.command(THREE), command);
+        assert_eq!(desk.shows("does not move"), halted_by.is_some());
+        assert_eq!((desk.command(THREE), desk.find("Kick")), (command, place));
     }
     desk.button(kick, false);
     assert_eq!(desk.command(THREE).kick, base::msg::Kick::None);
@@ -301,6 +308,20 @@ fn a_robot_is_held_sent_somewhere_and_given_back() {
 }
 
 #[test]
+fn a_click_that_closes_a_list_does_nothing_else() {
+    let mut desk = Desk::new("desk-list");
+    desk.click("Hold");
+    let give_back = desk.find("Give back to the AI");
+    desk.click("Hold still");
+    desk.button(give_back, true);
+    desk.button(give_back, false);
+    assert!(order_of(&desk.held, THREE).is_some(), "the list was closed and the robot let go");
+    desk.frame(&[]);
+    desk.click("Give back to the AI");
+    assert!(desk.held.orders.is_empty());
+}
+
+#[test]
 fn nothing_can_be_done_in_a_view_that_is_not_live() {
     let mut desk = Desk::new("desk-replay");
     desk.live = false;
@@ -326,6 +347,22 @@ fn a_question_for_the_field_ends_when_its_answer_would_be_of_no_use() {
     assert_eq!(asked("desk-pick-back", |desk| desk.held.orders.clear()), None);
     assert_eq!(asked("desk-pick-paused", |desk| desk.live = false), None);
     assert_eq!(asked("desk-pick-hidden", |desk| desk.shown = false), None);
+}
+
+#[test]
+fn a_robot_that_disappears_in_a_live_view_leaves_everything_in_its_place() {
+    let mut desk = Desk::new("desk-lost");
+    let places = (desk.find("5"), desk.find("Hold"));
+    desk.lost_four = true;
+    // The world frame has all robots; one without them stands for vision that lost it.
+    desk.transport.cursor = at(20.0);
+    desk.frame(&[]);
+    assert!(desk.shows("not seen and not heard"));
+    assert_eq!((desk.find("5"), desk.find("Hold")), places);
+    // In a recording that is looked through, only what is there has a row.
+    desk.live = false;
+    desk.frame(&[]);
+    assert!(!desk.shows("not seen and not heard"));
 }
 
 #[test]

@@ -27,10 +27,11 @@ const IGNORES_HALT: &str = "shell.safety.manual_ignores_halt";
 /// `pane` is where the whole pane is on the screen.
 pub(super) fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, pane: Rect) {
     let off = why_not(cx);
+    let closes_list = closes_list(ui);
     if let Some(robot) = *cx.selected {
         state.hands.sync(cx.stack.held, robot);
         answer(cx, state, robot);
-        ownership(ui, cx, state, robot, off);
+        ownership(ui, cx, state, robot, off, closes_list);
         match orders::order_of(cx.stack.held, robot) {
             None => {}
             Some(ManualOrder::Bench { .. }) => bench(ui, cx, state, robot, pane, off),
@@ -42,7 +43,12 @@ pub(super) fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, pane: Rect) {
             ui.weak(why);
         }
     }
-    halt_override(ui, cx, state, off);
+}
+
+/// A click that closes a list also reaches what is under the pointer. It must not be taken for
+/// one that hands over a robot or overrides the referee. To be asked before any list is shown.
+fn closes_list(ui: &Ui) -> bool {
+    egui::Popup::is_any_open(ui.ctx())
 }
 
 /// A row of controls of one robot. Its widgets keep their ids when rows above it come and go
@@ -68,7 +74,14 @@ fn answer(cx: &mut Cx<'_>, state: &mut State, robot: Robot) {
 }
 
 /// Who has the robot, the buttons that change it, and why a held robot does not move.
-fn ownership(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, robot: Robot, off: Option<&str>) {
+fn ownership(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    state: &mut State,
+    robot: Robot,
+    off: Option<&str>,
+    closes_list: bool,
+) {
     let (team, id) = robot;
     let held = orders::order_of(cx.stack.held, robot);
     let on_bench = orders::is_on_bench(cx.stack.held, robot);
@@ -78,7 +91,7 @@ fn ownership(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, robot: Robot, off:
         let button = |ui: &mut Ui, on: bool, text: &str, color: Color32, hint: &str| {
             let text = if on { RichText::new(text).color(color).strong() } else { RichText::new(text) };
             let response = ui.add_enabled(enabled, Button::new(text).selected(on)).on_hover_text(hint);
-            response.on_disabled_hover_text(off.unwrap_or_default()).clicked()
+            response.on_disabled_hover_text(off.unwrap_or_default()).clicked() && !closes_list
         };
         let elsewhere = !cx.stack.held.orders.is_empty() && cx.stack.held.team != team;
         let releases = if elsewhere {
@@ -101,15 +114,16 @@ fn ownership(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, robot: Robot, off:
         if held.is_some() && button(ui, false, "Give back to the AI", HAND, "The AI commands it again") {
             state.hands.give_back(cx.stack.held, robot);
         }
-        if let Some(why) = off {
-            ui.colored_label(ui.visuals().warn_fg_color, why);
-        }
+        // On this line and cut to it, so that the buttons below stay where they are.
+        let halted = cx.ops[team.index()].robots[id.index()].halted_by.as_ref().filter(|_| held.is_some());
+        let note = match (off, halted) {
+            (Some(why), _) => RichText::new(why).color(ui.visuals().warn_fg_color),
+            (None, Some(cause)) => RichText::new(format!("does not move: {}", ops::halt_reason(cause)))
+                .color(ui.visuals().error_fg_color),
+            (None, None) => return,
+        };
+        ui.add(egui::Label::new(note).truncate());
     });
-    let recorded = &cx.ops[team.index()].robots[id.index()];
-    if let Some(cause) = recorded.halted_by.as_ref().filter(|_| held.is_some()) {
-        let text = format!("It does not move: {}.", ops::halt_reason(cause));
-        ui.colored_label(ui.visuals().error_fg_color, text);
-    }
 }
 
 fn order_editor(
@@ -380,20 +394,21 @@ fn keys_down(ui: &Ui) -> Keys {
 }
 
 /// The switch that lets robots held by hand move while the referee says halt. It is a value
-/// of the stack's config, shown as it is recorded.
-fn halt_override(ui: &mut Ui, cx: &Cx<'_>, state: &State, off: Option<&str>) {
+/// of the stack's config, shown as it is recorded. It has a place that never changes: below the
+/// controls it would slide under a pointer that is about to press one of them.
+pub(super) fn halt_override(ui: &mut Ui, cx: &Cx<'_>, state: &State) {
+    let (off, closes_list) = (why_not(cx), closes_list(ui));
     let config = &state.config;
     let Some(index) = config.entries.iter().position(|entry| entry.path == IGNORES_HALT) else { return };
     let recorded = config.values.get(index).and_then(Option::as_ref);
     let Some(on) = recorded.and_then(|value| value.value.as_bool()) else { return };
-    ui.separator();
     let text = RichText::new("Robots held by hand ignore the referee's HALT (lab only)");
     let text = if on { text.color(ui.visuals().error_fg_color).strong() } else { text };
     let mut wanted = on;
     let response = ui.add_enabled(off.is_none(), egui::Checkbox::new(&mut wanted, text));
     let hint = "For both teams, and also for a referee that is not heard. Never in a match.";
     let response = response.on_hover_text(hint).on_disabled_hover_text(off.unwrap_or_default());
-    if response.changed() {
+    if response.changed() && !closes_list {
         cx.stack.send(Request::ConfigSet {
             path: FixedStr::from_str_truncated(IGNORES_HALT),
             value: FixedStr::from_str_truncated(if wanted { "true" } else { "false" }),
