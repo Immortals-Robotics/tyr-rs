@@ -62,6 +62,9 @@ pub struct Entry {
     /// For example `soccer.goalie.box_notch`.
     pub path: String,
     pub doc: String,
+    /// The doc comments of the groups the value is in, one for each step of `path` before the
+    /// last. Empty for a group that has none.
+    pub groups: Vec<String>,
     pub kind: Kind,
     /// Empty when the value has none.
     pub unit: String,
@@ -95,11 +98,17 @@ pub fn schema<T: Config + Default>() -> Vec<Entry> {
 pub fn describe<T: Config>(default: &T, path: &str, name: &str, meta: Meta<T::Scalar>, out: &mut Vec<Entry>) {
     let path = if path.is_empty() { name.to_string() } else { format!("{path}.{name}") };
     if T::GROUP {
-        return default.describe(&path, out);
+        let first = out.len();
+        default.describe(&path, out);
+        for entry in &mut out[first..] {
+            entry.groups.insert(0, meta.doc.to_string());
+        }
+        return;
     }
     out.push(Entry {
         path,
         doc: meta.doc.to_string(),
+        groups: vec![],
         kind: T::kind(),
         unit: meta.unit.to_string(),
         range: meta.range.map(|range| (range.start().text(), range.end().text())),
