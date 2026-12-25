@@ -94,9 +94,9 @@ recording, recorded time) and the in-process simulator (virtual time).
   free of side effects: a disabled site does not evaluate them.
 - **Panics.** `unwrap` is a clippy warning outside tests. Use `expect` with the reason it
   cannot fail, or handle the case. Wire data and files are never trusted.
-- **Unsafe.** Denied workspace-wide. A crate that needs it (`jobs`, `record`, `io`, `tyr`)
-  allows it on the smallest module with a `// SAFETY:` comment per block. `base` and every
-  module crate forbid it.
+- **Unsafe.** Denied workspace-wide. A crate that needs it (`jobs`, `testkit`, `record`, `io`,
+  `tyr`) allows it on the smallest module with a `// SAFETY:` comment per block. `base` and
+  every module crate forbid it.
 - **Comments** say why, or what is not obvious from the code. Doc comments on public items.
   No history ("was moved from"), no restating the code.
 - **Tests.** Seeded loops instead of a property-test crate; print the seed on failure.
