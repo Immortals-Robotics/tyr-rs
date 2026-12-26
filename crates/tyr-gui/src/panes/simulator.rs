@@ -307,7 +307,7 @@ fn program(ui: &mut Ui, cx: &Cx<'_>, state: &mut State) {
         } else if view.answers {
             "A simulator answers already"
         } else if view.addr != HERE {
-            "The stack commands a simulator at another address than that of ours"
+            "Ours can only be reached here at 127.0.0.1:10300, and the stack's config has another address"
         } else {
             ""
         };
@@ -327,7 +327,7 @@ fn program(ui: &mut Ui, cx: &Cx<'_>, state: &mut State) {
             state.service.stop();
             // Otherwise it is taken for one that somebody else started until it is missed.
             if let Some(link) = cx.simulator.link {
-                link.look_at(cx.simulator.view.addr);
+                link.look_at(state.control);
             }
         }
         let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
