@@ -27,6 +27,7 @@ use crate::widgets::{centred_note, icons};
 pub mod config;
 pub mod field;
 pub mod filter;
+pub mod gc;
 pub mod inspector;
 pub mod logs;
 pub mod plays;
@@ -47,10 +48,11 @@ pub enum Pane {
     Robots,
     Plays,
     Simulator,
+    GameController,
 }
 
 impl Pane {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Field,
         Self::Plots,
         Self::Logs,
@@ -61,6 +63,7 @@ impl Pane {
         Self::Robots,
         Self::Plays,
         Self::Simulator,
+        Self::GameController,
     ];
 
     pub fn title(self) -> &'static str {
@@ -75,6 +78,7 @@ impl Pane {
             Self::Robots => "Robots",
             Self::Plays => "Plays",
             Self::Simulator => "Simulator",
+            Self::GameController => "Game controller",
         }
     }
 
@@ -90,6 +94,7 @@ impl Pane {
             Self::Robots => icons::ROBOTS,
             Self::Plays => icons::PLAYS,
             Self::Simulator => icons::SIMULATOR,
+            Self::GameController => icons::GAME_CONTROLLER,
         }
     }
 
@@ -106,6 +111,7 @@ impl Pane {
             Self::Robots => "robots",
             Self::Plays => "plays",
             Self::Simulator => "simulator",
+            Self::GameController => "game_controller",
         }
     }
 
@@ -128,6 +134,7 @@ pub struct Panes {
     pub robots: robots::State,
     pub plays: plays::State,
     pub simulator: simulator::State,
+    pub gc: gc::State,
 }
 
 /// The open session, as a pane sees it for one frame.
@@ -274,6 +281,8 @@ pub enum Want {
     Ball,
     /// Where the simulator puts a robot.
     Robot(Robot),
+    /// Where the game controller has the ball placed.
+    Placement,
 }
 
 impl Want {
@@ -284,6 +293,7 @@ impl Want {
             Self::Order(robot, PointOf::Facing) => ("point to face for", robot),
             Self::Order(robot, PointOf::Aim) => ("point to aim at for", robot),
             Self::Ball => return "new place of the ball".into(),
+            Self::Placement => return "point for the ball placement".into(),
             Self::Robot(robot) => ("new place of", robot),
         };
         format!("{what} {team} {id}")
@@ -326,6 +336,12 @@ pub struct Cx<'a> {
 }
 
 impl Cx<'_> {
+    /// The text at `path` of the config that the stack runs with. `None` while the screen does not show
+    /// what a stack does. An edit of an entry that needs a restart is not in it before that.
+    pub fn running(&self, path: &str) -> Option<&str> {
+        self.config.running(path).filter(|_| self.stack.live)?.value.as_str()
+    }
+
     /// Why nothing that acts on what is shown can be used at the moment, for a person to
     /// read. `None` when it can: [`Stack::live`].
     pub fn why_not_live(&self) -> Option<&'static str> {
@@ -352,6 +368,21 @@ impl Cx<'_> {
 pub const STALE: base::Duration = base::Duration::from_millis(250);
 /// And after this long its drawings are not shown at all.
 pub const GONE: base::Duration = base::Duration::from_millis(2000);
+
+/// Asks for a point of the field, or takes the question back. The click there is the order.
+pub fn pick_button(ui: &mut egui::Ui, cx: &mut Cx<'_>, want: Want, color: egui::Color32) {
+    let waits = cx.pick.want == Some(want);
+    let text = if waits { "Click on the field..." } else { "Put on the field" };
+    let button = egui::Button::new(egui::RichText::new(text).color(color)).selected(waits);
+    // As wide with either text.
+    let button = button.min_size(egui::vec2(140.0, 0.0));
+    let button = ui.add_enabled(cx.session.is_some(), button);
+    let button = button.on_disabled_hover_text("There is no field to click on: no session is open");
+    if button.on_hover_text("With the next click on the field").clicked() {
+        cx.pick.want = (!waits).then_some(want);
+        cx.actions.push(Action::Focus(Pane::Field));
+    }
+}
 
 /// What every pane shows while there is nothing to show.
 pub fn no_session(ui: &mut egui::Ui) {

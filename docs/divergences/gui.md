@@ -356,6 +356,37 @@ tool, config edits and call-site switches.
   listen. Therefore they stay on this machine unless "This machine only" is switched off (`sim run
   --loopback`): nobody else at a venue gets to see a game that is not played.
 
+### The game controller's pane referees only on this machine
+
+- Kind: design
+- What C# does: `GameControllerView.cs` downloads the league's program, starts it, and has the
+  referee's commands and the teams' requests. Starting one deletes the match it had saved, and
+  closing the window ends it also when it was only connected to. A click on a command goes to
+  whatever host is configured. A download or a connection that fails says little, and what the
+  program prints is thrown away. Commands are on the gamepad too.
+- What Rust does: the pane downloads the newest release with the system's `curl`, keeps it in the
+  GUI's data directory, and starts it there with the addresses of the running stack. It shows what
+  the program prints, and ends only one that this window started.
+- A match that was saved goes on, but halted: the first thing that a program started here is told
+  is HALT, however long it takes to start. Until then it says again what it said last. A new match is
+  asked for twice.
+- One that is started here goes on by itself only after "By itself" is switched on. The league's
+  program has that on, and without a tracker it knows of nothing in the way: two seconds after STOP, or
+  ten if it was halted before, it starts the game with nobody having clicked.
+- What the referee says stays on this machine unless "This machine only" is switched off. The program
+  has no switch for that. So it sends to the GUI, which passes it on over loopback (`gc::program::Relay`).
+- One can look at a game controller on another machine, but not referee there: at a venue that is a
+  real match. A team can be spoken for there (timeout, keeper and so on), once it is switched on.
+  A click is for the host that was on the screen, and is dropped when another one was chosen since.
+  Another host is chosen only with Enter, so that a click on HALT beside the open field is not lost.
+- This window takes both teams' places at a game controller on this machine, from the moment that
+  the pane is first shown. There is one place for each team; the reason is shown when it is taken.
+- The list of next steps comes from the game controller and changes by itself. It is always as high,
+  so that nothing below it moves, and for half a second after a change a click on it does nothing.
+  The command that is due is sent as the one that the button says, and not as "the next one".
+- No referee's command is on the gamepad: a hand that drives one robot must not start all of them.
+- Cards, goals and names are left to the game controller's own page, which a button opens.
+
 ## Known limits
 
 - The controls need a stack that records: without a recording the screen cannot show what
@@ -394,7 +425,12 @@ tool, config edits and call-site switches.
   button: try it before counting on it. The help and the button's hint say so.
 - On Windows and macOS only changes are reported. A stick that is pushed already when the
   gamepad is connected counts as let go until it moves.
-- The game controller is not started from the GUI.
+- A game controller that the GUI started goes on when the GUI is ended by a signal, as a simulator
+  does. If it was for this machine only, nobody passes on what it says any more, so the stack loses the
+  referee and halts. End it by hand.
+- The download of the game controller was tried only against a made-up server: GitHub's release pages
+  cannot be reached from where this was written. Nothing checks the program but the encryption of the
+  connection, as the league publishes no checksums with it.
 - A simulator that the GUI started goes on when the GUI is ended by a signal. The next window
   finds it and cannot end it.
 - An answer of the simulator that comes more than 0.3 s late is lost, and the notice then says that

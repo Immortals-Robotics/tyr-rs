@@ -32,7 +32,7 @@
 
 mod command;
 mod feedback;
-mod referee;
+pub(crate) mod referee;
 mod vision;
 
 pub use command::{

@@ -17,7 +17,8 @@
 //! - [`panes`] are the docked views; [`widgets`] is what they share.
 //! - [`tyr`] runs the stack's program; [`replay`] runs the recorded game again with it, from the
 //!   cursor on, and switches between the original and what came out.
-//! - [`simulator`] is the connection to a simulator; [`service`] is a program that this window runs.
+//! - [`simulator`] and [`gc`] are the connections to a simulator and to a game controller; [`service`]
+//!   is a program that this window runs.
 //! - [`demo`] writes a made-up session and plays a stack, for trying the GUI without one.
 //!
 //! Unlike the rest of the workspace this crate calls the maths functions of `f32` and `f64`
@@ -29,6 +30,7 @@ pub mod controls;
 pub mod demo;
 pub mod dock;
 pub mod gamepad;
+pub mod gc;
 pub mod index;
 pub mod layout;
 pub mod link;
@@ -143,11 +145,14 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
         glow_options: eframe::egui_glow::GlowConfiguration { vsync: false, ..Default::default() },
         ..Default::default()
     };
-    match eframe::run_native("tyr-gui", options, Box::new(|cc| Ok(Box::new(App::new(cc, start, port))))) {
+    match eframe::run_native(NAME, options, Box::new(|cc| Ok(Box::new(App::new(cc, start, port))))) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => say(&format!("tyr-gui: cannot open a window: {error}"), ExitCode::FAILURE),
     }
 }
+
+/// By this name the system knows the window, and what it stores for it.
+pub(crate) const NAME: &str = "tyr-gui";
 
 /// Writes a line to the terminal: stdout for an answer, stderr for a complaint.
 fn say(text: &str, code: ExitCode) -> ExitCode {

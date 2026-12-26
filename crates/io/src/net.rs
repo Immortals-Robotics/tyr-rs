@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::io;
+use std::net::{TcpStream, ToSocketAddrs as _};
 
 use base::Duration;
 
@@ -17,6 +18,8 @@ pub enum Error {
     Protocol(&'static str),
     /// The other end of a control socket is from a build with another protocol version.
     Version { ours: u32, theirs: u32 },
+    /// The peer understood what we want and does not do it. The text is its reason.
+    Refused(String),
     /// No connection, and the next attempt is not due yet.
     NotConnected,
 }
@@ -30,6 +33,7 @@ impl fmt::Display for Error {
             Self::Version { ours, theirs } => {
                 write!(f, "the peer speaks version {theirs} of the control protocol, and we speak {ours}")
             }
+            Self::Refused(why) => f.write_str(why),
             Self::NotConnected => f.write_str("not connected"),
         }
     }
@@ -46,6 +50,25 @@ pub(crate) fn os(what: &'static str) -> impl Fn(io::Error) -> Error {
 /// shortest wait is 1 ms.
 pub(crate) fn wait(timeout: Duration) -> std::time::Duration {
     std::time::Duration::from_nanos(timeout.max(Duration::from_millis(1)).as_nanos() as u64)
+}
+
+/// Connects to `host`, a name or an address. `timeout` is for each address of the name, and after that
+/// for each read and write. Looking up the name takes as long as the OS wants.
+pub(crate) fn connect(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, Error> {
+    let mut last = io::Error::from(io::ErrorKind::NotFound);
+    for addr in (host, port).to_socket_addrs().map_err(os("look up the host"))? {
+        match TcpStream::connect_timeout(&addr, wait(timeout)) {
+            Ok(stream) => {
+                // What a person clicked goes out at once.
+                stream.set_nodelay(true).map_err(os("set up the connection"))?;
+                stream.set_read_timeout(Some(wait(timeout))).map_err(os("set the read timeout"))?;
+                stream.set_write_timeout(Some(wait(timeout))).map_err(os("set the write timeout"))?;
+                return Ok(stream);
+            }
+            Err(error) => last = error,
+        }
+    }
+    Err(Error::Os("connect", last))
 }
 
 /// Whether a read ended because its timeout ran out. Unix reports `WouldBlock` for that and

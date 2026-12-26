@@ -65,7 +65,7 @@ fn command(number: i32) -> Option<Command> {
     })
 }
 
-fn stage(number: i32) -> Option<Stage> {
+pub(crate) fn stage(number: i32) -> Option<Stage> {
     use wire::Stage as Wire;
     Some(match Wire::try_from(number).ok()? {
         Wire::NormalFirstHalfPre => Stage::FirstHalfPre,

@@ -152,6 +152,7 @@ impl App {
                 robots: panes::robots::load(&table(Pane::Robots.key())),
                 plays: panes::plays::load(&table(Pane::Plays.key())),
                 simulator: panes::simulator::load(&table(Pane::Simulator.key())),
+                gc: panes::gc::load(&table(Pane::GameController.key())),
             },
             timeline: timeline::State::default(),
             actions: Vec::new(),
@@ -562,6 +563,7 @@ impl eframe::App for App {
             // Also in a frame in which the pane is not drawn, and before the orders go out.
             panes::robots::settle(&mut cx, &mut self.panes.robots);
             panes::simulator::settle(&ctx, &mut cx, &mut self.panes.simulator);
+            panes::gc::settle(&ctx, &mut cx, &mut self.panes.gc);
             self.busy = controls::busy(&ctx);
         }
 
@@ -604,6 +606,7 @@ impl eframe::App for App {
         put(&mut doc, Pane::Robots.key(), |table| panes::robots::save(&panes.robots, table));
         put(&mut doc, Pane::Plays.key(), |table| panes::plays::save(&panes.plays, table));
         put(&mut doc, Pane::Simulator.key(), |table| panes::simulator::save(&panes.simulator, table));
+        put(&mut doc, Pane::GameController.key(), |table| panes::gc::save(&panes.gc, table));
         storage.set_string(settings::KEY, doc.to_string());
     }
 
