@@ -3,16 +3,16 @@
 //! [`crate::convert::command`].
 //!
 //! It is the league's simulation protocol: a datagram with a command, and one with the errors it
-//! caused as the reply. Nothing in a reply says which command it is for, so a [`Client`] has one
-//! command under way at a time, and throws away a reply that came after it had given up on it.
+//! caused as the reply. Nothing in a reply says which command it is for, so every command goes out from
+//! a socket of its own: a reply that comes too late finds nobody.
 
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use base::{Angle, Duration, RobotId, TeamColor, Vec2};
 use proto::Message as _;
 use proto::{common, sim};
 
-use crate::net::{Error, os};
+use crate::net::{Error, is_timeout, os};
 use crate::udp;
 
 /// The port of the league's protocol, on which every simulator listens unless it is told otherwise.
@@ -118,56 +118,30 @@ pub enum Answer {
     Nothing,
 }
 
-pub struct Client {
-    socket: UdpSocket,
-    buffer: Vec<u8>,
-}
-
-impl Client {
-    /// Nothing is sent yet, so this also works without a simulator.
-    pub fn open(addr: SocketAddrV4) -> Result<Self, Error> {
-        let socket = udp::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0), Duration::from_millis(1))?;
-        // Then the system tells when nobody listens there, and nobody else's datagrams come in.
-        socket.connect(addr).map_err(os("choose the simulator"))?;
-        Ok(Self { socket, buffer: vec![0; udp::MAX_DATAGRAM] })
+/// Sends `order` to the simulator at `addr` and waits up to `timeout` for the answer. An error is a
+/// network that does not work; that nothing listens there is no answer.
+pub fn tell(addr: SocketAddrV4, order: &Order, timeout: Duration) -> Result<Answer, Error> {
+    let socket = udp::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0), timeout)?;
+    // Then the system tells when nobody listens there, and nobody else's datagrams come in.
+    socket.connect(addr).map_err(os("choose the simulator"))?;
+    let refused = |error: &std::io::Error| {
+        use std::io::ErrorKind::{ConnectionRefused, ConnectionReset};
+        matches!(error.kind(), ConnectionRefused | ConnectionReset)
+    };
+    match socket.send(&message(order).encode_to_vec()) {
+        Ok(_) => {}
+        Err(error) if refused(&error) => return Ok(Answer::Nothing),
+        Err(error) => return Err(Error::Os("send to the simulator", error)),
     }
-
-    /// Sends `order` and waits up to `timeout` for the answer. An error is a network that does not
-    /// work; that nothing listens there is no answer.
-    pub fn tell(&mut self, order: &Order, timeout: Duration) -> Result<Answer, Error> {
-        self.throw_away()?;
-        let refused = |error: &std::io::Error| {
-            use std::io::ErrorKind::{ConnectionRefused, ConnectionReset};
-            matches!(error.kind(), ConnectionRefused | ConnectionReset)
-        };
-        match self.socket.send(&message(order).encode_to_vec()) {
-            Ok(_) => {}
-            Err(error) if refused(&error) => return Ok(Answer::Nothing),
-            Err(error) => return Err(Error::Os("send to the simulator", error)),
+    let mut buffer = vec![0; udp::MAX_DATAGRAM];
+    match socket.recv(&mut buffer) {
+        Ok(len) => {
+            let response = sim::SimulatorResponse::decode(&buffer[..len])
+                .map_err(|_| Error::Protocol("the simulator's answer cannot be read"))?;
+            Ok(answer(&response))
         }
-        self.socket.set_read_timeout(Some(crate::net::wait(timeout))).map_err(os("set the read timeout"))?;
-        match self.socket.recv(&mut self.buffer) {
-            Ok(len) => {
-                let response = sim::SimulatorResponse::decode(&self.buffer[..len])
-                    .map_err(|_| Error::Protocol("the simulator's answer cannot be read"))?;
-                Ok(answer(&response))
-            }
-            Err(error) if refused(&error) || crate::net::is_timeout(&error) => Ok(Answer::Nothing),
-            Err(error) => Err(Error::Os("receive from the simulator", error)),
-        }
-    }
-
-    /// Forgets what arrived for earlier orders, news that nobody listened to them included.
-    fn throw_away(&mut self) -> Result<(), Error> {
-        self.socket.set_nonblocking(true).map_err(os("look for late answers"))?;
-        // As many as a simulator can be behind with. One that keeps sending must not hold this up.
-        for _ in 0..64 {
-            match self.socket.recv(&mut self.buffer) {
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                _ => {}
-            }
-        }
-        self.socket.set_nonblocking(false).map_err(os("look for late answers"))
+        Err(error) if refused(&error) || is_timeout(&error) => Ok(Answer::Nothing),
+        Err(error) => Err(Error::Os("receive from the simulator", error)),
     }
 }
 
@@ -189,6 +163,8 @@ fn answer(response: &sim::SimulatorResponse) -> Answer {
 
 #[cfg(test)]
 mod tests {
+    use std::net::UdpSocket;
+
     use super::*;
 
     const WAIT: Duration = Duration::from_millis(500);
@@ -249,19 +225,19 @@ mod tests {
     #[test]
     fn an_answer_that_came_too_late_is_not_taken_for_the_next_one() {
         let (socket, addr) = simulator();
-        let mut client = Client::open(addr).unwrap();
-        assert_eq!(client.tell(&Order::Speed(-1.0), Duration::from_millis(1)).unwrap(), Answer::Nothing);
+        assert_eq!(tell(addr, &Order::Speed(-1.0), Duration::from_millis(1)).unwrap(), Answer::Nothing);
         let mut buf = [0; 256];
         let (_, from) = socket.recv_from(&mut buf).unwrap();
         let late = sim::SimulatorResponse { errors: vec![error(None, Some("late"))] };
-        socket.send_to(&late.encode_to_vec(), from).unwrap();
+        // On Windows this can fail, as nobody is there to take it.
+        let _ = socket.send_to(&late.encode_to_vec(), from);
         let simulator = std::thread::spawn(move || {
             let (len, from) = socket.recv_from(&mut buf).unwrap();
             // No errors at all is a datagram without a byte.
             socket.send_to(&[], from).unwrap();
             sim::SimulatorCommand::decode(&buf[..len]).unwrap()
         });
-        assert_eq!(client.tell(&Order::Speed(2.0), WAIT).unwrap(), Answer::Done);
+        assert_eq!(tell(addr, &Order::Speed(2.0), WAIT).unwrap(), Answer::Done);
         assert_eq!(simulator.join().unwrap(), message(&Order::Speed(2.0)));
     }
 
@@ -269,9 +245,8 @@ mod tests {
     fn a_port_where_nobody_listens_gives_no_answer() {
         let (socket, addr) = simulator();
         drop(socket);
-        let mut client = Client::open(addr).unwrap();
         for _ in 0..3 {
-            assert_eq!(client.tell(&Order::Ping, Duration::from_millis(20)).unwrap(), Answer::Nothing);
+            assert_eq!(tell(addr, &Order::Ping, Duration::from_millis(20)).unwrap(), Answer::Nothing);
         }
     }
 }

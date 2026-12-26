@@ -97,6 +97,8 @@ enum Gpu {
 struct MenuAt {
     point: Vec2,
     site: Option<u32>,
+    /// There was a simulator when it was opened. Its items must not come and go under the pointer.
+    simulator: bool,
 }
 
 /// Everything the scene was built from. It is rebuilt when one of these changes.
@@ -199,7 +201,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     {
         let point = state.camera.to_field(view, pos);
         let site = drawing_at(state, point).map(|(site, _)| site);
-        state.menu = MenuAt { point, site };
+        state.menu = MenuAt { point, site, simulator: cx.simulator.view.answers };
         let shift = ui.input(|input| input.modifiers.shift);
         used = cx.pick.want.take().is_some() || (!shift && send_there(cx, on_field(state, point)));
         ui.ctx().request_repaint();
@@ -522,7 +524,7 @@ fn hover(ui: &Ui, response: &egui::Response, session: &Session<'_>, state: &Stat
 }
 
 fn menu(ui: &mut Ui, session: &Session<'_>, cx: &mut Cx<'_>, state: &mut State) {
-    let MenuAt { point, site } = state.menu;
+    let MenuAt { point, site, simulator } = state.menu;
     copy_item(ui, &format!("Copy {}", coordinates(point)), || coordinates(point));
     ui.separator();
     if let Some(site) = site {
@@ -540,7 +542,7 @@ fn menu(ui: &mut Ui, session: &Session<'_>, cx: &mut Cx<'_>, state: &mut State) 
         }
         ui.separator();
     }
-    if cx.simulator.view.answers {
+    if simulator {
         simulate(ui, cx, on_field(state, point));
         ui.separator();
     }

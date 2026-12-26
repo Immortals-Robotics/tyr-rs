@@ -274,6 +274,11 @@ impl Recorded {
         self.by_path.get(path).and_then(|index| self.values.get(*index)?.as_ref())
     }
 
+    /// The value the stack runs with at the cursor, also while an edit waits for a restart.
+    pub fn running(&self, path: &str) -> Option<&Toml> {
+        self.by_path.get(path).and_then(|index| self.running.get(*index)?.as_ref())
+    }
+
     /// Whether the change at this position of [`Self::changes`] is at or before the cursor.
     pub fn is_applied(&self, change: usize) -> bool {
         change < self.applied

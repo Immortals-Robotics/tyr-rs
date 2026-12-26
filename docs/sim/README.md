@@ -94,7 +94,7 @@ sim run [--config sim.toml] [--division a|b] [--robots N]
             [--robot-limits default|tigers|erforce|kiks|immortals|fast|grsim]
             [--cameras 1|2|4]
             [--seed N|random] [--vision-addr HOST:PORT] [--localhost]
-            [--truth] [--no-legacy-grsim] [--duration SECS]
+            [--loopback] [--truth] [--no-legacy-grsim] [--duration SECS]
             [--log-level info]
 sim presets
 ```
@@ -114,6 +114,7 @@ sim presets
 | `--seed` | `0` | RNG seed. `random` derives one from the wall clock. |
 | `--vision-addr` | `224.5.23.2:10020` | Vision destination. |
 | `--localhost` | off | Publish vision to `127.0.0.1` instead of the multicast group. |
+| `--loopback` | off | Send multicast over the loopback interface alone, so that it does not leave this machine. |
 | `--truth` | off | Also publish the ground-truth tracker stream on port 10010. |
 | `--no-legacy-grsim` | off | Do not bind the legacy grSim port 20011. |
 | `--duration` | — | Stop after N seconds (handy for benchmarks and CI). |
@@ -396,8 +397,9 @@ orientation, which is accepted here.
 
 If the clients run on the same machine, start the simulator with `--localhost` so vision goes
 to `127.0.0.1:10020` instead of the multicast group, and point the clients' vision address
-there too. Otherwise leave the multicast default; TTL is 1, so traffic stays on the local
-link.
+there too. Or keep the multicast group and add `--loopback`: clients that join the group on
+the loopback interface too, as our stack does, hear it, and the rest of the network does not.
+Otherwise leave the multicast default; TTL is 1, so traffic stays on the local link.
 
 ## Building and testing
 

@@ -193,6 +193,7 @@ fn run(args: &RunArgs) -> Result<(), Error> {
         ports,
         vision_addr,
         truth: args.truth.is_some(),
+        loopback: args.loopback.is_some(),
         max_duration,
         log,
     };

@@ -47,6 +47,8 @@ Usage: sim run [options]
   --seed <n|random>         seed of the random numbers; `random` takes one from the clock
   --vision-addr <host:port> where vision goes (default: the league's multicast group)
   --localhost               send vision to 127.0.0.1 instead of the multicast group
+  --loopback                send multicast over the loopback interface alone, so that it does
+                            not leave this machine
   --truth                   also send the ground-truth tracker stream, on port 10010
   --no-legacy-grsim         do not listen for grSim's own packets on 20011
   --duration <seconds>      stop after this long (default: run until stopped)
@@ -91,6 +93,7 @@ pub(crate) struct RunArgs {
     pub seed: Option<String>,
     pub vision_addr: Option<String>,
     pub localhost: Option<()>,
+    pub loopback: Option<()>,
     pub truth: Option<()>,
     pub no_legacy_grsim: Option<()>,
     pub duration: Option<f64>,
@@ -180,6 +183,7 @@ fn run(words: &mut impl Iterator<Item = OsString>) -> Result<Command, Error> {
             "--seed" => once(&mut args.seed, name, text(words, name, inline)?)?,
             "--vision-addr" => once(&mut args.vision_addr, name, text(words, name, inline)?)?,
             "--localhost" => once(&mut args.localhost, name, switch(name, inline)?)?,
+            "--loopback" => once(&mut args.loopback, name, switch(name, inline)?)?,
             "--truth" => once(&mut args.truth, name, switch(name, inline)?)?,
             "--no-legacy-grsim" => once(&mut args.no_legacy_grsim, name, switch(name, inline)?)?,
             "--duration" => once(&mut args.duration, name, parsed(words, "--duration", inline, "a number")?)?,
@@ -344,6 +348,7 @@ mod tests {
             "--vision-addr",
             "127.0.0.1:10020",
             "--localhost",
+            "--loopback",
             "--truth",
             "--no-legacy-grsim",
             "--duration",
@@ -366,6 +371,7 @@ mod tests {
             seed: text("random"),
             vision_addr: text("127.0.0.1:10020"),
             localhost: Some(()),
+            loopback: Some(()),
             truth: Some(()),
             no_legacy_grsim: Some(()),
             duration: Some(30.0),
@@ -374,7 +380,7 @@ mod tests {
         assert_eq!(run(&words), Ok(expected));
         let options =
             words.iter().filter_map(|word| word.split('=').next().filter(|name| name.starts_with("--")));
-        assert_eq!(options.clone().count(), 17);
+        assert_eq!(options.clone().count(), 18);
         for option in options {
             assert!(RUN_USAGE.contains(&format!("  {option} ")), "{option} is not in the usage text");
         }

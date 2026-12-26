@@ -38,6 +38,8 @@ struct Options {
     limits: String,
     /// It also says where everything really is, as a tracker does.
     truth: bool,
+    /// Nobody else on the network gets its vision.
+    alone: bool,
 }
 
 impl Default for Options {
@@ -48,6 +50,7 @@ impl Default for Options {
             realism: "realistic".into(),
             limits: "default".into(),
             truth: true,
+            alone: true,
         }
     }
 }
@@ -67,6 +70,10 @@ pub struct State {
     /// Asks `sim` for its presets, once, when the pane is first shown.
     asking: Option<Task<Lists>>,
     lists: Option<Result<Lists, String>>,
+    /// Where the one that this window started sends its vision.
+    sent_to: String,
+    /// The speed that it runs with.
+    own_speed: f32,
     /// Where a pause goes on.
     speed: f32,
     ball: Vec2,
@@ -90,6 +97,8 @@ impl Default for State {
             service: Service::new("sim"),
             asking: None,
             lists: None,
+            sent_to: String::new(),
+            own_speed: 1.0,
             speed: 1.0,
             ball: Vec2::ZERO,
             height: 0.0,
@@ -106,6 +115,11 @@ impl Default for State {
 }
 
 impl State {
+    /// The simulator that answers is the one that this window started.
+    fn is_ours(&self, cx: &Cx<'_>) -> bool {
+        self.service.is_running() && cx.simulator.view.addr == HERE
+    }
+
     fn ball(&self) -> Order {
         let velocity = Angle::from_deg(self.direction).to_vec() * self.ball_speed;
         Order::Ball(Ball { position: self.ball, height: self.height, velocity })
@@ -143,7 +157,8 @@ pub fn settle(ctx: &egui::Context, cx: &mut Cx<'_>, state: &mut State) {
         ctx.request_repaint_after(left);
     }
     if cx.stack.live {
-        let text = |path: &str| cx.config.value(path).and_then(|value| value.value.as_str());
+        // What the stack runs with. An edit of these waits until it is started again.
+        let text = |path: &str| cx.config.running(path).and_then(|value| value.value.as_str());
         if let Some(addr) = text(CONTROL).and_then(|text| text.parse().ok())
             && addr != state.control
         {
@@ -156,8 +171,13 @@ pub fn settle(ctx: &egui::Context, cx: &mut Cx<'_>, state: &mut State) {
             state.vision = vision.to_string();
         }
     }
+    if let Some(speed) = cx.simulator.view.speed.filter(|_| state.is_ours(cx)) {
+        state.own_speed = speed;
+    }
+    // Without a session there is no field to click on.
+    let askable = cx.simulator.view.answers && cx.session.is_some();
     let ours = |want: &Want| matches!(want, Want::Ball | Want::Robot(_));
-    if !cx.simulator.view.answers && cx.pick.want.as_ref().is_some_and(ours) {
+    if !askable && cx.pick.want.as_ref().is_some_and(ours) {
         cx.pick.want = None;
     }
     if let Some((want, point)) = cx.pick.got.take_if(|(want, _)| ours(want)) {
@@ -182,6 +202,7 @@ pub fn save(state: &State, out: &mut Table) {
     out["realism"] = value(&options.realism);
     out["limits"] = value(&options.limits);
     out["truth"] = value(options.truth);
+    out["alone"] = value(options.alone);
 }
 
 pub fn load(table: &Table) -> State {
@@ -190,6 +211,7 @@ pub fn load(table: &Table) -> State {
     let flag = |key: &str, default: bool| settings::get_bool(table, key).unwrap_or(default);
     options.division_b = flag("division_b", options.division_b);
     options.truth = flag("truth", options.truth);
+    options.alone = flag("alone", options.alone);
     if let Some(robots) = settings::get_i64(table, "robots") {
         options.robots = robots.clamp(0, base::MAX_ROBOTS as i64) as u32;
     }
@@ -201,7 +223,8 @@ pub fn load(table: &Table) -> State {
     state
 }
 
-/// Asks `sim` for the names that it takes, so that no list of them here can be out of date.
+/// Asks `sim` for the names that it takes, so that no list of them here can be out of date. If it did
+/// not say them, it is asked again at the next start.
 fn presets(ui: &Ui, state: &mut State) {
     if state.lists.is_some() {
         return;
@@ -212,6 +235,9 @@ fn presets(ui: &Ui, state: &mut State) {
             let mut command = Command::new(tyr::program("sim", "sim-cli")?);
             let output =
                 command.arg("presets").output().map_err(|error| format!("Cannot start sim: {error}"))?;
+            if !output.status.success() {
+                return Err(format!("sim does not say its presets ({}).", output.status));
+            }
             Ok(read_presets(&String::from_utf8_lossy(&output.stdout)))
         };
         match Task::start("presets", ask, move || ctx.request_repaint()) {
@@ -261,6 +287,9 @@ fn arguments(options: &Options, vision: &str) -> Vec<String> {
     add("--realism", &options.realism);
     add("--robot-limits", &options.limits);
     add("--vision-addr", vision);
+    if options.alone {
+        arguments.push("--loopback".to_string());
+    }
     if options.truth {
         arguments.push("--truth".to_string());
     }
@@ -270,27 +299,46 @@ fn arguments(options: &Options, vision: &str) -> Vec<String> {
 /// Whether there is a simulator, and starting and stopping our own.
 fn program(ui: &mut Ui, cx: &Cx<'_>, state: &mut State) {
     let view = &cx.simulator.view;
-    let running = state.service.is_running();
+    let (running, ours) = (state.service.is_running(), state.is_ours(cx));
     ui.horizontal(|ui| {
         // Each at its own place, so that a second click too fast does not undo the first.
-        let start = ui.add_enabled(!running && !view.answers, Button::new(icons::with(icons::PLAY, "Start")));
-        let why_not = if running { "It runs" } else { "A simulator answers already" };
-        if start.on_hover_text("Our own simulator, on this machine").on_disabled_hover_text(why_not).clicked()
-        {
+        let why_not = if running {
+            "It runs"
+        } else if view.answers {
+            "A simulator answers already"
+        } else if view.addr != HERE {
+            "The stack commands a simulator at another address than that of ours"
+        } else {
+            ""
+        };
+        let start = Button::new(icons::with(icons::PLAY, "Start"));
+        let start = ui.add_enabled(why_not.is_empty(), start).on_disabled_hover_text(why_not);
+        if start.on_hover_text("Our own simulator, on this machine").clicked() {
             state.service.start(command(&state.options, &state.vision));
+            (state.sent_to, state.own_speed) = (state.vision.clone(), 1.0);
+            if matches!(state.lists, Some(Err(_))) {
+                state.lists = None;
+            }
             ui.ctx().request_repaint();
         }
         let stop = ui.add_enabled(running, Button::new(icons::with(icons::STOP, "Stop")));
         let why_not = "Only one that this window started is ended from here";
         if stop.on_hover_text("It also ends with this window").on_disabled_hover_text(why_not).clicked() {
             state.service.stop();
+            // Otherwise it is taken for one that somebody else started until it is missed.
+            if let Some(link) = cx.simulator.link {
+                link.look_at(cx.simulator.view.addr);
+            }
         }
         let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
         icons::dot(ui.painter(), rect.center(), if view.answers { theme::GOOD } else { theme::TEXT_FAINT });
         let addr = view.addr;
-        let text = match (view.answers, running) {
+        let text = match (view.answers, ours) {
             _ if !view.problem.is_empty() => {
                 RichText::new(format!("Cannot reach {addr}: {}", view.problem)).color(theme::BAD)
+            }
+            (false, _) if let Some(problem) = state.service.problem() => {
+                RichText::new(problem).color(theme::BAD)
             }
             (true, true) => RichText::new(format!("Runs, and answers at {addr}")),
             (true, false) => RichText::new(format!("One that was started elsewhere answers at {addr}")),
@@ -302,7 +350,7 @@ fn program(ui: &mut Ui, cx: &Cx<'_>, state: &mut State) {
         ui.add(egui::Label::new(text).truncate());
     });
     let to_robots =
-        cx.config.value(LINK).and_then(|link| link.value.as_str()).filter(|link| *link != "Simulator");
+        cx.config.running(LINK).and_then(|link| link.value.as_str()).filter(|link| *link != "Simulator");
     if let Some(link) = to_robots.filter(|_| cx.stack.live) {
         let text = format!("The stack does not send its commands to a simulator: {LINK} is {link}.");
         ui.colored_label(theme::WARN, text);
@@ -320,6 +368,10 @@ fn program(ui: &mut Ui, cx: &Cx<'_>, state: &mut State) {
                 "It also publishes where everything really is, as an autoref's tracker does. The game \
                  controller needs a tracker to go on by itself",
             );
+            ui.checkbox(&mut options.alone, "This machine only").on_hover_text(
+                "Its vision and tracker do not leave this machine. Without this everybody on the network \
+                 gets them, on the addresses of a real game",
+            );
         });
         ui.horizontal_wrapped(|ui| {
             let empty = Presets::new();
@@ -335,19 +387,22 @@ fn program(ui: &mut Ui, cx: &Cx<'_>, state: &mut State) {
         }
     });
     ui.horizontal_wrapped(|ui| {
-        let elsewhere = view.answers && !running;
+        if running && state.sent_to != state.vision {
+            let text = format!(
+                "Its vision goes to {}, and the stack listens at {}. Stop it and start it again.",
+                state.sent_to, state.vision
+            );
+            ui.colored_label(theme::WARN, text);
+            return;
+        }
+        let elsewhere = view.answers && !ours;
         let text = if elsewhere { "The stack listens to vision at" } else { "Vision goes to the stack, at" };
         ui.weak(format!("{text} {}.", state.vision));
         let port = state.vision.rsplit_once(':').and_then(|(_, port)| port.parse().ok());
-        if let Some(port) = port.filter(|_| elsewhere)
-            && ui
-                .small_button(format!("Send it to port {port}"))
-                .on_hover_text(
-                    "The simulator was started elsewhere, and may send its vision to another port. The group \
-                 stays as it is",
-                )
-                .clicked()
-        {
+        let Some(port) = port.filter(|_| elsewhere) else { return };
+        let hint = "The simulator was started elsewhere, and may send its vision to another port. The group \
+                    stays as it is";
+        if ui.small_button(format!("Send it to port {port}")).on_hover_text(hint).clicked() {
             cx.simulator.send(Order::VisionPort(port));
         }
     });
@@ -362,10 +417,10 @@ fn choose(ui: &mut Ui, id: &str, chosen: &mut String, list: &Presets) {
 }
 
 fn time(ui: &mut Ui, cx: &Cx<'_>, state: &mut State) {
-    // Our own starts with the speed of the clock. Of another one nobody knows.
-    let speed = cx.simulator.view.speed.or(state.service.is_running().then_some(1.0));
-    if let Some(speed) = speed.filter(|speed| *speed > 0.0) {
-        state.speed = speed;
+    // Of one that was started elsewhere nobody knows it until this window has set it.
+    let speed = if state.is_ours(cx) { Some(state.own_speed) } else { cx.simulator.view.speed };
+    if speed != Some(0.0) {
+        state.speed = speed.unwrap_or(1.0);
     }
     ui.horizontal_wrapped(|ui| {
         let paused = speed == Some(0.0);
@@ -380,7 +435,9 @@ fn time(ui: &mut Ui, cx: &Cx<'_>, state: &mut State) {
                 cx.simulator.send(Order::Speed(preset));
             }
         }
-        if speed.is_none() && cx.simulator.view.answers {
+        if paused {
+            ui.weak("What is put on the field shows when it goes on.");
+        } else if speed.is_none() && cx.simulator.view.answers {
             ui.weak("It does not say how fast it runs.");
         }
     });
@@ -434,7 +491,9 @@ fn place_button(ui: &mut Ui, cx: &mut Cx<'_>, want: Want, color: Color32) {
     let text = if waits { "Click on the field..." } else { "Put on the field" };
     let button = Button::new(RichText::new(text).color(color)).selected(waits);
     let button = button.min_size(egui::vec2(140.0, 0.0));
-    if ui.add(button).on_hover_text("With the next click on the field").clicked() {
+    let button = ui.add_enabled(cx.session.is_some(), button);
+    let button = button.on_disabled_hover_text("There is no field to click on: no session is open");
+    if button.on_hover_text("With the next click on the field").clicked() {
         cx.pick.want = (!waits).then_some(want);
         cx.actions.push(Action::Focus(Pane::Field));
     }
@@ -452,11 +511,10 @@ mod tests {
     use egui::{Event, Modifiers, PointerButton, Pos2, Rect, vec2};
 
     use super::*;
-    use crate::cfg::Recorded;
+    use crate::index::Index;
     use crate::panes::{Pick, PointOf, Simulator, Stack};
     use crate::simulator::View;
-    use crate::sites::SiteFilter;
-    use crate::testing::texts;
+    use crate::testing::{Recording, texts};
     use crate::transport::Transport;
 
     const SAID: &str = "\
@@ -497,9 +555,10 @@ seed = 1
         assert_eq!(
             arguments(&options, "224.5.23.2:10006").join(" "),
             "run --division b --robots 11 --realism realistic --robot-limits default \
-             --vision-addr 224.5.23.2:10006 --truth"
+             --vision-addr 224.5.23.2:10006 --loopback --truth"
         );
-        assert!(!arguments(&Options { truth: false, ..options }, "").contains(&"--truth".to_string()));
+        let bare = arguments(&Options { truth: false, alone: false, ..options }, "");
+        assert!(!bare.contains(&"--truth".to_string()) && !bare.contains(&"--loopback".to_string()));
     }
 
     #[test]
@@ -510,6 +569,7 @@ seed = 1
             realism: "go26".into(),
             limits: "tigers".into(),
             truth: false,
+            alone: false,
         };
         let state = State { options, ..State::default() };
         let mut table = Table::new();
@@ -523,6 +583,7 @@ seed = 1
     /// The pane in a window, with a simulator that answers or does not.
     struct Desk {
         ctx: egui::Context,
+        recording: Option<(Recording, Index)>,
         state: State,
         view: View,
         pick: Pick,
@@ -534,8 +595,11 @@ seed = 1
         fn new(answers: bool) -> Self {
             // Without the lists it would start the program to ask for them.
             let state = State { lists: Some(Ok(read_presets(SAID))), ..State::default() };
+            let recording = Recording::demo("simulator", 0.1);
+            let index = recording.index();
             let mut desk = Self {
                 ctx: crate::testing::context(),
+                recording: Some((recording, index)),
                 state,
                 view: View { answers, ..View::default() },
                 pick: Pick::default(),
@@ -546,6 +610,30 @@ seed = 1
             desk
         }
 
+        /// Gives `run` what a pane gets in a frame.
+        fn with(&mut self, run: impl FnOnce(&mut Cx<'_>, &mut State)) {
+            let session = self.recording.as_ref().map(|(recording, index)| recording.session(index));
+            let mut held = Default::default();
+            let mut cx = Cx {
+                session,
+                stack: Stack::none(&mut held),
+                simulator: Simulator { link: None, view: self.view.clone() },
+                transport: &mut Transport::default(),
+                ops: &Default::default(),
+                config: &Default::default(),
+                selected: &mut None,
+                pick: &mut self.pick,
+                gamepad: &Default::default(),
+                step_by: &mut None,
+                sites: &mut Default::default(),
+                switched: &Default::default(),
+                actions: &mut self.actions,
+                gl: None,
+                root: Path::new("."),
+            };
+            run(&mut cx, &mut self.state);
+        }
+
         fn frame(&mut self, events: Vec<Event>) {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))),
@@ -554,27 +642,11 @@ seed = 1
                 ..Default::default()
             };
             let mut output = self.ctx.clone().run_ui(input, |ui| {
-                let mut held = Default::default();
-                let mut cx = Cx {
-                    session: None,
-                    stack: Stack::none(&mut held),
-                    simulator: Simulator { link: None, view: self.view.clone() },
-                    transport: &mut Transport::default(),
-                    ops: &Default::default(),
-                    config: &Recorded::default(),
-                    selected: &mut None,
-                    pick: &mut self.pick,
-                    gamepad: &Default::default(),
-                    step_by: &mut None,
-                    sites: &mut SiteFilter::default(),
-                    switched: &Default::default(),
-                    actions: &mut self.actions,
-                    gl: None,
-                    root: Path::new("."),
-                };
-                super::ui(ui, &mut cx, &mut self.state);
-                super::super::robots::settle(&mut cx, &mut Default::default());
-                settle(ui.ctx(), &mut cx, &mut self.state);
+                self.with(|cx, state| {
+                    super::ui(ui, cx, state);
+                    super::super::robots::settle(cx, &mut Default::default());
+                    settle(ui.ctx(), cx, state);
+                });
             });
             output.textures_delta.clear();
             self.texts = texts(&output);
@@ -624,33 +696,34 @@ seed = 1
         assert_eq!(desk.pick.want, None);
     }
 
+    /// Prevents: the pane waits for a click on a field that is not drawn, and takes the Esc that is to
+    /// stop the robots.
+    #[test]
+    fn no_place_is_asked_for_while_no_field_is_shown() {
+        let mut desk = Desk::new(true);
+        desk.recording = None;
+        desk.click("Put on the field");
+        assert_eq!(desk.pick.want, None);
+        assert_eq!(desk.actions, []);
+    }
+
     /// Prevents: one pane takes the point that another one asked for.
     #[test]
     fn an_answer_for_another_pane_is_left_alone() {
         let mut desk = Desk::new(true);
-        let robot = desk.state.robot;
-        let got = Some((Want::Order(robot, PointOf::Aim), Vec2::ZERO));
+        let got = Some((Want::Order(desk.state.robot, PointOf::Aim), Vec2::ZERO));
         desk.pick.got = got;
-        let mut held = Default::default();
-        let mut cx = Cx {
-            session: None,
-            stack: Stack::none(&mut held),
-            simulator: Simulator::default(),
-            transport: &mut Transport::default(),
-            ops: &Default::default(),
-            config: &Recorded::default(),
-            selected: &mut None,
-            pick: &mut desk.pick,
-            gamepad: &Default::default(),
-            step_by: &mut None,
-            sites: &mut SiteFilter::default(),
-            switched: &Default::default(),
-            actions: &mut vec![],
-            gl: None,
-            root: Path::new("."),
-        };
-        settle(&desk.ctx, &mut cx, &mut desk.state);
-        assert_eq!(cx.pick.got, got);
+        let ctx = desk.ctx.clone();
+        desk.with(|cx, state| settle(&ctx, cx, state));
+        assert_eq!(desk.pick.got, got);
+    }
+
+    #[test]
+    fn why_the_program_did_not_start_is_on_the_screen() {
+        let mut desk = Desk::new(false);
+        desk.state.service.start(Ok(Command::new("no-such-program")));
+        desk.frame(vec![]);
+        assert!(desk.shows("Cannot start no-such-program"));
     }
 
     #[test]
@@ -664,5 +737,9 @@ seed = 1
         desk.frame(vec![]);
         assert!(desk.shows("Resume") && !desk.shows("Pause"));
         assert_eq!(desk.state.speed, 0.25);
+        // That of the one before says nothing about the next.
+        desk.view.speed = None;
+        desk.frame(vec![]);
+        assert_eq!(desk.state.speed, 1.0);
     }
 }

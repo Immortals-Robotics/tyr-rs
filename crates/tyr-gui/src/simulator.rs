@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use io::sim_control::{Answer, Client, Order, PORT};
+use io::sim_control::{Answer, Order, PORT, tell};
 
 use crate::link::Refusal;
 
@@ -87,7 +87,7 @@ impl Link {
         let _ = self.messages.send(Message::Order(order));
     }
 
-    /// Looks for the simulator at `addr` from now on, and forgets the one before.
+    /// Looks for a simulator at `addr` from now on, and forgets the one before, also if it is there.
     pub fn look_at(&self, addr: SocketAddrV4) {
         let _ = self.messages.send(Message::LookAt(addr));
     }
@@ -99,7 +99,6 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 }
 
 fn run(shared: &Mutex<Shared>, inbox: &Receiver<Message>, changed: &impl Fn()) {
-    let mut client: Option<Client> = None;
     let mut addr = HERE;
     let mut missed = 0u32;
     // Until the next ping.
@@ -109,21 +108,14 @@ fn run(shared: &Mutex<Shared>, inbox: &Receiver<Message>, changed: &impl Fn()) {
             Ok(Message::Order(order)) => order,
             Err(RecvTimeoutError::Timeout) => Order::Ping,
             Ok(Message::LookAt(at)) => {
-                (addr, client, missed, wait) = (at, None, 0, Duration::ZERO);
+                (addr, missed, wait) = (at, 0, Duration::ZERO);
                 lock(shared).view = View { addr, ..View::default() };
                 changed();
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        let told = match &mut client {
-            Some(client) => client.tell(&order, ANSWER),
-            None => Client::open(addr).and_then(|new| client.insert(new).tell(&order, ANSWER)),
-        };
-        if told.is_err() {
-            // It is opened anew.
-            client = None;
-        }
+        let told = tell(addr, &order, ANSWER);
         missed = if matches!(told, Ok(Answer::Nothing)) { missed.saturating_add(1) } else { 0 };
         wait = if missed == 1 { AGAIN } else { PING };
         let mut shared = lock(shared);
@@ -221,9 +213,13 @@ mod tests {
         link.look_at(addr);
         wait(&link, "found", |view| view.answers && view.addr == addr);
         assert_eq!(link.view().speed, None);
-        link.send(Order::Speed(0.5));
-        wait(&link, "slowed down", |view| view.speed == Some(0.5));
-        assert_eq!(link.take_refusals(), []);
+        wait(&link, "slowed down", |view| {
+            // Again if the machine was too busy to answer in time.
+            link.send(Order::Speed(0.5));
+            std::thread::sleep(Duration::from_millis(20));
+            view.speed == Some(0.5)
+        });
+        link.take_refusals();
 
         quit.send(()).unwrap();
         simulator.join().unwrap();

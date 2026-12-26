@@ -86,7 +86,8 @@ and `load` functions.
 Colours, fonts and spacing come from `tyr_gui::theme`, signs from `tyr_gui::widgets::icons`: no pane
 names a colour by its numbers.
 Only `tyr_gui::link` touches the control socket: a pane sends through `Cx::stack`, and a
-control that acts on what the screen shows is enabled only while `Cx::stack.live`.
+control that acts on what the screen shows is enabled only while `Cx::stack.live`. What goes to a
+simulator (`Cx::simulator`) is the exception: no robot hears it.
 `docs/divergences/gui.md` lists how it differs from the TyrSharp GUI.
 
 No module crate depends on a simulator crate; the in-process driver in `tyr` does. The

@@ -5,7 +5,7 @@
 
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use egui::{RichText, ScrollArea, Ui};
@@ -19,7 +19,7 @@ const SHOWN: u64 = 16 * 1024;
 
 pub struct Service {
     process: Option<Process>,
-    /// What it says goes there. A file and not a pipe, which could fill up while nobody reads it.
+    /// What it says goes there.
     log: PathBuf,
     said: String,
     looked: Option<Instant>,
@@ -47,7 +47,7 @@ impl Service {
         self.stop();
         self.said.clear();
         self.looked = None;
-        match command.and_then(|command| spawn(command, &self.log)) {
+        match command.and_then(|command| Process::start(command, &self.log)) {
             Ok(process) => (self.process, self.problem) = (Some(process), None),
             Err(problem) => self.problem = Some(problem),
         }
@@ -101,16 +101,6 @@ impl Drop for Service {
         // It is not there when nothing was started.
         let _ = std::fs::remove_file(&self.log);
     }
-}
-
-fn spawn(mut command: Command, log: &Path) -> Result<Process, String> {
-    let cannot = |error: std::io::Error| format!("Cannot write {}: {error}", log.display());
-    let output = std::fs::File::create(log).map_err(cannot)?;
-    let errors = output.try_clone().map_err(cannot)?;
-    let child = command.stdin(Stdio::null()).stdout(output).stderr(errors).spawn();
-    child
-        .map(Process)
-        .map_err(|error| format!("Cannot start {}: {error}", command.get_program().to_string_lossy()))
 }
 
 /// The last lines of a file, or nothing if it cannot be read.

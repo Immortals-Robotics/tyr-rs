@@ -75,6 +75,20 @@ pub fn program(name: &str, package: &str) -> Result<PathBuf, String> {
 /// The process, which must not outlive whoever waits for it.
 pub struct Process(pub Child);
 
+impl Process {
+    /// Starts `command`. What it says goes to the file `log` and not to a pipe, which could fill up
+    /// while nobody reads it.
+    pub fn start(mut command: Command, log: &Path) -> Result<Self, String> {
+        let cannot = |error: io::Error| format!("Cannot write {}: {error}", log.display());
+        let output = std::fs::File::create(log).map_err(cannot)?;
+        let errors = output.try_clone().map_err(cannot)?;
+        let child = command.stdin(Stdio::null()).stdout(output).stderr(errors).spawn();
+        child
+            .map(Self)
+            .map_err(|error| format!("Cannot start {}: {error}", command.get_program().to_string_lossy()))
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         // Both fail when it is gone already, as it should be.
@@ -87,17 +101,11 @@ impl Drop for Process {
 /// said, also as part of the error when it failed.
 pub fn run(dir: &Path, stop: &AtomicBool, arguments: impl FnOnce(&mut Command)) -> Result<String, String> {
     let program = program("tyr", "tyr")?;
-    let cannot = |error: io::Error| format!("Cannot write a log in {}: {error}", dir.display());
     let log = dir.join("log.txt");
-    std::fs::create_dir_all(dir).map_err(cannot)?;
-    // To a file and not to a pipe, which could fill up while nobody reads it.
-    let output = std::fs::File::create(&log).map_err(cannot)?;
-    let errors = output.try_clone().map_err(cannot)?;
+    std::fs::create_dir_all(dir).map_err(|error| format!("Cannot make {}: {error}", dir.display()))?;
     let mut command = Command::new(&program);
     arguments(&mut command);
-    let child = command.stdin(Stdio::null()).stdout(output).stderr(errors).spawn();
-    let mut child =
-        child.map(Process).map_err(|error| format!("Cannot start {}: {error}", program.display()))?;
+    let mut child = Process::start(command, &log)?;
     let status = loop {
         if stop.load(Ordering::Relaxed) {
             return Err(STOPPED.into());

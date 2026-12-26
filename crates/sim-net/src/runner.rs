@@ -99,6 +99,8 @@ pub struct RunOptions {
     pub vision_addr: SocketAddr,
     /// Also publish the ground-truth tracker stream.
     pub truth: bool,
+    /// Keep multicast on this machine.
+    pub loopback: bool,
     /// Stop after this long (used by tests and bounded runs).
     pub max_duration: Option<Duration>,
     /// Where the log lines go.
@@ -114,6 +116,7 @@ impl Default for RunOptions {
             ports: EndpointPorts::default(),
             vision_addr: crate::vision::default_vision_addr(),
             truth: false,
+            loopback: false,
             max_duration: None,
             log: Log::none(),
         }
@@ -142,7 +145,7 @@ impl Runner {
     pub fn run(config: SimConfig, options: RunOptions) -> Result<(), Error> {
         let (tx, rx) = mpsc::channel();
         let endpoints = Endpoints::bind(options.ports, tx, options.log)?;
-        let publisher = VisionPublisher::new(options.vision_addr, options.truth)
+        let publisher = VisionPublisher::new(options.vision_addr, options.truth, options.loopback)
             .map_err(|error| Error::Vision { addr: options.vision_addr, error })?;
         let substep = config.substep;
         let world = World::new(config, options.division);

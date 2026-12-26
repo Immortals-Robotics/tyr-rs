@@ -45,14 +45,19 @@ impl VisionPublisher {
     /// `addr` is the vision destination; when it is a multicast group the TTL
     /// is set to [`MULTICAST_TTL`] and loopback delivery is enabled so tools on
     /// the same machine see the traffic. `truth` enables the ground-truth
-    /// stream on the same host at [`TRUTH_PORT`].
-    pub fn new(addr: SocketAddr, truth: bool) -> std::io::Result<Self> {
+    /// stream on the same host at [`TRUTH_PORT`]. With `loopback` multicast goes out through the
+    /// loopback interface alone, so that nobody else on the network gets it.
+    pub fn new(addr: SocketAddr, truth: bool, loopback: bool) -> std::io::Result<Self> {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
         if let IpAddr::V4(ip) = addr.ip()
             && ip.is_multicast()
         {
             socket.set_multicast_ttl_v4(MULTICAST_TTL)?;
             socket.set_multicast_loop_v4(true)?;
+            if loopback {
+                io::udp::set_multicast_interface(&socket, Ipv4Addr::LOCALHOST)
+                    .map_err(std::io::Error::other)?;
+            }
         }
         let truth_addr = truth.then(|| SocketAddr::new(addr.ip(), TRUTH_PORT));
         Ok(Self { socket, addr, truth_addr, truth_frame: 0, buf: Vec::with_capacity(8192) })

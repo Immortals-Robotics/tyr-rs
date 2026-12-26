@@ -350,8 +350,11 @@ tool, config edits and call-site switches.
 - The speed on the screen is one that the simulator has taken. The protocol cannot ask for it, so of a
   simulator that was found it says that it does not know.
 - Ball and robots are put with one click on the field, from the pane or from the field's own menu,
-  or with numbers. These controls need no recording and no stack: they are about the simulator, and
-  a real robot never hears of them.
+  or with numbers. These controls work also while the view is not live: they are about the simulator,
+  and a real robot never hears of them.
+- Vision and tracker go to the addresses of a real game, where the stack and the game controller
+  listen. Therefore they stay on this machine unless "This machine only" is switched off (`sim run
+  --loopback`): nobody else at a venue gets to see a game that is not played.
 
 ## Known limits
 
@@ -394,9 +397,9 @@ tool, config edits and call-site switches.
 - The game controller is not started from the GUI.
 - A simulator that the GUI started goes on when the GUI is ended by a signal. The next window
   finds it and cannot end it.
-- The replies of the simulation protocol do not say which command they are for. One that comes
-  more than 0.3 s late is thrown away, and the notice then says that nobody answered although the
-  ball was moved.
+- An answer of the simulator that comes more than 0.3 s late is lost, and the notice then says that
+  nobody answered although the ball was moved.
+- A paused simulator sends no vision, so what is put on the field shows when it goes on.
 - Not tried with a real gamepad: the tests and a look on screen used a made-up one, on Linux.
 - Not tried with real robots, a radio, real vision or a real referee, nor on Windows or
   macOS, nor with two windows on one stack (a second client was a test program).
