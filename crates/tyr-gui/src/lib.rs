@@ -69,6 +69,18 @@ Usage: tyr-gui [PATH] [options]
   --version     show the version
 ";
 
+fn has_x11() -> bool {
+    std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty())
+}
+
+/// Whether the windows are Wayland's own. X11 is taken where there is one, which is nearly
+/// everywhere. Wayland says to no program where its windows are, so no tab could be dragged from
+/// one to another. And it stops asking for frames of the main window when that is covered, and all
+/// windows would freeze with it, STOP too.
+fn on_wayland() -> bool {
+    cfg!(target_os = "linux") && !has_x11()
+}
+
 /// Runs the viewer with the arguments of the command line, the program name left out.
 pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
     let mut start = Start::Nothing;
@@ -115,6 +127,13 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
     log::set_max_level(log::LevelFilter::Warn);
 
     let options = eframe::NativeOptions {
+        event_loop_builder: Some(Box::new(|_builder| {
+            #[cfg(target_os = "linux")]
+            if has_x11() {
+                use winit::platform::x11::EventLoopBuilderExtX11 as _;
+                _builder.with_x11();
+            }
+        })),
         viewport: egui::ViewportBuilder::default().with_title("Tyr").with_inner_size([1600.0, 900.0]),
         renderer: eframe::Renderer::Glow,
         // `app::Pace` does it for all windows at once.

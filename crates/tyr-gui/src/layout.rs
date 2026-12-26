@@ -19,14 +19,18 @@ use crate::panes::Pane;
 use crate::settings;
 
 const TREE_ID: &str = "dock";
-/// A window of panes opens at least this large.
-const LEAST: Vec2 = egui::vec2(480.0, 360.0);
+/// A window of panes is at least this large.
+pub const LEAST: Vec2 = egui::vec2(480.0, 360.0);
 /// A drop nearer to an edge than this part of the group's size puts the pane beside the group.
 const EDGE: f32 = 0.25;
 
 pub struct Layout {
     pub main: Tree<Pane>,
     pub windows: Vec<Window>,
+    /// The number of the next window.
+    next: u64,
+    /// The system cannot have more windows that work (see `crate::on_wayland`), so none is opened.
+    pub only_main: bool,
 }
 
 /// A window beside the main one, with a dock of its own.
@@ -39,17 +43,23 @@ pub struct Window {
     pub opens: Place,
     /// Where it is.
     pub now: Place,
+    /// Where it has to be put. It is not known before the window is there on what scale its screen
+    /// is, and so what its points are.
+    pub moves: Option<Pos2>,
+    /// When it had the focus last, in egui's time: the later, the further in front it is.
+    pub focused: f64,
     /// A pane in it was asked for, so it has to come to the front.
     pub raise: bool,
     /// As `App::busy`, for this window.
     pub busy: bool,
 }
 
-/// Where a window is on the screens, in points.
+/// Where a window is on the screens.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Place {
-    /// Unknown on Wayland, where the system decides.
+    /// In the units that are common to all screens (see `dock::Area`). `None` leaves it to the system.
     pub at: Option<Pos2>,
+    /// In the window's own points.
     pub size: Vec2,
     pub maximized: bool,
 }
@@ -73,6 +83,10 @@ pub enum Side {
 impl Layout {
     pub fn is_visible(&self, pane: Pane) -> bool {
         self.window_of(pane).is_some() || is_visible(&self.main, pane)
+    }
+
+    pub fn is_in_main(&self, pane: Pane) -> bool {
+        is_visible(&self.main, pane)
     }
 
     /// The window that has `pane`, if it is not the main one.
@@ -102,6 +116,12 @@ impl Layout {
         }
     }
 
+    /// Back to how it is on a first run.
+    pub fn reset(&mut self) {
+        self.main = default_main();
+        self.windows.clear();
+    }
+
     /// Puts the panes of all windows back.
     pub fn gather(&mut self) {
         while let Some(window) = self.windows.last() {
@@ -111,17 +131,16 @@ impl Layout {
 
     /// Opens a window with `panes` as tabs, `front` in front.
     pub fn open(&mut self, panes: &[Pane], front: Pane, place: Place) {
+        if self.only_main || panes.is_empty() {
+            return;
+        }
         for pane in panes {
             self.hide(*pane);
         }
         let mut tiles = Tiles::default();
         let children: Vec<TileId> = panes.iter().map(|pane| tiles.insert_pane(*pane)).collect();
-        if children.is_empty() {
-            return;
-        }
         let root = tiles.insert_tab_tile(children);
-        let place = Place { size: place.size.max(LEAST), ..place };
-        self.windows.push(Window::new(self.free_id(), root, tiles, place));
+        self.add(root, tiles, Place { size: place.size.max(LEAST), ..place });
         let last = self.windows.len() - 1;
         focus(&mut self.windows[last].tree, front);
     }
@@ -163,15 +182,16 @@ impl Layout {
         }
     }
 
-    fn free_id(&self) -> u64 {
-        self.windows.iter().map(|window| window.id + 1).max().unwrap_or(0)
+    fn add(&mut self, root: TileId, tiles: Tiles<Pane>, place: Place) {
+        self.windows.push(Window::new(self.next, root, tiles, place));
+        self.next += 1;
     }
 }
 
 impl Window {
     fn new(id: u64, root: TileId, tiles: Tiles<Pane>, place: Place) -> Self {
         let tree = Tree::new(egui::Id::unique((TREE_ID, id)), root, tiles);
-        Self { id, tree, opens: place, now: place, raise: false, busy: false }
+        Self { id, tree, opens: place, now: place, moves: place.at, focused: 0.0, raise: false, busy: false }
     }
 
     pub fn viewport(&self) -> egui::ViewportId {
@@ -265,7 +285,11 @@ fn insert(tree: &mut Tree<Pane>, panes: &[Pane], spot: Spot) {
 }
 
 pub fn default() -> Layout {
-    Layout { main: default_main(), windows: Vec::new() }
+    with_main(default_main())
+}
+
+fn with_main(main: Tree<Pane>) -> Layout {
+    Layout { main, windows: Vec::new(), next: 0, only_main: false }
 }
 
 /// The layout of a first run, in shares of the window so that it fits any size: the field
@@ -361,7 +385,7 @@ fn tile_value(tiles: &Tiles<Pane>, id: TileId) -> Option<Value> {
 /// saved layout does not know, because it is newer than the layout, joins the first group of
 /// tabs instead of being lost.
 pub fn load(table: &Table) -> Layout {
-    let mut layout = Layout { main: load_main(table), windows: Vec::new() };
+    let mut layout = with_main(load_main(table));
     let saved = table.get("windows").and_then(|windows| windows.as_array());
     let mut used = Vec::new();
     for window in saved.into_iter().flatten().filter_map(Value::as_inline_table) {
@@ -379,7 +403,7 @@ pub fn load(table: &Table) -> Layout {
             size: pair("size").unwrap_or(LEAST).clamp(LEAST, Vec2::splat(10_000.0)),
             maximized: window.get("maximized").and_then(Value::as_bool).unwrap_or(false),
         };
-        layout.windows.push(Window::new(layout.free_id(), root, tiles, place));
+        layout.add(root, tiles, place);
     }
     for pane in used {
         set_visible(&mut layout.main, pane, false);
@@ -612,6 +636,15 @@ mod tests {
 
     fn load_text(text: &str) -> Layout {
         load(&text.parse::<toml_edit::DocumentMut>().unwrap())
+    }
+
+    #[test]
+    fn a_system_that_has_one_window_gets_no_other() {
+        let mut layout = Layout { only_main: true, ..default() };
+        let before = shape(&layout);
+        layout.open(&[Pane::Plots], Pane::Plots, PLACE);
+        assert!(layout.windows.is_empty());
+        assert_eq!(shape(&layout), before);
     }
 
     #[test]

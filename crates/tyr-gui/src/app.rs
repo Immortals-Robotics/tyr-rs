@@ -18,7 +18,7 @@ use toml_edit::{DocumentMut, Item, Table};
 use crate::cfg::Recorded;
 use crate::controls::{self, Notices};
 use crate::demo;
-use crate::dock::{Carried, Dock};
+use crate::dock::{self, Area, Dock};
 use crate::gamepad::Gamepad;
 use crate::layout::{self, Layout, Place, Window};
 use crate::link::{HeldByHand, Hold, Link, View};
@@ -41,7 +41,7 @@ pub struct App {
     sites: SiteFilter,
     switched: Switched,
     layout: Layout,
-    carried: Option<Carried>,
+    dock: dock::Memory,
     pace: Pace,
     panes: Panes,
     timeline: timeline::State,
@@ -136,7 +136,7 @@ impl App {
             sites: SiteFilter::load(&table("sites")),
             switched: Switched::default(),
             layout: layout::load(&table("layout")),
-            carried: None,
+            dock: dock::Memory::default(),
             pace: Pace::default(),
             panes: Panes {
                 field: panes::field::load(&table(Pane::Field.key())),
@@ -172,6 +172,10 @@ impl App {
             busy: false,
             notices: Notices::default(),
         };
+        app.layout.only_main = crate::on_wayland();
+        if app.layout.only_main {
+            app.layout.gather();
+        }
         app.connect(port, &cc.egui_ctx);
         app.transport.speed = settings::get_f32(&app_table, "speed").unwrap_or(1.0).clamp(0.1, 10.0);
         match start {
@@ -290,6 +294,16 @@ impl App {
     /// Repeats the held robots to the stack. Once per frame, after the panes had their say.
     fn hold(&mut self, ctx: &egui::Context) {
         let Some(link) = &self.link else { return };
+        if is_minimized(ctx) && !self.mine.held.orders.is_empty() {
+            // The other windows are still drawn, but at no steady rate, and where robots are given
+            // back is not to be seen.
+            self.mine.lose();
+            self.notices.say(
+                "The main window is minimized, so the robots held by hand are halted. Take them over \
+                 again, or give them back to the AI, in its bottom row."
+                    .into(),
+            );
+        }
         if !self.mine.renew(link, self.epoch) {
             // The bottom row was drawn before this and still shows them as this window's.
             ctx.request_repaint();
@@ -360,9 +374,22 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Runs also while the main window is minimized and nothing is drawn. Whether another one is to
+    /// be seen is found out only by drawing it, and one that was restored would stay dead, its STOP
+    /// too.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.layout.windows.is_empty() && is_minimized(ctx) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.pace.wait(&ctx);
+        // A frame can take a second pass, which is not shown by itself.
+        if ctx.current_pass_index() == 0 {
+            self.pace.wait(&ctx);
+        }
         if let Some(picked) = self.picking.as_ref().and_then(|picking| picking.try_recv().ok()) {
             self.picking = None;
             if let Some(path) = picked {
@@ -502,14 +529,15 @@ impl eframe::App for App {
             egui::Panel::bottom("timeline").frame(strip).resizable(false).show(ui, |ui| {
                 timeline::ui(ui, &mut cx, &mut self.timeline, &mut self.replay, self.panes.plays.config());
             });
-            let mut dock = Dock::new(&mut cx, &mut self.panes, self.carried.take());
+            let mut dock =
+                Dock::new(&ctx, &mut cx, &mut self.panes, std::mem::take(&mut self.dock), &self.layout);
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                 dock.show(ui, &mut self.layout.main, None);
             });
             for window in &mut self.layout.windows {
                 show_window(&ctx, window, &mut dock, &told, &mut menu, &mut self.notices);
             }
-            self.carried = dock.finish(&ctx, &mut self.layout);
+            self.dock = dock.finish(&ctx, &mut self.layout);
             // Also in a frame in which the pane is not drawn, and before the orders go out.
             panes::robots::settle(&mut cx, &mut self.panes.robots);
             self.busy = controls::busy(&ctx);
@@ -530,7 +558,7 @@ impl eframe::App for App {
             self.close();
         }
         if menu.reset_layout {
-            self.layout = layout::default();
+            self.layout.reset();
         }
         self.run_actions(&ctx);
     }
@@ -854,6 +882,11 @@ fn keys(ctx: &egui::Context, cx: &mut Cx<'_>, menu: &mut Menu, busy: bool) {
     }
 }
 
+/// Of the window that `ctx` is drawing. macOS does not say.
+fn is_minimized(ctx: &egui::Context) -> bool {
+    ctx.input(|input| input.viewport().minimized) == Some(true)
+}
+
 /// Shows one of the windows beside the main one, as part of the main one's frame. It has the
 /// panes, the emergency stop, and what a person who looks only at this screen has to know.
 fn show_window(
@@ -869,8 +902,14 @@ fn show_window(
     let builder = egui::ViewportBuilder::default()
         .with_title(format!("{} - Tyr", titles.join(", ")))
         .with_inner_size(size)
+        .with_min_inner_size(layout::LEAST)
         .with_maximized(maximized);
-    let builder = if let Some(at) = at { builder.with_position(at) } else { builder };
+    // About right, so that it is on the right screen from the start; see `Window::moves`.
+    let scale = Area::of(ctx, None).map_or(1.0, |area| area.scale);
+    let builder = match at.filter(|_| window.moves.is_some()) {
+        Some(at) => builder.with_position((at.to_vec2() / scale).to_pos2()),
+        None => builder,
+    };
     let id = window.viewport();
     ctx.show_viewport_immediate(id, builder, |ui, _| {
         let ctx = ui.ctx().clone();
@@ -878,7 +917,7 @@ fn show_window(
         let esc = controls::esc_now(&ctx, window.busy, dock.cx.pick.want.is_some());
         let told = controls::Told { esc, ..*told };
         let stopped = dock.cx.stack.status.is_some_and(|status| status.stop.is_some());
-        let fill = if stopped { theme::STOPPED } else { theme::BACK };
+        let fill = if stopped || told.stop_unanswered { theme::STOPPED } else { theme::BACK };
         let bar = egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(8, 4));
         egui::Panel::bottom("state").frame(bar).show(ui, |ui| {
             controls::window_row(ui, &dock.cx.stack, &told);
@@ -888,20 +927,26 @@ fn show_window(
             dock.show(ui, &mut window.tree, Some(window.id));
         });
         window.busy = controls::busy(&ctx);
-        ui.input(|input| {
-            let info = input.viewport();
-            // A window that is minimized has no place.
-            if let Some(inner) = info.inner_rect {
-                window.now = Place {
-                    at: info.outer_rect.map(|outer| outer.min),
-                    size: inner.size(),
-                    maximized: info.maximized.unwrap_or(false),
-                };
+        let info = ctx.input(|input| input.viewport().clone());
+        if info.focused == Some(true) {
+            window.focused = ctx.input(|input| input.time);
+        }
+        if info.close_requested() {
+            dock.close(&window.tree);
+        }
+        // A window that is minimized has no place.
+        if let (Some(area), Some(inner), Some(outer)) =
+            (Area::of(&ctx, Some(window.id)), info.inner_rect, info.outer_rect)
+        {
+            let at = (outer.min.to_vec2() * area.scale).to_pos2();
+            // macOS says it only when the window opens.
+            let maximized = info.maximized == Some(true) && !cfg!(target_os = "macos");
+            window.now = Place { at: Some(at), size: inner.size(), maximized };
+            if let Some(to) = window.moves.take().filter(|to| to.distance(at) > 1.5) {
+                let to = (to.to_vec2() / area.scale).to_pos2();
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(to));
             }
-            if info.close_requested() {
-                dock.close(&window.tree);
-            }
-        });
+        }
     });
     if std::mem::take(&mut window.raise) {
         ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Minimized(false));

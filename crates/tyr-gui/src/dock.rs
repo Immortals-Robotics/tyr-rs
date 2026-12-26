@@ -2,7 +2,9 @@
 //! from one to another. `egui_tiles` moves tabs within one dock; what goes on outside of the
 //! window that a tab is dragged from is done here.
 
-use egui::{Color32, LayerId, Pos2, Rect, Stroke, Ui, Vec2, vec2};
+use std::time::{Duration, Instant};
+
+use egui::{Color32, LayerId, Pos2, Rect, Stroke, Ui, Vec2};
 use egui_tiles::{Tile, TileId, Tiles, Tree, UiResponse};
 
 use crate::layout::{self, Layout, Place};
@@ -12,6 +14,11 @@ use crate::widgets::icons;
 
 /// The height of the bar with the tabs of a group.
 pub const TAB_BAR: f32 = 26.0;
+
+/// What a button does that opens a window or takes one away is done after this long, and nothing
+/// that is asked for meanwhile: the second click of a double click must not land on what is under
+/// the window that went, or in the one that came.
+const SETTLE: Duration = Duration::from_millis(300);
 
 /// What a person asked for in a dock. Done after all of them are drawn.
 enum Edit {
@@ -33,23 +40,54 @@ pub struct Carried {
     dropped: bool,
 }
 
+/// What is remembered of the docks from one frame to the next.
+#[derive(Default)]
+pub struct Memory {
+    carried: Option<Carried>,
+    asked: Option<(Edit, Instant)>,
+}
+
+/// A window of the layout, and a point in it.
+type Target = (Option<u64>, Pos2);
+
 /// Shows the panes of all windows in one frame, and gives each the frame's context.
 pub struct Dock<'a, 'b> {
     pub cx: &'a mut Cx<'b>,
     pub panes: &'a mut Panes,
-    /// What was carried at the end of the last frame.
-    carried: Option<Carried>,
+    /// Where what was carried in the last frame would go.
+    target: Option<Target>,
+    asked: Option<(Edit, Instant)>,
     now: Option<Carried>,
     edits: Vec<Edit>,
     /// The window that is being drawn.
     window: Option<u64>,
     /// The dragged tab is outside of it, so it is not going to be dropped in it.
     outside: bool,
+    only_main: bool,
 }
 
 impl<'a, 'b> Dock<'a, 'b> {
-    pub fn new(cx: &'a mut Cx<'b>, panes: &'a mut Panes, carried: Option<Carried>) -> Self {
-        Self { cx, panes, carried, now: None, edits: Vec::new(), window: None, outside: false }
+    pub fn new(
+        ctx: &egui::Context,
+        cx: &'a mut Cx<'b>,
+        panes: &'a mut Panes,
+        memory: Memory,
+        layout: &Layout,
+    ) -> Self {
+        let Memory { carried, asked } = memory;
+        let target = carried.and_then(|carried| under(ctx, layout, &carried));
+        let only_main = layout.only_main;
+        Self {
+            cx,
+            panes,
+            target,
+            asked,
+            now: None,
+            edits: Vec::new(),
+            window: None,
+            outside: false,
+            only_main,
+        }
     }
 
     /// Shows the dock of one window; `None` is the main one.
@@ -81,13 +119,7 @@ impl<'a, 'b> Dock<'a, 'b> {
 
     /// Where the tabs go that are carried over this window from another one.
     fn show_target(&self, ui: &Ui, tree: &Tree<Pane>) {
-        let Some(carried) = &self.carried else { return };
-        if carried.from == self.window {
-            return;
-        }
-        let Some(point) = Area::of(ui.ctx(), self.window).and_then(|area| area.point(carried.at)) else {
-            return;
-        };
+        let Some((_, point)) = self.target.filter(|(window, _)| *window == self.window) else { return };
         if let Some((_, rect)) = layout::spot_at(tree, point) {
             let layer = LayerId::new(egui::Order::Foreground, egui::Id::unique("dock target"));
             let stroke = Stroke::new(1.0, theme::ACCENT);
@@ -101,57 +133,76 @@ impl<'a, 'b> Dock<'a, 'b> {
         self.edits.push(Edit::Dock(layout::panes(tree)));
     }
 
-    /// Does what was asked for. Returns what is still carried.
-    pub fn finish(self, ctx: &egui::Context, layout: &mut Layout) -> Option<Carried> {
+    /// Does what was asked for.
+    pub fn finish(self, ctx: &egui::Context, layout: &mut Layout) -> Memory {
+        let mut asked = self.asked;
         for edit in self.edits {
             match edit {
-                Edit::Hide(pane) => layout.hide(pane),
-                Edit::Open(pane, size) => {
-                    layout.open(&[pane], pane, Place { at: None, size, maximized: false });
-                }
-                Edit::Dock(panes) => layout.dock(&panes),
+                // The dock of the main window stays, with less in it.
+                Edit::Hide(pane) if layout.is_in_main(pane) => layout.hide(pane),
+                edit => _ = asked.get_or_insert_with(|| (edit, Instant::now())),
             }
         }
-        let carried = self.now?;
-        if carried.dropped {
-            let_go(ctx, layout, &carried);
-            return None;
+        if let Some((edit, since)) = asked.take() {
+            if let Some(left) = SETTLE.checked_sub(since.elapsed()) {
+                ctx.request_repaint_after(left);
+                asked = Some((edit, since));
+            } else {
+                match edit {
+                    Edit::Hide(pane) => layout.hide(pane),
+                    Edit::Open(pane, size) => {
+                        layout.open(&[pane], pane, Place { at: None, size, maximized: false });
+                    }
+                    Edit::Dock(panes) => layout.dock(&panes),
+                }
+            }
         }
-        // The window under the pointer is drawn before it knows, if it is the main one.
-        ctx.request_repaint();
-        Some(carried)
+        let mut carried = self.now;
+        if let Some(dropped) = carried.take_if(|carried| carried.dropped) {
+            let_go(ctx, layout, &dropped);
+        }
+        if carried.is_some() {
+            // A window that is drawn before the one the tabs come from learns of them only now.
+            ctx.request_repaint();
+        }
+        Memory { carried, asked }
     }
+}
+
+/// The window that the carried tabs are over. Of two it is the one that had the focus last. The main
+/// one comes after the others: where it lies over them, they cannot be seen to be aimed at.
+fn under(ctx: &egui::Context, layout: &Layout, carried: &Carried) -> Option<Target> {
+    let mut windows: Vec<_> = layout.windows.iter().map(|window| (window.focused, Some(window.id))).collect();
+    windows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let all = windows.into_iter().map(|(_, window)| window).chain([None]);
+    let mut others = all.filter(|window| *window != carried.from);
+    others.find_map(|window| Some((window, Area::of(ctx, window)?.point(carried.at)?)))
 }
 
 /// Lets go of the tabs: in the window that is under the pointer, or in a new one.
 fn let_go(ctx: &egui::Context, layout: &mut Layout, carried: &Carried) {
-    // Which window is in front is not known. The ones beside the main one are the smaller ones,
-    // and one that is behind it can hardly be aimed at.
-    let windows = layout.windows.iter().map(|window| (Some(window.id), &window.tree));
-    let all = windows.chain([(None, &layout.main)]).filter(|(window, _)| *window != carried.from);
-    let under = all
-        .filter_map(|(window, tree)| {
-            let point = Area::of(ctx, window)?.point(carried.at)?;
-            Some((window, layout::spot_at(tree, point).map(|(spot, _)| spot)))
-        })
-        .next();
-    match under {
-        Some((window, Some(spot))) => layout.put(&carried.panes, carried.front, window, spot),
-        // Over a window, but over none of its groups: nothing was meant.
-        Some((_, None)) => {}
-        None => {
-            let Some(area) = Area::of(ctx, carried.from) else { return };
-            // The pointer stays on the tab.
-            let at = (carried.at.to_vec2() / area.scale - vec2(40.0, 40.0)).to_pos2();
-            let source = layout.windows.iter().find(|window| Some(window.id) == carried.from);
-            let whole = source.filter(|window| layout::panes(&window.tree).len() == carried.panes.len());
-            if let Some(window) = whole {
-                ctx.send_viewport_cmd_to(window.viewport(), egui::ViewportCommand::OuterPosition(at));
-            } else {
-                let place = Place { at: Some(at), size: carried.size, maximized: false };
-                layout.open(&carried.panes, carried.front, place);
-            }
+    if let Some((window, point)) = under(ctx, layout, carried) {
+        let tree = match window {
+            None => Some(&layout.main),
+            Some(id) => layout.windows.iter().find(|window| window.id == id).map(|window| &window.tree),
+        };
+        match tree.and_then(|tree| layout::spot_at(tree, point)) {
+            Some((spot, _)) => layout.put(&carried.panes, carried.front, window, spot),
+            // Only the main window can be empty.
+            None => layout.dock(&carried.panes),
         }
+        return;
+    }
+    let Some(area) = Area::of(ctx, carried.from) else { return };
+    // The pointer stays on the tab.
+    let at = carried.at - Vec2::splat(40.0) * area.scale;
+    let source = layout.windows.iter_mut().find(|window| Some(window.id) == carried.from);
+    let whole = source.filter(|window| layout::panes(&window.tree).len() == carried.panes.len());
+    if let Some(window) = whole {
+        window.moves = Some(at);
+    } else {
+        let place = Place { at: Some(at), size: carried.size, maximized: false };
+        layout.open(&carried.panes, carried.front, place);
     }
 }
 
@@ -159,15 +210,15 @@ fn let_go(ctx: &egui::Context, layout: &mut Layout, carried: &Carried) {
 ///
 /// egui gives it in the points of the window, which are not the same length on two screens of
 /// different scale. The systems place windows in pixels, and macOS in its own points.
-struct Area {
+pub struct Area {
     inner: Rect,
     /// From the points of the window to the common units.
-    scale: f32,
+    pub scale: f32,
 }
 
 impl Area {
-    /// `None` when the system does not say, as Wayland.
-    fn of(ctx: &egui::Context, window: Option<u64>) -> Option<Self> {
+    /// `None` when the system does not say: it is minimized, or this is Wayland.
+    pub fn of(ctx: &egui::Context, window: Option<u64>) -> Option<Self> {
         let zoom = ctx.zoom_factor();
         let (inner, native) = ctx.input(|input| {
             let info = input.raw.viewports.get(&layout::viewport(window))?;
@@ -224,11 +275,13 @@ impl egui_tiles::Behavior<Pane> for Dock<'_, '_> {
         if icons::cross_button(ui, "Close this pane (the View menu brings it back)").clicked() {
             self.edits.push(Edit::Hide(pane));
         }
+        if self.only_main {
+            return;
+        }
         let (sign, hint) = if self.window.is_none() {
-            (
-                icons::WINDOW,
-                "Give this pane a window of its own, for another screen. Or drag its tab out of this window",
-            )
+            let hint =
+                "Give this pane a window of its own, for another screen. Or drag its tab out of this window";
+            (icons::WINDOW, hint)
         } else {
             (icons::DOCK, "Put this pane back into the main window. Or drag its tab there")
         };
@@ -333,6 +386,8 @@ impl egui_tiles::Behavior<Pane> for Dock<'_, '_> {
 
 #[cfg(test)]
 mod tests {
+    use egui::vec2;
+
     use super::*;
     use crate::layout::{Side, spot_at};
 
@@ -393,5 +448,84 @@ mod tests {
         assert_eq!(side(400.0, 640.0), Some(Side::Below), "on the row below the dock");
         let (_, place) = spot_at(tree, Pos2::new(20.0, 300.0)).unwrap();
         assert!(place.width() < size.x * 0.51 && place.height() > size.y * 0.9, "{place:?}");
+    }
+
+    /// Gives every group of the layout its place. Each window has its dock in all of it.
+    fn draw(layout: &mut Layout, size: Vec2) {
+        let windows = layout.windows.iter_mut().map(|window| &mut window.tree);
+        for tree in windows.chain([&mut layout.main]) {
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
+            let ctx = crate::testing::context();
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| {
+                tree.ui(&mut Bare, ui);
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    /// Lets go of `panes`, carried from `from`, at a point of the screens. The windows are where
+    /// `places` says, on a screen of the given scale.
+    fn drop_at(
+        layout: &mut Layout,
+        places: &[(Option<u64>, Pos2, f32)],
+        from: Option<u64>,
+        panes: &[Pane],
+        at: Pos2,
+    ) {
+        let size = vec2(800.0, 600.0);
+        draw(layout, size);
+        let info = |(window, at, scale): &(Option<u64>, Pos2, f32)| {
+            let info = egui::ViewportInfo {
+                inner_rect: Some(Rect::from_min_size(*at, size)),
+                native_pixels_per_point: Some(*scale),
+                ..Default::default()
+            };
+            (layout::viewport(*window), info)
+        };
+        let input = egui::RawInput { viewports: places.iter().map(info).collect(), ..Default::default() };
+        let carried = Carried { from, panes: panes.to_vec(), front: panes[0], size, at, dropped: true };
+        let mut output = egui::Context::default().run_ui(input, |ui| let_go(ui.ctx(), layout, &carried));
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn a_tab_goes_to_the_window_under_it_or_gets_one_where_it_is_dropped() {
+        let mut layout = layout::default();
+        // The main window is on a screen of twice the scale, 1600 pixels wide.
+        let main = (None, Pos2::ZERO, 2.0);
+        drop_at(&mut layout, &[main], None, &[Pane::Plots], Pos2::new(4500.0, 300.0));
+        assert_eq!(layout.windows[0].moves, Some(Pos2::new(4420.0, 220.0)), "in pixels, whatever the scale");
+        let first = Some(layout.windows[0].id);
+
+        // Into the middle of it.
+        let beside = (first, Pos2::new(4000.0, 0.0), 1.0);
+        drop_at(&mut layout, &[main, beside], None, &[Pane::Logs], Pos2::new(4400.0, 300.0));
+        assert_eq!(layout.windows.len(), 1);
+        assert_eq!(layout::panes(&layout.windows[0].tree), [Pane::Plots, Pane::Logs]);
+
+        // All that a window has: it moves, and stays the same window.
+        let both = [Pane::Plots, Pane::Logs];
+        drop_at(&mut layout, &[main, beside], first, &both, Pos2::new(6000.0, 300.0));
+        assert_eq!((layout.windows.len(), Some(layout.windows[0].id)), (1, first));
+        assert_eq!(layout.windows[0].moves, Some(Pos2::new(5960.0, 260.0)));
+
+        // Of two windows over each other, the one that had the focus last gets it.
+        drop_at(&mut layout, &[main, beside], None, &[Pane::Config], Pos2::new(6000.0, 300.0));
+        let over = (Some(layout.windows[1].id), Pos2::new(4000.0, 0.0), 1.0);
+        layout.windows[1].focused = 5.0;
+        drop_at(&mut layout, &[main, beside, over], None, &[Pane::Filter], Pos2::new(4400.0, 300.0));
+        assert_eq!(layout::panes(&layout.windows[1].tree), [Pane::Filter, Pane::Config]);
+    }
+
+    #[test]
+    fn a_main_window_without_panes_takes_them_back() {
+        let mut layout = layout::default();
+        layout.open(&Pane::ALL, Pane::Field, Place { at: None, size: Vec2::ZERO, maximized: false });
+        let window = Some(layout.windows[0].id);
+        let places = [(None, Pos2::ZERO, 1.0), (window, Pos2::new(4000.0, 0.0), 1.0)];
+        drop_at(&mut layout, &places, window, &[Pane::Logs], Pos2::new(400.0, 300.0));
+        assert!(layout.is_in_main(Pane::Logs));
+        assert_eq!(layout::panes(&layout.windows[0].tree).len(), Pane::ALL.len() - 1);
     }
 }

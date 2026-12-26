@@ -122,7 +122,7 @@ pub fn esc_now(ctx: &egui::Context, busy_before: bool, picking: bool) -> Esc {
 }
 
 /// The button that halts everything. It is in every window.
-fn stop_button(ui: &mut Ui, stack: &Stack<'_>) {
+fn stop_button(ui: &mut Ui, stack: &Stack<'_>) -> egui::Rect {
     let (name, hint) = if stack.demo {
         (
             "STOP DEMO",
@@ -134,9 +134,11 @@ fn stop_button(ui: &mut Ui, stack: &Stack<'_>) {
     let stop = Button::new(RichText::new(name).strong().color(Color32::WHITE)).fill(theme::STOP);
     // As wide as the longer of its two names.
     let stop = ui.add_enabled(stack.link.is_some(), stop.min_size(egui::vec2(96.0, 0.0)));
+    let place = stop.rect;
     if stop.on_hover_text(hint).on_disabled_hover_text("This window looks for no stack").clicked() {
         stack.send(Request::Stop);
     }
+    place
 }
 
 /// The right end of the menu row, laid out from right to left. Nothing in it comes and goes
@@ -292,11 +294,16 @@ fn say_stop(ui: &mut Ui, strong: Option<&str>, rest: &str) {
 
 /// The row at the bottom of a window beside the main one: STOP, and what the row of the main
 /// window warns of. What lifts a stop or changes who commands a robot is in the main window only.
-pub fn window_row(ui: &mut Ui, stack: &Stack<'_>, told: &Told<'_>) {
+///
+/// Returns where STOP is.
+pub fn window_row(ui: &mut Ui, stack: &Stack<'_>, told: &Told<'_>) -> egui::Rect {
+    let mut place = egui::Rect::NOTHING;
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        stop_button(ui, stack);
+        place = stop_button(ui, stack);
         ui.separator();
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            // What has no room is cut, or it would lie over the button and take its clicks.
+            ui.shrink_clip_rect(ui.max_rect());
             halt_override(ui, told);
             if !stack.held.orders.is_empty() || !stack.elsewhere.is_empty() {
                 // The names leave half of the row to the stop.
@@ -307,6 +314,7 @@ pub fn window_row(ui: &mut Ui, stack: &Stack<'_>, told: &Told<'_>) {
             say_stop(ui, strong, if liftable { "Re-arm is in the main window." } else { &rest });
         });
     });
+    place
 }
 
 fn halt_override(ui: &mut Ui, told: &Told<'_>) {
@@ -626,6 +634,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Prevents: a warning that has no room lies over STOP and takes the click that is meant for it.
+    #[test]
+    fn stop_can_be_clicked_in_a_window_of_any_width() {
+        for width in [120.0, 200.0, 340.0, crate::layout::LEAST.x, 1000.0] {
+            for unanswered in [false, true] {
+                for at in [0.05, 0.5, 0.95] {
+                    assert!(click_stop(width, unanswered, at), "{at} of STOP in {width}, {unanswered}");
+                }
+            }
+        }
+    }
+
+    /// Clicks at a part of the width of STOP in a row that has everything to say. Returns whether a
+    /// stop was asked for.
+    fn click_stop(width: f32, stop_unanswered: bool, at: f32) -> bool {
+        let mut server = io::control::Server::bind(0).unwrap();
+        let link = crate::link::Link::start(server.local_port(), || {}).unwrap();
+        let elsewhere =
+            [(TeamColor::Blue, RobotId::from_index(2)), (TeamColor::Blue, RobotId::from_index(3))];
+        let mut held = Manual::default();
+        held.orders.insert(RobotId::from_index(1), ManualOrder::Hold);
+        let ctx = crate::testing::context();
+        let mut frame = |events| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 40.0));
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut place = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(input, |ui| {
+                let stack = Stack { link: Some(&link), elsewhere: &elsewhere, ..Stack::none(&mut held) };
+                let told = Told { problem: None, esc: Esc::Stops, ignores_halt: true, stop_unanswered };
+                place = window_row(ui, &stack, &told);
+            });
+            output.textures_delta.clear();
+            place
+        };
+        let place = frame(vec![]);
+        assert!(place.width() > 90.0 && place.right() <= width, "{place:?} at {width}");
+        let pos = egui::pos2(egui::lerp(place.x_range(), at), place.center().y);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(vec![button(false)]);
+        let (mut asked, until) = (false, Instant::now() + Duration::from_secs(2));
+        while !asked && Instant::now() < until {
+            server.poll(Timestamp::from_nanos(0), |_, request| {
+                asked |= matches!(request, Request::Stop);
+                base::msg::control::Reply::Done
+            });
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        asked
     }
 
     #[test]
