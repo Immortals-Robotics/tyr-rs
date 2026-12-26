@@ -102,14 +102,23 @@ impl Default for State {
 impl State {
     fn stop(&mut self) {
         self.service.stop();
-        (self.relay, self.started) = (None, None);
+        self.ended();
     }
 
-    fn send(&self, order: Order) {
+    /// The program is gone.
+    fn ended(&mut self) {
+        (self.relay, self.started) = (None, None);
+        if let Some(link) = &self.link {
+            link.halt_first(false);
+        }
+    }
+
+    /// `host` is where the game controller is that the person saw.
+    fn send(&self, host: &str, order: Order) {
         let Some(link) = &self.link else { return };
         match order {
-            Order::Referee(request) => link.send(request),
-            Order::Ask(team, request) => link.ask(team, request),
+            Order::Referee(request) => link.send(host, request),
+            Order::Ask(team, request) => link.ask(host, team, request),
             Order::Speak(team, wanted) => link.want(team, wanted),
         }
     }
@@ -135,7 +144,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
         state.service.output(ui);
     });
     for order in orders {
-        state.send(order);
+        state.send(&view.host, order);
     }
 }
 
@@ -150,9 +159,9 @@ fn body(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, view: &View, orders: &m
 pub fn settle(ctx: &egui::Context, cx: &mut Cx<'_>, state: &mut State) {
     if let Some(left) = state.service.poll() {
         ctx.request_repaint_after(left);
-    } else if state.relay.is_some() {
-        // The program ended by itself.
-        (state.relay, state.started) = (None, None);
+    } else if state.started.is_some() {
+        // It ended by itself, or did not even start.
+        state.ended();
     }
     if let Some(outcome) = state.download.as_ref().and_then(Task::poll) {
         state.download = None;
@@ -173,7 +182,10 @@ pub fn settle(ctx: &egui::Context, cx: &mut Cx<'_>, state: &mut State) {
     }
     if let Some((_, point)) = cx.pick.got.take_if(|(want, _)| *want == Want::Placement) {
         state.placement = point;
-        state.send(Order::Referee(page::Request::Placement(point)));
+        // The game controller may have gone since the button was pressed.
+        if may_referee(&view) {
+            state.send(&view.host, Order::Referee(page::Request::Placement(point)));
+        }
     }
 }
 
@@ -255,7 +267,7 @@ fn program_part(ui: &mut Ui, state: &mut State, view: &View) {
             });
             state.service.start(command);
             if let Some(link) = state.link.as_ref().filter(|_| state.service.is_running()) {
-                link.halt_first();
+                link.halt_first(true);
             }
             ui.ctx().request_repaint();
         }
@@ -293,8 +305,10 @@ fn program_part(ui: &mut Ui, state: &mut State, view: &View) {
                 program::browse(&format!("http://{}:{}", view.host, page::PORT)).err().unwrap_or_default();
         }
         ui.label("Host");
-        let edit = ui.add(TextEdit::singleline(&mut state.host).desired_width(110.0));
-        let edit = edit.on_hover_text("The machine that the game controller runs on, by name or address");
+        let edit = ui.add_enabled(!running, TextEdit::singleline(&mut state.host).desired_width(110.0));
+        let edit = edit
+            .on_hover_text("The machine that the game controller runs on, by name or address")
+            .on_disabled_hover_text("Not while one runs that this window started: it would be out of sight");
         if edit.lost_focus() && state.host != view.host {
             state.host = state.host.trim().to_string();
             if !is_host(&state.host) {
@@ -304,11 +318,17 @@ fn program_part(ui: &mut Ui, state: &mut State, view: &View) {
                 link.look_at(&state.host);
             }
         }
+        let elsewhere = view.page.connected && !running;
         let alone = egui::Checkbox::new(&mut state.network.alone, "This machine only");
-        ui.add_enabled(!running, alone).on_hover_text(
-            "What the referee says does not leave this machine. Without this the robots of everybody on \
-             the network obey, as in a real game",
-        );
+        // Whoever started that one chose, and it does not say what.
+        let alone = ui.add_enabled(!running && !elsewhere, alone.indeterminate(elsewhere));
+        let hint = "What the referee says does not leave this machine. Without this the robots of everybody \
+                    on the network obey, as in a real game";
+        alone.on_hover_text(hint).on_disabled_hover_text(if elsewhere {
+            "This one was started elsewhere. What it says may reach everybody on the network"
+        } else {
+            hint
+        });
         download(ui, state, running);
     });
     if !state.problem.is_empty() {

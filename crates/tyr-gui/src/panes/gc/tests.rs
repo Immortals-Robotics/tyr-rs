@@ -38,8 +38,10 @@ fn action(name: &str, possible: bool) -> Action {
 
 /// Lets the list of the next steps be clicked.
 fn settled(desk: &mut Desk<Bench>) {
-    std::thread::sleep(std::time::Duration::from_millis(510));
-    desk.frame(vec![]);
+    // Without a clock egui takes a frame for a sixtieth of a second.
+    for _ in 0..40 {
+        desk.frame(vec![]);
+    }
 }
 
 #[test]
@@ -90,6 +92,65 @@ fn a_step_that_just_appeared_cannot_be_clicked() {
 
     desk.click_at(place);
     assert_eq!(desk.state.orders, []);
+}
+
+/// Prevents: the free kick that is due becomes a penalty, and the click is for that.
+#[test]
+fn the_command_that_is_due_is_the_one_that_was_seen() {
+    let mut desk = desk();
+    let team = TeamColor::Yellow;
+    let state = &mut desk.state.view.state;
+    state.actions = vec![Action { team: Some(team), ..action("NEXT_COMMAND", true) }];
+    state.next = Some(Command::FreeKick { team });
+    settled(&mut desk);
+    let place = desk.place("Free kick yellow");
+    desk.click_at(place);
+    assert_eq!(desk.state.orders, [Order::Referee(Request::Command(Command::FreeKick { team }))]);
+    desk.state.orders.clear();
+    desk.state.view.state.next = Some(Command::PreparePenalty { team });
+    desk.frame(vec![]);
+    desk.click_at(place);
+    assert!(desk.shows("Penalty yellow") && desk.state.orders.is_empty());
+    desk.state.view.state.next = None;
+    settled(&mut desk);
+    desk.click_at(place);
+    assert_eq!(desk.state.orders, [], "it does not say which command that would be");
+}
+
+/// Prevents: a button that does nothing, as the game controller goes only forward.
+#[test]
+fn only_a_stage_that_is_ahead_can_be_gone_to() {
+    let mut desk = desk();
+    desk.state.state.stage = Stage::FirstHalf;
+    desk.state.view.state.stage = Some(Stage::FirstHalf);
+    desk.frame(vec![]);
+    desk.click("Go there");
+    assert_eq!(desk.state.orders, []);
+    desk.state.view.state.stage = Some(Stage::FirstHalfPre);
+    desk.frame(vec![]);
+    desk.click("Go there");
+    assert_eq!(desk.state.orders, [Order::Referee(Request::Stage(Stage::FirstHalf))]);
+}
+
+/// Prevents: the robots start after STOP although nobody clicked, and the pane says they would not.
+#[test]
+fn a_game_that_goes_on_unseen_is_said() {
+    let mut desk = desk();
+    desk.state.view.state.auto_continue = Some(true);
+    desk.frame(vec![]);
+    assert!(desk.shows("goes on after STOP without seeing the ball"));
+}
+
+/// Prevents: a warning about the addresses of a program that is gone.
+#[test]
+fn a_program_that_did_not_start_leaves_nothing_behind() {
+    let mut desk = desk();
+    let state = &mut desk.state.state;
+    state.started = Some(state.network.clone());
+    state.service.start(Ok(std::process::Command::new("no-such-program")));
+    let ctx = desk.ctx.clone();
+    desk.with(|cx, table| settle(&ctx, cx, &mut table.state));
+    assert_eq!(desk.state.state.started, None);
 }
 
 #[test]

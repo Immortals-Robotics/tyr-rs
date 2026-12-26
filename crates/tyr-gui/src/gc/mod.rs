@@ -4,7 +4,7 @@
 //! Each has a thread of its own, so that no frame waits for an answer, and so that a team that another
 //! program speaks for does not hold up the rest.
 
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -20,10 +20,8 @@ pub mod program;
 const CONNECT: base::Duration = base::Duration::from_secs(1);
 /// Until the next attempt.
 const RETRY: Duration = Duration::from_millis(250);
-/// A program that was started has to answer within this time, or it did not start.
-const STARTS: Duration = Duration::from_secs(10);
-/// A click waits this long at most before it goes out.
-const LISTEN: base::Duration = base::Duration::from_millis(15);
+/// What the game controller says is on the screen this much later at most. A click goes out at once.
+const LISTEN: Duration = Duration::from_millis(15);
 /// How often the game controller has to show that it is there, also when nothing happens.
 const PING: Duration = Duration::from_millis(500);
 /// Silent for this long, it is gone.
@@ -32,9 +30,10 @@ const SILENT: Duration = Duration::from_secs(3);
 /// Where it is unless a person says otherwise.
 pub const HERE: &str = "127.0.0.1";
 
-/// Whether `host` is this machine.
+/// Whether a game controller that this window starts is the one that `host` leads to. It listens on
+/// [`HERE`], and not on the other addresses of this machine.
 pub fn is_here(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host.starts_with("127.")
+    host == HERE || host.eq_ignore_ascii_case("localhost")
 }
 
 /// One connection.
@@ -68,14 +67,16 @@ pub struct View {
 
 enum ToPage {
     LookAt(String),
-    HaltFirst,
-    Request(Request),
+    HaltFirst(bool),
+    /// With the host that the person saw.
+    Request(String, Request),
 }
 
 enum ToTeam {
     LookAt(String, bool),
     Want(bool),
-    Request(rcon::Request),
+    /// With the host that the person saw.
+    Request(String, rcon::Request),
 }
 
 pub struct Link {
@@ -133,10 +134,12 @@ impl Link {
         }
     }
 
-    /// The next game controller that answers was started just now, and the first that it is told is to halt.
-    /// It goes on where it was when it was ended, and that may have been in the middle of a game.
-    pub fn halt_first(&self) {
-        let _ = self.page.send(ToPage::HaltFirst);
+    /// With `true`: the next game controller that answers on this machine was started by this window, and
+    /// the first that it is told is to halt, and to do nothing by itself. It goes on where it was when it was
+    /// ended, and that may have been in the middle of a game. This waits as long as it takes to start, until
+    /// `false` says that the program is gone.
+    pub fn halt_first(&self, first: bool) {
+        let _ = self.page.send(ToPage::HaltFirst(first));
     }
 
     /// Speaks for `team`, or leaves it to somebody else.
@@ -145,14 +148,14 @@ impl Link {
         let _ = self.teams[team.index()].send(ToTeam::Want(wanted));
     }
 
-    /// Tells it to the game controller, if it is connected.
-    pub fn send(&self, request: Request) {
-        let _ = self.page.send(ToPage::Request(request));
+    /// Tells it to the game controller on `host`, if that is the one that is connected.
+    pub fn send(&self, host: &str, request: Request) {
+        let _ = self.page.send(ToPage::Request(host.into(), request));
     }
 
-    /// Asks for it in the name of `team`, if that is connected.
-    pub fn ask(&self, team: TeamColor, request: rcon::Request) {
-        let _ = self.teams[team.index()].send(ToTeam::Request(request));
+    /// Asks the game controller on `host` for it in the name of `team`, if that is connected.
+    pub fn ask(&self, host: &str, team: TeamColor, request: rcon::Request) {
+        let _ = self.teams[team.index()].send(ToTeam::Request(host.into(), request));
     }
 }
 
@@ -191,24 +194,26 @@ fn enter(shared: &Mutex<View>, host: &str, changed: &impl Fn(), change: impl FnO
 fn run_page(port: u16, shared: &Mutex<View>, inbox: &Receiver<ToPage>, changed: &impl Fn()) {
     let mut host = String::new();
     let mut wait = Duration::ZERO;
-    let mut started: Option<Instant> = None;
+    let mut halt_first = false;
     loop {
         match inbox.recv_timeout(wait) {
-            Ok(ToPage::LookAt(at)) => (host, wait, started) = (at, Duration::ZERO, None),
-            Ok(ToPage::HaltFirst) => started = Some(Instant::now()),
+            Ok(ToPage::LookAt(at)) => (host, wait) = (at, Duration::ZERO),
+            Ok(ToPage::HaltFirst(first)) => halt_first = first,
             // Too late: it is not kept for the next game controller.
-            Ok(ToPage::Request(_)) => {}
+            Ok(ToPage::Request(..)) => {}
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) if host.is_empty() => wait = RETRY,
             Err(RecvTimeoutError::Timeout) => {
                 let ended = Page::connect(&host, port, CONNECT).and_then(|mut page| {
-                    if started.take().is_some_and(|started| started.elapsed() < STARTS) {
+                    if halt_first && is_here(&host) {
                         page.send(&Request::Command(Command::Halt))?;
+                        page.send(&Request::AutoContinue(false))?;
+                        halt_first = false;
                     }
-                    referee(page, &mut host, shared, inbox, changed)
+                    referee(page, &mut host, &mut halt_first, shared, inbox, changed)
                 });
                 match ended {
-                    Ok(End::Elsewhere) => wait = Duration::ZERO,
+                    Ok(End::Anew) => wait = Duration::ZERO,
                     Ok(End::Over) => return,
                     Err(error) => {
                         enter(shared, &host, changed, |view| view.page = lost(&error));
@@ -221,8 +226,8 @@ fn run_page(port: u16, shared: &Mutex<View>, inbox: &Receiver<ToPage>, changed: 
 }
 
 enum End {
-    /// Another host was chosen.
-    Elsewhere,
+    /// Another host was chosen, or another program started.
+    Anew,
     /// The window closes.
     Over,
 }
@@ -230,6 +235,7 @@ enum End {
 fn referee(
     mut page: Page,
     host: &mut String,
+    halt_first: &mut bool,
     shared: &Mutex<View>,
     inbox: &Receiver<ToPage>,
     changed: &impl Fn(),
@@ -237,10 +243,12 @@ fn referee(
     let mut state = State::default();
     let (mut heard, mut asked) = (Instant::now(), Instant::now());
     loop {
-        if page.receive(&mut state, LISTEN)? {
+        let news = page.receive(&mut state, base::Duration::ZERO)?;
+        if news {
             heard = Instant::now();
-            // At first it says all that it knows, in several parts.
-            if state.stage.is_some() || state.game.is_some() {
+            // At first it says all that it knows, in several parts. One that cannot be read may be that of
+            // the match, and then the referee still has to be able to halt it.
+            if state.stage.is_some() || state.game.is_some() || state.may_be_old() {
                 enter(shared, host, changed, |view| {
                     view.page = Peer { connected: true, problem: String::new() };
                     view.state.clone_from(&state);
@@ -254,18 +262,24 @@ fn referee(
             asked = Instant::now();
             page.ping()?;
         }
-        loop {
-            match inbox.try_recv() {
-                Ok(ToPage::Request(request)) => page.send(&request)?,
-                // It was ended, and that has not been noticed here yet.
-                Ok(ToPage::HaltFirst) => page.send(&Request::Command(Command::Halt))?,
-                Ok(ToPage::LookAt(at)) => {
-                    *host = at;
-                    return Ok(End::Elsewhere);
+        // It waits here and not for the socket, whose shortest wait is half a second on some systems.
+        match inbox.recv_timeout(if news { Duration::ZERO } else { LISTEN }) {
+            Ok(ToPage::Request(seen, request)) if seen == *host => page.send(&request)?,
+            // The person chose another host after that.
+            Ok(ToPage::Request(..)) => {}
+            Ok(ToPage::HaltFirst(first)) => {
+                *halt_first = first;
+                if first {
+                    // This is still the connection to the one before.
+                    return Ok(End::Anew);
                 }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return Ok(End::Over),
             }
+            Ok(ToPage::LookAt(at)) => {
+                *host = at;
+                return Ok(End::Anew);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Ok(End::Over),
         }
     }
 }
@@ -289,7 +303,8 @@ fn run_team(team: TeamColor, port: u16, shared: &Mutex<View>, inbox: &Receiver<T
                 });
                 continue;
             }
-            Ok(ToTeam::Request(request)) => request,
+            Ok(ToTeam::Request(seen, request)) if seen == host => request,
+            Ok(ToTeam::Request(..)) => continue,
             Err(RecvTimeoutError::Timeout) => rcon::Request::Ping,
             Err(RecvTimeoutError::Disconnected) => return,
         };
@@ -377,7 +392,7 @@ mod tests {
             stream.write_all(&[0x81, state.len() as u8]).unwrap();
             stream.write_all(state.as_bytes()).unwrap();
             let mut said = Vec::new();
-            while said.len() < 2 {
+            while said.len() < 3 {
                 let mut head = [0; 6];
                 stream.read_exact(&mut head).unwrap();
                 let mut payload = vec![0; usize::from(head[1] & 0x7f)];
@@ -392,15 +407,17 @@ mod tests {
             said
         });
         let link = Link::on_ports("", port, nowhere(), || {}).unwrap();
-        link.halt_first();
+        link.halt_first(true);
         link.look_at(HERE);
-        link.halt_first();
         wait(&link, "connected", |view| view.page.connected);
         assert_eq!(link.view().state.stage, Some(Stage::PostGame));
         assert_eq!(link.view().state.game, Some(Game::Halt));
-        link.send(Request::Command(Command::Stop));
+        // Clicked when another one was on the screen.
+        link.send("192.0.2.1", Request::Command(Command::ForceStart));
+        link.send(HERE, Request::Command(Command::Stop));
         let said = server.join().unwrap();
-        assert!(said[0].contains("HALT") && said[1].contains("STOP"), "{said:?}");
+        assert!(said[0].contains("HALT") && said[1].contains("\"autoContinue\":false"), "{said:?}");
+        assert!(said[2].contains("STOP"), "{said:?}");
         wait(&link, "missed", |view| !view.page.connected);
     }
 
@@ -434,6 +451,7 @@ mod tests {
         assert!(!lock(&shared).page.connected);
         enter(&shared, "new", &|| {}, connected);
         assert!(lock(&shared).page.connected);
-        assert!(is_here("127.0.1.1") && is_here("LocalHost") && !is_here("192.168.1.5"));
+        assert!(is_here(HERE) && is_here("LocalHost"));
+        assert!(["127.0.0.2", "127.example.org", "192.168.1.5"].iter().all(|host| !is_here(host)));
     }
 }

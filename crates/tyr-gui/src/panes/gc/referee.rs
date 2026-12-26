@@ -1,6 +1,6 @@
 //! What the referee sees and says.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base::TeamColor;
 use base::msg::raw::{Command, Stage};
@@ -36,27 +36,27 @@ fn stage_name(stage: Stage) -> &'static str {
 
 /// Of the list of what can be done next.
 const ROWS: f32 = 5.0;
-/// For this long after that list changed, a click on it does nothing: it was meant for what was there.
-const SETTLES: Duration = Duration::from_millis(500);
+/// For this many seconds after that list changed, a click on it does nothing: it was meant for what was
+/// there.
+const SETTLES: f64 = 0.5;
 
 /// The steps that the game controller offers, as they are on the screen.
 #[derive(Default)]
 pub(super) struct Actions {
-    shown: Vec<(String, Option<TeamColor>)>,
-    changed: Option<Instant>,
+    /// What each says, and whether it can be clicked.
+    shown: Vec<(String, bool)>,
+    /// In egui's time.
+    changed: f64,
 }
 
 impl Actions {
     /// How long they cannot be clicked yet.
-    fn update(&mut self, actions: &[Action]) -> Option<Duration> {
-        let same = |(name, team): &(String, _), action: &Action| *name == action.name && *team == action.team;
-        if !(self.shown.len() == actions.len()
-            && self.shown.iter().zip(actions).all(|(shown, action)| same(shown, action)))
-        {
-            self.shown = actions.iter().map(|action| (action.name.clone(), action.team)).collect();
-            self.changed = Some(Instant::now());
+    fn update(&mut self, shown: Vec<(String, bool)>, now: f64) -> Option<Duration> {
+        if self.shown != shown {
+            (self.shown, self.changed) = (shown, now);
         }
-        SETTLES.checked_sub(self.changed?.elapsed())
+        let left = self.changed + SETTLES - now;
+        (left > 0.0).then(|| Duration::from_secs_f64(left))
     }
 }
 
@@ -199,6 +199,17 @@ fn commands(ui: &mut Ui, say: &mut impl FnMut(Request)) {
     });
 }
 
+/// What a click on `action` asks for, if it can be asked for.
+fn action_request(action: &Action, game: &Match) -> Option<Request> {
+    let request = match action.name.as_str() {
+        // The game controller would take the command that is due when it hears of this. That may be another
+        // one by then than the one that the person saw.
+        "NEXT_COMMAND" => Request::Command(game.next?),
+        _ => Request::Continue(action.name.clone(), action.team),
+    };
+    action.possible.then_some(request)
+}
+
 /// `BALL_PLACEMENT_START` as `Ball placement start`.
 fn action_name(action: &Action, game: &Match) -> String {
     // It does not say which one that is.
@@ -220,32 +231,44 @@ fn next(ui: &mut Ui, state: &mut State, game: &Match, say: &mut impl FnMut(Reque
     ui.horizontal(|ui| {
         ui.label(RichText::new("Next").strong());
         let mut auto = game.auto_continue.unwrap_or(false);
-        let hint = "The game controller takes a step by itself when the rules allow it and nothing is in \
-                    the way. It needs a tracker to know that";
+        let hint = "The game controller takes a step by itself when the rules allow it and it knows of \
+                    nothing in the way. Without a tracker it never does, and goes on some seconds after \
+                    STOP. It is off in one that this window started";
         if ui.checkbox(&mut auto, "By itself").on_hover_text(hint).changed() {
             say(Request::AutoContinue(auto));
         }
-        if game.trackers.is_empty() {
-            let text = "It hears no tracker, so it does not see the ball and the robots.";
+        if game.may_be_old() {
+            let text = "Part of what it says cannot be read, so what is shown may be old.";
+            ui.colored_label(theme::BAD, text).on_hover_text(
+                "A program on the network may have a name that is no text. Commands still work",
+            );
+        } else if game.trackers.is_empty() {
+            let text = if auto {
+                "It hears no tracker, and goes on after STOP without seeing the ball."
+            } else {
+                "It hears no tracker, so it does not see the ball and the robots."
+            };
             ui.colored_label(theme::WARN, text)
                 .on_hover_text("Our simulator is one, with Tracker switched on");
         } else {
             ui.weak(format!("Tracker: {}", game.trackers.join(", ")));
         }
     });
-    let settling = state.actions.update(&game.actions);
+    let actions = game.actions.iter().map(|action| (action, action_request(action, game)));
+    let shown = actions.clone().map(|(action, request)| (action_name(action, game), request.is_some()));
+    let settling = state.actions.update(shown.collect(), ui.input(|input| input.time));
     if let Some(left) = settling {
         ui.ctx().request_repaint_after(left);
     }
     let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
     let area = ScrollArea::vertical().id_salt("next").max_height(ROWS * row).min_scrolled_height(ROWS * row);
     area.auto_shrink(false).show(ui, |ui| {
-        for action in &game.actions {
+        for (action, request) in actions {
             ui.horizontal(|ui| {
                 let button = Button::new(action_name(action, game)).min_size(vec2(190.0, 0.0));
-                let button = ui.add_enabled(action.possible && settling.is_none(), button);
-                if button.clicked() {
-                    say(Request::Continue(action.name.clone(), action.team));
+                let button = ui.add_enabled(request.is_some() && settling.is_none(), button);
+                if let Some(request) = request.filter(|_| button.clicked()) {
+                    say(request);
                 }
                 if !action.issues.is_empty() {
                     let issues = RichText::new(action.issues.join(", ")).color(theme::WARN);
@@ -275,7 +298,7 @@ fn options(ui: &mut Ui, state: &mut State, game: &Match, say: &mut impl FnMut(Re
             }
         }
         if game.match_type.is_none() {
-            ui.colored_label(theme::WARN, "Choose one, or it stays halted.");
+            ui.colored_label(theme::WARN, "Not chosen: the step \"Resume from halt\" waits for it.");
         }
     });
     ui.horizontal_wrapped(|ui| {
@@ -297,15 +320,21 @@ fn options(ui: &mut Ui, state: &mut State, game: &Match, say: &mut impl FnMut(Re
     });
     ui.horizontal_wrapped(|ui| {
         ui.label("Stage");
+        let at = |stage: Stage| STAGES.iter().position(|(other, _)| *other == stage);
+        let is_ahead = |stage: Stage| game.stage.is_none_or(|now| at(stage) > at(now));
         ComboBox::from_id_salt("stage").width(200.0).selected_text(stage_name(state.stage)).show_ui(
             ui,
             |ui| {
                 for (stage, name) in STAGES {
-                    ui.selectable_value(&mut state.stage, stage, name);
+                    ui.add_enabled_ui(is_ahead(stage), |ui| {
+                        ui.selectable_value(&mut state.stage, stage, name);
+                    });
                 }
             },
         );
-        if ui.button("Go there").on_hover_text("Its time starts anew").clicked() {
+        let go = ui.add_enabled(is_ahead(state.stage), Button::new("Go there"));
+        let why_not = "The match is there already, or was. The game controller goes only forward";
+        if go.on_hover_text("Its time starts").on_disabled_hover_text(why_not).clicked() {
             say(Request::Stage(state.stage));
         }
         let hint = "Starts a new match. The score, the cards and the time are gone";

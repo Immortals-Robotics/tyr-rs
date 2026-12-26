@@ -42,7 +42,7 @@ const GAMES: [(&str, Game); 8] = [
     ("BALL_PLACEMENT", Game::BallPlacement),
 ];
 
-/// It does not let a halted game go on before it knows which of these it is.
+/// Before it knows which of these it is, it does not offer to resume from halt. Commands it carries out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MatchType {
     GroupPhase,
@@ -111,6 +111,9 @@ pub struct State {
     pub auto_continue: Option<bool>,
     /// The programs that tell it where the ball and the robots are.
     pub trackers: Vec<String>,
+    /// Since then something came that cannot be read, and may have been this part.
+    unread_match: bool,
+    unread_steps: bool,
 }
 
 /// What a person can tell the game controller.
@@ -132,24 +135,39 @@ pub enum Request {
 }
 
 impl State {
+    /// Something came that cannot be read. So the game controller may be further than this.
+    pub fn may_be_old(&self) -> bool {
+        self.unread_match || self.unread_steps
+    }
+
     /// Takes in a message. Each holds one part of the state: the match, what can be done next, the
     /// settings or the log, which nobody here reads.
-    pub fn update(&mut self, text: &str) -> Result<(), Error> {
-        let message = Value::parse(text)?;
+    ///
+    /// The game controller sends an empty one when it cannot write a part down, as with a name from the
+    /// network that is no text. The other parts still come, and it still obeys, so that is no error.
+    pub fn update(&mut self, text: &str) {
+        let Ok(message) = Value::parse(text) else {
+            (self.unread_match, self.unread_steps) = (true, true);
+            // Nobody is to take a step that may not be offered any more.
+            self.actions.clear();
+            self.hints.clear();
+            return;
+        };
         let part = |name: &str| Some(message.get(name)).filter(|part| !part.is_null());
         if let Some(part) = part("matchState") {
             self.take_match(part);
+            self.unread_match = false;
         }
         if let Some(part) = part("gcState") {
             self.actions = part.get("continueActions").list().iter().map(action).collect();
             self.hints = texts(part.get("continueHints").list().iter().map(|hint| hint.get("message")));
             self.trackers = texts(part.get("trackers").entries().iter().map(|(_, name)| name));
             self.trackers.sort();
+            self.unread_steps = false;
         }
         if let Some(part) = part("config") {
             self.auto_continue = part.get("autoContinue").bool();
         }
-        Ok(())
     }
 
     fn take_match(&mut self, part: &Value) {
@@ -251,12 +269,13 @@ impl Page {
         self.client.ping()
     }
 
-    /// Waits up to `timeout` for a message and takes it into `state`. `false` if none came.
+    /// Waits up to `timeout` for a message, with zero not at all, and takes it into `state`. `false` if none
+    /// came.
     pub fn receive(&mut self, state: &mut State, timeout: Duration) -> Result<bool, Error> {
         match self.client.receive(timeout)? {
             None => return Ok(false),
             Some(Received::Alive) => {}
-            Some(Received::Text(text)) => state.update(&text)?,
+            Some(Received::Text(text)) => state.update(&text),
         }
         Ok(true)
     }
@@ -384,8 +403,8 @@ mod tests {
     #[test]
     fn the_state_is_read_in_our_units() {
         let mut state = State::default();
-        state.update(MATCH).unwrap();
-        state.update(ACTIONS).unwrap();
+        state.update(MATCH);
+        state.update(ACTIONS);
         assert_eq!((state.stage, state.stage_left), (Some(Stage::FirstHalf), Duration::from_secs(-1249)));
         assert_eq!((state.game, state.team), (Some(Game::BallPlacement), Some(TeamColor::Blue)));
         assert_eq!(state.command, Some(Command::Stop));
@@ -402,7 +421,7 @@ mod tests {
         assert_eq!(state.hints, ["Timeout time left: 3m"]);
         assert_eq!(state.trackers, ["TIGERs", "ssl-sim-truth"]);
         assert_eq!(state.auto_continue, None);
-        state.update(r#"{"config":{"autoContinue":true}}"#).unwrap();
+        state.update(r#"{"config":{"autoContinue":true}}"#);
         assert_eq!((state.auto_continue, state.trackers.len()), (Some(true), 2), "the rest stays");
     }
 
@@ -412,10 +431,26 @@ mod tests {
         let text = r#"{"matchState":{"stage":7, "gameState":[], "stageTimeLeft":"NaNs", "placementPos":{"x":1e300,
             "y":0}, "teamState":{"BLUE":{"goals":-1e300}}, "nextCommand":{"type":"DIRECT", "forTeam":null}},
             "gcState":{"continueActions":[null, 3], "trackers":[1]}, "config":{"autoContinue":"yes"}}"#;
-        state.update(text).unwrap();
+        state.update(text);
         assert_eq!((state.stage, state.game, state.placement, state.next), (None, None, None, None));
         assert_eq!(state.stage_left, Duration::ZERO);
-        assert!(state.update("<html>").is_err());
+    }
+
+    /// Prevents: a tracker with a broken name, which the game controller cannot write down, takes the
+    /// connection and with it HALT away from the referee.
+    #[test]
+    fn a_part_that_cannot_be_read_leaves_the_others() {
+        let mut state = State::default();
+        state.update(MATCH);
+        state.update(ACTIONS);
+        assert!(!state.may_be_old());
+        state.update("");
+        assert!(state.may_be_old() && state.actions.is_empty());
+        assert_eq!(state.game, Some(Game::BallPlacement));
+        state.update(MATCH);
+        assert!(state.may_be_old(), "the steps are still missing");
+        state.update(ACTIONS);
+        assert!(!state.may_be_old() && state.actions.len() == 2);
     }
 
     #[test]
@@ -528,6 +563,7 @@ mod tests {
             assert!(page.receive(&mut state, WAIT).unwrap(), "nothing came");
         }
         assert_eq!(state.stage, Some(Stage::FirstHalf));
+        assert!(!page.receive(&mut state, Duration::ZERO).unwrap(), "that was all");
         page.send(&Request::ResetMatch).unwrap();
         assert!(page.receive(&mut state, WAIT).is_err());
         server.join().unwrap();

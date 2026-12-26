@@ -368,16 +368,21 @@ tool, config edits and call-site switches.
   GUI's data directory, and starts it there with the addresses of the running stack. It shows what
   the program prints, and ends only one that this window started.
 - A match that was saved goes on, but halted: the first thing that a program started here is told
-  is HALT. Until then, for less than a second, it says again what it said last. A new match is
+  is HALT, however long it takes to start. Until then it says again what it said last. A new match is
   asked for twice.
+- One that is started here goes on by itself only after "By itself" is switched on. The league's
+  program has that on, and without a tracker it knows of nothing in the way: ten seconds after STOP it
+  starts the game with nobody having clicked.
 - What the referee says stays on this machine unless "This machine only" is switched off. The program
   has no switch for that. So it sends to the GUI, which passes it on over loopback (`gc::program::Relay`).
 - One can look at a game controller on another machine, but not referee there: at a venue that is a
   real match. A team can be spoken for there (timeout, keeper and so on), once it is switched on.
+  A click is for the host that was on the screen, and is dropped when another one was chosen since.
 - This window takes both teams' places at a game controller on this machine, from the moment that
   the pane is first shown. There is one place for each team; the reason is shown when it is taken.
 - The list of next steps comes from the game controller and changes by itself. It is always as high,
   so that nothing below it moves, and for half a second after a change a click on it does nothing.
+  The command that is due is sent as the one that the button says, and not as "the next one".
 - No referee's command is on the gamepad: a hand that drives one robot must not start all of them.
 - Cards, goals and names are left to the game controller's own page, which a button opens.
 

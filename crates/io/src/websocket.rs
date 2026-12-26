@@ -80,9 +80,13 @@ impl Client {
         self.frame(PING, &[])
     }
 
-    /// Waits up to `timeout` for a message. After an error the connection is of no use any more.
+    /// Waits up to `timeout` for a message. With zero it takes only what is there already, on every system
+    /// at once. After an error the connection is of no use any more.
     pub(crate) fn receive(&mut self, timeout: Duration) -> Result<Option<Received>, Error> {
-        self.stream.set_read_timeout(Some(wait(timeout))).map_err(os("set the read timeout"))?;
+        let waits = timeout > Duration::ZERO;
+        if waits {
+            self.stream.set_read_timeout(Some(wait(timeout))).map_err(os("set the read timeout"))?;
+        }
         loop {
             while let Some(frame) = take_frame(&mut self.buffer)? {
                 match frame.kind {
@@ -107,7 +111,11 @@ impl Client {
                     _ => return Err(Error::Protocol("a WebSocket frame of an unknown kind")),
                 }
             }
-            if !self.read()? {
+            // Only for reading: what is sent may wait until it is gone.
+            self.stream.set_nonblocking(!waits).map_err(os("set up the connection"))?;
+            let came = self.read();
+            self.stream.set_nonblocking(false).map_err(os("set up the connection"))?;
+            if !came? {
                 return Ok(None);
             }
         }
