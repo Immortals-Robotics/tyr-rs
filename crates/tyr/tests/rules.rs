@@ -296,7 +296,9 @@ impl Judge {
                 let kicker = playing == team
                     && with_role(run, team, |role| matches!(role, Role::CircleBall { .. })) == Some(id)
                     && position.length() < FIELD.center_circle_radius;
-                let over = if kicker { 0.0 } else { at.x + r - TOLERANCE };
+                // The others stay out of the centre circle too.
+                let over = (at.x + r).max(FIELD.center_circle_radius + r - position.length()) - TOLERANCE;
+                let over = if kicker { 0.0 } else { over };
                 self.check(run, now, "robots are in their half at a kickoff", over, who);
                 if playing != team {
                     self.check(run, now, BALL, too_close, who);
@@ -454,6 +456,18 @@ fn a_free_kick() {
     }
 }
 
+/// A robot that keeps the game controller from going on from a kickoff
+/// (`internal/app/engine/process_continue_next_command.go`, `readyToContinueKickoff`): it wants
+/// every robot in its own half, and makes no exception for the kicker as the rules do. Like the
+/// game controller this goes by what the cameras see.
+fn off_its_half(run: &Run) -> Option<(Robot, &RobotState)> {
+    let seen = &run.headless.world.frame.robots;
+    TeamColor::BOTH
+        .into_iter()
+        .flat_map(|team| seen[team.index()].iter().map(move |(id, robot)| ((team, id), robot)))
+        .find(|((team, _), robot)| seen_by(*team, robot.position).x > -FIELD.robot_radius)
+}
+
 #[test]
 fn a_kickoff() {
     let mut failures = Failures::default();
@@ -461,12 +475,25 @@ fn a_kickoff() {
         let team = turn(seed);
         let orders = [(4, RefereeOrder::Kickoff(team)), (10, RefereeOrder::NormalStart)];
         let mut taken = false;
-        play(&mut failures, &game(seed, Vec2::ZERO, &orders, 24), |run, _, events| {
-            let restart = matches!(run.headless.world.frame.referee.game, GameState::Kickoff { .. });
-            taken |= restart
+        // When the game controller last saw a reason to wait.
+        let mut blocked = (START, String::new());
+        play(&mut failures, &game(seed, Vec2::ZERO, &orders, 24), |run, now, events| {
+            let game = run.headless.world.frame.referee.game;
+            if matches!(game, GameState::Kickoff { ready: false, .. })
+                && let Some((who, robot)) = off_its_half(run)
+            {
+                blocked =
+                    (now.time, format!("{who:?} at {}, {:?}", robot.position, run.roles[who.0.index()]));
+            }
+            taken |= matches!(game, GameState::Kickoff { .. })
                 && events.iter().any(|event| matches!(event, Event::Kick { team: by, .. } if *by == team));
         });
         failures.expect(seed, taken, || format!("{team:?} did not take its kickoff in time"));
+        // It gives the whistle by itself once it has seen none for 2 s.
+        let quiet = START + secs(10) - blocked.0;
+        failures.expect(seed, quiet > secs(3), || {
+            format!("the game controller does not go on from the kickoff: for {quiet:?} since {}", blocked.1)
+        });
     }
 }
 

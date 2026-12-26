@@ -155,8 +155,10 @@ section "Open questions" at the end lists what looks doubtful in C# and was kept
 - Kind: design
 - TyrSharp: `Soccer/Robot/Robot.Obstacles.cs:48` at 568d84c
 - What C# does: closes the opponent half only in their kickoff. C++ closed it in ours too.
-- What Rust does: every robot but the one circling the ball gets `avoid_opp_half` in any
-  kickoff.
+- What Rust does: in any kickoff every robot gets `avoid_opp_half` and a target at least 50 mm
+  behind the line, the kicker until the whistle only. The others stay out of the centre circle
+  too, which the rules ask for and C# does not. The circle is taken to be round the ball, so
+  with the ball put down 0.4 m off the middle a robot can stand a few centimetres inside it.
 - Test: `soccer/tests/game.rs::at_a_kickoff_everyone_stays_in_our_half`
 - Parity: our kickoff only.
 
@@ -1080,13 +1082,28 @@ In the order of the layers: the frame, knowledge, skills, tactics.
   160 kickoffs after a change of ends. In part that was navigation's (see `nav.md`, "Robots
   touched the ball on their way out of its keep-out").
 - What Rust does: goes round the ball with the slow profile, and every other robot stays
-  230 mm away from the ball until it is in play. None of the 200 free kicks has such a touch
+  230 mm away from the ball until it is in play, at a kickoff 500 mm. None of the 200 free kicks has such a touch
   any more. At our ball placement the robots that do not place the ball stay away from
   it too, and from its way to the target.
 - Test: `soccer::tactics::circle_ball::tests::the_robot_goes_round_no_faster_than_it_can_hold_the_circle`,
   `soccer/tests/game.rs::the_others_leave_room_at_the_ball`,
   `tyr/tests/rules.rs::nobody_touches_the_ball_before_the_kickoff`
 - Parity: it takes up to a second longer to get behind the ball.
+
+### The game controller never went on from our kickoff
+- Kind: bug
+- TyrSharp: `Soccer/Plays/OurKickoff.cs:20-26`, `Soccer/Tactics/CircleBall.cs` at 568d84c
+- What C# does: the kicker waits for the whistle in its place behind the ball. The kick goes to
+  the wing, so that place is on the halfway line. The rules allow it: the kicker may be in the
+  whole centre circle. But the game controller goes on by itself only after it has seen every
+  robot in its own half for 2 s, and makes no exception for the kicker (`readyToContinueKickoff`
+  in `process_continue_next_command.go` of ssl-game-controller at d267f6b). A person has to give
+  the normal start.
+- What Rust does: until the whistle the kicker waits 300 mm off the ball on the side it will
+  kick from, moved back into our half.
+- Test: `soccer/tests/game.rs::at_a_kickoff_everyone_stays_in_our_half`,
+  `tyr/tests/rules.rs::a_kickoff`
+- Parity: the kick comes about 1 s after the whistle, and 0.2 s before.
 
 ### A restart was kicked before the robot faced the target
 - Kind: bug
