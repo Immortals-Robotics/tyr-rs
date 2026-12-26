@@ -27,7 +27,7 @@ use crate::sites::{SiteFilter, Switched};
 use crate::source::Source;
 use crate::transport::{Mode, Transport};
 use crate::widgets::icons;
-use crate::{layout, replay, settings, timefmt, timeline};
+use crate::{layout, replay, settings, theme, timefmt, timeline};
 
 pub struct App {
     source: Option<Source>,
@@ -97,6 +97,7 @@ pub enum Start {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Start, port: u16) -> Self {
+        theme::apply(&cc.egui_ctx);
         let saved = cc.storage.and_then(|storage| storage.get_string(settings::KEY));
         let doc: DocumentMut = saved.and_then(|text| text.parse().ok()).unwrap_or_default();
         let table = |name: &str| settings::table(&doc, name);
@@ -235,7 +236,7 @@ impl App {
                 let team = self.mine.held.team;
                 self.notices.say(format!(
                     "This window does not hold {} any more: its connection to the stack ended, or \
-                     the stack refused the orders. The top row shows who is held now.",
+                     the stack refused the orders. The bottom row shows who is held now.",
                     controls::names(self.mine.held.orders.ids().map(|id| (team, id)))
                 ));
             }
@@ -263,11 +264,11 @@ impl App {
     fn hold(&mut self, ctx: &egui::Context) {
         let Some(link) = &self.link else { return };
         if !self.mine.renew(link, self.epoch) {
-            // The top row was drawn before this and still shows them as this window's.
+            // The bottom row was drawn before this and still shows them as this window's.
             ctx.request_repaint();
             self.notices.say(
                 "This window was not drawn for a moment, so the robots held by hand are halted. \
-                 Take them over again, or give them back to the AI, in the top row."
+                 Take them over again, or give them back to the AI, in the bottom row."
                     .into(),
             );
         }
@@ -431,7 +432,8 @@ impl eframe::App for App {
                 cx.stack.send(base::msg::control::Request::Stop);
             }
             let (mut notices_top, mut take_over) = (0.0, false);
-            egui::Panel::top("top").show(ui, |ui| {
+            let bar = egui::Frame::new().fill(theme::BACK).inner_margin(egui::Margin::symmetric(8, 4));
+            egui::Panel::top("top").frame(bar).show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
                     let demo = match (cx.stack.demo, cx.stack.connected) {
                         (true, _) => Demo::Running,
@@ -452,24 +454,41 @@ impl eframe::App for App {
                         });
                     });
                 });
+                notices_top = ui.max_rect().bottom();
+            });
+            // The whole width says that nothing moves, wherever one looks.
+            let stopped = cx.stack.status.is_some_and(|status| status.stop.is_some());
+            let bar = if stopped { bar.fill(theme::STOPPED) } else { bar };
+            egui::Panel::bottom("state").frame(bar).show(ui, |ui| {
                 let told = controls::Told {
                     problem: self.problem.as_deref(),
                     esc: controls::esc_now(&ctx, self.busy, cx.pick.want.is_some()),
                     ignores_halt,
                     stop_unanswered: view.stop_unanswered,
                 };
-                take_over = controls::state_row(ui, &mut self.row, &mut cx.stack, &told).1;
-                notices_top = ui.max_rect().bottom();
+                ui.horizontal(|ui| {
+                    take_over = controls::state_row(ui, &mut self.row, &mut cx.stack, &told).1;
+                    if let Some(session) = &cx.session {
+                        let right = egui::Layout::right_to_left(egui::Align::Center);
+                        ui.with_layout(right, |ui| rates(ui, session, cx.transport.cursor));
+                    }
+                });
             });
             if take_over {
                 panes::robots::take_over(&mut cx, &mut self.panes.robots);
             }
             controls::notices(&ctx, notices_top, &mut self.notices);
-            egui::Panel::bottom("timeline").resizable(false).show(ui, |ui| {
+            let strip = egui::Frame::new().fill(theme::PANE).inner_margin(egui::Margin::symmetric(8, 6));
+            egui::Panel::bottom("timeline").frame(strip).resizable(false).show(ui, |ui| {
                 timeline::ui(ui, &mut cx, &mut self.timeline, &mut self.replay, self.panes.plays.config());
             });
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                self.tree.ui(&mut Dock { cx: &mut cx, panes: &mut self.panes }, ui);
+                let mut dock = Dock { cx: &mut cx, panes: &mut self.panes, close: None };
+                self.tree.ui(&mut dock, ui);
+                // Closing a tab hides the pane; the View menu brings it back where it was.
+                if let Some(tile) = dock.close {
+                    self.tree.tiles.set_visible(tile, false);
+                }
             });
             // Also in a frame in which the pane is not drawn, and before the orders go out.
             panes::robots::settle(&mut cx, &mut self.panes.robots);
@@ -665,7 +684,8 @@ fn menu_bar(ui: &mut Ui, tree: &mut Tree<Pane>, menu: &mut Menu, demo: Demo) {
     let stays = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     MenuButton::new("File").config(stays).ui(ui, |ui| {
         let before = (menu.open, menu.close, menu.demo, menu.close_demo);
-        menu.open |= ui.add(egui::Button::new("Open…").shortcut_text("Ctrl+O")).clicked();
+        menu.open |=
+            ui.add(egui::Button::new(icons::with(icons::OPEN, "Open…")).shortcut_text("Ctrl+O")).clicked();
         menu.close |= ui.button("Close the session").clicked();
         ui.separator();
         if demo == Demo::Running {
@@ -694,7 +714,7 @@ fn menu_bar(ui: &mut Ui, tree: &mut Tree<Pane>, menu: &mut Menu, demo: Demo) {
     ui.menu_button("View", |ui| {
         for pane in Pane::ALL {
             let mut visible = layout::is_visible(tree, pane);
-            if ui.checkbox(&mut visible, pane.title()).changed() {
+            if ui.checkbox(&mut visible, icons::with(pane.icon(), pane.title())).changed() {
                 if visible { layout::focus(tree, pane) } else { layout::set_visible(tree, pane, false) }
             }
         }
@@ -806,13 +826,12 @@ pub fn step_stream<'a>(
     chosen.or_else(|| session.index.streams.first())
 }
 
-const LIVE: Color32 = Color32::from_rgb(0x4a, 0xde, 0x80);
-const BEHIND: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);
-const REPLAY: Color32 = Color32::from_rgb(0xe8, 0x79, 0xf9);
-const RECORDED: Color32 = Color32::from_rgb(0x60, 0xa5, 0xfa);
+const LIVE: Color32 = theme::GOOD;
+const BEHIND: Color32 = theme::WARN;
+const REPLAY: Color32 = theme::HAND;
+const RECORDED: Color32 = theme::INFO;
 
-/// Always in view: what is being looked at, and how fresh each module's data is at the
-/// cursor.
+/// Always in view: what is being looked at.
 fn status(ui: &mut Ui, cx: &Cx<'_>, problem: Option<&str>, is_replay: bool) {
     let Some(session) = &cx.session else {
         ui.weak("No session");
@@ -835,10 +854,21 @@ fn status(ui: &mut Ui, cx: &Cx<'_>, problem: Option<&str>, is_replay: bool) {
         None => session.dir.display().to_string(),
     });
     ui.label(session.name);
-    ui.separator();
+    let index = session.index;
+    if !index.complete && index.records_done < index.records_seen && !session.is_live() {
+        ui.separator();
+        ui.weak(format!("indexing {}%", index.percent_done()))
+            .on_hover_text("Logs, plots and markers fill in as the session is read.");
+    }
+}
 
-    let cursor = cx.transport.cursor;
-    for stream in &session.index.streams {
+/// How fresh each module's data is at the cursor, laid out from right to left. In a narrow
+/// window it gives way to who commands the robots.
+fn rates(ui: &mut Ui, session: &Session<'_>, cursor: base::Timestamp) {
+    for stream in session.index.streams.iter().rev() {
+        if ui.available_width() < 150.0 {
+            break;
+        }
         let upto = stream.starts.partition_point(|start| *start <= cursor);
         let name = &stream.name;
         let Some(last) = upto.checked_sub(1).map(|last| stream.starts[last]) else {
@@ -850,7 +880,7 @@ fn status(ui: &mut Ui, cx: &Cx<'_>, problem: Option<&str>, is_replay: bool) {
             RichText::new(format!("{name} silent for {}", timefmt::span(age)))
                 .color(ui.visuals().error_fg_color)
         } else {
-            RichText::new(format!("{name} {} Hz", stream.ticks_in_last_second(cursor)))
+            RichText::new(format!("{name} {} Hz", stream.ticks_in_last_second(cursor))).weak()
         };
         let dropped = match (stream.lost, stream.cut) {
             (0, 0) => String::new(),
@@ -861,12 +891,7 @@ fn status(ui: &mut Ui, cx: &Cx<'_>, problem: Option<&str>, is_replay: bool) {
             stream.starts.len(),
             timefmt::span(age)
         ));
-    }
-    let index = session.index;
-    if !index.complete && index.records_done < index.records_seen && !session.is_live() {
-        ui.separator();
-        ui.weak(format!("indexing {}%", index.percent_done()))
-            .on_hover_text("Logs, plots and markers fill in as the session is read.");
+        ui.add_space(6.0);
     }
 }
 
@@ -874,11 +899,14 @@ fn status(ui: &mut Ui, cx: &Cx<'_>, problem: Option<&str>, is_replay: bool) {
 struct Dock<'a, 'b> {
     cx: &'a mut Cx<'b>,
     panes: &'a mut Panes,
+    /// The tab whose cross was clicked in this frame.
+    close: Option<TileId>,
 }
 
 impl egui_tiles::Behavior<Pane> for Dock<'_, '_> {
     fn pane_ui(&mut self, ui: &mut Ui, _tile: TileId, pane: &mut Pane) -> UiResponse {
-        let margin = if *pane == Pane::Field { 0 } else { 6 };
+        let margin = if *pane == Pane::Field { 0 } else { 8 };
+        ui.painter().rect_filled(ui.max_rect(), 0.0, theme::PANE);
         egui::Frame::new().inner_margin(margin).show(ui, |ui| match pane {
             Pane::Field => panes::field::ui(ui, self.cx, &mut self.panes.field),
             Pane::Plots => panes::plots::ui(ui, self.cx, &mut self.panes.plots),
@@ -894,17 +922,92 @@ impl egui_tiles::Behavior<Pane> for Dock<'_, '_> {
     }
 
     fn tab_title_for_pane(&mut self, pane: &Pane) -> egui::WidgetText {
-        pane.title().into()
+        icons::with(pane.icon(), pane.title()).into()
     }
 
-    fn is_tab_closable(&self, tiles: &Tiles<Pane>, tile: TileId) -> bool {
-        matches!(tiles.get(tile), Some(Tile::Pane(_)))
+    /// One cross for the group, for the tab in front, so that no tab changes its width.
+    fn top_bar_right_ui(
+        &mut self,
+        tiles: &Tiles<Pane>,
+        ui: &mut Ui,
+        _tile: TileId,
+        tabs: &egui_tiles::Tabs,
+        _scroll: &mut f32,
+    ) {
+        let front = tabs.active.filter(|tile| matches!(tiles.get(*tile), Some(Tile::Pane(_))));
+        if let Some(tile) = front {
+            ui.add_space(4.0);
+            if icons::cross_button(ui, "Close this pane (the View menu brings it back)").clicked() {
+                self.close = Some(tile);
+            }
+        }
     }
 
-    /// Closing a tab hides the pane; the View menu brings it back where it was.
-    fn on_tab_close(&mut self, tiles: &mut Tiles<Pane>, tile: TileId) -> bool {
-        tiles.set_visible(tile, false);
-        false
+    /// The tab in front is part of the pane below it, and has a line over it.
+    fn on_tab_button(
+        &mut self,
+        tiles: &mut Tiles<Pane>,
+        tile: TileId,
+        tab: egui::Response,
+    ) -> egui::Response {
+        let front = tiles.iter().any(|(_, other)| {
+            matches!(other, Tile::Container(egui_tiles::Container::Tabs(tabs)) if tabs.active == Some(tile))
+        });
+        if front {
+            let painter = tab.ctx.layer_painter(tab.layer_id).with_clip_rect(tab.interact_rect);
+            painter.hline(tab.rect.x_range(), tab.rect.top() + 1.0, egui::Stroke::new(2.0, theme::ACCENT));
+        }
+        tab
+    }
+
+    fn tab_bar_height(&self, _style: &egui::Style) -> f32 {
+        26.0
+    }
+
+    fn tab_title_spacing(&self, _visuals: &egui::Visuals) -> f32 {
+        10.0
+    }
+
+    fn gap_width(&self, _style: &egui::Style) -> f32 {
+        3.0
+    }
+
+    fn tab_bar_color(&self, _visuals: &egui::Visuals) -> Color32 {
+        theme::BACK
+    }
+
+    fn tab_bar_hline_stroke(&self, _visuals: &egui::Visuals) -> egui::Stroke {
+        egui::Stroke::NONE
+    }
+
+    fn tab_outline_stroke(
+        &self,
+        _visuals: &egui::Visuals,
+        _tiles: &Tiles<Pane>,
+        _tile: TileId,
+        _state: &egui_tiles::TabState,
+    ) -> egui::Stroke {
+        egui::Stroke::NONE
+    }
+
+    fn tab_bg_color(
+        &self,
+        _visuals: &egui::Visuals,
+        _tiles: &Tiles<Pane>,
+        _tile: TileId,
+        state: &egui_tiles::TabState,
+    ) -> Color32 {
+        if state.active { theme::PANE } else { Color32::TRANSPARENT }
+    }
+
+    fn tab_text_color(
+        &self,
+        _visuals: &egui::Visuals,
+        _tiles: &Tiles<Pane>,
+        _tile: TileId,
+        state: &egui_tiles::TabState,
+    ) -> Color32 {
+        if state.active { theme::TEXT_STRONG } else { theme::TEXT_WEAK }
     }
 
     fn simplification_options(&self) -> egui_tiles::SimplificationOptions {

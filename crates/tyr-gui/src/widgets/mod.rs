@@ -2,8 +2,10 @@
 //! plain state.
 
 use base::TeamColor;
-use egui::{Align2, Color32, FontId, Label, Rect, RichText, Ui, UiBuilder, pos2};
+use egui::{Align2, Button, Color32, FontId, Label, Rect, RichText, Ui, UiBuilder, pos2};
 use record::item::Level;
+
+use crate::theme;
 
 pub mod icons;
 pub mod search;
@@ -12,11 +14,21 @@ pub mod table;
 /// The colour of a log level, the same in the logs, on the timeline and in the filter.
 pub fn level_color(level: Level) -> Color32 {
     match level {
-        Level::Error => Color32::from_rgb(0xef, 0x44, 0x44),
-        Level::Warn => Color32::from_rgb(0xf5, 0x9e, 0x0b),
-        Level::Info => Color32::from_rgb(0xd1, 0xd5, 0xdb),
-        Level::Debug => Color32::from_rgb(0x9c, 0xa3, 0xaf),
-        Level::Trace => Color32::from_rgb(0x6b, 0x72, 0x80),
+        Level::Error => theme::BAD,
+        Level::Warn => theme::WARN,
+        Level::Info => theme::TEXT,
+        Level::Debug => theme::DRAWING,
+        Level::Trace => theme::TEXT_FAINT,
+    }
+}
+
+pub fn level_icon(level: Level) -> &'static str {
+    match level {
+        Level::Error => icons::ERROR,
+        Level::Warn => icons::WARNING,
+        Level::Info => icons::INFO,
+        Level::Debug => icons::BUG,
+        Level::Trace => icons::TRACE,
     }
 }
 
@@ -36,9 +48,16 @@ pub const LEVELS: [Level; 5] = [Level::Error, Level::Warn, Level::Info, Level::D
 /// their own.
 pub fn team_color(team: TeamColor) -> Color32 {
     match team {
-        TeamColor::Yellow => Color32::from_rgb(0xfd, 0xe0, 0x47),
-        TeamColor::Blue => Color32::from_rgb(0x3b, 0x82, 0xf6),
+        TeamColor::Yellow => theme::YELLOW,
+        TeamColor::Blue => theme::BLUE,
     }
+}
+
+/// A choice with a colour of its own. On the usual colour of what is chosen its text could not
+/// be read, so there it lies on a shade of itself.
+pub fn tinted(chosen: bool, text: &str, color: Color32) -> Button<'static> {
+    let button = Button::selectable(chosen, RichText::new(text).color(color));
+    if chosen { button.fill(color.gamma_multiply(0.25)) } else { button }
 }
 
 /// What a pane says in the middle of `rect` when it has nothing else to show there.

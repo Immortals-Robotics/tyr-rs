@@ -24,7 +24,7 @@ use crate::index::{Index, LogRef, log_text};
 use crate::sites::SiteFilter;
 use crate::widgets::search::{self, Query};
 use crate::widgets::table::{self, Column, Row, Spec, TableState};
-use crate::widgets::{LEVELS, centred_note, copy_item, level_color, level_name};
+use crate::widgets::{LEVELS, centred_note, copy_item, icons, level_color, level_icon, level_name};
 use crate::{settings, sites, timefmt};
 
 /// Time per frame for filtering lines that were not looked at yet.
@@ -539,26 +539,27 @@ fn controls(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, session: &Session<'
     let total = session.index.logs.len();
     let toggles = |ui: &mut Ui, state: &mut State| {
         ComboBox::from_id_salt("level")
-            .width(64.0)
-            .selected_text(level_name(state.level))
+            .width(84.0)
+            .selected_text(icons::with(level_icon(state.level), level_name(state.level)))
             .show_ui(ui, |ui| {
                 for level in LEVELS {
-                    let text = egui::RichText::new(level_name(level)).color(level_color(level));
+                    let text = egui::RichText::new(icons::with(level_icon(level), level_name(level)))
+                        .color(level_color(level));
                     ui.selectable_value(&mut state.level, level, text);
                 }
             })
             .response
             .on_hover_text("Show lines of this level and the more severe ones");
-        let follow = ui.toggle_value(&mut state.follow, "follow").on_hover_text(
+        let follow = ui.toggle_value(&mut state.follow, icons::with(icons::DOWN, "Follow")).on_hover_text(
             "Keep the line of the cursor in view while the cursor moves. Scrolling up while it moves \
              switches this off.",
         );
         if follow.changed() {
             state.scrolled_for = Default::default();
         }
-        ui.toggle_value(&mut state.at_cursor, "at cursor")
+        ui.toggle_value(&mut state.at_cursor, icons::with(icons::AIM, "At cursor"))
             .on_hover_text("Only the lines of the tick that each module was in at the cursor");
-        ui.toggle_value(&mut state.group, "group")
+        ui.toggle_value(&mut state.group, icons::with(icons::GROUP, "Group"))
             .on_hover_text("One row per distinct line, with its count and last time up to the cursor");
     };
     let bar = |ui: &mut Ui, state: &mut State| {
@@ -674,7 +675,7 @@ fn line(
     if let Some(count) = count {
         row.text(&count.to_string(), style.mono.clone(), dim(style.text));
     }
-    row.text(level_name(log.level), style.small.clone(), dim(level));
+    row.text(level_icon(log.level), style.small.clone(), dim(level));
     row.text(data.stream(log), style.small.clone(), dim(style.text));
     row.text(&place, style.small.clone(), dim(style.weak));
     row.text(&shown, style.mono.clone(), dim(level));

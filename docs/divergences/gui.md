@@ -104,6 +104,18 @@ tool, config edits and call-site switches.
 - What Rust does: `widgets::search`, `widgets::table`, `widgets::icons`, `timefmt` and
   `transport` are each one set of plain functions over plain state that every pane uses.
 
+### The look
+- Kind: design
+- TyrSharp: `Gui/Backend/Style.cs`, `Gui/Backend/FontRegistry.cs`, `Gui/Backend/DefaultLayout.cs`
+- What C# does: the zinc theme, Inter, JetBrains Mono and the Font Awesome icons, on nearly
+  every tab, button and row.
+- What Rust does: the same palette, fonts and default places of the panes, from one file
+  (`theme.rs`). Colours have a meaning that is the same in every pane. An icon stands alone
+  only on a button of a toolbar, with a hint, and beside its word elsewhere. The text of a
+  chosen button is never in a colour that cannot be read on it. There is one cross for each
+  group of tabs, so that a tab does not change its width when it comes to the front.
+- The frame rate is not shown: the window is drawn only when something changed.
+
 ### Keyboard
 - Kind: design
 - What C# does: F fits the field; nothing else has a key.
@@ -129,7 +141,7 @@ tool, config edits and call-site switches.
   AI's next command replaces it. Manual mode never looks at the referee.
 - What Rust does: STOP is always on the screen and on Esc, acts on the stack the window is
   connected to whatever the screen shows, and stays set until the Re-arm button names that
-  very stop. No pane can lift it. Re-arm has a place of its own in the row below the menu,
+  very stop. No pane can lift it. Re-arm has a place of its own in the bottom row,
   where nothing else ever is, and does nothing for the first second after a stop came up, so
   a click that was aimed at another button when the stop was set lifts nothing. Every other
   part of that row has its place too, and what the window has to say besides lies over the

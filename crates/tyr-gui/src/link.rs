@@ -556,7 +556,7 @@ fn step(
             conn.sent_mask = 0;
         }
         if matches!(request, Request::Rearm { .. } | Request::Team { .. }) {
-            // The top bar shows these from the status.
+            // The bottom row shows these from the status.
             conn.next_status = now;
         }
     }

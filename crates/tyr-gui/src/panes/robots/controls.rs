@@ -14,7 +14,7 @@ use super::{BENCH, HAND, State};
 use crate::gamepad;
 use crate::ops;
 use crate::panes::{Action, Cx, Pane, PointOf, Robot, Want};
-use crate::widgets::team_color;
+use crate::widgets::{team_color, tinted};
 
 /// Points of an order, mm per axis. A field of division A with its surroundings is well
 /// inside.
@@ -99,9 +99,8 @@ fn ownership(
         });
         let button =
             |ui: &mut Ui, on: bool, text: &str, color: Color32, hint: &str, why_not: Option<&str>| {
-                let text = if on { RichText::new(text).color(color).strong() } else { RichText::new(text) };
-                let response =
-                    ui.add_enabled(why_not.is_none(), Button::new(text).selected(on)).on_hover_text(hint);
+                let button = if on { tinted(true, text, color) } else { Button::new(text) };
+                let response = ui.add_enabled(why_not.is_none(), button).on_hover_text(hint);
                 response.on_disabled_hover_text(why_not.unwrap_or_default()).clicked() && !closes_list
             };
         // And whoever is held elsewhere comes first.
@@ -115,7 +114,7 @@ fn ownership(
             } else {
                 format!(
                     "Held by hand, and not by this window: {robots}. Take them over or give them back \
-                     first, in the top row."
+                     first, in the bottom row."
                 )
             }
         });
@@ -143,7 +142,7 @@ fn ownership(
                 let why = if cx.stack.holder == Some(Holder::Other) {
                     "another window commands it by hand"
                 } else {
-                    "held by hand, but not by this window: Take over, in the top row"
+                    "held by hand, but not by this window: Take over, in the bottom row"
                 };
                 RichText::new(why).color(ui.visuals().warn_fg_color)
             }

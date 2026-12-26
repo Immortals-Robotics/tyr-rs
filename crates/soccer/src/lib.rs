@@ -465,7 +465,13 @@ fn command(me: &Me, order: &Order, velocity: Vec2) -> RobotCommand {
 fn show(me: &Me, role: Option<Role>, order: &Order) {
     if let Some(role) = role {
         let above = me.position + Vec2::new(0.0, 100.0);
-        draw::text(above, 100.0, Align::BottomCenter, Color::GRAY, format_args!("{:?}", role.key().kind));
+        draw::text(
+            above,
+            100.0,
+            Align::BottomCenter,
+            Color::LIGHT_GRAY.with_alpha(0.8),
+            format_args!("{:?}", role.key().kind),
+        );
     }
     if order.kick != Kick::None {
         draw::circle(me.position, 120.0, Style::outline(Color::ORANGE, 15.0));

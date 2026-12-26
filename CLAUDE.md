@@ -82,6 +82,8 @@ program beside its own (`tyr_gui::tyr`). It is not part of the deterministic sta
 std maths, threads and clocks freely, and the no-allocation rule does not apply to it. Shared
 widgets are plain functions in `tyr_gui::widgets`; a pane is a `State` struct and `ui`, `save`
 and `load` functions.
+Colours, fonts and spacing come from `tyr_gui::theme`, signs from `tyr_gui::widgets::icons`: no pane
+names a colour by its numbers.
 Only `tyr_gui::link` touches the control socket: a pane sends through `Cx::stack`, and a
 control that acts on what the screen shows is enabled only while `Cx::stack.live`.
 `docs/divergences/gui.md` lists how it differs from the TyrSharp GUI.

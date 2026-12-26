@@ -21,7 +21,7 @@ use crate::link::Link;
 use crate::ops::TeamOps;
 use crate::sites::{SiteFilter, Switched};
 use crate::transport::{Mode, Transport};
-use crate::widgets::centred_note;
+use crate::widgets::{centred_note, icons};
 
 pub mod config;
 pub mod field;
@@ -70,6 +70,20 @@ impl Pane {
             Self::Sessions => "Sessions",
             Self::Robots => "Robots",
             Self::Plays => "Plays",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Field => icons::FIELD,
+            Self::Plots => icons::PLOTS,
+            Self::Logs => icons::LOGS,
+            Self::Filter => icons::FILTER,
+            Self::Config => icons::CONFIG,
+            Self::Inspector => icons::INSPECTOR,
+            Self::Sessions => icons::SESSIONS,
+            Self::Robots => icons::ROBOTS,
+            Self::Plays => icons::PLAYS,
         }
     }
 

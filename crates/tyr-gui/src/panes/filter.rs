@@ -23,10 +23,10 @@ use super::{Cx, Session};
 use crate::index::Index;
 use crate::settings;
 use crate::sites::{self, SiteFilter, Switched, split_file};
-use crate::timefmt;
 use crate::widgets::search::{self, Query};
 use crate::widgets::table::{self, Column, Row, Spec, TableState};
 use crate::widgets::{centred_note, level_color, level_name, tree_indent};
+use crate::{theme, timefmt};
 
 /// The least time between two rebuilds of the tree, in seconds. A live session has new
 /// counts every frame, and nobody reads them that fast.
@@ -38,8 +38,8 @@ const IN_THE_STACK: &str = "A layer is a switch of the stack: while it is off, n
 const NEVER_USED: &str = "Never used in this recording: its layer or level is off in the stack, or \
      its code did not run. The column Recorded switches it on in a running stack.";
 /// Told apart from the colours of the kinds and levels beside it.
-const FORCED_ON: Color32 = Color32::from_rgb(0x4a, 0xde, 0x80);
-const FORCED_OFF: Color32 = Color32::from_rgb(0xf4, 0x72, 0xb6);
+const FORCED_ON: Color32 = theme::GOOD;
+const FORCED_OFF: Color32 = theme::EDITED;
 
 pub struct State {
     search: String,
@@ -430,7 +430,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
         table::show(ui, spec, &mut table_state, |row, number| {
             let line = &lines[number];
             if flash.is_some_and(|(site, _)| is_site(line, site)) {
-                row.mark(Color32::from_rgb(0xf5, 0x9e, 0x0b).gamma_multiply(0.35));
+                row.mark(theme::WARN.gamma_multiply(0.35));
             }
             if let Some(clicked) = tree_row(row, line, cx.sites, &recording, &session) {
                 click = Some(clicked);
@@ -499,7 +499,7 @@ fn quick(ui: &mut Ui, cx: &mut Cx<'_>, tree: &Tree) {
         ui.separator();
         let hidden = cx.sites.hidden_count();
         let here = tree.leaves().filter(|(_, _, leaf)| !cx.sites.is_visible(leaf.id)).count();
-        let button = ui.add_enabled(hidden > 0, egui::Button::new("show all"));
+        let button = ui.add_enabled(hidden > 0, egui::Button::new("Show all"));
         if button.on_hover_text("Hide nothing any more, here and in other recordings").clicked() {
             // A new filter also forgets the sites that this session does not have.
             let mut shown = SiteFilter::default();
@@ -630,12 +630,14 @@ fn why_no_data(leaf: &Leaf, told: Told) -> Option<&'static str> {
 /// them something else. Returns what was chosen.
 fn record_menu(ui: &mut Ui, told: Told, locked: Option<&str>, sites: usize) -> Option<Option<bool>> {
     let (text, color) = match told {
-        Told::Declared(_) => ("as declared", ui.visuals().text_color()),
+        Told::Declared(_) => ("as declared", ui.visuals().weak_text_color()),
         Told::Forced(true) => ("forced on", FORCED_ON),
         Told::Forced(false) => ("forced off", FORCED_OFF),
         Told::Mixed => ("mixed", ui.visuals().text_color()),
     };
-    let button = egui::Button::new(RichText::new(text).color(color)).small();
+    // What is as usual has no frame before it is pointed at, or the few others do not stand out.
+    let usual = matches!(told, Told::Declared(_));
+    let button = egui::Button::new(RichText::new(text).color(color)).small().frame_when_inactive(!usual);
     let mut chosen = None;
     ui.add_enabled_ui(locked.is_none(), |ui| {
         let (response, _) = MenuButton::from_button(button).ui(ui, |ui| {
@@ -697,8 +699,8 @@ fn branch(ui: &mut Ui, line: &Line<'_>, depth: usize, name: RichText, filter: &S
 fn badge(ui: &mut Ui, kind: SiteKind, unused: bool) {
     let color = match kind {
         SiteKind::Layer => ui.visuals().weak_text_color(),
-        SiteKind::Draw => Color32::from_rgb(0x5e, 0xea, 0xd4),
-        SiteKind::Plot => Color32::from_rgb(0xc4, 0xb5, 0xfd),
+        SiteKind::Draw => theme::DRAWING,
+        SiteKind::Plot => theme::PLOT,
         SiteKind::Log(level) => level_color(level),
     };
     let color = if unused { color.gamma_multiply(0.5) } else { color };

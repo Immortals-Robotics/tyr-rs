@@ -15,7 +15,7 @@ use crate::settings;
 const TREE_ID: &str = "dock";
 
 /// The layout of a first run, in shares of the window so that it fits any size: the field
-/// with the plots under it on the left, two groups of tabs on the right.
+/// with the logs and the plots under it on the left, two groups of tabs on the right.
 pub fn default() -> Tree<Pane> {
     let mut tiles = Tiles::default();
     let mut pane = |pane| tiles.insert_pane(pane);
@@ -25,11 +25,12 @@ pub fn default() -> Tree<Pane> {
     let (robots, plays) = (pane(Pane::Robots), pane(Pane::Plays));
     // Both need room, and nobody draws a play during a game.
     let field = tiles.insert_tab_tile(vec![field, plays]);
-    let left = linear(&mut tiles, LinearDir::Vertical, &[(field, 0.68), (plots, 0.32)]);
-    let upper = tiles.insert_tab_tile(vec![logs, inspector]);
-    let lower = tiles.insert_tab_tile(vec![sessions, robots, filter, config]);
-    let right = linear(&mut tiles, LinearDir::Vertical, &[(upper, 0.46), (lower, 0.54)]);
-    let root = linear(&mut tiles, LinearDir::Horizontal, &[(left, 0.6), (right, 0.4)]);
+    let below = tiles.insert_tab_tile(vec![logs, plots]);
+    let left = linear(&mut tiles, LinearDir::Vertical, &[(field, 0.7), (below, 0.3)]);
+    let upper = tiles.insert_tab_tile(vec![robots, sessions]);
+    let lower = tiles.insert_tab_tile(vec![config, filter, inspector]);
+    let right = linear(&mut tiles, LinearDir::Vertical, &[(upper, 0.5), (lower, 0.5)]);
+    let root = linear(&mut tiles, LinearDir::Horizontal, &[(left, 0.62), (right, 0.38)]);
     Tree::new(egui::Id::unique(TREE_ID), root, tiles)
 }
 

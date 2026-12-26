@@ -102,7 +102,13 @@ pub fn tick(
     let color = if decision.is_pass { Color::CYAN } else { Color::ORANGE };
     draw::arrow(ctx.ball_pos(), decision.target, color);
     let above = me.position + Vec2::new(0.0, 300.0);
-    draw::text(above, 100.0, Align::BottomCenter, Color::GRAY, format_args!("{:?}", state.phase));
+    draw::text(
+        above,
+        100.0,
+        Align::BottomCenter,
+        Color::LIGHT_GRAY.with_alpha(0.8),
+        format_args!("{:?}", state.phase),
+    );
 }
 
 /// The phase to change to, or `None` to stay.

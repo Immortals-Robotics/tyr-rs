@@ -16,9 +16,9 @@ use record::store::FORMAT_VERSION;
 use toml_edit::Table;
 
 use super::{Action, Cx};
-use crate::widgets::centred_note;
 use crate::widgets::search::{self, Query};
 use crate::widgets::table::{self, Column, Spec, TableState};
+use crate::widgets::{centred_note, icons};
 use crate::{settings, timefmt};
 
 const REFRESH: Duration = Duration::from_secs(2);
@@ -58,10 +58,14 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     refresh(ui, state, &root);
 
     ui.horizontal(|ui| {
-        if ui.button("Change...").on_hover_text("Pick a session or another directory of sessions").clicked() {
+        if ui
+            .button(icons::with(icons::OPEN, "Change..."))
+            .on_hover_text("Pick a session or another directory of sessions")
+            .clicked()
+        {
             cx.actions.push(Action::PickFolder);
         }
-        if ui.button("Refresh").on_hover_text("Read the directory again").clicked() {
+        if icons::button(ui, icons::REFRESH, "Read the directory again").clicked() {
             ask(ui, state, &root);
         }
         let text = root.display().to_string();
@@ -229,11 +233,10 @@ fn ask(ui: &Ui, state: &mut State, root: &Path) {
 }
 
 fn list(root: PathBuf) -> Listing {
-    let sessions = record::sessions::list(&root).map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound if !root.exists() => {
-            format!("The directory {} does not exist.", root.display())
-        }
-        _ => format!("Cannot read {}: {error}", root.display()),
+    let sessions = record::sessions::list(&root).or_else(|error| match error.kind() {
+        // It is made with the first recording.
+        io::ErrorKind::NotFound if !root.exists() => Ok(Vec::new()),
+        _ => Err(format!("Cannot read {}: {error}", root.display())),
     });
     Listing { root, sessions }
 }
@@ -366,8 +369,12 @@ mod tests {
         assert_eq!(listed.iter().map(name).collect::<Vec<_>>(), ["second", "first"]);
         assert!(listed.iter().all(|session| is_readable(session) && !session.live && session.bytes > 0));
         std::fs::remove_dir_all(dir.path()).unwrap();
-        let gone = list(dir.path().to_path_buf()).sessions.err().unwrap();
-        assert_eq!(gone, format!("The directory {} does not exist.", dir.path().display()));
+        let gone = list(dir.path().to_path_buf()).sessions;
+        assert_eq!(
+            gone.map(|sessions| sessions.len()),
+            Ok(0),
+            "no reason to worry before the first recording"
+        );
     }
 
     #[test]

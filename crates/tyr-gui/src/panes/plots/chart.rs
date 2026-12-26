@@ -13,20 +13,13 @@ use crate::index::{Index, Samples};
 use crate::numfmt::number;
 use crate::panes::{STALE, Session};
 use crate::sites::{self, SiteFilter};
-use crate::timefmt;
 use crate::widgets::{self, icons};
+use crate::{theme, timefmt};
 
 /// Colours of the lines, for the dark theme. Blue and yellow are missing: they stand for the
 /// teams. The order keeps neighbours apart for colour-blind eyes too. There are no more
 /// colours that can be told apart, so the lines after the sixth are dashed.
-const COLORS: [Color32; 6] = [
-    Color32::from_rgb(0x00, 0xa8, 0x88),
-    Color32::from_rgb(0xe7, 0x66, 0x24),
-    Color32::from_rgb(0x98, 0x87, 0xef),
-    Color32::from_rgb(0x0a, 0xac, 0x23),
-    Color32::from_rgb(0xe2, 0x4d, 0x8b),
-    Color32::from_rgb(0xeb, 0x62, 0x63),
-];
+const COLORS: [Color32; 6] = theme::SERIES;
 
 pub(super) const LEGEND_WIDTH: f32 = 200.0;
 const ROW: f32 = 16.0;
@@ -151,6 +144,7 @@ fn chart(ui: &mut Ui, frame: &Frame<'_>, plot: &mut Plot, last: bool, outcome: &
         .set_margin_fraction(Vec2::ZERO)
         .y_axis_min_width(AXIS_WIDTH)
         .grid_spacing(20.0..=160.0)
+        .grid_color(theme::GRID)
         .x_grid_spacer(egui_plot::uniform_grid_spacer(|input| window::time_grid(input.base_step_size)))
         .y_grid_spacer(egui_plot::uniform_grid_spacer(|input| window::value_grid(input.base_step_size)))
         .x_axis_formatter(move |mark, _| timefmt::session(start + Duration::from_secs_f64(mark.value), start))

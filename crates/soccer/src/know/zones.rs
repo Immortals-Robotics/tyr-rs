@@ -147,7 +147,7 @@ fn show(zone: &Zone) {
         (zone.score_defence, Color::BLUE)
     };
     if score > 0.0 {
-        draw::rectangle(zone.rect.min, zone.rect.max, Style::filled(color.with_alpha(score / 2.0)));
+        draw::rectangle(zone.rect.min, zone.rect.max, Style::filled(color.with_alpha(score / 5.0)));
     }
 }
 

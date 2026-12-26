@@ -15,8 +15,8 @@ use super::field::world::{self, World, age};
 use super::{Cx, Robot, Session, Stack};
 use crate::ops::{self, Feedback, Owner, RobotOps, TeamOps};
 use crate::widgets::table::{self, Column, Row, Spec, TableState};
-use crate::widgets::team_color;
-use crate::{settings, timefmt};
+use crate::widgets::{team_color, tinted};
+use crate::{settings, theme, timefmt};
 
 mod controls;
 pub use controls::IGNORES_HALT;
@@ -24,8 +24,8 @@ pub mod orders;
 
 use orders::Hands;
 
-const HAND: Color32 = Color32::from_rgb(0xe8, 0x79, 0xf9);
-const BENCH: Color32 = Color32::from_rgb(0xfb, 0x92, 0x3c);
+const HAND: Color32 = theme::HAND;
+const BENCH: Color32 = theme::BENCH;
 
 /// Volts below which a battery is low. The newer robots report about 25 V when it is full;
 /// this is 3.65 V for each of six cells. Other batteries need another number, so it can be
@@ -200,39 +200,6 @@ fn listed(ops: &TeamOps, world: Option<&World>, team: TeamColor, stack: &Stack<'
 /// The team, and what holds for all of it.
 fn heading(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     ui.horizontal(|ui| {
-        for team in [TeamColor::Blue, TeamColor::Yellow] {
-            let shown = state.team == team;
-            let text = RichText::new(team.to_string()).color(team_color(team)).strong();
-            if ui.selectable_label(shown, text).clicked() && !shown {
-                state.team = team;
-                // The controls are those of a robot in the table.
-                *cx.selected = None;
-            }
-        }
-        ui.separator();
-        let ops = &cx.ops[state.team.index()];
-        match ops.run {
-            Some(true) => ui.label("AI on"),
-            Some(false) => ui.colored_label(ui.visuals().warn_fg_color, "AI off"),
-            None => ui.weak("AI not recorded"),
-        };
-        if let Some(stop) = &ops.stop {
-            let start = cx.session.map(|session| session.zero);
-            let since = stop.time.zip(start).map(|(time, start)| timefmt::session(time, start));
-            let since = since.map_or(String::new(), |since| format!(" since {since}"));
-            ui.colored_label(ui.visuals().error_fg_color, format!("EMERGENCY STOP{since}")).on_hover_text(
-                match stop.reason.as_str() {
-                    "Operator" => "A person pressed it",
-                    "Panics" => "The AI crashed again and again",
-                    other => other,
-                },
-            );
-        }
-        let silent = ops.commanded.map(|time| age(time, cx.transport.cursor));
-        if let Some(silent) = silent.filter(|silent| Freshness::of(*silent) != Freshness::Fresh) {
-            let text = format!("no commands for {}", timefmt::span(silent));
-            ui.colored_label(ui.visuals().warn_fg_color, text);
-        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let low = egui::DragValue::new(&mut state.low_battery).range(LOW_BATTERY).speed(0.05);
             ui.add(low.fixed_decimals(1).suffix(" V")).on_hover_text("A battery below this is shown in red");
@@ -250,6 +217,43 @@ fn heading(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
             list.response.on_hover_text(
                 "Choose a robot that is not in the table, to put it on the bench without vision",
             );
+            ui.separator();
+            // Cut to what is left, or it would lie under the controls on the right.
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                for team in [TeamColor::Blue, TeamColor::Yellow] {
+                    let shown = state.team == team;
+                    let button = tinted(shown, &team.to_string(), team_color(team));
+                    if ui.add(button).clicked() && !shown {
+                        state.team = team;
+                        // The controls are those of a robot in the table.
+                        *cx.selected = None;
+                    }
+                }
+                ui.separator();
+                let ops = &cx.ops[state.team.index()];
+                match ops.run {
+                    Some(true) => ui.label("AI on"),
+                    Some(false) => ui.colored_label(ui.visuals().warn_fg_color, "AI off"),
+                    None => ui.weak("AI not recorded"),
+                };
+                if let Some(stop) = &ops.stop {
+                    let start = cx.session.map(|session| session.zero);
+                    let since = stop.time.zip(start).map(|(time, start)| timefmt::session(time, start));
+                    let since = since.map_or(String::new(), |since| format!(" since {since}"));
+                    ui.colored_label(ui.visuals().error_fg_color, format!("EMERGENCY STOP{since}"))
+                        .on_hover_text(match stop.reason.as_str() {
+                            "Operator" => "A person pressed it",
+                            "Panics" => "The AI crashed again and again",
+                            other => other,
+                        });
+                }
+                let silent = ops.commanded.map(|time| age(time, cx.transport.cursor));
+                if let Some(silent) = silent.filter(|silent| Freshness::of(*silent) != Freshness::Fresh) {
+                    let text = format!("no commands for {}", timefmt::span(silent));
+                    ui.colored_label(ui.visuals().warn_fg_color, text);
+                }
+            });
         });
     });
 }
@@ -294,7 +298,7 @@ fn robot_table(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, robots: &[RobotI
         table::show(ui, spec, &mut state.table, |row, index| {
             let id = robots[index];
             if *chosen == Some((team, id)) {
-                row.mark(Color32::from_rgba_unmultiplied(0x60, 0xa5, 0xfa, 50));
+                row.mark(theme::INFO.gamma_multiply(0.2));
             }
             if there & 1 << id.index() == 0 {
                 let font = egui::TextStyle::Body.resolve(&row.response.ctx.global_style());
