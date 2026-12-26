@@ -157,7 +157,8 @@ section "Open questions" at the end lists what looks doubtful in C# and was kept
 - What C# does: closes the opponent half only in their kickoff. C++ closed it in ours too.
 - What Rust does: in any kickoff every robot gets `avoid_opp_half` and a target at least 50 mm
   behind the line, the kicker until the whistle only. The others stay out of the centre circle
-  too, which the rules ask for and C# does not.
+  too, which the rules ask for and C# does not. The circle is taken to be round the ball, so
+  with the ball put down 0.4 m off the middle a robot can stand a few centimetres inside it.
 - Test: `soccer/tests/game.rs::at_a_kickoff_everyone_stays_in_our_half`
 - Parity: our kickoff only.
 
@@ -1081,7 +1082,7 @@ In the order of the layers: the frame, knowledge, skills, tactics.
   160 kickoffs after a change of ends. In part that was navigation's (see `nav.md`, "Robots
   touched the ball on their way out of its keep-out").
 - What Rust does: goes round the ball with the slow profile, and every other robot stays
-  230 mm away from the ball until it is in play. None of the 200 free kicks has such a touch
+  230 mm away from the ball until it is in play, at a kickoff 500 mm. None of the 200 free kicks has such a touch
   any more. At our ball placement the robots that do not place the ball stay away from
   it too, and from its way to the target.
 - Test: `soccer::tactics::circle_ball::tests::the_robot_goes_round_no_faster_than_it_can_hold_the_circle`,

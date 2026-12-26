@@ -384,12 +384,12 @@ fn play(
 
 /// At our restart or ball placement navigation lets every robot near the ball, as one or two
 /// have to play it. The others go round it, and round those that play it. At a kickoff only the
-/// kicker may be in the centre circle.
+/// kicker may be in the centre circle, which has the ball in its middle.
 fn leave_room_at_the_ball(ctx: &Ctx<'_>, drive: &mut nav::Move) {
     /// From the ball to the hull of another robot, mm: the kicker's circle and its own hull.
     const ROOM: f32 = 230.0;
     let radius = match ctx.game {
-        Game::Kickoff { ours: true, .. } => ctx.field.center_circle_radius,
+        Game::Kickoff { ours: true, .. } => ctx.field.center_circle_radius.max(ROOM),
         Game::FreeKick { ours: true } => ROOM,
         Game::Placement { ours: true, .. } => {
             drive.avoid_placement_line = true;
