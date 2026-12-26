@@ -14,11 +14,8 @@ use super::{BENCH, HAND, State};
 use crate::gamepad;
 use crate::ops;
 use crate::panes::{Action, Cx, Pane, PointOf, Robot, Want};
-use crate::widgets::{team_color, tinted};
+use crate::widgets::{self, team_color, tinted};
 
-/// Points of an order, mm per axis. A field of division A with its surroundings is well
-/// inside.
-const POINT: std::ops::RangeInclusive<f32> = -10_000.0..=10_000.0;
 /// What the bench can drive with, mm/s per axis.
 const SPEED: f32 = 3000.0;
 /// How far ahead of its heading a robot on the bench can be told to face, degrees.
@@ -64,12 +61,13 @@ fn row(ui: &mut Ui, robot: Robot, name: &str, add: impl FnOnce(&mut Ui)) {
 
 /// Takes the point that was clicked on the field into the order being edited.
 fn answer(cx: &mut Cx<'_>, state: &mut State, robot: Robot) {
-    let Some((want, point)) = cx.pick.got.take() else { return };
-    if want.robot != robot {
+    let got = cx.pick.got.take_if(|(want, _)| matches!(want, Want::Order(..)));
+    let Some((Want::Order(asked, what), point)) = got else { return };
+    if asked != robot {
         return;
     }
     let draft = &mut state.hands.of(robot).draft;
-    match want.what {
+    match what {
         PointOf::Target => draft.target = Some(point),
         PointOf::Facing => draft.facing_point = Some(point),
         PointOf::Aim => draft.aim = Some(point),
@@ -214,7 +212,7 @@ fn order_editor(
         state.hands.send(cx.stack.held, robot);
     }
     if let Some(what) = want {
-        let want = Want { robot, what };
+        let want = Want::Order(robot, what);
         // The same button takes the question back.
         cx.pick.want = if cx.pick.want == Some(want) { None } else { Some(want) };
         cx.actions.push(Action::Focus(Pane::Field));
@@ -244,20 +242,18 @@ fn facing(ui: &mut Ui, cx: &Cx<'_>, draft: &mut Draft, robot: Robot, want: &mut 
 }
 
 fn point_edit(ui: &mut Ui, point: &mut Option<Vec2>) {
-    let Some(point) = point else {
-        if ui.button("set").on_hover_text("Start from the centre of the field").clicked() {
-            *point = Some(Vec2::ZERO);
+    match point {
+        Some(point) => widgets::point_edit(ui, point),
+        None => {
+            if ui.button("set").on_hover_text("Start from the centre of the field").clicked() {
+                *point = Some(Vec2::ZERO);
+            }
         }
-        return;
-    };
-    for (name, number) in [("x ", &mut point.x), ("y ", &mut point.y)] {
-        let edit = DragValue::new(number).range(POINT).speed(5.0).max_decimals(0);
-        ui.add(edit.prefix(name).suffix(" mm"));
     }
 }
 
 fn pick_button(ui: &mut Ui, cx: &Cx<'_>, robot: Robot, what: PointOf, want: &mut Option<PointOf>) {
-    let waits = cx.pick.want == Some(Want { robot, what });
+    let waits = cx.pick.want == Some(Want::Order(robot, what));
     let text = if waits { "Click on the field..." } else { "Pick on the field" };
     if ui.add(Button::new(text).selected(waits)).clicked() {
         *want = Some(what);

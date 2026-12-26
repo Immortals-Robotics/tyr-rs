@@ -319,12 +319,12 @@ fn default_main() -> Tree<Pane> {
     let (field, plots) = (pane(Pane::Field), pane(Pane::Plots));
     let (logs, inspector) = (pane(Pane::Logs), pane(Pane::Inspector));
     let (sessions, filter, config) = (pane(Pane::Sessions), pane(Pane::Filter), pane(Pane::Config));
-    let (robots, plays) = (pane(Pane::Robots), pane(Pane::Plays));
+    let (robots, plays, simulator) = (pane(Pane::Robots), pane(Pane::Plays), pane(Pane::Simulator));
     // Both need room, and nobody draws a play during a game.
     let field = tiles.insert_tab_tile(vec![field, plays]);
     let below = tiles.insert_tab_tile(vec![logs, plots]);
     let left = linear(&mut tiles, LinearDir::Vertical, &[(field, 0.7), (below, 0.3)]);
-    let upper = tiles.insert_tab_tile(vec![robots, sessions]);
+    let upper = tiles.insert_tab_tile(vec![robots, sessions, simulator]);
     let lower = tiles.insert_tab_tile(vec![config, filter, inspector]);
     let right = linear(&mut tiles, LinearDir::Vertical, &[(upper, 0.5), (lower, 0.5)]);
     let root = linear(&mut tiles, LinearDir::Horizontal, &[(left, 0.62), (right, 0.38)]);

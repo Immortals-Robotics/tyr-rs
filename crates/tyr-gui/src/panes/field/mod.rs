@@ -11,6 +11,7 @@ use base::field::FieldGeometry;
 use base::{Angle, TeamColor, Timestamp, Vec2};
 use eframe::{egui_glow, glow};
 use egui::{Color32, FontId, Key, Modifiers, PointerButton, Pos2, Rect, RichText, Sense, Stroke, Ui};
+use io::sim_control::{Ball, Order};
 use record::item::SiteKind;
 use record::reader::Body;
 use toml_edit::{Array, Table, value};
@@ -539,6 +540,10 @@ fn menu(ui: &mut Ui, session: &Session<'_>, cx: &mut Cx<'_>, state: &mut State) 
         }
         ui.separator();
     }
+    if cx.simulator.view.answers {
+        simulate(ui, cx, on_field(state, point));
+        ui.separator();
+    }
     let hidden = draw_sites(session).any(|site| !cx.sites.is_visible(site));
     if ui.add_enabled(hidden, egui::Button::new("Show all drawings")).clicked() {
         for site in draw_sites(session) {
@@ -549,6 +554,19 @@ fn menu(ui: &mut Ui, session: &Session<'_>, cx: &mut Cx<'_>, state: &mut State) 
         ui.label("Smallest text");
         ui.add(egui::DragValue::new(&mut state.min_text).range(TEXT_SIZES).speed(0.1).suffix(" pt"));
     });
+}
+
+/// What a simulator can put at `point`.
+fn simulate(ui: &mut Ui, cx: &Cx<'_>, point: Vec2) {
+    ui.weak("In the simulator");
+    if ui.button("Put the ball here").clicked() {
+        cx.simulator.send(Order::Ball(Ball { position: point, ..Ball::default() }));
+    }
+    if let Some((team, id)) = *cx.selected
+        && ui.button(format!("Put {team} {id} here")).clicked()
+    {
+        cx.simulator.send(Order::Robot { team, id, position: point, facing: None });
+    }
 }
 
 fn draw_sites<'a>(session: &Session<'a>) -> impl Iterator<Item = u32> + use<'a> {

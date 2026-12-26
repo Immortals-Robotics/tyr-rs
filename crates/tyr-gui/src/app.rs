@@ -23,12 +23,12 @@ use crate::gamepad::Gamepad;
 use crate::layout::{self, Layout, Place, Window};
 use crate::link::{HeldByHand, Hold, Link, View};
 use crate::ops;
-use crate::panes::{self, Action, Cx, Pane, Panes, Pick, Robot, STALE, Session, Stack, Want};
+use crate::panes::{self, Action, Cx, Pane, Panes, Pick, Robot, STALE, Session, Simulator, Stack, Want};
 use crate::sites::{SiteFilter, Switched};
 use crate::source::Source;
 use crate::transport::{Mode, Transport};
 use crate::widgets::icons;
-use crate::{replay, settings, theme, timefmt, timeline};
+use crate::{replay, settings, simulator, theme, timefmt, timeline};
 
 pub struct App {
     source: Option<Source>,
@@ -58,6 +58,7 @@ pub struct App {
     /// `None` when its thread could not be started.
     link: Option<Link>,
     gamepad: Gamepad,
+    simulator: Option<simulator::Link>,
     mine: Mine,
     /// The robot that is chosen, in the field or in the robots pane.
     selected: Option<Robot>,
@@ -150,6 +151,7 @@ impl App {
                 sessions: panes::sessions::load(&table(Pane::Sessions.key())),
                 robots: panes::robots::load(&table(Pane::Robots.key())),
                 plays: panes::plays::load(&table(Pane::Plays.key())),
+                simulator: panes::simulator::load(&table(Pane::Simulator.key())),
             },
             timeline: timeline::State::default(),
             actions: Vec::new(),
@@ -161,6 +163,7 @@ impl App {
             port,
             link: None,
             gamepad: Gamepad::start(&cc.egui_ctx),
+            simulator: None,
             mine: Mine::default(),
             selected: None,
             pick: Pick::default(),
@@ -179,6 +182,11 @@ impl App {
             app.layout.gather();
         }
         app.connect(port, &cc.egui_ctx);
+        let ctx = cc.egui_ctx.clone();
+        match simulator::Link::start(move || ctx.request_repaint()) {
+            Ok(link) => app.simulator = Some(link),
+            Err(error) => app.problem = Some(format!("Cannot look for a simulator: {error}")),
+        }
         app.transport.speed = settings::get_f32(&app_table, "speed").unwrap_or(1.0).clamp(0.1, 10.0);
         match start {
             Start::Nothing => {}
@@ -255,6 +263,9 @@ impl App {
 
     /// Takes in what the link has learnt since the last frame.
     fn poll_stack(&mut self, ctx: &egui::Context) -> View {
+        if let Some(simulator) = &self.simulator {
+            self.notices.add(simulator.take_refusals());
+        }
         let Some(link) = &self.link else { return View::default() };
         let view = link.view();
         self.notices.add(link.take_refusals());
@@ -466,6 +477,10 @@ impl eframe::App for App {
             let mut cx = Cx {
                 session,
                 stack,
+                simulator: Simulator {
+                    link: self.simulator.as_ref(),
+                    view: self.simulator.as_ref().map(simulator::Link::view).unwrap_or_default(),
+                },
                 transport: &mut self.transport,
                 ops,
                 config: &self.config,
@@ -546,6 +561,7 @@ impl eframe::App for App {
             self.dock = dock.finish(&ctx, &mut self.layout);
             // Also in a frame in which the pane is not drawn, and before the orders go out.
             panes::robots::settle(&mut cx, &mut self.panes.robots);
+            panes::simulator::settle(&ctx, &mut cx, &mut self.panes.simulator);
             self.busy = controls::busy(&ctx);
         }
 
@@ -587,6 +603,7 @@ impl eframe::App for App {
         put(&mut doc, Pane::Sessions.key(), |table| panes::sessions::save(&panes.sessions, table));
         put(&mut doc, Pane::Robots.key(), |table| panes::robots::save(&panes.robots, table));
         put(&mut doc, Pane::Plays.key(), |table| panes::plays::save(&panes.plays, table));
+        put(&mut doc, Pane::Simulator.key(), |table| panes::simulator::save(&panes.simulator, table));
         storage.set_string(settings::KEY, doc.to_string());
     }
 
@@ -1250,8 +1267,8 @@ mod tests {
     #[test]
     fn a_question_for_a_point_is_taken_back_when_nobody_answers_it() {
         let robot = (TeamColor::Blue, THREE);
-        let target = Want { robot, what: panes::PointOf::Target };
-        let aim = Want { robot, what: panes::PointOf::Aim };
+        let target = Want::Order(robot, panes::PointOf::Target);
+        let aim = Want::Order(robot, panes::PointOf::Aim);
         let (mut want, mut asked, start) = (Some(target), None, Instant::now());
         assert_eq!(expire_pick(&mut want, &mut asked, start), Some(PICK_TIME));
         let later = start + PICK_TIME - Wall::from_secs(1);
@@ -1276,7 +1293,7 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         };
-        let want = Want { robot: (TeamColor::Blue, THREE), what: panes::PointOf::Target };
+        let want = Want::Order((TeamColor::Blue, THREE), panes::PointOf::Target);
         let mut pick = Pick { want: Some(want), got: None };
         let mut stops = Vec::new();
         for _ in 0..2 {

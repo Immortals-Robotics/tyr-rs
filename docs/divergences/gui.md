@@ -334,6 +334,25 @@ tool, config edits and call-site switches.
   the one the connected stack records and the cursor follows it. Otherwise it is greyed out
   and says why. The stop, the teams' AI switches and Give all back work whatever is shown.
 
+### The simulator's pane runs our own simulator, and works any
+
+- Kind: design
+- What C# does: `SimulatorView.cs` manages grSim: it looks for its binary, starts it, writes its
+  settings and ends it when the window closes. Pause has no way back but a number, and the speed it
+  shows is the one that was asked for.
+- What Rust does: the pane starts the workspace's `sim`, the program beside its own, and shows what
+  it prints. Vision goes to where the running stack listens, so one press gives a stack its robots.
+  The names of its presets are read from `sim presets`, so that no second list can be out of date.
+  grSim and others are not started. But whatever answers the league's protocol at the stack's
+  `shell.network.simulator.control` can be paused, slowed and told where the ball and the robots
+  are, also when it was started elsewhere.
+- Only a program that this window started is ended by it. One that is found is left alone.
+- The speed on the screen is one that the simulator has taken. The protocol cannot ask for it, so of a
+  simulator that was found it says that it does not know.
+- Ball and robots are put with one click on the field, from the pane or from the field's own menu,
+  or with numbers. These controls need no recording and no stack: they are about the simulator, and
+  a real robot never hears of them.
+
 ## Known limits
 
 - The controls need a stack that records: without a recording the screen cannot show what
@@ -372,7 +391,12 @@ tool, config edits and call-site switches.
   button: try it before counting on it. The help and the button's hint say so.
 - On Windows and macOS only changes are reported. A stick that is pushed already when the
   gamepad is connected counts as let go until it moves.
-- The game controller and the simulator are not started from the GUI.
+- The game controller is not started from the GUI.
+- A simulator that the GUI started goes on when the GUI is ended by a signal. The next window
+  finds it and cannot end it.
+- The replies of the simulation protocol do not say which command they are for. One that comes
+  more than 0.3 s late is thrown away, and the notice then says that nobody answered although the
+  ball was moved.
 - Not tried with a real gamepad: the tests and a look on screen used a made-up one, on Linux.
 - Not tried with real robots, a radio, real vision or a real referee, nor on Windows or
   macOS, nor with two windows on one stack (a second client was a test program).

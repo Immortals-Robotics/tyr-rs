@@ -78,7 +78,8 @@ recording, recorded time) and the in-process simulator (virtual time).
 
 `tyr-gui` never links a module crate or `tyr`; `io` is for `io::control`, its socket to the
 stack. To try a play it starts `tyr try`, and to replay from the cursor `tyr replay`, the
-program beside its own (`tyr_gui::tyr`). It is not part of the deterministic stack, so it uses
+program beside its own (`tyr_gui::tyr`). The Simulator pane runs `sim` the same way
+(`tyr_gui::service`) and speaks to it over `io::sim_control`. It is not part of the deterministic stack, so it uses
 std maths, threads and clocks freely, and the no-allocation rule does not apply to it. Shared
 widgets are plain functions in `tyr_gui::widgets`; a pane is a `State` struct and `ui`, `save`
 and `load` functions.

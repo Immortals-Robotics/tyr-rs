@@ -60,20 +60,20 @@ impl<T> Drop for Task<T> {
     }
 }
 
-/// The stack's program, which is installed beside this one.
-fn program() -> Result<PathBuf, String> {
-    let name = format!("tyr{}", std::env::consts::EXE_SUFFIX);
+/// One of our other programs, which are installed beside this one. `package` is what builds it.
+pub fn program(name: &str, package: &str) -> Result<PathBuf, String> {
+    let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let here = std::env::current_exe().map_err(|error| format!("Cannot find {name}: {error}"))?;
     let program = here.with_file_name(&name);
     if !program.is_file() {
         let dir = here.parent().unwrap_or(&here).display();
-        return Err(format!("There is no {name} in {dir}. `cargo build -p tyr` makes it."));
+        return Err(format!("There is no {name} in {dir}. `cargo build -p {package}` makes it."));
     }
     Ok(program)
 }
 
 /// The process, which must not outlive whoever waits for it.
-struct Process(Child);
+pub struct Process(pub Child);
 
 impl Drop for Process {
     fn drop(&mut self) {
@@ -86,7 +86,7 @@ impl Drop for Process {
 /// Runs the program with what `arguments` adds, until it ends or `stop` is set. Returns what it
 /// said, also as part of the error when it failed.
 pub fn run(dir: &Path, stop: &AtomicBool, arguments: impl FnOnce(&mut Command)) -> Result<String, String> {
-    let program = program()?;
+    let program = program("tyr", "tyr")?;
     let cannot = |error: io::Error| format!("Cannot write a log in {}: {error}", dir.display());
     let log = dir.join("log.txt");
     std::fs::create_dir_all(dir).map_err(cannot)?;
