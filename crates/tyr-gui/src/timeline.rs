@@ -11,7 +11,7 @@ use std::path::Path;
 use base::{Duration, TeamColor, Timestamp};
 use egui::{
     Align2, Button, Color32, ComboBox, CursorIcon, FontId, Painter, PointerButton, Pos2, Rect, RectAlign,
-    Response, RichText, Role, Sense, Shape, Stroke, StrokeKind, Tooltip, Ui, WidgetInfo, pos2, vec2,
+    RichText, Role, Sense, Shape, Stroke, StrokeKind, Tooltip, Ui, WidgetInfo, pos2, vec2,
 };
 use record::item::Level;
 
@@ -19,8 +19,8 @@ use crate::app::step_stream;
 use crate::index::{Index, MarkerKind, TickStream, log_text};
 use crate::panes::{Cx, STALE, Session};
 use crate::transport::{Mode, SPEEDS, Transport};
-use crate::widgets::{centred_note, level_color, team_color};
-use crate::{replay, timefmt};
+use crate::widgets::{centred_note, icons, level_color, team_color};
+use crate::{replay, theme, timefmt};
 
 /// Heights of the two rows. The panel keeps them without a session too.
 const CONTROLS: f32 = 28.0;
@@ -41,9 +41,6 @@ const LABEL_SPACING: f32 = 84.0;
 const REACH: f32 = 4.0;
 /// Alerts sorted into warnings and errors per frame while catching up with a long session.
 const ALERTS_PER_FRAME: usize = 100_000;
-
-const CONFIG_COLOR: Color32 = Color32::from_rgb(0xc0, 0x84, 0xfc);
-const MODULE_COLOR: Color32 = Color32::from_rgb(0x64, 0x74, 0x8b);
 
 /// Nothing here outlives the open session and its replays, so nothing is saved.
 #[derive(Default)]
@@ -145,37 +142,31 @@ fn follow_time(state: &mut State, transport: &Transport, range: (Timestamp, Time
 // ---------------------------------------------------------------------------------------------
 // The controls
 
-#[derive(Clone, Copy, PartialEq)]
-enum Icon {
-    StepBack,
-    Play,
-    Pause,
-    StepForward,
-}
-
 fn controls(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, session: &Session<'_>, is_replay: bool) {
     let range = session.range;
     let stream = step_stream(session, *cx.step_by);
     let starts = stream.map_or(&[][..], |stream| &stream.starts);
     let stepped = stream.map_or("module", |stream| &stream.name);
 
-    if icon_button(ui, Icon::StepBack, &format!("One {stepped} tick back (left arrow)")).clicked() {
+    if icons::button(ui, icons::STEP_BACK, &format!("One {stepped} tick back (left arrow)")).clicked() {
         cx.transport.step(starts, false);
     }
     let (icon, hint) = match cx.transport.mode {
-        Mode::Paused => (Icon::Play, "Play (space)"),
-        Mode::Follow | Mode::Playing => (Icon::Pause, "Pause (space)"),
+        Mode::Paused => (icons::PLAY, "Play (space)"),
+        Mode::Follow | Mode::Playing => (icons::PAUSE, "Pause (space)"),
     };
-    if icon_button(ui, icon, hint).clicked() {
+    if icons::button(ui, icon, hint).clicked() {
         cx.transport.toggle(range);
     }
-    if icon_button(ui, Icon::StepForward, &format!("One {stepped} tick forwards (right arrow)")).clicked() {
+    if icons::button(ui, icons::STEP_FORWARD, &format!("One {stepped} tick forwards (right arrow)")).clicked()
+    {
         cx.transport.step(starts, true);
     }
     step_by(ui, cx, session, stream, stepped);
     ui.separator();
 
-    let live = Button::selectable(cx.transport.mode == Mode::Follow, "Live").frame_when_inactive(true);
+    let live = Button::selectable(cx.transport.mode == Mode::Follow, icons::with(icons::LIVE, "Live"))
+        .frame_when_inactive(true);
     let live = ui
         .add_enabled(session.is_live(), live)
         .on_hover_text("Follow the newest data (L)")
@@ -248,36 +239,6 @@ fn step_by(ui: &mut Ui, cx: &mut Cx<'_>, session: &Session<'_>, stream: Option<&
         })
         .response;
     response.on_hover_text("The module whose ticks the step buttons and the arrow keys go by");
-}
-
-fn icon_button(ui: &mut Ui, icon: Icon, hint: &str) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(28.0, 22.0), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), hint));
-    let visuals = ui.style().interact(&response);
-    let painter = ui.painter();
-    painter.rect(rect, visuals.corner_radius, visuals.weak_bg_fill, visuals.bg_stroke, StrokeKind::Inside);
-    let (center, color) = (rect.center(), visuals.fg_stroke.color);
-    let bar = |x: f32, width: f32| {
-        painter.rect_filled(Rect::from_center_size(center + vec2(x, 0.0), vec2(width, 11.0)), 0.0, color);
-    };
-    let triangle = |x: f32, half_width: f32| {
-        let points = [vec2(-half_width, -6.0), vec2(half_width, 0.0), vec2(-half_width, 6.0)];
-        let points = points.map(|point| center + point + vec2(x, 0.0));
-        painter.add(Shape::convex_polygon(points.to_vec(), color, Stroke::NONE));
-    };
-    match icon {
-        Icon::Play => triangle(1.0, 5.0),
-        Icon::Pause => [-3.0, 3.0].into_iter().for_each(|x| bar(x, 3.0)),
-        Icon::StepForward => {
-            bar(-5.0, 2.0);
-            triangle(2.0, 4.0);
-        }
-        Icon::StepBack => {
-            bar(5.0, 2.0);
-            triangle(-2.0, -4.0);
-        }
-    }
-    response.on_hover_text(hint)
 }
 
 /// The fastest the shuttle moves, in session seconds per second.
@@ -822,11 +783,11 @@ fn state_color(label: &str) -> (Color32, Option<TeamColor>) {
         _ => None,
     };
     let color = match label {
-        "Unknown" => Color32::from_rgb(0x37, 0x3b, 0x42),
-        "Halt" | "Lost" => Color32::from_rgb(0x7f, 0x1d, 0x1d),
-        "Stop" => Color32::from_rgb(0x7c, 0x45, 0x0c),
-        "Running" => Color32::from_rgb(0x16, 0x5a, 0x35),
-        _ => Color32::from_rgb(0x3f, 0x4a, 0x5c),
+        "Unknown" => theme::STATE_UNKNOWN,
+        "Halt" | "Lost" => theme::STATE_HALT,
+        "Stop" => theme::STATE_STOP,
+        "Running" => theme::STATE_RUNNING,
+        _ => theme::STATE_OTHER,
     };
     (color, team)
 }
@@ -883,7 +844,7 @@ fn paint_markers(painter: &Painter, view: View, rows: &Rows, index: &Index, know
         last_x = x;
         let (center, r) = (pos2(x, rows.config.center().y), 4.0);
         let points = [vec2(0.0, -r), vec2(r, 0.0), vec2(0.0, r), vec2(-r, 0.0)].map(|corner| center + corner);
-        painter.add(Shape::convex_polygon(points.to_vec(), CONFIG_COLOR, Stroke::NONE));
+        painter.add(Shape::convex_polygon(points.to_vec(), theme::CONFIG, Stroke::NONE));
     }
 }
 
@@ -910,7 +871,7 @@ fn paint_lanes(painter: &Painter, view: View, rows: &Rows, columns: &Columns, in
     let count = columns.key.columns;
     for (lane, (stream, cells)) in index.streams.iter().zip(&columns.lanes).enumerate() {
         let rect = rows.lane(lane, index.streams.len());
-        let color = stream.team.map_or(MODULE_COLOR, |team| team_color(team).gamma_multiply(0.75));
+        let color = stream.team.map_or(theme::MODULE, |team| team_color(team).gamma_multiply(0.75));
         let from = stream.starts.partition_point(|start| *start < view.from);
         let ticks = stream.starts[from..].partition_point(|start| *start <= view.to);
         // Far enough in, each tick is a mark of its own.

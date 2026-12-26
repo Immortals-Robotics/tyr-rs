@@ -29,6 +29,7 @@ use super::field::grab::{Did, Grab};
 use super::{Action, Cx, Pane};
 use crate::settings;
 use crate::tyr::Scratch;
+use crate::widgets::icons;
 use bar::{Playback, Show};
 use canvas::{Look, View};
 use edit::Part;
@@ -366,19 +367,21 @@ fn toolbar(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
             {
                 save_file(state);
             }
-            let undo = ui.add_enabled(state.history.can_undo(), Button::new("Undo"));
+            let undo =
+                ui.add_enabled(state.history.can_undo(), Button::new(icons::with(icons::UNDO, "Undo")));
             if undo.on_hover_text("Ctrl+Z").clicked() {
                 state.history.undo();
             }
-            let redo = ui.add_enabled(state.history.can_redo(), Button::new("Redo"));
+            let redo =
+                ui.add_enabled(state.history.can_redo(), Button::new(icons::with(icons::REDO, "Redo")));
             if redo.on_hover_text("Ctrl+Shift+Z").clicked() {
                 state.history.redo();
             }
             ui.separator();
-            ui.toggle_value(&mut state.mirrored, "Other side").on_hover_text(
+            ui.toggle_value(&mut state.mirrored, icons::with(icons::FLIP, "Other side")).on_hover_text(
                 "Show the play for a free kick on the other side of the field, where it is played mirrored",
             );
-            if ui.button("Fit").on_hover_text("F").clicked() {
+            if icons::button(ui, icons::FIT, "Show the whole field (F)").clicked() {
                 state.fitted = true;
             }
             if unsaved {

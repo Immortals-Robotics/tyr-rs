@@ -39,6 +39,7 @@ pub mod sites;
 pub mod source;
 #[cfg(test)]
 mod testing;
+pub mod theme;
 pub mod timefmt;
 pub mod timeline;
 pub mod transport;

@@ -17,8 +17,8 @@ use toml_edit::{Array, Table, value};
 
 use super::robots::orders;
 use super::{Action, Cx, Robot, Session};
-use crate::widgets::copy_item;
-use crate::{ops, settings, sites, timefmt};
+use crate::widgets::{copy_item, icons};
+use crate::{ops, settings, sites, theme, timefmt};
 
 pub mod camera;
 pub mod grab;
@@ -38,8 +38,8 @@ const SLACK: f32 = 6.0;
 const ZOOM_PER_POINT: f32 = 0.0025;
 /// Texts do not grow beyond this many points: their glyphs are kept in a texture.
 const MAX_TEXT: f32 = 160.0;
-const DEFAULT_MIN_TEXT: f32 = 11.0;
-const PANEL: Color32 = Color32::from_rgba_premultiplied(10, 14, 12, 200);
+const DEFAULT_MIN_TEXT: f32 = 10.0;
+const MIN_ID: f32 = 7.0;
 
 pub struct State {
     camera: Camera,
@@ -155,7 +155,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     let pass = renderer.pass();
     let camera = state.camera;
     let callback = egui_glow::CallbackFn::new(move |info, painter| pass.draw(painter.gl(), &camera, &info));
-    painter.rect_filled(view, 0.0, Color32::from_rgb(0x0d, 0x12, 0x10));
+    painter.rect_filled(view, 0.0, theme::PANE);
     painter.add(egui::PaintCallback { rect: view, callback: std::sync::Arc::new(callback) });
     paint_texts(&painter, view, state);
     if let Some(region) = region {
@@ -440,23 +440,27 @@ fn paint_texts(painter: &egui::Painter, view: Rect, state: &State) {
         let Shape::Text { at, size, align, text } = prim.shape else { continue };
         let text = state.scene.text(text);
         // Whole points, so that zooming does not fill the font texture with every size.
-        let size = (size * camera.scale).round().clamp(state.min_text, MAX_TEXT);
+        let drawn = matches!(prim.origin, Origin::Drawing { .. } | Origin::Ball | Origin::Held);
+        // The id has to leave something of its robot to see.
+        let smallest = if drawn { state.min_text } else { MIN_ID };
+        let size = (size * camera.scale).round().clamp(smallest, MAX_TEXT);
         let pos = camera.to_screen(view, at);
         if !view.expand(size * text.len() as f32).contains(pos) {
             continue;
         }
         let ink = prim.style.fill;
         let color = Color32::from_rgba_unmultiplied(ink.r, ink.g, ink.b, ink.a);
-        let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(size), color);
+        let font = if drawn { FontId::proportional(size) } else { theme::semibold(size) };
+        let galley = painter.layout_no_wrap(text.to_string(), font, color);
         let anchor = scene::anchor(align, camera.flip);
         let corner = pos - galley.size() * egui::vec2(anchor.x, anchor.y);
-        // A shadow of the opposite brightness, or a text over a line of its own colour is
-        // lost. Not for the ids of the world layer, which stand on a plain robot.
-        if matches!(prim.origin, Origin::Drawing { .. } | Origin::Ball | Origin::Held) {
-            let bright = u32::from(ink.r) + u32::from(ink.g) + u32::from(ink.b) > 384;
-            let shadow =
-                if bright { Color32::from_black_alpha(ink.a) } else { Color32::from_white_alpha(ink.a) };
-            painter.galley_with_override_text_color(corner + egui::vec2(1.0, 1.0), galley.clone(), shadow);
+        // Or a text over a line of its own colour is lost, and a dark one on the carpet. Not for
+        // the ids of the world layer, which stand on a plain robot.
+        let bright = u32::from(ink.r) + u32::from(ink.g) + u32::from(ink.b) > 384;
+        if drawn {
+            let shadow = if bright { Color32::BLACK } else { Color32::WHITE };
+            let shadow = shadow.gamma_multiply_u8(ink.a / 2);
+            painter.galley_with_override_text_color(corner + egui::vec2(0.0, 1.0), galley.clone(), shadow);
         }
         painter.galley(corner, galley, color);
     }
@@ -567,14 +571,14 @@ fn toolbar(
         ui.set_clip_rect(view.intersect(ui.clip_rect()));
         panel(ui, |ui| {
             ui.horizontal(|ui| {
-                let fit = ui.selectable_label(state.fitted, "Fit");
-                if fit.on_hover_text("Show the whole field (F, or double-click)").clicked() {
+                let hint = "Show the whole field (F, or double-click)";
+                if icons::selectable(ui, state.fitted, icons::FIT, hint).clicked() {
                     state.fitted = true;
                 }
-                ui.toggle_value(&mut state.camera.flip, "Flip")
-                    .on_hover_text("Turn the view half a turn, as seen from the other side");
-                ui.toggle_value(&mut state.world_layer, "World")
-                    .on_hover_text("The robots and the ball as vision sees them");
+                let hint = "Turn the view half a turn, as seen from the other side";
+                icons::toggle(ui, &mut state.camera.flip, icons::FLIP, hint);
+                let hint = "The robots and the ball as vision sees them";
+                icons::toggle(ui, &mut state.world_layer, icons::WORLD, hint);
                 roi::button(ui, region, &mut state.roi);
             });
         });
@@ -594,7 +598,7 @@ fn toolbar(
 /// focus, which would take the first Esc.
 fn panel(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
     ui.scope_builder(egui::UiBuilder::new().sense(Sense::CLICK | Sense::DRAG), |ui| {
-        egui::Frame::new().fill(PANEL).corner_radius(4.0).inner_margin(4.0).show(ui, content);
+        egui::Frame::new().fill(theme::OVER_FIELD).corner_radius(4.0).inner_margin(4.0).show(ui, content);
     });
 }
 
@@ -610,7 +614,7 @@ fn position_label(painter: &egui::Painter, view: Rect, point: Vec2) {
 fn label(painter: &egui::Painter, pos: Pos2, align: egui::Align2, text: &str) {
     let galley = painter.layout_no_wrap(text.to_string(), FontId::monospace(12.0), Color32::WHITE);
     let rect = align.anchor_size(pos, galley.size() + egui::vec2(8.0, 6.0));
-    painter.rect_filled(rect, 4.0, PANEL);
+    painter.rect_filled(rect, 4.0, theme::OVER_FIELD);
     painter.galley(rect.min + egui::vec2(4.0, 3.0), galley, Color32::WHITE);
 }
 

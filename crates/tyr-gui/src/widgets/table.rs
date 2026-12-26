@@ -5,7 +5,7 @@ use egui::{Align2, Color32, CursorIcon, FontId, Id, Rect, Response, ScrollArea, 
 use toml_edit::{Array, Table, value};
 
 use super::icons;
-use crate::settings;
+use crate::{settings, theme};
 
 pub struct Column {
     pub title: &'static str,
@@ -169,9 +169,12 @@ pub fn show(
         for index in range {
             let (rect, response) =
                 ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::click());
-            if response.hovered() {
-                ui.painter().rect_filled(rect, 0.0, ui.visuals().widgets.hovered.weak_bg_fill);
-            }
+            let fill = match (response.hovered(), index % 2) {
+                (true, _) => theme::SURFACE,
+                (false, 1) => theme::STRIPE,
+                (false, _) => Color32::TRANSPARENT,
+            };
+            ui.painter().rect_filled(rect, 0.0, fill);
             let mut row = Row { ui, rect, widths, column: 0, x: rect.left(), response };
             add_row(&mut row, index);
         }
@@ -192,7 +195,7 @@ pub fn show(
 fn header(ui: &mut Ui, id: Id, columns: &[Column], state: &mut TableState, sortable: bool) -> bool {
     let height = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, ui.visuals().faint_bg_color);
+    ui.painter().rect_filled(rect, 0.0, theme::BACK);
     let font = egui::TextStyle::Body.resolve(ui.style());
     let mut sort_changed = false;
     let mut x = rect.left();

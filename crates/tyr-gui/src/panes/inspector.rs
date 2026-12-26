@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use base::{Duration, TeamColor, Timestamp};
+use egui::containers::menu::{MenuButton, MenuConfig};
 use egui::{TextStyle, Ui};
 use record::reader::{Body, Entry, Reader, StreamId, Tick};
 use record::schema::{Schema, SchemaKind, Value};
@@ -17,13 +18,13 @@ use super::{Cx, STALE};
 use crate::numfmt::number;
 use crate::widgets::search::{self, Query};
 use crate::widgets::table::{self, Column, Spec, TableState};
-use crate::widgets::{copy_item, team_color, tree_cell};
-use crate::{settings, sites, timefmt};
+use crate::widgets::{copy_item, icons, team_color, tree_cell};
+use crate::{settings, sites, theme, timefmt};
 
 #[derive(Default)]
 pub struct State {
     /// Names of the streams shown, see [`stream_label`]. `None` until the user picks: then the
-    /// first message stream is shown.
+    /// one of [`first_shown`] is shown.
     selected: Option<Vec<String>>,
     search: String,
     /// The branches that are open, each as its stream's name, a slash and its path.
@@ -123,18 +124,21 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
         ui.weak("No messages and no ticks recorded yet.");
         return;
     }
-    let changed = pick(ui, reader, &streams, state);
-
     let total = (state.fields > 0).then_some((state.passing, state.fields));
-    let searched = search::bar(ui, &mut state.search, "Search fields by name", total).changed();
+    let (changed, searched) = ui
+        .horizontal(|ui| {
+            let changed = pick(ui, reader, &streams, state);
+            (changed, search::bar(ui, &mut state.search, "Search fields by name", total).changed())
+        })
+        .inner;
 
     let is_selected = |label: &String| state.selected.as_ref().is_some_and(|list| list.contains(label));
     let mut chosen: Vec<_> = streams.iter().filter(|(_, label)| is_selected(label)).collect();
     if state.selected.is_none() {
-        chosen.extend(streams.first());
+        chosen.extend(first_shown(&streams));
     }
     if chosen.is_empty() {
-        ui.weak("Pick a stream above.");
+        ui.weak("Choose a message above.");
         state.shown = None;
         state.rows.clear();
         return;
@@ -149,24 +153,51 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     fields_table(ui, reader, cursor, start, &labels, state);
 }
 
-/// The streams to choose from. Returns whether the choice changed.
+/// What is shown before anyone chose: the robots and the ball, or else the first message.
+fn first_shown(streams: &[(StreamId, String)]) -> Option<&(StreamId, String)> {
+    streams.iter().find(|(_, label)| label == "vision WorldFrame").or(streams.first())
+}
+
+/// The menu of the streams to choose from, a column for each module and team. What is chosen
+/// is named by the headings of the table. Returns whether the choice changed.
 fn pick(ui: &mut Ui, reader: &Reader, streams: &[(StreamId, String)], state: &mut State) -> bool {
     let mut toggled = None;
-    ui.horizontal_wrapped(|ui| {
-        for (at, (id, label)) in streams.iter().enumerate() {
-            let on = state.selected.as_ref().map_or(at == 0, |list| list.contains(label));
-            let hover = format!("{} records. Click to show or hide.", reader.stream(*id).len());
-            let color = id.team.map_or(ui.visuals().text_color(), team_color);
-            // The team is in the name too; on the selection's own colour it would be hard to read.
-            let text = egui::RichText::new(label);
-            let text = if on { text } else { text.color(color) };
-            if ui.selectable_label(on, text).on_hover_text(hover).clicked() {
-                toggled = Some((label.clone(), on));
+    let first = first_shown(streams).map(|(_, label)| label);
+    // What is chosen is kept also while this session does not have it.
+    let is_on = |label: &String, selected: &Option<Vec<String>>| {
+        selected.as_ref().map_or(first == Some(label), |list| list.contains(label))
+    };
+    let count = streams.iter().filter(|(_, label)| is_on(label, &state.selected)).count();
+    let title = icons::with(icons::LIST, &format!("Messages ({count} of {})", streams.len()));
+    let stays = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let button = MenuButton::new(title).config(stays).ui(ui, |ui| {
+        let mut groups: Vec<(u8, Option<TeamColor>)> =
+            streams.iter().map(|(id, _)| (id.source, id.team)).collect();
+        groups.sort_by_key(|(source, team)| (*source, team.map(TeamColor::index)));
+        groups.dedup();
+        ui.horizontal_top(|ui| {
+            for (source, team) in groups {
+                let name = sites::stream_name(source, team);
+                ui.vertical(|ui| {
+                    let color = team.map_or(ui.visuals().strong_text_color(), team_color);
+                    ui.label(egui::RichText::new(&name).color(color).font(theme::semibold(12.0)));
+                    let mine = streams.iter().filter(|(id, _)| (id.source, id.team) == (source, team));
+                    for (id, label) in mine {
+                        let mut on = is_on(label, &state.selected);
+                        let what = label.strip_prefix(&name).unwrap_or(label).trim_start();
+                        let hover = format!("{} records", reader.stream(*id).len());
+                        if ui.checkbox(&mut on, what).on_hover_text(hover).changed() {
+                            toggled = Some((label.clone(), !on));
+                        }
+                    }
+                });
+                ui.add_space(8.0);
             }
-        }
+        });
     });
+    button.0.on_hover_text("Choose what is shown at the cursor");
     let Some((label, on)) = toggled else { return false };
-    let first = streams.first().map(|(_, label)| label.clone());
+    let first = first_shown(streams).map(|(_, label)| label.clone());
     let list = state.selected.get_or_insert_with(|| first.into_iter().collect());
     if on {
         list.retain(|other| *other != label)

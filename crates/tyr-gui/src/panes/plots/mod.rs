@@ -25,7 +25,7 @@ use self::line::{Line, View};
 use self::window::Window;
 use super::{Cx, Session};
 use crate::index::{Index, PlotKind, Samples, Series};
-use crate::widgets::centred_note;
+use crate::widgets::{centred_note, icons};
 use crate::{settings, timefmt};
 
 /// What tells a series apart from all others, in this session and in any other. A site id
@@ -265,8 +265,12 @@ fn pick(state: &mut State, picked: Picked) {
 fn toolbar(ui: &mut Ui, state: &mut State, session: &Session<'_>) {
     let end = (session.range.1 - session.range.0).as_secs_f64().max(window::MIN_WIDTH);
     ui.horizontal(|ui| {
-        ui.toggle_value(&mut state.browser_shown, "Series").on_hover_text("Show the list of all series");
-        if ui.button("New plot").on_hover_text("Series are added to the selected plot").clicked() {
+        icons::toggle(ui, &mut state.browser_shown, icons::LIST, "Show the list of all series");
+        if ui
+            .button(icons::with(icons::ADD, "New plot"))
+            .on_hover_text("Series are added to the selected plot")
+            .clicked()
+        {
             new_plot(state);
         }
         ui.separator();

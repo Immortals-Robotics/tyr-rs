@@ -9,27 +9,18 @@ use playbook::{After, Fault, Lift, Pass, Play, Point, Runner, Timing, letter};
 use super::edit::{self, Part};
 use super::trial::Tried;
 use crate::panes::field::camera::Camera;
+use crate::panes::field::scene;
+use crate::theme;
 use crate::widgets::team_color;
 
-const GROUND: Color32 = Color32::from_rgb(0x0d, 0x12, 0x10);
-const LINES: Color32 = Color32::from_rgb(0x5b, 0x66, 0x61);
-const AREA: Color32 = Color32::from_rgb(0x4a, 0xde, 0x80);
-pub const KICK: Color32 = Color32::from_rgb(0xfb, 0x92, 0x3c);
-const BALL: Color32 = Color32::from_rgb(0xff, 0x7a, 0x1a);
-const FAULT: Color32 = Color32::from_rgb(0xef, 0x44, 0x44);
-const PANEL: Color32 = Color32::from_rgba_premultiplied(10, 14, 12, 200);
+const CARPET: Color32 = as_drawn(scene::CARPET);
+const LINES: Color32 = as_drawn(scene::LINES);
+const AREA: Color32 = theme::ACCENT;
+pub const KICK: Color32 = theme::BENCH;
+const BALL: Color32 = theme::BALL;
+const FAULT: Color32 = theme::BAD;
 /// One for each runner a play can have.
-const RUNNERS: [Color32; playbook::MAX_RUNNERS] = [
-    Color32::from_rgb(0x4f, 0xc3, 0xf7),
-    Color32::from_rgb(0xff, 0xd5, 0x4f),
-    Color32::from_rgb(0xce, 0x93, 0xd8),
-    Color32::from_rgb(0xa5, 0xd6, 0xa7),
-    Color32::from_rgb(0xf4, 0x8f, 0xb1),
-    Color32::from_rgb(0x4d, 0xd0, 0xc1),
-    Color32::from_rgb(0xff, 0xab, 0x91),
-    Color32::from_rgb(0x9f, 0xa8, 0xda),
-    Color32::from_rgb(0xdc, 0xe7, 0x75),
-];
+const RUNNERS: [Color32; playbook::MAX_RUNNERS] = theme::RUNNERS;
 
 /// The size of the ball, mm.
 const BALL_RADIUS: f32 = 21.0;
@@ -75,10 +66,18 @@ impl View {
     }
 }
 
+/// A colour of the field pane, where this field looks the same.
+const fn as_drawn(color: record::Color) -> Color32 {
+    Color32::from_rgb(color.r, color.g, color.b)
+}
+
 pub fn ground(painter: &Painter, view: &View, field: &FieldGeometry) {
-    painter.rect_filled(view.rect, 0.0, GROUND);
+    painter.rect_filled(view.rect, 0.0, theme::PANE);
     let stroke = Stroke::new(view.length(field.line_thickness).max(1.0), LINES);
     let rect = |area: FieldRect| Rect::from_two_pos(view.field(area.min), view.field(area.max));
+    let walls = Stroke::new(1.0, as_drawn(scene::WALLS));
+    painter.rect(rect(field.walled_area(0.0)), 0.0, as_drawn(scene::SURROUND), walls, StrokeKind::Middle);
+    painter.rect_filled(rect(field.playing_area(0.0)), 0.0, CARPET);
     let outline = |area| painter.rect_stroke(rect(area), 0.0, stroke, StrokeKind::Middle);
     outline(field.playing_area(0.0));
     outline(field.own_penalty_area(0.0, 0.0));
@@ -136,7 +135,7 @@ pub fn play(painter: &Painter, view: &View, play: &Play, ball: Vec2, pass: &Pass
             let hot = look.hot == Some(Part::Leg(point));
             let color = runner_color(usize::from(point.runner));
             let stroke = Stroke::new(1.5, color.gamma_multiply(if hot { 1.0 } else { 0.6 }));
-            painter.circle(view.play(middle), if hot { 6.0 } else { 3.5 }, GROUND, stroke);
+            painter.circle(view.play(middle), if hot { 6.0 } else { 3.5 }, CARPET, stroke);
         }
     }
 }
@@ -195,7 +194,7 @@ fn run(painter: &Painter, view: &View, index: usize, runner: &Runner, look: &Loo
         let edge = Stroke::new(2.0, edge);
         let waits = i == last && runner.after != After::Free;
         // Filled where it stays, a square where it stands in the way.
-        let fill = if waits { color.gamma_multiply(0.75) } else { GROUND.gamma_multiply(0.8) };
+        let fill = if waits { color.gamma_multiply(0.75) } else { CARPET.gamma_multiply(0.8) };
         if i == last && runner.after == After::Stay {
             let square = Rect::from_center_size(*at, vec2(2.0, 2.0) * radius);
             painter.rect(square, 2.0, fill, edge, StrokeKind::Middle);
@@ -328,7 +327,7 @@ pub fn label(painter: &Painter, pos: Pos2, align: Align2, text: &str) {
     let bounds = painter.clip_rect();
     let shift = vec2((bounds.right() - rect.right()).min(0.0), (bounds.bottom() - rect.bottom()).min(0.0));
     let rect = rect.translate(shift);
-    painter.rect_filled(rect, 4.0, PANEL);
+    painter.rect_filled(rect, 4.0, theme::OVER_FIELD);
     painter.galley(rect.min + vec2(4.0, 3.0), galley, Color32::WHITE);
 }
 

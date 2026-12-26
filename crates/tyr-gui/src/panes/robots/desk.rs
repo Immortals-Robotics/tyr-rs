@@ -33,7 +33,7 @@ struct Desk {
     /// Robots that the stack has as held and this window does not.
     elsewhere: Vec<Robot>,
     holder: Holder,
-    /// "Take over" of the top row is clicked in the next frame.
+    /// "Take over" of the bottom row is clicked in the next frame.
     take_over: bool,
     selected: Option<Robot>,
     pick: Pick,
@@ -55,7 +55,7 @@ impl Desk {
         let recording = Recording::demo(label, 3.0);
         let index = recording.index();
         let mut desk = Self {
-            ctx: egui::Context::default(),
+            ctx: crate::testing::context(),
             recording,
             index,
             transport: Transport { cursor: at(2.9), ..Transport::default() },

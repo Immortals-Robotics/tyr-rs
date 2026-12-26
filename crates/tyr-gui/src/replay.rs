@@ -18,6 +18,7 @@ use crate::source::Source;
 use crate::timefmt;
 use crate::transport::{Mode, Transport};
 use crate::tyr::{self, STOPPED, Scratch, Task};
+use crate::widgets::icons;
 
 /// How much is replayed from the cursor on, in seconds. `None` is all that there is.
 const LENGTHS: [Option<i64>; 4] = [Some(3), Some(10), Some(30), None];
@@ -311,7 +312,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State, config: &Path) {
         choices(ui, state, config);
         // At the end there is nothing to replay; a session that is followed is always there.
         let any = cx.transport.cursor < state.end(session.range.1);
-        let button = ui.add_enabled(any, Button::new("Replay from here"));
+        let button = ui.add_enabled(any, Button::new(icons::with(icons::REPEAT, "Replay from here")));
         let button = button.on_hover_text(
             "Give the recorded camera and referee packets to the AI as it is built now, and show what it \
              does. After a change build it first: cargo build -p tyr, with --release if this window was \

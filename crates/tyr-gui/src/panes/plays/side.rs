@@ -9,10 +9,11 @@ use playbook::{
 
 use super::canvas::runner_color;
 use super::edit;
+use crate::theme;
 use crate::widgets::icons;
 
 const FULL: &str = "There is no room for another play";
-const FAULT: Color32 = Color32::from_rgb(0xf8, 0x71, 0x71);
+const FAULT: Color32 = theme::BAD;
 
 /// What the side works on in one frame.
 pub struct Side<'a> {
@@ -74,7 +75,7 @@ fn row(ui: &mut Ui, side: &mut Side<'_>, index: usize, chance: Option<f32>) {
     }
     let row = ui.horizontal(|ui| {
         let right = 88.0;
-        let size = vec2((ui.available_width() - right).max(40.0), 20.0);
+        let size = vec2((ui.available_width() - right).max(40.0), ui.spacing().interact_size.y);
         // The empty text on the right keeps the name on the left.
         let button = Button::selectable(*side.chosen == index, name).right_text("").truncate().min_size(size);
         let response = ui.add_sized(size, button);
@@ -85,7 +86,7 @@ fn row(ui: &mut Ui, side: &mut Side<'_>, index: usize, chance: Option<f32>) {
         };
         let response = if hint.is_empty() { response } else { response.on_hover_text(hint) };
         ui.add_sized(
-            [40.0, 18.0],
+            [40.0, 22.0],
             DragValue::new(&mut play.weight).range(0.0..=100.0).speed(0.2).max_decimals(1),
         )
         .on_hover_text("The weight: how often it is chosen, against the others that fit");
@@ -109,7 +110,11 @@ fn row(ui: &mut Ui, side: &mut Side<'_>, index: usize, chance: Option<f32>) {
 fn buttons(ui: &mut Ui, side: &mut Side<'_>) {
     ui.horizontal_wrapped(|ui| {
         let has_room = side.book.list.len() < MAX_PLAYS;
-        if ui.add_enabled(has_room, Button::new("New")).on_disabled_hover_text(FULL).clicked() {
+        if ui
+            .add_enabled(has_room, Button::new(icons::with(icons::ADD, "New")))
+            .on_disabled_hover_text(FULL)
+            .clicked()
+        {
             new(side);
         }
         copy_buttons(ui, side);
@@ -119,11 +124,12 @@ fn buttons(ui: &mut Ui, side: &mut Side<'_>) {
 fn copy_buttons(ui: &mut Ui, side: &mut Side<'_>) {
     let count = side.book.list.len();
     let is_chosen = *side.chosen < count;
-    let copy = ui.add_enabled(is_chosen && count < MAX_PLAYS, Button::new("Duplicate"));
+    let copy =
+        ui.add_enabled(is_chosen && count < MAX_PLAYS, Button::new(icons::with(icons::COPY, "Duplicate")));
     if copy.on_hover_text("Ctrl+D").on_disabled_hover_text(FULL).clicked() {
         duplicate(side);
     }
-    let delete = ui.add_enabled(is_chosen, Button::new("Delete"));
+    let delete = ui.add_enabled(is_chosen, Button::new(icons::with(icons::DELETE, "Delete")));
     if delete.on_hover_text("Undo brings it back").clicked() {
         side.book.list.remove(*side.chosen);
         side.choose((*side.chosen).min(count.saturating_sub(2)));
@@ -254,7 +260,7 @@ fn runners(ui: &mut Ui, play: &mut Play, side: &mut Side<'_>) {
     ui.horizontal(|ui| {
         ui.strong("Runners");
         let has_room = play.runners.len() < MAX_RUNNERS;
-        if ui.add_enabled(has_room, Button::new("Add")).clicked() {
+        if ui.add_enabled(has_room, Button::new(icons::with(icons::ADD, "Add"))).clicked() {
             let start = edit::free_start(play, side.field);
             *side.selected = edit::add_runner(play, start, side.field);
         }

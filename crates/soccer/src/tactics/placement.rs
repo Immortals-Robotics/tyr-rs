@@ -190,7 +190,7 @@ pub fn tick(ctx: &Ctx<'_>, me: &Me, slot: u8, state: &mut State, order: &mut Ord
         me.position + Vec2::new(0.0, 300.0),
         100.0,
         Align::BottomCenter,
-        Color::GRAY,
+        Color::LIGHT_GRAY.with_alpha(0.8),
         format_args!("{}", state.phase.name()),
     );
 

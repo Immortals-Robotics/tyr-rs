@@ -16,9 +16,9 @@ use record::store::FORMAT_VERSION;
 use toml_edit::Table;
 
 use super::{Action, Cx};
-use crate::widgets::centred_note;
 use crate::widgets::search::{self, Query};
 use crate::widgets::table::{self, Column, Spec, TableState};
+use crate::widgets::{centred_note, icons};
 use crate::{settings, timefmt};
 
 const REFRESH: Duration = Duration::from_secs(2);
@@ -51,6 +51,8 @@ pub struct State {
 struct Listing {
     root: PathBuf,
     sessions: Result<Vec<Session>, String>,
+    /// There is no such directory.
+    missing: bool,
 }
 
 pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
@@ -58,10 +60,14 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     refresh(ui, state, &root);
 
     ui.horizontal(|ui| {
-        if ui.button("Change...").on_hover_text("Pick a session or another directory of sessions").clicked() {
+        if ui
+            .button(icons::with(icons::OPEN, "Change..."))
+            .on_hover_text("Pick a session or another directory of sessions")
+            .clicked()
+        {
             cx.actions.push(Action::PickFolder);
         }
-        if ui.button("Refresh").on_hover_text("Read the directory again").clicked() {
+        if icons::button(ui, icons::REFRESH, "Read the directory again").clicked() {
             ask(ui, state, &root);
         }
         let text = root.display().to_string();
@@ -80,7 +86,11 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
         }
     };
     if sessions.is_empty() {
-        ui.weak(format!("There are no recorded sessions in {}.", root.display()));
+        ui.weak(if listing.missing {
+            format!("{} does not exist. A stack that records there makes it.", root.display())
+        } else {
+            format!("There are no recorded sessions in {}.", root.display())
+        });
         return;
     }
 
@@ -222,20 +232,21 @@ fn ask(ui: &Ui, state: &mut State, root: &Path) {
         Ok(_) => state.pending = Some((root.to_path_buf(), receiver)),
         Err(error) => {
             let problem = format!("Cannot start a thread to read {}: {error}", root.display());
-            state.listing = Some(Listing { root: root.to_path_buf(), sessions: Err(problem) });
+            state.listing =
+                Some(Listing { root: root.to_path_buf(), sessions: Err(problem), missing: false });
             state.pending = None;
         }
     }
 }
 
 fn list(root: PathBuf) -> Listing {
-    let sessions = record::sessions::list(&root).map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound if !root.exists() => {
-            format!("The directory {} does not exist.", root.display())
-        }
-        _ => format!("Cannot read {}: {error}", root.display()),
-    });
-    Listing { root, sessions }
+    let (sessions, missing) = match record::sessions::list(&root) {
+        Ok(sessions) => (Ok(sessions), false),
+        // As before the first recording, so it is no error.
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !root.exists() => (Ok(Vec::new()), true),
+        Err(error) => (Err(format!("Cannot read {}: {error}", root.display())), false),
+    };
+    Listing { root, sessions, missing }
 }
 
 fn name(session: &Session) -> String {
@@ -366,8 +377,9 @@ mod tests {
         assert_eq!(listed.iter().map(name).collect::<Vec<_>>(), ["second", "first"]);
         assert!(listed.iter().all(|session| is_readable(session) && !session.live && session.bytes > 0));
         std::fs::remove_dir_all(dir.path()).unwrap();
-        let gone = list(dir.path().to_path_buf()).sessions.err().unwrap();
-        assert_eq!(gone, format!("The directory {} does not exist.", dir.path().display()));
+        let gone = list(dir.path().to_path_buf());
+        assert!(gone.missing, "a directory that is not there must not look like an empty one");
+        assert_eq!(gone.sessions.map(|sessions| sessions.len()), Ok(0));
     }
 
     #[test]

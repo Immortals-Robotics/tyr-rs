@@ -15,6 +15,8 @@ use super::grab::{Did, Grab};
 use crate::cfg::{Recorded, Toml};
 use crate::panes::Cx;
 use crate::panes::config::{self, echo::Echoes};
+use crate::theme;
+use crate::widgets::icons;
 
 // The names are those of `vision::RoiCfg`, where a test guards them.
 const ENABLED: &str = "vision.roi.enabled";
@@ -29,9 +31,9 @@ const LIMIT: f32 = 20_000.0;
 const GRID: f32 = 10.0;
 
 /// In force.
-const COLOR: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);
+const COLOR: Color32 = theme::WARN;
 /// Switched off.
-const IDLE: Color32 = Color32::from_rgb(0x9c, 0xa3, 0xaf);
+const IDLE: Color32 = theme::TEXT_WEAK;
 /// Over what vision ignores.
 const DIM: Color32 = Color32::from_black_alpha(140);
 
@@ -306,17 +308,19 @@ pub fn paint(
 /// The switch in the toolbar that opens the controls. It has the colour of the region while
 /// that is in force.
 pub fn button(ui: &mut Ui, roi: Option<Roi>, state: &mut State) {
-    let mut text = RichText::new("ROI");
+    let mut text = RichText::new(icons::REGION);
     if roi.is_some_and(|roi| roi.enabled) {
-        text = text.color(COLOR).strong();
+        text = text.color(COLOR);
     }
     let Some(_) = roi else {
-        let button = ui.add_enabled(false, egui::Button::selectable(false, text));
+        let button = ui.add_enabled(false, icons::framed(false, text));
         button.on_disabled_hover_text("This session has no region of interest recorded");
         return;
     };
-    ui.toggle_value(&mut state.open, text)
-        .on_hover_text("The region of interest: the part of the field that vision looks at");
+    let hint = "The region of interest: the part of the field that vision looks at";
+    if icons::named(ui.add(icons::framed(state.open, text)), Some(state.open), hint).clicked() {
+        state.open = !state.open;
+    }
 }
 
 /// The controls below the toolbar.

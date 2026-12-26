@@ -5,6 +5,7 @@ use crate::panes::Stack;
 use crate::sites::SiteFilter;
 use crate::testing::TempDir;
 use crate::transport::Transport;
+use crate::widgets::icons;
 use egui::{Event, PointerButton, Pos2, vec2};
 
 const THREE: &str = r#"
@@ -170,7 +171,7 @@ fn a_play_is_deleted_from_its_menu() {
     let mut window = Window::open(&path);
     window.click(window.find("one")[0], PointerButton::Secondary);
     // One is above the list, and one in the menu.
-    window.click(window.find("Delete")[1], PointerButton::Primary);
+    window.click(window.find(&icons::with(icons::DELETE, "Delete"))[1], PointerButton::Primary);
     assert_eq!(window.names(), ["two", "three"]);
     window.state.history.undo();
     assert_eq!(window.names(), ["one", "two", "three"]);

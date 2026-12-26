@@ -14,6 +14,7 @@ use super::render::{Instance, InstanceKind};
 use super::world::World;
 use crate::panes::{GONE, Robot, STALE};
 use crate::sites::SiteFilter;
+use crate::theme;
 
 /// Endless lines end this far from the centre of the field, mm per axis. Every view the
 /// camera allows is inside, and it is near enough for the `f32` maths of the shader.
@@ -26,12 +27,17 @@ pub const FRONT: f32 = 0.75;
 /// Texts longer than this many characters are cut. The recorder cuts them earlier.
 const MAX_TEXT: usize = 200;
 
-const CARPET: Color = Color::rgb(0x1d3a2a);
-const SURROUND: Color = Color::rgb(0x16291f);
-const LINES: Color = Color::rgb(0xc9d6cd);
-const GOALS: Color = Color::rgb(0x9ca3af);
+pub const CARPET: Color = Color::rgb(0x166534);
+pub const SURROUND: Color = Color::rgb(0x14532d);
+pub const LINES: Color = Color::rgb(0xc5d8cd);
+const GOALS: Color = Color::rgb(0xe8f0eb);
+pub const WALLS: Color = Color::rgb(0x9caca3);
 /// What is held by hand: the colour of no team and of nothing that is usually drawn.
-const HELD: Color = Color::rgb(0xe879f9);
+const HELD: Color = of(theme::HAND);
+
+const fn of(color: egui::Color32) -> Color {
+    Color::rgb((color.r() as u32) << 16 | (color.g() as u32) << 8 | color.b() as u32)
+}
 
 /// How old what a stream last said is at the cursor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -201,7 +207,7 @@ impl Scene {
     fn add_field(&mut self, field: &FieldGeometry) {
         let line = Style::outline(LINES, field.line_thickness);
         let (walls, lines) = (field.walled_area(0.0), field.playing_area(0.0));
-        let ground = Style { width: 40.0, ..Style { stroke: CARPET, ..Style::filled(SURROUND) } };
+        let ground = Style { width: 30.0, ..Style { stroke: WALLS, ..Style::filled(SURROUND) } };
         self.push(Origin::Field, ground, Shape::Rectangle { min: walls.min, max: walls.max });
         let carpet = Style { fill: CARPET, ..line };
         self.push(Origin::Field, carpet, Shape::Rectangle { min: lines.min, max: lines.max });
@@ -230,7 +236,7 @@ impl Scene {
                 let ring = fade(Style::outline(Color::WHITE, 20.0), opacity);
                 self.push(origin, ring, Shape::Circle { center: at, radius: radius + 45.0 });
             }
-            let style = Style { fill: Color::team(robot.team), stroke: Color::BLACK, width: 8.0 };
+            let style = Style { fill: Color::team(robot.team), stroke: of(theme::PANE), width: 5.0 };
             self.push(origin, fade(style, opacity), Shape::Robot { at, radius, heading: robot.angle });
             let ink = match robot.team {
                 TeamColor::Yellow => Color::BLACK,

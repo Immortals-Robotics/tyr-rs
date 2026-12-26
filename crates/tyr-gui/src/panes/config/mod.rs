@@ -18,9 +18,10 @@ use toml_edit::{Array, Item, Table, value};
 
 use super::{Cx, Session};
 use crate::cfg::Recorded;
+use crate::widgets::icons;
 use crate::widgets::search::{self, Query};
 use crate::widgets::table::TableState;
-use crate::{settings, timefmt};
+use crate::{settings, theme, timefmt};
 use echo::Echoes;
 use format::{count, display};
 use tree::Row;
@@ -86,13 +87,13 @@ const TROUBLE_TIME: f64 = 12.0;
 const AWAY: f64 = 1.0;
 
 /// Differs from the default.
-const MODIFIED: Color32 = Color32::from_rgb(0x60, 0xa5, 0xfa);
+const MODIFIED: Color32 = theme::INFO;
 /// Changed while the session was recorded.
-const CHANGED: Color32 = Color32::from_rgb(0x4a, 0xde, 0x80);
+const CHANGED: Color32 = theme::GOOD;
 /// Changed, and not in effect.
-const PENDING: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);
+const PENDING: Color32 = theme::WARN;
 /// Edited, and in no file.
-const UNSAVED: Color32 = Color32::from_rgb(0xf4, 0x72, 0xb6);
+const UNSAVED: Color32 = theme::EDITED;
 
 pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     let Some(session) = cx.session else { return super::no_session(ui) };
@@ -225,13 +226,13 @@ fn heading(ui: &mut Ui, cx: &Cx<'_>, session: &Session<'_>, state: &mut State, r
     // buttons before the text, so that they do not move when the number in it grows.
     ui.horizontal(|ui| {
         let waiting = state.pending > 0;
-        let save = ui.add_enabled(waiting, egui::Button::new("Save..."));
+        let save = ui.add_enabled(waiting, egui::Button::new(icons::with(icons::SAVE, "Save...")));
         if save.on_hover_text("Shows what would be written, and asks").clicked() {
             state.saving = true;
         }
         ui.add_enabled_ui(waiting, |ui| {
             // Behind a menu, because it is beside the button to save and cannot be undone.
-            ui.menu_button("Drop all edits", |ui| {
+            ui.menu_button(icons::with(icons::RESET, "Drop all edits"), |ui| {
                 if ui.button(format!("Drop {}", count(state.pending as usize, "edit"))).clicked() {
                     requests.push(Request::ConfigRevert { path: FixedStr::new() });
                     ui.close();
