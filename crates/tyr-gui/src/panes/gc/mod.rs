@@ -119,7 +119,7 @@ impl State {
         match order {
             Order::Referee(request) => link.send(host, request),
             Order::Ask(team, request) => link.ask(host, team, request),
-            Order::Speak(team, wanted) => link.want(team, wanted),
+            Order::Speak(team, wanted) => link.want(host, team, wanted),
         }
     }
 }
@@ -307,9 +307,14 @@ fn program_part(ui: &mut Ui, state: &mut State, view: &View) {
         ui.label("Host");
         let edit = ui.add_enabled(!running, TextEdit::singleline(&mut state.host).desired_width(110.0));
         let edit = edit
-            .on_hover_text("The machine that the game controller runs on, by name or address")
+            .on_hover_text("The machine that the game controller runs on, by name or address, and Enter")
             .on_disabled_hover_text("Not while one runs that this window started: it would be out of sight");
-        if edit.lost_focus() && state.host != view.host {
+        // A click on a button takes the focus away too, and that button is meant for the host on the screen:
+        // it must not lose a HALT to another one that was only half typed.
+        let entered = ui.input(|input| input.key_pressed(egui::Key::Enter));
+        if edit.lost_focus() && !entered {
+            state.host.clone_from(&view.host);
+        } else if edit.lost_focus() && state.host != view.host {
             state.host = state.host.trim().to_string();
             if !is_host(&state.host) {
                 state.host = HERE.into();

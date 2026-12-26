@@ -243,6 +243,34 @@ fn the_host_survives_a_restart_and_nonsense_does_not() {
     assert!(load(&Table::new()).network.alone);
 }
 
+/// Prevents: a click on HALT or Start while something is typed there chooses that host in the same frame,
+/// and the HALT is dropped, or a program is started that nobody halts.
+#[test]
+fn another_host_is_chosen_only_with_enter() {
+    // Nobody listens on these.
+    let link = Link::on_ports(HERE, 1, 1, || {}).unwrap();
+    let mut desk = Desk::new(State { link: Some(link), ..State::default() }, |ui, _, state| {
+        let view = state.link.as_ref().unwrap().view();
+        program_part(ui, state, &view);
+    });
+    let looks_at = |desk: &Desk<State>| desk.state.link.as_ref().unwrap().view().host;
+    desk.frame(vec![]);
+    let field = desk.place("This machine only") - egui::vec2(130.0, 0.0);
+    let typed = || vec![egui::Event::Text("7".into())];
+    desk.click_at(field);
+    desk.frame(typed());
+    assert_ne!(desk.state.host, HERE, "it was not typed into");
+    desk.click("This machine only");
+    assert_eq!((looks_at(&desk).as_str(), desk.state.host.as_str()), (HERE, HERE));
+    desk.click_at(field);
+    desk.frame(typed());
+    let host = desk.state.host.clone();
+    let (key, modifiers) = (egui::Key::Enter, egui::Modifiers::NONE);
+    desk.frame(vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+    assert_eq!(looks_at(&desk), host);
+    assert_ne!(host, HERE);
+}
+
 #[test]
 fn a_time_reads_as_on_the_board() {
     let shown = [187.9, 0.0, -12.0, -200.0].map(|seconds| clock(Duration::from_secs_f64(seconds)));

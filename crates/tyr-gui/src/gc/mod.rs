@@ -93,7 +93,7 @@ impl Link {
         Self::on_ports(host, io::gc::PORT, rcon::PORT, changed)
     }
 
-    fn on_ports(
+    pub(crate) fn on_ports(
         host: &str,
         page_port: u16,
         team_port: u16,
@@ -142,9 +142,14 @@ impl Link {
         let _ = self.page.send(ToPage::HaltFirst(first));
     }
 
-    /// Speaks for `team`, or leaves it to somebody else.
-    pub fn want(&self, team: TeamColor, wanted: bool) {
-        lock(&self.shared).teams[team.index()].wanted = wanted;
+    /// Speaks for `team` at the game controller on `host`, or leaves it to somebody else.
+    pub fn want(&self, host: &str, team: TeamColor, wanted: bool) {
+        let mut view = lock(&self.shared);
+        if view.host != host {
+            return;
+        }
+        view.teams[team.index()].wanted = wanted;
+        drop(view);
         let _ = self.teams[team.index()].send(ToTeam::Want(wanted));
     }
 
@@ -437,7 +442,9 @@ mod tests {
         // The name of nothing.
         link.look_at("tyr.invalid");
         assert!(link.view().teams.iter().all(|team| !team.wanted));
-        link.want(TeamColor::Blue, true);
+        link.want(HERE, TeamColor::Blue, true);
+        assert!(!link.view().teams[TeamColor::Blue.index()].wanted, "that was for the one before");
+        link.want("tyr.invalid", TeamColor::Blue, true);
         assert!(link.view().teams[TeamColor::Blue.index()].wanted);
         wait(&link, "looked up", |view| !view.teams[TeamColor::Blue.index()].peer.problem.is_empty());
         assert_eq!(link.view().teams[TeamColor::Yellow.index()], Team::default());
