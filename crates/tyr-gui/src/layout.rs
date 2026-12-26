@@ -27,6 +27,8 @@ const EDGE: f32 = 0.25;
 pub struct Layout {
     pub main: Tree<Pane>,
     pub windows: Vec<Window>,
+    /// As [`Window::focused`], for the main window.
+    pub main_focused: f64,
     /// The number of the next window.
     next: u64,
     /// The system cannot have more windows that work (see `crate::on_wayland`), so none is opened.
@@ -46,6 +48,8 @@ pub struct Window {
     /// Where it has to be put. It is not known before the window is there on what scale its screen
     /// is, and so what its points are.
     pub moves: Option<Pos2>,
+    /// It has been drawn.
+    pub shown: bool,
     /// When it had the focus last, in egui's time: the later, the further in front it is.
     pub focused: f64,
     /// A pane in it was asked for, so it has to come to the front.
@@ -87,6 +91,11 @@ impl Layout {
 
     pub fn is_in_main(&self, pane: Pane) -> bool {
         is_visible(&self.main, pane)
+    }
+
+    /// Whether a window beside the main one has no other pane, and so goes with this one.
+    pub fn is_alone(&self, pane: Pane) -> bool {
+        self.window_of(pane).is_some_and(|window| panes(&self.windows[window].tree).len() == 1)
     }
 
     /// The window that has `pane`, if it is not the main one.
@@ -191,7 +200,17 @@ impl Layout {
 impl Window {
     fn new(id: u64, root: TileId, tiles: Tiles<Pane>, place: Place) -> Self {
         let tree = Tree::new(egui::Id::unique((TREE_ID, id)), root, tiles);
-        Self { id, tree, opens: place, now: place, moves: place.at, focused: 0.0, raise: false, busy: false }
+        Self {
+            id,
+            tree,
+            opens: place,
+            now: place,
+            moves: place.at,
+            shown: false,
+            focused: 0.0,
+            raise: false,
+            busy: false,
+        }
     }
 
     pub fn viewport(&self) -> egui::ViewportId {
@@ -289,7 +308,7 @@ pub fn default() -> Layout {
 }
 
 fn with_main(main: Tree<Pane>) -> Layout {
-    Layout { main, windows: Vec::new(), next: 0, only_main: false }
+    Layout { main, windows: Vec::new(), main_focused: 0.0, next: 0, only_main: false }
 }
 
 /// The layout of a first run, in shares of the window so that it fits any size: the field

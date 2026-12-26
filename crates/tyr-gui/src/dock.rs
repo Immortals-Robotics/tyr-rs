@@ -18,6 +18,8 @@ pub const TAB_BAR: f32 = 26.0;
 /// What a button does that opens a window or takes one away is done after this long, and nothing
 /// that is asked for meanwhile: the second click of a double click must not land on what is under
 /// the window that went, or in the one that came.
+///
+/// The time egui takes for a double click.
 const SETTLE: Duration = Duration::from_millis(300);
 
 /// What a person asked for in a dock. Done after all of them are drawn.
@@ -25,8 +27,10 @@ enum Edit {
     Hide(Pane),
     /// Into a window of its own, as large as it is.
     Open(Pane, Vec2),
-    /// Back into the main window, all of them.
-    Dock(Vec<Pane>),
+    /// Back into the main window.
+    Dock(Pane),
+    /// All of a window back into the main one, because the window was closed.
+    Close(Vec<Pane>),
 }
 
 /// Tabs that are dragged and are outside the window they come from.
@@ -130,32 +134,14 @@ impl<'a, 'b> Dock<'a, 'b> {
 
     /// Asks for the panes of a window that is being closed.
     pub fn close(&mut self, tree: &Tree<Pane>) {
-        self.edits.push(Edit::Dock(layout::panes(tree)));
+        self.edits.push(Edit::Close(layout::panes(tree)));
     }
 
     /// Does what was asked for.
     pub fn finish(self, ctx: &egui::Context, layout: &mut Layout) -> Memory {
         let mut asked = self.asked;
-        for edit in self.edits {
-            match edit {
-                // The dock of the main window stays, with less in it.
-                Edit::Hide(pane) if layout.is_in_main(pane) => layout.hide(pane),
-                edit => _ = asked.get_or_insert_with(|| (edit, Instant::now())),
-            }
-        }
-        if let Some((edit, since)) = asked.take() {
-            if let Some(left) = SETTLE.checked_sub(since.elapsed()) {
-                ctx.request_repaint_after(left);
-                asked = Some((edit, since));
-            } else {
-                match edit {
-                    Edit::Hide(pane) => layout.hide(pane),
-                    Edit::Open(pane, size) => {
-                        layout.open(&[pane], pane, Place { at: None, size, maximized: false });
-                    }
-                    Edit::Dock(panes) => layout.dock(&panes),
-                }
-            }
+        if let Some(left) = settle(layout, &mut asked, self.edits, Instant::now()) {
+            ctx.request_repaint_after(left);
         }
         let mut carried = self.now;
         if let Some(dropped) = carried.take_if(|carried| carried.dropped) {
@@ -169,13 +155,42 @@ impl<'a, 'b> Dock<'a, 'b> {
     }
 }
 
-/// The window that the carried tabs are over. Of two it is the one that had the focus last. The main
-/// one comes after the others: where it lies over them, they cannot be seen to be aimed at.
+/// Does the edits, or keeps one until [`SETTLE`] is over. Returns how long that is from `now`.
+fn settle(
+    layout: &mut Layout,
+    asked: &mut Option<(Edit, Instant)>,
+    edits: Vec<Edit>,
+    now: Instant,
+) -> Option<Duration> {
+    for edit in edits {
+        match edit {
+            Edit::Close(panes) => layout.dock(&panes),
+            // What the pane was in stays, with less in it.
+            Edit::Hide(pane) if !layout.is_alone(pane) => layout.hide(pane),
+            edit => _ = asked.get_or_insert((edit, now)),
+        }
+    }
+    let (edit, since) = asked.take()?;
+    if let Some(left) = SETTLE.checked_sub(now.duration_since(since)).filter(|left| !left.is_zero()) {
+        *asked = Some((edit, since));
+        return Some(left);
+    }
+    match edit {
+        Edit::Hide(pane) => layout.hide(pane),
+        Edit::Open(pane, size) => layout.open(&[pane], pane, Place { at: None, size, maximized: false }),
+        Edit::Dock(pane) => layout.dock(&[pane]),
+        Edit::Close(panes) => layout.dock(&panes),
+    }
+    None
+}
+
+/// The window that the carried tabs are over. Of two it is the one that had the focus last, which is
+/// the best guess at which is in front.
 fn under(ctx: &egui::Context, layout: &Layout, carried: &Carried) -> Option<Target> {
-    let mut windows: Vec<_> = layout.windows.iter().map(|window| (window.focused, Some(window.id))).collect();
+    let beside = layout.windows.iter().map(|window| (window.focused, Some(window.id)));
+    let mut windows: Vec<_> = beside.chain([(layout.main_focused, None)]).collect();
     windows.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let all = windows.into_iter().map(|(_, window)| window).chain([None]);
-    let mut others = all.filter(|window| *window != carried.from);
+    let mut others = windows.into_iter().map(|(_, window)| window).filter(|window| *window != carried.from);
     others.find_map(|window| Some((window, Area::of(ctx, window)?.point(carried.at)?)))
 }
 
@@ -289,7 +304,7 @@ impl egui_tiles::Behavior<Pane> for Dock<'_, '_> {
             let size = tiles.rect(tile).map_or(Vec2::ZERO, |rect| rect.size());
             self.edits.push(match self.window {
                 None => Edit::Open(pane, size),
-                Some(_) => Edit::Dock(vec![pane]),
+                Some(_) => Edit::Dock(pane),
             });
         }
     }
@@ -516,6 +531,37 @@ mod tests {
         layout.windows[1].focused = 5.0;
         drop_at(&mut layout, &[main, beside, over], None, &[Pane::Filter], Pos2::new(4400.0, 300.0));
         assert_eq!(layout::panes(&layout.windows[1].tree), [Pane::Filter, Pane::Config]);
+
+        // The main window lies over both: a tab does not go to where nobody sees it.
+        layout.main_focused = 6.0;
+        let covering = (None, Pos2::new(4000.0, 0.0), 1.0);
+        let over = Some(layout.windows[1].id);
+        drop_at(&mut layout, &[covering, beside], over, &[Pane::Filter], Pos2::new(4400.0, 300.0));
+        assert!(layout.is_in_main(Pane::Filter));
+    }
+
+    #[test]
+    fn a_double_click_opens_or_closes_one_window() {
+        let (start, mut layout, mut asked) = (Instant::now(), layout::default(), None);
+        let open = |pane| vec![Edit::Open(pane, Vec2::ZERO)];
+        assert_eq!(settle(&mut layout, &mut asked, open(Pane::Logs), start), Some(SETTLE));
+        // The second click finds the tab that comes to the front.
+        assert!(settle(&mut layout, &mut asked, open(Pane::Plots), start + SETTLE / 2).is_some());
+        assert!(layout.windows.is_empty());
+        assert_eq!(settle(&mut layout, &mut asked, vec![], start + SETTLE), None);
+        assert_eq!(layout::panes(&layout.windows[0].tree), [Pane::Logs]);
+        assert!(asked.is_none() && layout.is_in_main(Pane::Plots));
+
+        // The window goes with its last pane, so that waits too. Closing the window does not.
+        let hide = vec![Edit::Hide(Pane::Logs)];
+        assert_eq!(settle(&mut layout, &mut asked, hide, start), Some(SETTLE));
+        assert_eq!(layout.windows.len(), 1);
+        settle(&mut layout, &mut asked, vec![Edit::Close(vec![Pane::Logs])], start);
+        assert!(layout.windows.is_empty() && layout.is_in_main(Pane::Logs));
+
+        let (mut asked, hide) = (None, vec![Edit::Hide(Pane::Config)]);
+        assert_eq!(settle(&mut layout, &mut asked, hide, start), None);
+        assert!(!layout.is_visible(Pane::Config), "in the main window nothing waits");
     }
 
     #[test]

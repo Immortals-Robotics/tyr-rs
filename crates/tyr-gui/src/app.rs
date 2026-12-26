@@ -105,6 +105,8 @@ impl Pace {
 /// How often the window is drawn at least while it holds robots: often enough that the
 /// link never finds the orders stale.
 const HOLD_FRAME: std::time::Duration = std::time::Duration::from_millis(30);
+/// How long another window can stay dead after it was restored, while the main one is hidden.
+const HIDDEN_FRAME: std::time::Duration = std::time::Duration::from_millis(100);
 /// A question for a point of the field is taken back after this long. While it is open Esc
 /// answers it and does not stop, which nobody remembers minutes later.
 const PICK_TIME: std::time::Duration = std::time::Duration::from_secs(20);
@@ -374,13 +376,14 @@ impl App {
 }
 
 impl eframe::App for App {
-    /// Runs also while the main window is minimized and nothing is drawn. Whether another one is to
-    /// be seen is found out only by drawing it, and one that was restored would stay dead, its STOP
-    /// too.
+    /// Runs also while the main window is minimized or covered and nothing is drawn. Whether another
+    /// one is to be seen is found out only by drawing it, and one that was restored would stay dead,
+    /// its STOP too.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.layout.windows.is_empty() && is_minimized(ctx) {
+        let hidden = ctx.input(|input| input.viewport().visible()) == Some(false);
+        if hidden && !self.layout.windows.is_empty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
-            ctx.request_repaint();
+            ctx.request_repaint_after(HIDDEN_FRAME);
         }
     }
 
@@ -529,6 +532,9 @@ impl eframe::App for App {
             egui::Panel::bottom("timeline").frame(strip).resizable(false).show(ui, |ui| {
                 timeline::ui(ui, &mut cx, &mut self.timeline, &mut self.replay, self.panes.plays.config());
             });
+            if ctx.input(|input| input.viewport().focused) == Some(true) {
+                self.layout.main_focused = ctx.input(|input| input.time);
+            }
             let mut dock =
                 Dock::new(&ctx, &mut cx, &mut self.panes, std::mem::take(&mut self.dock), &self.layout);
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
@@ -882,9 +888,13 @@ fn keys(ctx: &egui::Context, cx: &mut Cx<'_>, menu: &mut Menu, busy: bool) {
     }
 }
 
-/// Of the window that `ctx` is drawing. macOS does not say.
+/// Of the window that `ctx` is drawing.
 fn is_minimized(ctx: &egui::Context) -> bool {
-    ctx.input(|input| input.viewport().minimized) == Some(true)
+    ctx.input(|input| {
+        let info = input.viewport();
+        // eframe does not say it on macOS, but then leaves out the place of the window.
+        info.minimized == Some(true) || cfg!(target_os = "macos") && info.inner_rect.is_none()
+    })
 }
 
 /// Shows one of the windows beside the main one, as part of the main one's frame. It has the
@@ -904,9 +914,11 @@ fn show_window(
         .with_inner_size(size)
         .with_min_inner_size(layout::LEAST)
         .with_maximized(maximized);
-    // About right, so that it is on the right screen from the start; see `Window::moves`.
+    // About right, so that it is on the right screen from the start; see `Window::moves`. Later it
+    // would be taken for a wish to move the window.
     let scale = Area::of(ctx, None).map_or(1.0, |area| area.scale);
-    let builder = match at.filter(|_| window.moves.is_some()) {
+    let first = !std::mem::replace(&mut window.shown, true);
+    let builder = match at.filter(|_| first) {
         Some(at) => builder.with_position((at.to_vec2() / scale).to_pos2()),
         None => builder,
     };

@@ -128,7 +128,8 @@ tool, config edits and call-site switches.
   own, or joins the window it is dropped on; a button beside the tabs does it without dragging.
   Every pane keeps its place in the main window, hidden, and comes back there when its window is
   closed. The windows are saved with the layout. Of two windows over each other a tab goes to the
-  one that had the focus last, and to the main one last of all: which is in front no system says.
+  one that had the focus last: which is in front no system says. Over the window it comes from a
+  tab stays in that one, also if another lies over it.
 - A window comes or goes a moment after the click, so that the second click of a double click hits
   nothing that was under it.
 - Every window has STOP, Esc and the other keys that work everywhere, and says at its bottom that a
@@ -143,7 +144,7 @@ tool, config edits and call-site switches.
 - On Linux the GUI uses X11 where there is one, also on a Wayland desktop. Wayland tells no program
   where its windows are, and stops asking for frames of a main window that is covered, which would
   freeze the others and their STOP. Without X11 every pane stays in the main window.
-- Not tried: two screens of different scale, macOS, Windows.
+- Not tried: two screens of different scale, macOS, Windows, a Wayland desktop.
 
 ### Keyboard
 - Kind: design
