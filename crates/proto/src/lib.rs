@@ -11,7 +11,8 @@
 //! the other simulator replies ([`sim::SimulatorResponse`], [`sim::SimulationSyncResponse`]) have
 //! no such decoder because the stack does not receive them: add one before it does. Nor have the
 //! requests to a simulator ([`grsim`] and the commands in [`sim`]). `sim-net` receives those with
-//! prost alone, so it takes a missing required field as its default.
+//! prost alone, so it takes a missing required field as its default. What the game controller sends a
+//! team's remote control ([`rcon`]) has no required fields, so prost is enough for it.
 //!
 //! Everything here is in wire units. Conversion belongs to `io`.
 
@@ -24,7 +25,7 @@ pub mod sim;
 pub mod vision;
 mod wire;
 
-pub use generated::{common, grsim, tracker};
+pub use generated::{common, grsim, rcon, tracker};
 
 #[path = "gen"]
 #[rustfmt::skip]
@@ -32,6 +33,7 @@ pub use generated::{common, grsim, tracker};
 mod generated {
     pub mod common;
     pub mod grsim;
+    pub mod rcon;
     pub mod referee;
     pub mod sim;
     pub mod tracker;

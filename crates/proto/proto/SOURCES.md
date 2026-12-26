@@ -35,7 +35,6 @@ commits. Compared with upstream on 2026-12-25:
   are compiled against the game controller's, so there is one `GeometryData`, not two.
 - ssl-vision's own copies of the tracked-frame messages. The game controller's have the same wire
   format.
-- `ssl-game-controller`: `api`, `ci`, `engine`, `rcon`, `statemachine` and `state/ssl_gc_state.proto`.
-  They are for controlling the game controller, not for playing. The remote control client in
-  TyrSharp's `Control` project uses messages from `rcon`; add `rcon/ssl_gc_rcon.proto` and
-  `rcon/ssl_gc_rcon_remotecontrol.proto` when it is ported.
+- `ssl-game-controller`: `api`, `ci`, `engine`, `statemachine` and `state/ssl_gc_state.proto`. They are
+  for controlling the game controller, not for playing. `io::gc` does that over its web interface, which
+  speaks JSON. Of `rcon`, the files for autorefs and for the teams' other connection.

@@ -16,6 +16,7 @@ const FAMILIES: [(&[&str], &[&str]); 3] = [
     (
         &["ssl-game-controller"],
         &[
+            "rcon/ssl_gc_rcon_remotecontrol.proto",
             "state/ssl_gc_referee_message.proto",
             "tracker/ssl_vision_wrapper_tracked.proto",
             "vision/ssl_vision_wrapper.proto",
@@ -39,6 +40,7 @@ fn module(file: &str) -> Option<&'static str> {
     Some(match file.rsplit('/').next()? {
         "ssl_gc_common.proto" | "ssl_gc_geometry.proto" => "common",
         "ssl_gc_game_event.proto" | "ssl_gc_referee_message.proto" => "referee",
+        "ssl_gc_rcon.proto" | "ssl_gc_rcon_remotecontrol.proto" => "rcon",
         "ssl_vision_detection_tracked.proto" | "ssl_vision_wrapper_tracked.proto" => "tracker",
         name if name.starts_with("ssl_vision_") => "vision",
         name if name.starts_with("ssl_simulation_") => "sim",

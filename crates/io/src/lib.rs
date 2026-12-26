@@ -6,12 +6,16 @@
 // Wire to internal and back.
 pub mod convert;
 pub mod gamelog;
+mod json;
 
 // Sockets.
 pub mod control;
 pub mod discovery;
+pub mod gc;
 pub mod net;
 pub mod netif;
+pub mod rcon;
 pub mod robots;
 pub mod sim_control;
 pub mod udp;
+mod websocket;
