@@ -118,6 +118,35 @@ tool, config edits and call-site switches.
   group of tabs, so that a tab does not change its width when it comes to the front.
 - The frame rate is not shown: the window is drawn only when something changed.
 
+### Panes in windows of their own
+- Kind: design
+- TyrSharp: `Gui/Backend/ImGuiController.cs:32`
+- What C# does: ImGui's docking with viewports. A panel that is dragged out of the main window
+  becomes a window of the system, and can be docked again anywhere.
+- What Rust does: the same, by hand (`dock.rs`, `layout.rs`), because `egui_tiles` knows only one
+  window. A tab, or the bar of a whole group, is dragged out of its window and gets one of its
+  own, or joins the window it is dropped on; a button beside the tabs does it without dragging.
+  Every pane keeps its place in the main window, hidden, and comes back there when its window is
+  closed. The windows are saved with the layout. Of two windows over each other a tab goes to the
+  one that had the focus last: which is in front no system says. Over the window it comes from a
+  tab stays in that one, also if another lies over it.
+- A window comes or goes a moment after the click, so that the second click of a double click hits
+  nothing that was under it.
+- Every window has STOP, Esc and the other keys that work everywhere, and says at its bottom that a
+  stop is set, that the halt override is on and who is held by hand. Re-arm, Give all back and Take
+  over are in the main window only, so each has one place.
+- All windows are drawn in one frame, the main one's. While that is minimized robots held by hand
+  are let go of and halt, because the frames come at no steady rate and what gives the robots back
+  is not to be seen. The same happens when no window is to be seen at all, and it can happen when
+  a window takes long to open.
+- The bench needs the focus of the window it is in, and not of any of them.
+- No window waits for the screen when it presents a frame, or two of them would halve the rate.
+  `app::Pace` spaces the frames instead. On X11 without a compositor a picture may tear.
+- On Linux the GUI uses X11 where there is one, also on a Wayland desktop. Wayland tells no program
+  where its windows are, and stops asking for frames of a main window that is covered, which would
+  freeze the others and their STOP. Without X11 every pane stays in the main window.
+- Not tried: two screens of different scale, macOS, Windows, a Wayland desktop.
+
 ### Keyboard
 - Kind: design
 - What C# does: F fits the field; nothing else has a key.

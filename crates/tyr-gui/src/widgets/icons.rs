@@ -51,6 +51,8 @@ signs! {
     LIST = "\u{f0ca}",
     GROUP = "\u{f5fd}",
     AI = "\u{f2db}",
+    WINDOW = "\u{f2d2}",
+    DOCK = "\u{f090}",
     AIM = "\u{f05b}",
 }
 
@@ -65,6 +67,11 @@ pub fn with(sign: &str, text: &str) -> String {
 /// A button that shows only a sign. What it does is in the hint, with the key if it has one.
 pub fn button(ui: &mut Ui, sign: &str, hint: &str) -> Response {
     named(ui.add(Button::new(sign).min_size(BUTTON)), None, hint)
+}
+
+/// The same without a face, beside the tabs.
+pub fn quiet_button(ui: &mut Ui, sign: &str, hint: &str) -> Response {
+    named(ui.add(Button::new(sign).frame_when_inactive(false).small().min_size(vec2(22.0, 18.0))), None, hint)
 }
 
 /// A sign that is lit while `on`, to be added to a toolbar.
