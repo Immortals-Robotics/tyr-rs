@@ -118,6 +118,28 @@ tool, config edits and call-site switches.
   group of tabs, so that a tab does not change its width when it comes to the front.
 - The frame rate is not shown: the window is drawn only when something changed.
 
+### Panes in windows of their own
+- Kind: design
+- TyrSharp: `Gui/Backend/ImGuiController.cs:32`
+- What C# does: ImGui's docking with viewports. A panel that is dragged out of the main window
+  becomes a window of the system, and can be docked again anywhere.
+- What Rust does: the same, by hand (`dock.rs`, `layout.rs`), because `egui_tiles` knows only one
+  window. A tab, or the bar of a whole group, is dragged out of its window and gets one of its
+  own, or joins the window it is dropped on; a button beside the tabs does it without dragging.
+  Every pane keeps its place in the main window, hidden, and comes back there when its window is
+  closed. The windows are saved with the layout.
+- Every window has STOP, Esc and the other keys that work everywhere, and says at its bottom that a
+  stop is set, that the halt override is on and who is held by hand. Re-arm, Give all back and Take
+  over are in the main window only, so each has one place.
+- All windows are drawn in one frame, the main one's. While that is minimized they are drawn ten
+  times a second at most, and robots held by hand are let go of and halt.
+- The bench needs the focus of the window it is in, and not of any of them.
+- No window waits for the screen when it presents a frame, or two of them would halve the rate.
+  `app::Pace` spaces the frames instead. On X11 without a compositor a picture may tear.
+- On Wayland no program knows where its windows are: the button works, a tab that is dragged out
+  stays, and the system decides where a saved window opens.
+- Not tried: two screens of different scale, macOS, Windows, Wayland.
+
 ### Keyboard
 - Kind: design
 - What C# does: F fits the field; nothing else has a key.

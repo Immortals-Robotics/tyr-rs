@@ -12,14 +12,15 @@ use base::{Duration, RobotId, TeamColor};
 use eframe::glow;
 use egui::containers::menu::{MenuButton, MenuConfig};
 use egui::{Color32, Key, Modifiers, RichText, TextStyle, Ui, WidgetText};
-use egui_tiles::{Tile, TileId, Tiles, Tree, UiResponse};
 use record::reader::State as SessionState;
 use toml_edit::{DocumentMut, Item, Table};
 
 use crate::cfg::Recorded;
 use crate::controls::{self, Notices};
 use crate::demo;
+use crate::dock::{Carried, Dock};
 use crate::gamepad::Gamepad;
+use crate::layout::{self, Layout, Place, Window};
 use crate::link::{HeldByHand, Hold, Link, View};
 use crate::ops;
 use crate::panes::{self, Action, Cx, Pane, Panes, Pick, Robot, STALE, Session, Stack, Want};
@@ -27,7 +28,7 @@ use crate::sites::{SiteFilter, Switched};
 use crate::source::Source;
 use crate::transport::{Mode, Transport};
 use crate::widgets::icons;
-use crate::{layout, replay, settings, theme, timefmt, timeline};
+use crate::{replay, settings, theme, timefmt, timeline};
 
 pub struct App {
     source: Option<Source>,
@@ -39,7 +40,9 @@ pub struct App {
     step_by: Option<(u8, Option<TeamColor>)>,
     sites: SiteFilter,
     switched: Switched,
-    tree: Tree<Pane>,
+    layout: Layout,
+    carried: Option<Carried>,
+    pace: Pace,
     panes: Panes,
     timeline: timeline::State,
     actions: Vec<Action>,
@@ -77,6 +80,28 @@ pub struct App {
     notices: Notices,
 }
 
+/// Keeps the frames as far apart as the screen shows them.
+///
+/// The usual way is to wait for the screen when a frame is presented. But every window waits by
+/// itself then, one after the other, and with two of them the rate is half of the screen's.
+#[derive(Default)]
+struct Pace {
+    last: Option<Instant>,
+}
+
+impl Pace {
+    fn wait(&mut self, ctx: &egui::Context) {
+        let rate = ctx.input(|input| input.viewport().monitor_refresh_rate).unwrap_or(60.0);
+        // A little less than a frame of the screen, so that none is missed where the system paces
+        // the frames too.
+        let apart = std::time::Duration::from_secs_f32(0.95 / rate.clamp(30.0, 500.0));
+        if let Some(left) = self.last.and_then(|last| apart.checked_sub(last.elapsed())) {
+            std::thread::sleep(left);
+        }
+        self.last = Some(Instant::now());
+    }
+}
+
 /// How often the window is drawn at least while it holds robots: often enough that the
 /// link never finds the orders stale.
 const HOLD_FRAME: std::time::Duration = std::time::Duration::from_millis(30);
@@ -110,7 +135,9 @@ impl App {
             step_by: None,
             sites: SiteFilter::load(&table("sites")),
             switched: Switched::default(),
-            tree: layout::load(&table("layout")),
+            layout: layout::load(&table("layout")),
+            carried: None,
+            pace: Pace::default(),
             panes: Panes {
                 field: panes::field::load(&table(Pane::Field.key())),
                 plots: panes::plots::load(&table(Pane::Plots.key())),
@@ -161,7 +188,7 @@ impl App {
             self.open(path, ctx);
         } else {
             self.root = path.to_path_buf();
-            layout::focus(&mut self.tree, Pane::Sessions);
+            self.layout.focus(Pane::Sessions);
         }
     }
 
@@ -236,7 +263,7 @@ impl App {
                 let team = self.mine.held.team;
                 self.notices.say(format!(
                     "This window does not hold {} any more: its connection to the stack ended, or \
-                     the stack refused the orders. The bottom row shows who is held now.",
+                     the stack refused the orders. The bottom row of the main window shows who is held now.",
                     controls::names(self.mine.held.orders.ids().map(|id| (team, id)))
                 ));
             }
@@ -268,7 +295,7 @@ impl App {
             ctx.request_repaint();
             self.notices.say(
                 "This window was not drawn for a moment, so the robots held by hand are halted. \
-                 Take them over again, or give them back to the AI, in the bottom row."
+                 Take them over again, or give them back to the AI, in the bottom row of the main window."
                     .into(),
             );
         }
@@ -313,10 +340,10 @@ impl App {
                 Action::Close => self.close(),
                 Action::SetRoot(root) => self.root = root,
                 Action::PickFolder => self.pick_folder(ctx),
-                Action::Focus(pane) => layout::focus(&mut self.tree, pane),
+                Action::Focus(pane) => self.layout.focus(pane),
                 Action::RevealSite(site) => {
                     panes::filter::reveal(&mut self.panes.filter, site);
-                    layout::focus(&mut self.tree, Pane::Filter);
+                    self.layout.focus(Pane::Filter);
                 }
                 Action::Replay => {
                     if let Some(source) = &self.source
@@ -335,6 +362,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.pace.wait(&ctx);
         if let Some(picked) = self.picking.as_ref().and_then(|picking| picking.try_recv().ok()) {
             self.picking = None;
             if let Some(path) = picked {
@@ -421,16 +449,7 @@ impl eframe::App for App {
                 gl: self.gl.as_ref(),
                 root: &self.root,
             };
-            if !ctx.egui_wants_keyboard_input() {
-                shortcuts(&ctx, &mut cx, &mut menu);
-            }
-            if !self.busy {
-                // Before the emergency stop, which has the same key.
-                pick_keys(&ctx, cx.pick);
-            }
-            if controls::stop_key(&ctx, cx.stack.link.is_some(), self.busy) {
-                cx.stack.send(base::msg::control::Request::Stop);
-            }
+            keys(&ctx, &mut cx, &mut menu, self.busy);
             let (mut notices_top, mut take_over) = (0.0, false);
             let bar = egui::Frame::new().fill(theme::BACK).inner_margin(egui::Margin::symmetric(8, 4));
             egui::Panel::top("top").frame(bar).show(ui, |ui| {
@@ -440,7 +459,7 @@ impl eframe::App for App {
                         (false, true) => Demo::Barred,
                         (false, false) => Demo::Offered,
                     };
-                    menu_bar(ui, &mut self.tree, &mut menu, demo);
+                    menu_bar(ui, &mut self.layout, &mut menu, demo);
                     ui.separator();
                     // The stack's controls keep their place at the right end; the status
                     // takes what is left.
@@ -459,13 +478,13 @@ impl eframe::App for App {
             // The whole width says that nothing moves, wherever one looks.
             let stopped = cx.stack.status.is_some_and(|status| status.stop.is_some());
             let bar = if stopped { bar.fill(theme::STOPPED) } else { bar };
+            let told = controls::Told {
+                problem: self.problem.as_deref(),
+                esc: controls::esc_now(&ctx, self.busy, cx.pick.want.is_some()),
+                ignores_halt,
+                stop_unanswered: view.stop_unanswered,
+            };
             egui::Panel::bottom("state").frame(bar).show(ui, |ui| {
-                let told = controls::Told {
-                    problem: self.problem.as_deref(),
-                    esc: controls::esc_now(&ctx, self.busy, cx.pick.want.is_some()),
-                    ignores_halt,
-                    stop_unanswered: view.stop_unanswered,
-                };
                 ui.horizontal(|ui| {
                     take_over = controls::state_row(ui, &mut self.row, &mut cx.stack, &told).1;
                     if let Some(session) = &cx.session {
@@ -477,19 +496,20 @@ impl eframe::App for App {
             if take_over {
                 panes::robots::take_over(&mut cx, &mut self.panes.robots);
             }
+            self.notices.pointed_at = false;
             controls::notices(&ctx, notices_top, &mut self.notices);
             let strip = egui::Frame::new().fill(theme::PANE).inner_margin(egui::Margin::symmetric(8, 6));
             egui::Panel::bottom("timeline").frame(strip).resizable(false).show(ui, |ui| {
                 timeline::ui(ui, &mut cx, &mut self.timeline, &mut self.replay, self.panes.plays.config());
             });
+            let mut dock = Dock::new(&mut cx, &mut self.panes, self.carried.take());
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                let mut dock = Dock { cx: &mut cx, panes: &mut self.panes, close: None };
-                self.tree.ui(&mut dock, ui);
-                // Closing a tab hides the pane; the View menu brings it back where it was.
-                if let Some(tile) = dock.close {
-                    self.tree.tiles.set_visible(tile, false);
-                }
+                dock.show(ui, &mut self.layout.main, None);
             });
+            for window in &mut self.layout.windows {
+                show_window(&ctx, window, &mut dock, &told, &mut menu, &mut self.notices);
+            }
+            self.carried = dock.finish(&ctx, &mut self.layout);
             // Also in a frame in which the pane is not drawn, and before the orders go out.
             panes::robots::settle(&mut cx, &mut self.panes.robots);
             self.busy = controls::busy(&ctx);
@@ -510,7 +530,7 @@ impl eframe::App for App {
             self.close();
         }
         if menu.reset_layout {
-            self.tree = layout::default();
+            self.layout = layout::default();
         }
         self.run_actions(&ctx);
     }
@@ -521,7 +541,7 @@ impl eframe::App for App {
             table["root"] = toml_edit::value(self.root.display().to_string());
             table["speed"] = toml_edit::value(f64::from(self.transport.speed));
         });
-        put(&mut doc, "layout", |table| layout::save(&self.tree, table));
+        put(&mut doc, "layout", |table| layout::save(&self.layout, table));
         put(&mut doc, "sites", |table| self.sites.save(table));
         let panes = &self.panes;
         put(&mut doc, Pane::Field.key(), |table| panes::field::save(&panes.field, table));
@@ -678,7 +698,7 @@ enum Demo {
     Running,
 }
 
-fn menu_bar(ui: &mut Ui, tree: &mut Tree<Pane>, menu: &mut Menu, demo: Demo) {
+fn menu_bar(ui: &mut Ui, layout: &mut Layout, menu: &mut Menu, demo: Demo) {
     // A click on an item that is switched off must not close the menu: the click after it
     // would land on whatever the menu covered. So only what an item did closes it.
     let stays = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
@@ -713,12 +733,25 @@ fn menu_bar(ui: &mut Ui, tree: &mut Tree<Pane>, menu: &mut Menu, demo: Demo) {
     });
     ui.menu_button("View", |ui| {
         for pane in Pane::ALL {
-            let mut visible = layout::is_visible(tree, pane);
+            let mut visible = layout.is_visible(pane);
             if ui.checkbox(&mut visible, icons::with(pane.icon(), pane.title())).changed() {
-                if visible { layout::focus(tree, pane) } else { layout::set_visible(tree, pane, false) }
+                if visible { layout.focus(pane) } else { layout.hide(pane) }
             }
         }
         ui.separator();
+        let several = !layout.windows.is_empty();
+        let gather = ui.add_enabled(several, egui::Button::new("Close the other windows"));
+        let gather = gather
+            .on_hover_text(
+                "Puts every pane back into this window, also from a screen that is not there any more",
+            )
+            .on_disabled_hover_text(
+                "Every pane is in this window. Drag a tab out of it to give the pane a window of its own.",
+            );
+        if gather.clicked() {
+            layout.gather();
+            ui.close();
+        }
         menu.reset_layout |= ui.button("Reset the layout").clicked();
     });
     ui.menu_button("Help", |ui| {
@@ -804,6 +837,76 @@ fn expire_pick(
         (*want, *asked) = (None, None);
     }
     left
+}
+
+/// The keys that work in every window, whatever pane is under the pointer. `busy` is about this
+/// window at the end of its last frame, as [`App::busy`].
+fn keys(ctx: &egui::Context, cx: &mut Cx<'_>, menu: &mut Menu, busy: bool) {
+    if !ctx.egui_wants_keyboard_input() {
+        shortcuts(ctx, cx, menu);
+    }
+    if !busy {
+        // Before the emergency stop, which has the same key.
+        pick_keys(ctx, cx.pick);
+    }
+    if controls::stop_key(ctx, cx.stack.link.is_some(), busy) {
+        cx.stack.send(base::msg::control::Request::Stop);
+    }
+}
+
+/// Shows one of the windows beside the main one, as part of the main one's frame. It has the
+/// panes, the emergency stop, and what a person who looks only at this screen has to know.
+fn show_window(
+    ctx: &egui::Context,
+    window: &mut Window,
+    dock: &mut Dock<'_, '_>,
+    told: &controls::Told<'_>,
+    menu: &mut Menu,
+    notices: &mut Notices,
+) {
+    let titles: Vec<&str> = layout::panes(&window.tree).into_iter().map(Pane::title).collect();
+    let Place { at, size, maximized } = window.opens;
+    let builder = egui::ViewportBuilder::default()
+        .with_title(format!("{} - Tyr", titles.join(", ")))
+        .with_inner_size(size)
+        .with_maximized(maximized);
+    let builder = if let Some(at) = at { builder.with_position(at) } else { builder };
+    let id = window.viewport();
+    ctx.show_viewport_immediate(id, builder, |ui, _| {
+        let ctx = ui.ctx().clone();
+        keys(&ctx, dock.cx, menu, window.busy);
+        let esc = controls::esc_now(&ctx, window.busy, dock.cx.pick.want.is_some());
+        let told = controls::Told { esc, ..*told };
+        let stopped = dock.cx.stack.status.is_some_and(|status| status.stop.is_some());
+        let fill = if stopped { theme::STOPPED } else { theme::BACK };
+        let bar = egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(8, 4));
+        egui::Panel::bottom("state").frame(bar).show(ui, |ui| {
+            controls::window_row(ui, &dock.cx.stack, &told);
+        });
+        controls::notices(&ctx, 0.0, notices);
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            dock.show(ui, &mut window.tree, Some(window.id));
+        });
+        window.busy = controls::busy(&ctx);
+        ui.input(|input| {
+            let info = input.viewport();
+            // A window that is minimized has no place.
+            if let Some(inner) = info.inner_rect {
+                window.now = Place {
+                    at: info.outer_rect.map(|outer| outer.min),
+                    size: inner.size(),
+                    maximized: info.maximized.unwrap_or(false),
+                };
+            }
+            if info.close_requested() {
+                dock.close(&window.tree);
+            }
+        });
+    });
+    if std::mem::take(&mut window.raise) {
+        ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+    }
 }
 
 /// Esc takes back a question for a point of the field, and does nothing else then.
@@ -916,127 +1019,6 @@ fn that_fit(texts: &[(bool, f32)], width: f32) -> Vec<bool> {
         }
     }
     fit
-}
-
-/// Shows each pane of the dock and gives it the frame's context.
-struct Dock<'a, 'b> {
-    cx: &'a mut Cx<'b>,
-    panes: &'a mut Panes,
-    /// The tab whose cross was clicked in this frame.
-    close: Option<TileId>,
-}
-
-impl egui_tiles::Behavior<Pane> for Dock<'_, '_> {
-    fn pane_ui(&mut self, ui: &mut Ui, _tile: TileId, pane: &mut Pane) -> UiResponse {
-        let margin = if *pane == Pane::Field { 0 } else { 8 };
-        ui.painter().rect_filled(ui.max_rect(), 0.0, theme::PANE);
-        egui::Frame::new().inner_margin(margin).show(ui, |ui| match pane {
-            Pane::Field => panes::field::ui(ui, self.cx, &mut self.panes.field),
-            Pane::Plots => panes::plots::ui(ui, self.cx, &mut self.panes.plots),
-            Pane::Logs => panes::logs::ui(ui, self.cx, &mut self.panes.logs),
-            Pane::Filter => panes::filter::ui(ui, self.cx, &mut self.panes.filter),
-            Pane::Config => panes::config::ui(ui, self.cx, &mut self.panes.config),
-            Pane::Inspector => panes::inspector::ui(ui, self.cx, &mut self.panes.inspector),
-            Pane::Sessions => panes::sessions::ui(ui, self.cx, &mut self.panes.sessions),
-            Pane::Robots => panes::robots::ui(ui, self.cx, &mut self.panes.robots),
-            Pane::Plays => panes::plays::ui(ui, self.cx, &mut self.panes.plays),
-        });
-        UiResponse::None
-    }
-
-    fn tab_title_for_pane(&mut self, pane: &Pane) -> egui::WidgetText {
-        icons::with(pane.icon(), pane.title()).into()
-    }
-
-    /// One cross for the group, for the tab in front, so that no tab changes its width.
-    fn top_bar_right_ui(
-        &mut self,
-        tiles: &Tiles<Pane>,
-        ui: &mut Ui,
-        _tile: TileId,
-        tabs: &egui_tiles::Tabs,
-        _scroll: &mut f32,
-    ) {
-        let front = tabs.active.filter(|tile| matches!(tiles.get(*tile), Some(Tile::Pane(_))));
-        if let Some(tile) = front {
-            ui.add_space(4.0);
-            if icons::cross_button(ui, "Close this pane (the View menu brings it back)").clicked() {
-                self.close = Some(tile);
-            }
-        }
-    }
-
-    /// The tab in front is part of the pane below it, and has a line over it.
-    fn on_tab_button(
-        &mut self,
-        tiles: &mut Tiles<Pane>,
-        tile: TileId,
-        tab: egui::Response,
-    ) -> egui::Response {
-        let front = tiles.iter().any(|(_, other)| {
-            matches!(other, Tile::Container(egui_tiles::Container::Tabs(tabs)) if tabs.active == Some(tile))
-        });
-        if front {
-            let painter = tab.ctx.layer_painter(tab.layer_id).with_clip_rect(tab.interact_rect);
-            painter.hline(tab.rect.x_range(), tab.rect.top() + 1.0, egui::Stroke::new(2.0, theme::ACCENT));
-        }
-        tab
-    }
-
-    fn tab_bar_height(&self, _style: &egui::Style) -> f32 {
-        26.0
-    }
-
-    fn tab_title_spacing(&self, _visuals: &egui::Visuals) -> f32 {
-        10.0
-    }
-
-    fn gap_width(&self, _style: &egui::Style) -> f32 {
-        3.0
-    }
-
-    fn tab_bar_color(&self, _visuals: &egui::Visuals) -> Color32 {
-        theme::BACK
-    }
-
-    fn tab_bar_hline_stroke(&self, _visuals: &egui::Visuals) -> egui::Stroke {
-        egui::Stroke::NONE
-    }
-
-    fn tab_outline_stroke(
-        &self,
-        _visuals: &egui::Visuals,
-        _tiles: &Tiles<Pane>,
-        _tile: TileId,
-        _state: &egui_tiles::TabState,
-    ) -> egui::Stroke {
-        egui::Stroke::NONE
-    }
-
-    fn tab_bg_color(
-        &self,
-        _visuals: &egui::Visuals,
-        _tiles: &Tiles<Pane>,
-        _tile: TileId,
-        state: &egui_tiles::TabState,
-    ) -> Color32 {
-        if state.active { theme::PANE } else { Color32::TRANSPARENT }
-    }
-
-    fn tab_text_color(
-        &self,
-        _visuals: &egui::Visuals,
-        _tiles: &Tiles<Pane>,
-        _tile: TileId,
-        state: &egui_tiles::TabState,
-    ) -> Color32 {
-        if state.active { theme::TEXT_STRONG } else { theme::TEXT_WEAK }
-    }
-
-    fn simplification_options(&self) -> egui_tiles::SimplificationOptions {
-        // Every pane keeps a tab, so that it always has a title and a way to close it.
-        egui_tiles::SimplificationOptions { all_panes_must_have_tabs: true, ..Default::default() }
-    }
 }
 
 #[cfg(test)]

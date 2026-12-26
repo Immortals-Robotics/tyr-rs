@@ -26,6 +26,7 @@ pub mod app;
 pub mod cfg;
 pub mod controls;
 pub mod demo;
+pub mod dock;
 pub mod gamepad;
 pub mod index;
 pub mod layout;
@@ -116,6 +117,8 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title("Tyr").with_inner_size([1600.0, 900.0]),
         renderer: eframe::Renderer::Glow,
+        // `app::Pace` does it for all windows at once.
+        glow_options: eframe::egui_glow::GlowConfiguration { vsync: false, ..Default::default() },
         ..Default::default()
     };
     match eframe::run_native("tyr-gui", options, Box::new(|cc| Ok(Box::new(App::new(cc, start, port))))) {

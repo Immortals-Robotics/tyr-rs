@@ -50,7 +50,7 @@ pub struct Notices {
     shown: Vec<(String, Option<Instant>)>,
     /// The pointer is over them, so none goes: a click that is aimed at one must not land
     /// on what lies beneath it.
-    pointed_at: bool,
+    pub pointed_at: bool,
 }
 
 impl Notices {
@@ -121,9 +121,8 @@ pub fn esc_now(ctx: &egui::Context, busy_before: bool, picking: bool) -> Esc {
     }
 }
 
-/// The right end of the menu row, laid out from right to left. Nothing in it comes and goes
-/// or changes its size, so that a button is where it was a moment ago.
-pub fn bar(ui: &mut Ui, stack: &Stack<'_>, port: Option<u16>, problem: &str) {
+/// The button that halts everything. It is in every window.
+fn stop_button(ui: &mut Ui, stack: &Stack<'_>) {
     let (name, hint) = if stack.demo {
         (
             "STOP DEMO",
@@ -138,6 +137,12 @@ pub fn bar(ui: &mut Ui, stack: &Stack<'_>, port: Option<u16>, problem: &str) {
     if stop.on_hover_text(hint).on_disabled_hover_text("This window looks for no stack").clicked() {
         stack.send(Request::Stop);
     }
+}
+
+/// The right end of the menu row, laid out from right to left. Nothing in it comes and goes
+/// or changes its size, so that a button is where it was a moment ago.
+pub fn bar(ui: &mut Ui, stack: &Stack<'_>, port: Option<u16>, problem: &str) {
+    stop_button(ui, stack);
     ui.separator();
 
     let Some(status) = stack.status.filter(|_| stack.connected) else {
@@ -203,6 +208,7 @@ impl Row {
 }
 
 /// What the row says besides the stack's own state.
+#[derive(Clone, Copy)]
 pub struct Told<'a> {
     pub problem: Option<&'a str>,
     pub esc: Esc,
@@ -240,10 +246,7 @@ pub fn state_row(ui: &mut Ui, row: &mut Row, stack: &mut Stack<'_>, told: &Told<
         ui.separator();
         (placed.give_back, placed.take_over, take_over) = held_buttons(ui, stack);
         // Before the names, which may be cut: they take all the width there is.
-        if told.ignores_halt {
-            ui.label(RichText::new("HALT OVERRIDE ON").strong().color(ui.visuals().error_fg_color))
-                .on_hover_text("Robots held by hand move also while the referee says halt (Robots pane)");
-        }
+        halt_override(ui, told);
         let spare = told.problem.is_some() && ui.available_width() > ENOUGH;
         held_names(ui, stack, if spare { PROBLEM_WIDTH } else { 0.0 });
         if let Some(problem) = told.problem {
@@ -251,6 +254,66 @@ pub fn state_row(ui: &mut Ui, row: &mut Row, stack: &mut Stack<'_>, told: &Told<
         }
     });
     (placed, take_over)
+}
+
+/// What there is to say of the stop: what must be seen at once, if there is anything, and the rest.
+fn stop_words(stack: &Stack<'_>, told: &Told<'_>) -> (Option<&'static str>, String) {
+    let stop = stack.status.filter(|_| stack.connected).and_then(|status| status.stop);
+    let kept = STOP_KEPT.as_secs();
+    let (strong, rest) = match (stop, stack.connected) {
+        (Some(_), _) if stack.demo => (Some("DEMO STOPPED"), "No robot hears this."),
+        (Some(_), _) => (Some("EMERGENCY STOP"), "Every robot is halted."),
+        (None, true) if told.stop_unanswered => (Some("STOP NOT CONFIRMED"), "No answer yet."),
+        (None, false) if told.stop_unanswered => {
+            return (Some("STOP NOT CONFIRMED"), format!("No stack. Tried for {kept} s."));
+        }
+        (None, false) if stack.link.is_none() => (None, "This window looks for no stack."),
+        (None, false) => {
+            return (None, format!("No stack answers. STOP and Esc are still tried, for {kept} s."));
+        }
+        (None, true) => match told.esc {
+            Esc::Stops if stack.demo => (None, "Esc stops the demo only"),
+            Esc::Stops => (None, "Esc stops every robot"),
+            Esc::First(what) => return (None, format!("Esc {what} first. STOP always stops.")),
+        },
+    };
+    (strong, rest.to_string())
+}
+
+fn say_stop(ui: &mut Ui, strong: Option<&str>, rest: &str) {
+    let rest = if let Some(strong) = strong {
+        ui.label(RichText::new(strong).strong().color(Color32::WHITE));
+        RichText::new(rest).color(Color32::WHITE)
+    } else {
+        RichText::new(rest).weak()
+    };
+    ui.add(egui::Label::new(rest).truncate());
+}
+
+/// The row at the bottom of a window beside the main one: STOP, and what the row of the main
+/// window warns of. What lifts a stop or changes who commands a robot is in the main window only.
+pub fn window_row(ui: &mut Ui, stack: &Stack<'_>, told: &Told<'_>) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        stop_button(ui, stack);
+        ui.separator();
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            halt_override(ui, told);
+            if !stack.held.orders.is_empty() || !stack.elsewhere.is_empty() {
+                // The names leave half of the row to the stop.
+                held_names(ui, stack, ui.available_width() / 2.0);
+            }
+            let (strong, rest) = stop_words(stack, told);
+            let liftable = stack.connected && stack.status.is_some_and(|status| status.stop.is_some());
+            say_stop(ui, strong, if liftable { "Re-arm is in the main window." } else { &rest });
+        });
+    });
+}
+
+fn halt_override(ui: &mut Ui, told: &Told<'_>) {
+    if told.ignores_halt {
+        ui.label(RichText::new("HALT OVERRIDE ON").strong().color(ui.visuals().error_fg_color))
+            .on_hover_text("Robots held by hand move also while the referee says halt (Robots pane)");
+    }
 }
 
 /// The stop's part of the row. Returns the place of Re-arm, which is kept free while there
@@ -262,8 +325,8 @@ fn stop_part(ui: &mut Ui, row: &mut Row, stack: &Stack<'_>, told: &Told<'_>, hei
         ui.allocate_exact_size(egui::vec2(stop_width(ui.available_width()), height), egui::Sense::hover());
     let rearm = egui::Rect::from_min_max(egui::pos2(part.right() - REARM_WIDTH, part.top()), part.max);
     let text = egui::Rect::from_min_max(part.min, egui::pos2(rearm.left() - 4.0, part.bottom()));
-    let band = stop.is_some() || told.stop_unanswered;
-    if band {
+    let (strong, rest) = stop_words(stack, told);
+    if strong.is_some() {
         ui.painter().rect_filled(part, 3.0, theme::STOP);
     }
     let mut says = ui.new_child(
@@ -271,40 +334,7 @@ fn stop_part(ui: &mut Ui, row: &mut Row, stack: &Stack<'_>, told: &Told<'_>, hei
             .max_rect(text.shrink2(egui::vec2(8.0, 0.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    let white = |text: &str| RichText::new(text).color(Color32::WHITE);
-    let kept = STOP_KEPT.as_secs();
-    match (stop, stack.connected) {
-        (Some(_), _) if stack.demo => {
-            says.label(white("DEMO STOPPED").strong());
-            says.add(egui::Label::new(white("No robot hears this.")).truncate());
-        }
-        (Some(_), _) => {
-            says.label(white("EMERGENCY STOP").strong());
-            says.add(egui::Label::new(white("Every robot is halted.")).truncate());
-        }
-        (None, _) if told.stop_unanswered => {
-            says.label(white("STOP NOT CONFIRMED").strong());
-            let why = if stack.connected {
-                "No answer yet.".to_string()
-            } else {
-                format!("No stack. Tried for {kept} s.")
-            };
-            says.add(egui::Label::new(white(&why)).truncate());
-        }
-        (None, false) if stack.link.is_none() => _ = says.weak("This window looks for no stack."),
-        (None, false) => {
-            let text = format!("No stack answers. STOP and Esc are still tried, for {kept} s.");
-            says.add(egui::Label::new(RichText::new(text).weak()).truncate());
-        }
-        (None, true) => {
-            let text = match told.esc {
-                Esc::Stops if stack.demo => "Esc stops the demo only".to_string(),
-                Esc::Stops => "Esc stops every robot".to_string(),
-                Esc::First(what) => format!("Esc {what} first. STOP always stops."),
-            };
-            says.add(egui::Label::new(RichText::new(text).weak()).truncate());
-        }
-    }
+    say_stop(&mut says, strong, &rest);
     if let Some((stop, seen)) = row.stop_seen {
         if !liftable {
             ui.ctx().request_repaint_after(REARM_AFTER.saturating_sub(seen.elapsed()));
@@ -436,11 +466,10 @@ fn held_names(ui: &mut Ui, stack: &Stack<'_>, spare: f32) {
     }
 }
 
-/// What the window has to say once, over the top right corner of the panes. It lies on top
-/// of them and moves nothing.
+/// What the program has to say once, over the top right corner of the panes of every window. It
+/// lies on top of them and moves nothing. `pointed_at` is cleared before the first window.
 pub fn notices(ctx: &egui::Context, top: f32, notices: &mut Notices) {
     if notices.shown.is_empty() {
-        notices.pointed_at = false;
         return;
     }
     for (_, since) in &mut notices.shown {
@@ -463,7 +492,7 @@ pub fn notices(ctx: &egui::Context, top: f32, notices: &mut Notices) {
                 }
             });
         });
-    notices.pointed_at = area.response.contains_pointer();
+    notices.pointed_at |= area.response.contains_pointer();
     if let Some(index) = closed {
         notices.shown.remove(index);
     }

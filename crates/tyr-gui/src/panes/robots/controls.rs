@@ -114,7 +114,7 @@ fn ownership(
             } else {
                 format!(
                     "Held by hand, and not by this window: {robots}. Take them over or give them back \
-                     first, in the bottom row."
+                     first, in the bottom row of the main window."
                 )
             }
         });
@@ -142,7 +142,7 @@ fn ownership(
                 let why = if cx.stack.holder == Some(Holder::Other) {
                     "another window commands it by hand"
                 } else {
-                    "held by hand, but not by this window: Take over, in the bottom row"
+                    "held by hand, but not by this window: Take over, in the main window's bottom row"
                 };
                 RichText::new(why).color(ui.visuals().warn_fg_color)
             }
