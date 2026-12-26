@@ -1,8 +1,8 @@
 //! The widgets that more than one pane uses, each written once as a plain function over
 //! plain state.
 
-use base::TeamColor;
-use egui::{Align2, Button, Color32, FontId, Label, Rect, RichText, Ui, UiBuilder, pos2};
+use base::{TeamColor, Vec2};
+use egui::{Align2, Button, Color32, DragValue, FontId, Label, Rect, RichText, Ui, UiBuilder, pos2};
 use record::item::Level;
 
 use crate::theme;
@@ -58,6 +58,15 @@ pub fn team_color(team: TeamColor) -> Color32 {
 pub fn tinted(chosen: bool, text: &str, color: Color32) -> Button<'static> {
     let button = Button::selectable(chosen, RichText::new(text).color(color));
     if chosen { button.fill(color.gamma_multiply(0.25)) } else { button }
+}
+
+/// A point of the field, in mm in the world frame. A field of division A with its surroundings is
+/// well inside the range.
+pub fn point_edit(ui: &mut Ui, point: &mut Vec2) {
+    for (name, number) in [("x ", &mut point.x), ("y ", &mut point.y)] {
+        let edit = DragValue::new(number).range(-10_000.0..=10_000.0).speed(5.0).max_decimals(0);
+        ui.add(edit.prefix(name).suffix(" mm"));
+    }
 }
 
 /// What a pane says in the middle of `rect` when it has nothing else to show there.

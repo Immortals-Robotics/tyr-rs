@@ -186,6 +186,8 @@ fn receive_loop(
             }
             Err(e) => match e.kind() {
                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => continue,
+                // By a signal, such as the one that lets a stopped process go on.
+                std::io::ErrorKind::Interrupted => continue,
                 // Windows reports ICMP port-unreachable from a previous send as
                 // ConnectionReset on the next recv; it is not fatal.
                 std::io::ErrorKind::ConnectionReset => continue,

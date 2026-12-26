@@ -67,6 +67,7 @@ fn realtime_run_publishes_vision_at_the_configured_rate() {
         ports: EndpointPorts { control, blue, yellow, legacy: Some(legacy), localhost: true },
         vision_addr: format!("127.0.0.1:{vision_port}").parse().unwrap(),
         truth: false,
+        loopback: false,
         max_duration: Some(Duration::from_secs(3)),
         log: Log::none(),
     };

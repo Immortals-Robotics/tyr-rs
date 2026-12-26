@@ -59,6 +59,7 @@ impl Window {
             let mut cx = Cx {
                 session: None,
                 stack: Stack::none(&mut held),
+                simulator: Default::default(),
                 transport: &mut Transport::default(),
                 ops: &Default::default(),
                 config: &Default::default(),

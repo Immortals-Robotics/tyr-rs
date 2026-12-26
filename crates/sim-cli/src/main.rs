@@ -193,6 +193,7 @@ fn run(args: &RunArgs) -> Result<(), Error> {
         ports,
         vision_addr,
         truth: args.truth.is_some(),
+        loopback: args.loopback.is_some(),
         max_duration,
         log,
     };
@@ -256,7 +257,8 @@ fn preset_table(out: &mut String, title: &str, flag: &str, list: &[(&str, &str)]
     out.push_str("#\n");
 }
 
-/// The default settings as a file, under a comment that lists the presets.
+/// The default settings as a file, under a comment that lists the presets. The GUI offers the names
+/// that it reads there.
 fn presets() -> String {
     let mut out = String::from(
         "# sim default configuration (`sim presets`)\n\
@@ -404,7 +406,8 @@ mod tests {
 
     #[test]
     fn printed_defaults_load_back() {
-        let text = config::to_text(&SimConfig::default());
+        let text = presets();
+        assert!(text.contains("(`--realism`):\n#   none "), "the GUI reads the names like this");
         let config: SimConfig =
             parse_toml(Path::new("sim.toml"), &text).expect("parse what `presets` prints");
         assert_eq!(config, SimConfig::default());

@@ -12,6 +12,7 @@ use base::msg::Manual;
 use base::msg::control::{Holder, Request, Status};
 use base::{RobotId, TeamColor, Timestamp, Vec2};
 use eframe::glow;
+use io::sim_control::Order;
 use record::reader::{Reader, State as SessionState, StreamId};
 
 use crate::cfg::Recorded;
@@ -32,6 +33,7 @@ pub mod plays;
 pub mod plots;
 pub mod robots;
 pub mod sessions;
+pub mod simulator;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pane {
@@ -44,10 +46,11 @@ pub enum Pane {
     Sessions,
     Robots,
     Plays,
+    Simulator,
 }
 
 impl Pane {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Field,
         Self::Plots,
         Self::Logs,
@@ -57,6 +60,7 @@ impl Pane {
         Self::Sessions,
         Self::Robots,
         Self::Plays,
+        Self::Simulator,
     ];
 
     pub fn title(self) -> &'static str {
@@ -70,6 +74,7 @@ impl Pane {
             Self::Sessions => "Sessions",
             Self::Robots => "Robots",
             Self::Plays => "Plays",
+            Self::Simulator => "Simulator",
         }
     }
 
@@ -84,6 +89,7 @@ impl Pane {
             Self::Sessions => icons::SESSIONS,
             Self::Robots => icons::ROBOTS,
             Self::Plays => icons::PLAYS,
+            Self::Simulator => icons::SIMULATOR,
         }
     }
 
@@ -99,6 +105,7 @@ impl Pane {
             Self::Sessions => "sessions",
             Self::Robots => "robots",
             Self::Plays => "plays",
+            Self::Simulator => "simulator",
         }
     }
 
@@ -120,6 +127,7 @@ pub struct Panes {
     pub sessions: sessions::State,
     pub robots: robots::State,
     pub plays: plays::State,
+    pub simulator: simulator::State,
 }
 
 /// The open session, as a pane sees it for one frame.
@@ -230,6 +238,22 @@ impl<'a> Stack<'a> {
     }
 }
 
+/// The simulator, as a pane sees it for one frame.
+#[derive(Default)]
+pub struct Simulator<'a> {
+    pub link: Option<&'a crate::simulator::Link>,
+    pub view: crate::simulator::View,
+}
+
+impl Simulator<'_> {
+    /// Sends `order` at once. A refusal is shown by the window.
+    pub fn send(&self, order: Order) {
+        if let Some(link) = self.link {
+            link.send(order);
+        }
+    }
+}
+
 /// One robot of either team.
 pub type Robot = (TeamColor, RobotId);
 
@@ -243,19 +267,24 @@ pub enum PointOf {
 
 /// A point that is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Want {
-    pub robot: Robot,
-    pub what: PointOf,
+pub enum Want {
+    /// For the order by hand of a robot.
+    Order(Robot, PointOf),
+    /// Where the simulator puts the ball.
+    Ball,
+    /// Where the simulator puts a robot.
+    Robot(Robot),
 }
 
 impl Want {
     /// `target of blue 3`.
     pub fn label(&self) -> String {
-        let (team, id) = self.robot;
-        let what = match self.what {
-            PointOf::Target => "target of",
-            PointOf::Facing => "point to face for",
-            PointOf::Aim => "point to aim at for",
+        let (what, (team, id)) = match *self {
+            Self::Order(robot, PointOf::Target) => ("target of", robot),
+            Self::Order(robot, PointOf::Facing) => ("point to face for", robot),
+            Self::Order(robot, PointOf::Aim) => ("point to aim at for", robot),
+            Self::Ball => return "new place of the ball".into(),
+            Self::Robot(robot) => ("new place of", robot),
         };
         format!("{what} {team} {id}")
     }
@@ -274,6 +303,7 @@ pub struct Cx<'a> {
     /// `None` while no session is open.
     pub session: Option<Session<'a>>,
     pub stack: Stack<'a>,
+    pub simulator: Simulator<'a>,
     pub transport: &'a mut Transport,
     /// What the shell recorded about people and robots at the cursor, by [`TeamColor::index`].
     pub ops: &'a [TeamOps; 2],

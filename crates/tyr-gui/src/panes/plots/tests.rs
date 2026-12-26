@@ -22,6 +22,7 @@ fn show(state: &mut State, sites: &mut SiteFilter, session: Session<'_>) {
             let mut cx = Cx {
                 session: Some(session),
                 stack: Stack::none(&mut held),
+                simulator: Default::default(),
                 transport: &mut transport,
                 ops: &Default::default(),
                 config: &Default::default(),

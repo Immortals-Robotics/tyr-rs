@@ -35,6 +35,7 @@ impl Harness {
             ports,
             vision_addr: format!("127.0.0.1:{vision_port}").parse().unwrap(),
             truth: false,
+            loopback: false,
             max_duration: Some(Duration::from_secs(20)),
             log: Log::none(),
         };
@@ -95,6 +96,43 @@ fn simulator_command_gets_a_simulator_response() {
     let response: wire::SimulatorResponse = h.request(h.ports.control, &command);
     assert_eq!(response.errors.len(), 1, "x without y is PARTIAL_COORD");
     assert_eq!(response.errors[0].code.as_deref(), Some("PARTIAL_COORD"));
+}
+
+/// What the GUI does with a simulator.
+#[test]
+fn the_orders_of_a_person_are_carried_out_or_refused_with_a_reason() {
+    use base::{Angle, RobotId, TeamColor, Vec2};
+    use io::sim_control::{Answer, Ball, Order, tell};
+
+    let h = Harness::start();
+    let addr = format!("127.0.0.1:{}", h.ports.control).parse().unwrap();
+    // Until its sockets are up, and also when the machine is busy, an order can go without an answer.
+    // Every one of these does the same when it is given twice.
+    let tell = |order: &Order| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match tell(addr, order, base::Duration::from_millis(500)).unwrap() {
+                Answer::Nothing => {}
+                answer => return answer,
+            }
+            assert!(Instant::now() < deadline && !h.runner.is_finished(), "the runner does not answer");
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let (team, id) = (TeamColor::Yellow, RobotId::from_index(9));
+    let ball = Ball { position: Vec2::new(500.0, 0.0), height: 100.0, velocity: Vec2::new(1000.0, 0.0) };
+    for order in [
+        Order::Ping,
+        Order::Ball(ball),
+        Order::Robot { team, id, position: Vec2::new(-2000.0, 500.0), facing: Some(Angle::from_deg(45.0)) },
+        Order::RemoveRobot { team, id },
+        Order::Speed(0.0),
+        Order::Speed(0.5),
+        Order::VisionPort(10006),
+    ] {
+        assert_eq!(tell(&order), Answer::Done, "{order:?}");
+    }
+    assert!(matches!(tell(&Order::Speed(-1.0)), Answer::Refused(why) if why.contains("simulation_speed")));
 }
 
 #[test]

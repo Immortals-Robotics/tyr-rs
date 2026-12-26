@@ -267,6 +267,7 @@ impl egui_tiles::Behavior<Pane> for Dock<'_, '_> {
             Pane::Sessions => panes::sessions::ui(ui, self.cx, &mut self.panes.sessions),
             Pane::Robots => panes::robots::ui(ui, self.cx, &mut self.panes.robots),
             Pane::Plays => panes::plays::ui(ui, self.cx, &mut self.panes.plays),
+            Pane::Simulator => panes::simulator::ui(ui, self.cx, &mut self.panes.simulator),
         });
         UiResponse::None
     }

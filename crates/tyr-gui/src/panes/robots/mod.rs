@@ -157,13 +157,12 @@ fn pose(world: Option<&World>, robot: Robot) -> Option<(base::Vec2, Option<base:
 pub fn settle(cx: &mut Cx<'_>, state: &mut State) {
     let shown = std::mem::take(&mut state.shown);
     state.hands.settle(cx.stack.held, *cx.selected);
-    let answerable =
-        |want: &super::Want| shown && cx.stack.live && orders::order_of(cx.stack.held, want.robot).is_some();
-    if !cx.pick.want.as_ref().is_some_and(answerable) {
+    let answerable = |robot| shown && cx.stack.live && orders::order_of(cx.stack.held, robot).is_some();
+    if matches!(cx.pick.want, Some(super::Want::Order(robot, _)) if !answerable(robot)) {
         cx.pick.want = None;
     }
     if !shown {
-        cx.pick.got = None;
+        cx.pick.got.take_if(|(want, _)| matches!(want, super::Want::Order(..)));
     }
 }
 

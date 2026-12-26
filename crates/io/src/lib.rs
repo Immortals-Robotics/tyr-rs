@@ -13,4 +13,5 @@ pub mod discovery;
 pub mod net;
 pub mod netif;
 pub mod robots;
+pub mod sim_control;
 pub mod udp;

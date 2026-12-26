@@ -124,6 +124,7 @@ impl Desk {
                     elsewhere: &self.elsewhere,
                     holder: Some(self.holder),
                 },
+                simulator: Default::default(),
                 transport: &mut self.transport,
                 ops: &ops,
                 config: &self.config,
@@ -437,7 +438,7 @@ fn a_robot_is_held_sent_somewhere_and_given_back() {
     desk.state.hands.of(THREE).draft.kind = orders::Kind::GoTo;
     desk.frame(&[]);
     desk.click("Pick on the field");
-    let want = Want { robot: THREE, what: PointOf::Target };
+    let want = Want::Order(THREE, PointOf::Target);
     assert_eq!(desk.pick.want, Some(want));
     let point = Vec2::new(1234.0, -567.0);
     desk.pick = Pick { want: None, got: Some((want, point)) };
@@ -479,7 +480,7 @@ fn nothing_can_be_done_in_a_view_that_is_not_live() {
 
 #[test]
 fn a_question_for_the_field_ends_when_its_answer_would_be_of_no_use() {
-    let want = Want { robot: THREE, what: PointOf::Aim };
+    let want = Want::Order(THREE, PointOf::Aim);
     let asked = |label: &str, change: fn(&mut Desk)| {
         let mut desk = Desk::new(label);
         desk.click("Hold");

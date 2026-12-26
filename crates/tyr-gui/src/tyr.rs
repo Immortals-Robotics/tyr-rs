@@ -60,20 +60,34 @@ impl<T> Drop for Task<T> {
     }
 }
 
-/// The stack's program, which is installed beside this one.
-fn program() -> Result<PathBuf, String> {
-    let name = format!("tyr{}", std::env::consts::EXE_SUFFIX);
+/// One of our other programs, which are installed beside this one. `package` is what builds it.
+pub fn program(name: &str, package: &str) -> Result<PathBuf, String> {
+    let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let here = std::env::current_exe().map_err(|error| format!("Cannot find {name}: {error}"))?;
     let program = here.with_file_name(&name);
     if !program.is_file() {
         let dir = here.parent().unwrap_or(&here).display();
-        return Err(format!("There is no {name} in {dir}. `cargo build -p tyr` makes it."));
+        return Err(format!("There is no {name} in {dir}. `cargo build -p {package}` makes it."));
     }
     Ok(program)
 }
 
 /// The process, which must not outlive whoever waits for it.
-struct Process(Child);
+pub struct Process(pub Child);
+
+impl Process {
+    /// Starts `command`. What it says goes to the file `log` and not to a pipe, which could fill up
+    /// while nobody reads it.
+    pub fn start(mut command: Command, log: &Path) -> Result<Self, String> {
+        let cannot = |error: io::Error| format!("Cannot write {}: {error}", log.display());
+        let output = std::fs::File::create(log).map_err(cannot)?;
+        let errors = output.try_clone().map_err(cannot)?;
+        let child = command.stdin(Stdio::null()).stdout(output).stderr(errors).spawn();
+        child
+            .map(Self)
+            .map_err(|error| format!("Cannot start {}: {error}", command.get_program().to_string_lossy()))
+    }
+}
 
 impl Drop for Process {
     fn drop(&mut self) {
@@ -86,18 +100,12 @@ impl Drop for Process {
 /// Runs the program with what `arguments` adds, until it ends or `stop` is set. Returns what it
 /// said, also as part of the error when it failed.
 pub fn run(dir: &Path, stop: &AtomicBool, arguments: impl FnOnce(&mut Command)) -> Result<String, String> {
-    let program = program()?;
-    let cannot = |error: io::Error| format!("Cannot write a log in {}: {error}", dir.display());
+    let program = program("tyr", "tyr")?;
     let log = dir.join("log.txt");
-    std::fs::create_dir_all(dir).map_err(cannot)?;
-    // To a file and not to a pipe, which could fill up while nobody reads it.
-    let output = std::fs::File::create(&log).map_err(cannot)?;
-    let errors = output.try_clone().map_err(cannot)?;
+    std::fs::create_dir_all(dir).map_err(|error| format!("Cannot make {}: {error}", dir.display()))?;
     let mut command = Command::new(&program);
     arguments(&mut command);
-    let child = command.stdin(Stdio::null()).stdout(output).stderr(errors).spawn();
-    let mut child =
-        child.map(Process).map_err(|error| format!("Cannot start {}: {error}", program.display()))?;
+    let mut child = Process::start(command, &log)?;
     let status = loop {
         if stop.load(Ordering::Relaxed) {
             return Err(STOPPED.into());

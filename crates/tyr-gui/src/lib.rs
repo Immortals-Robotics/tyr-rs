@@ -17,6 +17,7 @@
 //! - [`panes`] are the docked views; [`widgets`] is what they share.
 //! - [`tyr`] runs the stack's program; [`replay`] runs the recorded game again with it, from the
 //!   cursor on, and switches between the original and what came out.
+//! - [`simulator`] is the connection to a simulator; [`service`] is a program that this window runs.
 //! - [`demo`] writes a made-up session and plays a stack, for trying the GUI without one.
 //!
 //! Unlike the rest of the workspace this crate calls the maths functions of `f32` and `f64`
@@ -35,7 +36,9 @@ pub mod numfmt;
 pub mod ops;
 pub mod panes;
 pub mod replay;
+pub mod service;
 pub mod settings;
+pub mod simulator;
 pub mod sites;
 pub mod source;
 #[cfg(test)]
