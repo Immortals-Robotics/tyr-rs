@@ -1,13 +1,16 @@
 //! What each team can ask the game controller for, as the robot handlers do in a match.
 
 use base::{Duration, MAX_ROBOTS, RobotId, TeamColor};
-use egui::{Button, DragValue, RichText, Ui, vec2};
+use egui::{Button, DragValue, RichText, Ui};
 use io::rcon::{Kind, Request};
 
 use super::{Final, Order, State, TEAMS, clock, final_button};
 use crate::gc::View;
 use crate::theme;
 use crate::widgets::team_color;
+
+/// Of a button, so that two are beside each other in a column.
+pub(super) const WIDTH: egui::Vec2 = egui::vec2(130.0, 0.0);
 
 pub(super) fn ui(ui: &mut Ui, state: &mut State, view: &View, orders: &mut Vec<Order>) {
     ui.columns(2, |columns| {
@@ -55,41 +58,36 @@ fn column(ui: &mut Ui, state: &mut State, view: &View, team: TeamColor, orders: 
                 ask(Request::Keeper(RobotId::from_index(*keeper)));
             }
         });
-        // Each stays pressed until it was granted, and is taken back with a second click.
-        for (kind, text, request, hint) in [
-            (Kind::Timeout, "Timeout", Request::Timeout as fn(bool) -> Request, "At the next stoppage"),
-            (
-                Kind::Substitution,
-                "Exchange robots",
-                Request::Substitution,
-                "At the next chance the game is halted for it",
-            ),
-            (
-                Kind::EmergencyStop,
-                "Emergency",
-                Request::EmergencyStop,
-                "The game controller interrupts the game after some seconds, with a timeout of this team or \
-                 a halt if none is left, and gives it a yellow card. It is not the emergency stop of the \
-                 stack, which works at once",
-            ),
-        ] {
-            let button = Button::new(text).selected(asked(kind)).min_size(vec2(130.0, 0.0));
+        // What is granted later stays pressed until then, and a second click takes it back.
+        let mut button = |ui: &mut Ui, kind: Kind, text: &str, request: Request, hint: &str| {
+            let button = Button::new(text).selected(asked(kind)).min_size(WIDTH);
             let button = ui.add_enabled(can(kind) || asked(kind), button).on_hover_text(hint);
             if button.on_disabled_hover_text("Not possible now").clicked() {
-                ask(request(!asked(kind)));
-            }
-        }
-        for (kind, text, request, hint) in [
-            (Kind::StopTimeout, "End the timeout", Request::StopTimeout, "Our own timeout"),
-            (Kind::FailPlacement, "Give up placement", Request::FailPlacement, "Our own ball placement"),
-        ] {
-            let button = ui.add_enabled(can(kind), Button::new(text).min_size(vec2(130.0, 0.0)));
-            if button.on_hover_text(hint).on_disabled_hover_text("Not possible now").clicked() {
                 ask(request);
             }
-        }
+        };
+        ui.horizontal_wrapped(|ui| {
+            let request = Request::Timeout(!asked(Kind::Timeout));
+            button(ui, Kind::Timeout, "Timeout", request, "At the next stoppage");
+            let hint = "That of this team";
+            button(ui, Kind::StopTimeout, "End the timeout", Request::StopTimeout, hint);
+        });
+        ui.horizontal_wrapped(|ui| {
+            let request = Request::Substitution(!asked(Kind::Substitution));
+            let hint = "At the next chance the game is halted for it";
+            button(ui, Kind::Substitution, "Exchange robots", request, hint);
+            let hint = "The ball placement of this team";
+            button(ui, Kind::FailPlacement, "Give up placement", Request::FailPlacement, hint);
+        });
+        ui.horizontal_wrapped(|ui| {
+            let request = Request::EmergencyStop(!asked(Kind::EmergencyStop));
+            let hint = "The game controller interrupts the game after some seconds, with a timeout of this \
+                        team or a halt if none is left, and gives it a yellow card. It is not the emergency \
+                        stop of the stack, which works at once";
+            button(ui, Kind::EmergencyStop, "Emergency", request, hint);
+        });
         ui.add_enabled_ui(can(Kind::Challenge), |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let hint = "The referee looks at the last decision again. If it stands, a timeout is gone";
                 if final_button(ui, &mut state.asked, Final::Challenge(team), "Challenge", hint) {
                     ask(Request::Challenge);

@@ -212,7 +212,7 @@ fn clock(time: Duration) -> String {
 /// a double click takes the question back.
 fn final_button(ui: &mut Ui, asked: &mut Option<Final>, what: Final, text: &str, hint: &str) -> bool {
     let waits = *asked == Some(what);
-    let first = Button::new(if waits { "Cancel" } else { text }).min_size(egui::vec2(110.0, 0.0));
+    let first = Button::new(if waits { "Cancel" } else { text }).min_size(teams::WIDTH);
     if ui.add(first).on_hover_text(hint).clicked() {
         *asked = (!waits).then_some(what);
     }
@@ -289,7 +289,7 @@ fn program_part(ui: &mut Ui, state: &mut State, view: &View) {
             state.problem =
                 program::browse(&format!("http://{}:{}", view.host, page::PORT)).err().unwrap_or_default();
         }
-        ui.label("Look at");
+        ui.label("Host");
         let edit = ui.add(TextEdit::singleline(&mut state.host).desired_width(110.0));
         let edit = edit.on_hover_text("The machine that the game controller runs on, by name or address");
         if edit.lost_focus() && state.host != view.host {
