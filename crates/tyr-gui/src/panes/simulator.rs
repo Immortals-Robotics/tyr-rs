@@ -8,11 +8,11 @@ use std::net::SocketAddrV4;
 use std::process::Command;
 
 use base::{Angle, RobotId, TeamColor, Vec2};
-use egui::{Button, Color32, ComboBox, DragValue, RichText, Ui};
+use egui::{Button, ComboBox, DragValue, RichText, Ui};
 use io::sim_control::{Ball, Order};
 use toml_edit::{Table, value};
 
-use super::{Action, Cx, Pane, Robot, Want};
+use super::{Cx, Robot, Want, pick_button};
 use crate::service::Service;
 use crate::settings;
 use crate::simulator::HERE;
@@ -22,10 +22,10 @@ use crate::widgets::{icons, point_edit, team_color, tinted};
 
 /// Paths of the stack's config.
 const CONTROL: &str = "shell.network.simulator.control";
-const VISION: &str = "shell.network.vision";
+pub(super) const VISION: &str = "shell.network.vision";
 const LINK: &str = "shell.network.link";
 /// Where a stack listens to vision unless it is told otherwise.
-const DEFAULT_VISION: &str = "224.5.23.2:10006";
+pub(super) const DEFAULT_VISION: &str = "224.5.23.2:10006";
 
 const SPEEDS: [f32; 5] = [0.1, 0.25, 0.5, 1.0, 2.0];
 
@@ -156,20 +156,16 @@ pub fn settle(ctx: &egui::Context, cx: &mut Cx<'_>, state: &mut State) {
     if let Some(left) = state.service.poll() {
         ctx.request_repaint_after(left);
     }
-    if cx.stack.live {
-        // What the stack runs with. An edit of these waits until it is started again.
-        let text = |path: &str| cx.config.running(path).and_then(|value| value.value.as_str());
-        if let Some(addr) = text(CONTROL).and_then(|text| text.parse().ok())
-            && addr != state.control
-        {
-            state.control = addr;
-            if let Some(link) = cx.simulator.link {
-                link.look_at(addr);
-            }
+    if let Some(addr) = cx.running(CONTROL).and_then(|text| text.parse().ok())
+        && addr != state.control
+    {
+        state.control = addr;
+        if let Some(link) = cx.simulator.link {
+            link.look_at(addr);
         }
-        if let Some(vision) = text(VISION).filter(|vision| *vision != state.vision) {
-            state.vision = vision.to_string();
-        }
+    }
+    if let Some(vision) = cx.running(VISION).filter(|vision| *vision != state.vision) {
+        state.vision = vision.to_string();
     }
     if let Some(speed) = cx.simulator.view.speed.filter(|_| state.is_ours(cx)) {
         state.own_speed = speed;
@@ -190,7 +186,7 @@ pub fn settle(ctx: &egui::Context, cx: &mut Cx<'_>, state: &mut State) {
                 (state.robot, state.position) = (robot, point);
                 cx.simulator.send(state.robot());
             }
-            Want::Order(..) => {}
+            Want::Order(..) | Want::Placement => {}
         }
     }
 }
@@ -349,9 +345,7 @@ fn program(ui: &mut Ui, cx: &Cx<'_>, state: &mut State) {
         };
         ui.add(egui::Label::new(text).truncate());
     });
-    let to_robots =
-        cx.config.running(LINK).and_then(|link| link.value.as_str()).filter(|link| *link != "Simulator");
-    if let Some(link) = to_robots.filter(|_| cx.stack.live) {
+    if let Some(link) = cx.running(LINK).filter(|link| *link != "Simulator") {
         let text = format!("The stack does not send its commands to a simulator: {LINK} is {link}.");
         ui.colored_label(theme::WARN, text);
     }
@@ -446,7 +440,7 @@ fn time(ui: &mut Ui, cx: &Cx<'_>, state: &mut State) {
 fn ball(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Ball").strong());
-        place_button(ui, cx, Want::Ball, theme::BALL);
+        pick_button(ui, cx, Want::Ball, theme::BALL);
         point_edit(ui, &mut state.ball);
         let height = DragValue::new(&mut state.height).range(0.0..=5000.0).speed(5.0).max_decimals(0);
         ui.add(height.prefix("up ").suffix(" mm"));
@@ -473,7 +467,7 @@ fn robot(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
             *id = RobotId::from_index(index);
         }
         let robot = state.robot;
-        place_button(ui, cx, Want::Robot(robot), team_color(robot.0));
+        pick_button(ui, cx, Want::Robot(robot), team_color(robot.0));
         point_edit(ui, &mut state.position);
         angle_edit(ui, &mut state.facing, "Where it faces");
         if ui.button("Put").on_hover_text("At these numbers. One that is not there is added").clicked() {
@@ -485,20 +479,6 @@ fn robot(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     });
 }
 
-/// Asks for the place on the field, or takes the question back. The click there is the order.
-fn place_button(ui: &mut Ui, cx: &mut Cx<'_>, want: Want, color: Color32) {
-    let waits = cx.pick.want == Some(want);
-    let text = if waits { "Click on the field..." } else { "Put on the field" };
-    let button = Button::new(RichText::new(text).color(color)).selected(waits);
-    let button = button.min_size(egui::vec2(140.0, 0.0));
-    let button = ui.add_enabled(cx.session.is_some(), button);
-    let button = button.on_disabled_hover_text("There is no field to click on: no session is open");
-    if button.on_hover_text("With the next click on the field").clicked() {
-        cx.pick.want = (!waits).then_some(want);
-        cx.actions.push(Action::Focus(Pane::Field));
-    }
-}
-
 fn angle_edit(ui: &mut Ui, degrees: &mut f32, hint: &str) {
     let edit = DragValue::new(degrees).range(-180.0..=180.0).suffix(" deg").max_decimals(0);
     ui.add(edit).on_hover_text(format!("{hint}. 0 is towards +x, 90 towards +y"));
@@ -506,16 +486,9 @@ fn angle_edit(ui: &mut Ui, degrees: &mut f32, hint: &str) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
-    use egui::{Event, Modifiers, PointerButton, Pos2, Rect, vec2};
-
     use super::*;
-    use crate::index::Index;
-    use crate::panes::{Pick, PointOf, Simulator, Stack};
-    use crate::simulator::View;
-    use crate::testing::{Recording, texts};
-    use crate::transport::Transport;
+    use crate::panes::{Action, Pane, PointOf};
+    use crate::testing::Desk;
 
     const SAID: &str = "\
 # sim default configuration (`sim presets`)
@@ -580,97 +553,22 @@ seed = 1
         assert_eq!(load(&Table::new()).options, Options::default());
     }
 
-    /// The pane in a window, with a simulator that answers or does not.
-    struct Desk {
-        ctx: egui::Context,
-        recording: Option<(Recording, Index)>,
-        state: State,
-        view: View,
-        pick: Pick,
-        actions: Vec<Action>,
-        texts: Vec<(String, Rect)>,
-    }
-
-    impl Desk {
-        fn new(answers: bool) -> Self {
-            // Without the lists it would start the program to ask for them.
-            let state = State { lists: Some(Ok(read_presets(SAID))), ..State::default() };
-            let recording = Recording::demo("simulator", 0.1);
-            let index = recording.index();
-            let mut desk = Self {
-                ctx: crate::testing::context(),
-                recording: Some((recording, index)),
-                state,
-                view: View { answers, ..View::default() },
-                pick: Pick::default(),
-                actions: vec![],
-                texts: vec![],
-            };
-            desk.frame(vec![]);
-            desk
-        }
-
-        /// Gives `run` what a pane gets in a frame.
-        fn with(&mut self, run: impl FnOnce(&mut Cx<'_>, &mut State)) {
-            let session = self.recording.as_ref().map(|(recording, index)| recording.session(index));
-            let mut held = Default::default();
-            let mut cx = Cx {
-                session,
-                stack: Stack::none(&mut held),
-                simulator: Simulator { link: None, view: self.view.clone() },
-                transport: &mut Transport::default(),
-                ops: &Default::default(),
-                config: &Default::default(),
-                selected: &mut None,
-                pick: &mut self.pick,
-                gamepad: &Default::default(),
-                step_by: &mut None,
-                sites: &mut Default::default(),
-                switched: &Default::default(),
-                actions: &mut self.actions,
-                gl: None,
-                root: Path::new("."),
-            };
-            run(&mut cx, &mut self.state);
-        }
-
-        fn frame(&mut self, events: Vec<Event>) {
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))),
-                events,
-                focused: true,
-                ..Default::default()
-            };
-            let mut output = self.ctx.clone().run_ui(input, |ui| {
-                self.with(|cx, state| {
-                    super::ui(ui, cx, state);
-                    super::super::robots::settle(cx, &mut Default::default());
-                    settle(ui.ctx(), cx, state);
-                });
-            });
-            output.textures_delta.clear();
-            self.texts = texts(&output);
-        }
-
-        fn shows(&self, text: &str) -> bool {
-            self.texts.iter().any(|(shown, _)| shown.contains(text))
-        }
-
-        fn click(&mut self, text: &str) {
-            let found = self.texts.iter().find(|(shown, _)| shown.contains(text));
-            let at = found.unwrap_or_else(|| panic!("no {text:?} in {:?}", self.texts)).1.center();
-            self.frame(vec![Event::PointerMoved(at)]);
-            for pressed in [true, false] {
-                let (button, modifiers) = (PointerButton::Primary, Modifiers::NONE);
-                self.frame(vec![Event::PointerButton { pos: at, button, pressed, modifiers }]);
-            }
-            self.frame(vec![]);
-        }
+    fn desk(answers: bool) -> Desk<State> {
+        // Without the lists it would start the program to ask for them.
+        let state = State { lists: Some(Ok(read_presets(SAID))), ..State::default() };
+        let mut desk = Desk::new(state, |ui, cx, state| {
+            super::ui(ui, cx, state);
+            super::super::robots::settle(cx, &mut Default::default());
+            settle(ui.ctx(), cx, state);
+        });
+        desk.simulator.answers = answers;
+        desk.frame(vec![]);
+        desk
     }
 
     #[test]
     fn the_ball_is_put_where_the_field_is_clicked() {
-        let mut desk = Desk::new(true);
+        let mut desk = desk(true);
         desk.state.ball_speed = 1000.0;
         desk.click("Put on the field");
         assert_eq!(desk.pick.want, Some(Want::Ball));
@@ -686,7 +584,7 @@ seed = 1
 
     #[test]
     fn nothing_is_asked_of_a_simulator_that_is_not_there() {
-        let mut desk = Desk::new(false);
+        let mut desk = desk(false);
         assert!(desk.shows("None answers at 127.0.0.1:10300"));
         desk.click("Put on the field");
         assert_eq!(desk.pick.want, None);
@@ -700,7 +598,7 @@ seed = 1
     /// stop the robots.
     #[test]
     fn no_place_is_asked_for_while_no_field_is_shown() {
-        let mut desk = Desk::new(true);
+        let mut desk = desk(true);
         desk.recording = None;
         desk.click("Put on the field");
         assert_eq!(desk.pick.want, None);
@@ -710,7 +608,7 @@ seed = 1
     /// Prevents: one pane takes the point that another one asked for.
     #[test]
     fn an_answer_for_another_pane_is_left_alone() {
-        let mut desk = Desk::new(true);
+        let mut desk = desk(true);
         let got = Some((Want::Order(desk.state.robot, PointOf::Aim), Vec2::ZERO));
         desk.pick.got = got;
         let ctx = desk.ctx.clone();
@@ -720,7 +618,7 @@ seed = 1
 
     #[test]
     fn why_the_program_did_not_start_is_on_the_screen() {
-        let mut desk = Desk::new(false);
+        let mut desk = desk(false);
         desk.state.service.start(Ok(Command::new("no-such-program")));
         desk.frame(vec![]);
         assert!(desk.shows("Cannot start no-such-program"));
@@ -728,17 +626,17 @@ seed = 1
 
     #[test]
     fn a_pause_goes_on_at_the_speed_before_it() {
-        let mut desk = Desk::new(true);
+        let mut desk = desk(true);
         assert!(desk.shows("It does not say how fast it runs."));
-        desk.view.speed = Some(0.25);
+        desk.simulator.speed = Some(0.25);
         desk.frame(vec![]);
         assert!(desk.shows("Pause"));
-        desk.view.speed = Some(0.0);
+        desk.simulator.speed = Some(0.0);
         desk.frame(vec![]);
         assert!(desk.shows("Resume") && !desk.shows("Pause"));
         assert_eq!(desk.state.speed, 0.25);
         // That of the one before says nothing about the next.
-        desk.view.speed = None;
+        desk.simulator.speed = None;
         desk.frame(vec![]);
         assert_eq!(desk.state.speed, 1.0);
     }

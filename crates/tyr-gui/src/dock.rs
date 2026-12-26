@@ -268,6 +268,7 @@ impl egui_tiles::Behavior<Pane> for Dock<'_, '_> {
             Pane::Robots => panes::robots::ui(ui, self.cx, &mut self.panes.robots),
             Pane::Plays => panes::plays::ui(ui, self.cx, &mut self.panes.plays),
             Pane::Simulator => panes::simulator::ui(ui, self.cx, &mut self.panes.simulator),
+            Pane::GameController => panes::gc::ui(ui, self.cx, &mut self.panes.gc),
         });
         UiResponse::None
     }

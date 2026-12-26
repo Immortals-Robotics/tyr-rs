@@ -23,6 +23,7 @@ signs! {
     ROBOTS = "\u{f544}",
     PLAYS = "\u{f4d7}",
     SIMULATOR = "\u{f0c3}",
+    GAME_CONTROLLER = "\u{f0e3}",
     PLAY = "\u{f04b}",
     STOP = "\u{f04d}",
     PAUSE = "\u{f04c}",
@@ -56,6 +57,8 @@ signs! {
     WINDOW = "\u{f2d2}",
     DOCK = "\u{f090}",
     AIM = "\u{f05b}",
+    DOWNLOAD = "\u{f019}",
+    BROWSER = "\u{f35d}",
 }
 
 /// All as wide, whatever the sign, and as high as the other buttons.
