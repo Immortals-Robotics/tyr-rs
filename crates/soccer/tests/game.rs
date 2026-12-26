@@ -115,23 +115,23 @@ fn at_a_kickoff_everyone_stays_in_our_half() {
                     assert_eq!(kicks(out), 0, "seed {seed}: a kick before the kickoff is ours to take");
                 }
                 for (id, robot) in sim.ours() {
-                    let kicker = matches!(out.roles[id.index()], Some(Role::CircleBall { .. }));
-                    // The rules let the kicker alone stand anywhere near the ball.
-                    if kicker {
+                    // Whoever was in the other half has had the time to come back.
+                    if time <= 4.0 {
                         continue;
                     }
-                    // Whoever was in the other half has had the time to come back. Navigation
-                    // puts a robot's edge on the halfway line; the 20 mm are for how exactly
-                    // the simulated robot follows it.
-                    if time > 4.0 {
-                        assert!(
-                            robot.position.x <= -radius + 20.0,
-                            "seed {seed}: robot {id} at {} in a kickoff of {team:?}",
-                            robot.position
-                        );
-                        let gap = robot.position.distance(sim.ball()) - radius;
-                        assert!(gap >= 500.0, "seed {seed}: robot {id} is {gap} mm from the ball");
-                    }
+                    // The game controller waits for the kicker too, and it sees robots a little
+                    // off from where they are.
+                    assert!(
+                        robot.position.x <= -radius - 30.0,
+                        "seed {seed}: robot {id} at {} in a kickoff of {team:?}",
+                        robot.position
+                    );
+                    // The rules let the kicker alone into the centre circle. It does not touch
+                    // the ball yet.
+                    let kicker = matches!(out.roles[id.index()], Some(Role::CircleBall { .. }));
+                    let gap = robot.position.distance(sim.ball()) - radius;
+                    let room = if kicker { 100.0 } else { 500.0 };
+                    assert!(gap >= room, "seed {seed}: robot {id} is {gap} mm from the ball");
                 }
             });
         });

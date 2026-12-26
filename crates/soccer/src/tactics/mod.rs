@@ -116,6 +116,9 @@ pub fn tick(
         (Role::CircleBall { target, kick }, Tactic::CircleBall(state)) => {
             // The robot ends up behind the ball as seen from the target.
             let away_from = Angle::from_vec(ctx.ball_pos() - target);
+            if ctx.game == (Game::Kickoff { ours: true, ready: false }) {
+                return wait_for_kickoff(ctx, me, away_from, order);
+            }
             let kick = if ctx.game.can_kick_ball() { kick } else { base::msg::Kick::None };
             circle_ball::tick(ctx, me, away_from, kick, state, order);
         }
@@ -204,9 +207,30 @@ pub fn penalty_wait_position(ctx: &Ctx<'_>, index: u8, count: u8, ours: bool) ->
     Vec2::new(x, y)
 }
 
-/// The game is in a state where a robot that is not the kicker has to stay in our half.
-pub fn must_stay_in_own_half(game: &Game) -> bool {
-    matches!(game, Game::Kickoff { .. })
+/// Our kicker before the whistle. The rules let it into the whole centre circle, but the game
+/// controller does not go on by itself before every robot, the kicker too, is in its own half.
+///
+/// It stands off the ball, on the side it will kick from, so that it is there soon and touches
+/// nothing before.
+fn wait_for_kickoff(ctx: &Ctx<'_>, me: &Me, away_from: Angle, order: &mut Order) {
+    /// From the ball to the robot's centre, mm.
+    const DISTANCE: f32 = 300.0;
+    /// From the ball to the robot's hull on the way there, mm.
+    const ROOM: f32 = 130.0;
+    order.look_at(me, ctx.ball_pos());
+    let spot = ctx.ball_pos() + away_from.to_vec() * DISTANCE;
+    let drive = skills::go_to_point(spot, ctx.cfg.profiles.normal, order);
+    drive.ball = BallKeepOut::AtLeast { radius: ROOM };
+    keep_in_own_half(ctx, drive);
+}
+
+/// Keeps a robot on our side of the halfway line, and far enough from it that the game
+/// controller, which sees it through the cameras, agrees.
+pub fn keep_in_own_half(ctx: &Ctx<'_>, drive: &mut nav::Move) {
+    /// Between the robot's hull and the line, mm: more than vision is off by.
+    const ROOM: f32 = 50.0;
+    drive.avoid_opp_half = true;
+    drive.target.x = drive.target.x.min(-ctx.robot_radius() - ROOM);
 }
 
 #[cfg(test)]

@@ -383,25 +383,29 @@ fn play(
 }
 
 /// At our restart or ball placement navigation lets every robot near the ball, as one or two
-/// have to play it. The others go round it, and round those that play it.
+/// have to play it. The others go round it, and round those that play it. At a kickoff only the
+/// kicker may be in the centre circle.
 fn leave_room_at_the_ball(ctx: &Ctx<'_>, drive: &mut nav::Move) {
     /// From the ball to the hull of another robot, mm: the kicker's circle and its own hull.
     const ROOM: f32 = 230.0;
-    match ctx.game {
-        Game::Kickoff { ours: true, .. } | Game::FreeKick { ours: true } => {}
-        Game::Placement { ours: true, .. } => drive.avoid_placement_line = true,
+    let radius = match ctx.game {
+        Game::Kickoff { ours: true, .. } => ctx.field.center_circle_radius,
+        Game::FreeKick { ours: true } => ROOM,
+        Game::Placement { ours: true, .. } => {
+            drive.avoid_placement_line = true;
+            ROOM
+        }
         _ => return,
-    }
+    };
     if drive.ball == BallKeepOut::Rules {
-        drive.ball = BallKeepOut::AtLeast { radius: ROOM };
+        drive.ball = BallKeepOut::AtLeast { radius };
     }
 }
 
 /// At a kickoff everyone but the kicker stays in our half until the ball is in play.
-/// Navigation closes the other half at their kickoff by itself.
 fn stay_in_own_half(ctx: &Ctx<'_>, drive: &mut nav::Move) {
-    if tactics::must_stay_in_own_half(&ctx.game) {
-        drive.avoid_opp_half = true;
+    if matches!(ctx.game, Game::Kickoff { .. }) {
+        tactics::keep_in_own_half(ctx, drive);
     }
 }
 
