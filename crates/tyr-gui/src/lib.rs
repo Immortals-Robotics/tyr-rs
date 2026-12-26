@@ -56,9 +56,6 @@ use std::thread::Thread;
 
 use app::{App, Start};
 
-/// The smallest window. A narrower one would not say who is held by hand.
-pub(crate) const SMALLEST: [f32; 2] = [1000.0, 600.0];
-
 const USAGE: &str = "\
 Usage: tyr-gui [PATH] [options]
 
@@ -117,10 +114,7 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
     log::set_max_level(log::LevelFilter::Warn);
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Tyr")
-            .with_inner_size([1600.0, 900.0])
-            .with_min_inner_size(SMALLEST),
+        viewport: egui::ViewportBuilder::default().with_title("Tyr").with_inner_size([1600.0, 900.0]),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };

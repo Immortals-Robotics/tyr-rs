@@ -270,10 +270,10 @@ const COLUMNS: [Column; 9] = [
     Column { title: "State", width: 150.0 },
     // Wide enough for `go to -10000, -10000`: a coordinate that is cut reads as another one.
     Column { title: "Order", width: 142.0 },
-    Column { title: "Battery", width: 50.0 },
+    Column { title: "Battery", width: 56.0 },
     Column { title: "Kicker", width: 98.0 },
     Column { title: "Ball", width: 34.0 },
-    Column { title: "Temp", width: 40.0 },
+    Column { title: "Temp", width: 44.0 },
     Column { title: "Heard", width: 52.0 },
 ];
 

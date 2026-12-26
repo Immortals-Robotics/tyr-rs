@@ -3,13 +3,13 @@
 //!
 //! These are in the bar at the top and the row at the bottom, and not in a pane, because they
 //! must be in reach whatever the dock shows. The stop in particular acts on the stack that is
-//! running now, also while the screen shows an old recording. Nothing here appears or goes in a way that moves another
-//! control: a click that was aimed at one thing must not land on another. The button that
-//! lifts the stop has a place where nothing else ever is, and does nothing for the first
-//! moment after a stop came up.
+//! running now, also while the screen shows an old recording. Nothing here appears or goes in
+//! a way that moves another control: a click that was aimed at one thing must not land on
+//! another. The button that lifts the stop has a place where nothing else ever is, and does
+//! nothing for the first moment after a stop came up.
 //!
-//! The stop is taken whenever there is a link, connected or not: a stack that does not
-//! answer may only hang, and the link still gets a stop to it.
+//! The stop is taken whenever there is a link, connected or not: a stack that does not answer
+//! may only hang, and the link still gets a stop to it.
 
 use std::time::{Duration, Instant};
 
@@ -29,11 +29,17 @@ const MOST_NOTICES: usize = 4;
 /// For this long after a stop came on the screen it cannot be lifted. A click that was on
 /// its way when the stop was set, by another key or another window, lifts nothing.
 const REARM_AFTER: Duration = Duration::from_secs(1);
-/// The part of the row that is the stop's alone, and the place of Re-arm at its end.
-const STOP_WIDTH: f32 = 420.0;
+/// The part of the row that is the stop's alone. It depends on the width of the window and on
+/// nothing else, so that what follows it stays where it is.
+fn stop_width(window: f32) -> f32 {
+    (window * 0.4).clamp(250.0, 420.0)
+}
+/// The place of Re-arm at its end.
 const REARM_WIDTH: f32 = 64.0;
-/// What the names of the held robots leave for a problem that is shown after them.
+/// What the names of the held robots leave for a problem that is shown after them, if they have
+/// more than `ENOUGH`.
 const PROBLEM_WIDTH: f32 = 120.0;
+const ENOUGH: f32 = 400.0;
 
 /// What a person has to be told once: what the stack refused, and what the window did
 /// without being asked. Each for as long as it is shown.
@@ -238,7 +244,8 @@ pub fn state_row(ui: &mut Ui, row: &mut Row, stack: &mut Stack<'_>, told: &Told<
             ui.label(RichText::new("HALT OVERRIDE ON").strong().color(ui.visuals().error_fg_color))
                 .on_hover_text("Robots held by hand move also while the referee says halt (Robots pane)");
         }
-        held_names(ui, stack, if told.problem.is_some() { PROBLEM_WIDTH } else { 0.0 });
+        let spare = told.problem.is_some() && ui.available_width() > ENOUGH;
+        held_names(ui, stack, if spare { PROBLEM_WIDTH } else { 0.0 });
         if let Some(problem) = told.problem {
             ui.add(egui::Label::new(RichText::new(problem).color(ui.visuals().error_fg_color)).truncate());
         }
@@ -251,7 +258,8 @@ pub fn state_row(ui: &mut Ui, row: &mut Row, stack: &mut Stack<'_>, told: &Told<
 fn stop_part(ui: &mut Ui, row: &mut Row, stack: &Stack<'_>, told: &Told<'_>, height: f32) -> egui::Rect {
     let stop = stack.status.filter(|_| stack.connected).and_then(|status| status.stop);
     let liftable = row.liftable(stop);
-    let (part, _) = ui.allocate_exact_size(egui::vec2(STOP_WIDTH, height), egui::Sense::hover());
+    let (part, _) =
+        ui.allocate_exact_size(egui::vec2(stop_width(ui.available_width()), height), egui::Sense::hover());
     let rearm = egui::Rect::from_min_max(egui::pos2(part.right() - REARM_WIDTH, part.top()), part.max);
     let text = egui::Rect::from_min_max(part.min, egui::pos2(rearm.left() - 4.0, part.bottom()));
     let band = stop.is_some() || told.stop_unanswered;
@@ -401,23 +409,25 @@ fn held_names(ui: &mut Ui, stack: &Stack<'_>, spare: f32) {
     };
     if mine {
         let team = stack.held.team;
-        let text = format!("HELD BY HAND  {}", names(stack.held.orders.ids().map(|id| (team, id))));
+        let robots = names(stack.held.orders.ids().map(|id| (team, id)));
+        // The number first: it stays when the rest is cut.
+        let text = format!("{} HELD BY HAND  {robots}", stack.held.orders.len());
         let why = "These robots do what they were told by hand and not what the AI says. They halt when \
                    this window is closed, hidden or stops answering, until they are taken over or given back.";
         say(text, if elsewhere.is_empty() { 1.0 } else { 2.0 }, why);
     }
     if !elsewhere.is_empty() {
-        let robots = names(elsewhere.iter().copied());
+        let (count, robots) = (elsewhere.len(), names(elsewhere.iter().copied()));
         let (text, why) = if stack.holder == Some(Holder::Other) {
             let why = "Another window commands these robots by hand. No robot can be taken here until it gives \
                        them back, is closed or stops answering.";
-            (format!("HELD BY ANOTHER WINDOW  {robots}"), why)
+            (format!("{count} HELD BY ANOTHER WINDOW  {robots}"), why)
         } else {
             let why = "The stack has these robots as held by hand, and nobody commands them, so they halt. \
                        The window that held them is gone, or was not drawn for a while.\nTake them over to \
                        command them from here, or give all back to the AI. Until then no other robot \
                        can be taken by hand.";
-            (format!("LEFT BY HAND  {robots}"), why)
+            (format!("{count} LEFT BY HAND  {robots}"), why)
         };
         say(text, 1.0, why);
     }
@@ -555,12 +565,12 @@ mod tests {
         };
         let nobody = Case { connected: true, ..Case::default() };
         assert_eq!(shown(nobody), Vec::<String>::new());
-        assert_eq!(shown(Case { elsewhere: 2, ..nobody }), ["LEFT BY HAND  yellow 0, yellow 1"]);
+        assert_eq!(shown(Case { elsewhere: 2, ..nobody }), ["2 LEFT BY HAND  yellow 0, yellow 1"]);
         let other = Case { elsewhere: 2, other: true, ..nobody };
-        assert_eq!(shown(other), ["HELD BY ANOTHER WINDOW  yellow 0, yellow 1"]);
+        assert_eq!(shown(other), ["2 HELD BY ANOTHER WINDOW  yellow 0, yellow 1"]);
         assert_eq!(
             shown(Case { held: 1, elsewhere: 1, ..nobody }),
-            ["HELD BY HAND  yellow 0", "LEFT BY HAND  yellow 0"]
+            ["1 HELD BY HAND  yellow 0", "1 LEFT BY HAND  yellow 0"]
         );
     }
 
@@ -568,7 +578,7 @@ mod tests {
     #[test]
     fn a_long_list_of_held_robots_pushes_no_warning_out_of_the_window() {
         let (ctx, mut state, mut held) = (crate::testing::context(), Row::default(), Manual::default());
-        for width in [crate::SMALLEST[0], 1280.0, 1600.0] {
+        for width in [1000.0, 1280.0, 1600.0] {
             for (here, elsewhere) in [(3, 0), (16, 0), (0, 16), (11, 11)] {
                 let case = Case { connected: true, held: here, elsewhere, width, ..Case::default() };
                 let case = Case { ignores_halt: true, ..case };
@@ -578,7 +588,7 @@ mod tests {
                 for (what, shown) in
                     [("HALT OVERRIDE", true), ("HELD BY", here > 0), ("LEFT BY", elsewhere > 0)]
                 {
-                    let place = texts.iter().find(|(text, _)| text.starts_with(what)).map(|(_, rect)| *rect);
+                    let place = texts.iter().find(|(text, _)| text.contains(what)).map(|(_, rect)| *rect);
                     assert_eq!(place.is_some(), shown, "{what} at {width}");
                     let Some(place) = place else { continue };
                     let room = place.left() >= last && place.width() > 60.0 && place.right() <= width;
@@ -591,7 +601,7 @@ mod tests {
 
     #[test]
     fn the_buttons_of_the_row_are_where_they_were_whatever_it_says() {
-        for width in [500.0, crate::SMALLEST[0], 1600.0] {
+        for width in [500.0, 700.0, 1000.0, 1600.0] {
             buttons_stay(width);
         }
     }

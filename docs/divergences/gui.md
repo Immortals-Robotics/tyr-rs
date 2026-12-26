@@ -36,7 +36,8 @@ tool, config edits and call-site switches.
   that says so.
 - What Rust does: a stream whose newest tick is older than 250 ms at the cursor is drawn
   faded with a notice that names it, and after 2 s it is not drawn. The bottom row shows
-  each module's rate or how long it has been silent, and plot values that old are greyed.
+  each module's rate or how long it has been silent, as far as the names of the robots held
+  by hand leave room, and plot values that old are greyed.
 
 ### Replay shows recorded data only
 - Kind: design

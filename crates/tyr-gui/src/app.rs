@@ -1,6 +1,6 @@
 //! The window: a menu and status line at the top, the timeline and the row with the state of
-//! the robots at the bottom, the dock of panes between them. It owns the open session, the one time cursor and the connection to
-//! the running stack.
+//! the robots at the bottom, the dock of panes between them. It owns the open session, the one
+//! time cursor and the connection to the running stack.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
