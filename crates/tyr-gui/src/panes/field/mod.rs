@@ -454,11 +454,12 @@ fn paint_texts(painter: &egui::Painter, view: Rect, state: &State) {
         let galley = painter.layout_no_wrap(text.to_string(), font, color);
         let anchor = scene::anchor(align, camera.flip);
         let corner = pos - galley.size() * egui::vec2(anchor.x, anchor.y);
-        // Or a bright text over a line of its own colour is lost. Not for the ids of the world
-        // layer, which stand on a plain robot, and a dark text stands out from the carpet.
+        // Or a text over a line of its own colour is lost, and a dark one on the carpet. Not for
+        // the ids of the world layer, which stand on a plain robot.
         let bright = u32::from(ink.r) + u32::from(ink.g) + u32::from(ink.b) > 384;
-        if drawn && bright {
-            let shadow = Color32::from_black_alpha(ink.a / 2);
+        if drawn {
+            let shadow = if bright { Color32::BLACK } else { Color32::WHITE };
+            let shadow = shadow.gamma_multiply_u8(ink.a / 2);
             painter.galley_with_override_text_color(corner + egui::vec2(0.0, 1.0), galley.clone(), shadow);
         }
         painter.galley(corner, galley, color);

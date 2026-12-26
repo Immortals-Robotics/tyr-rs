@@ -55,7 +55,7 @@ impl Desk {
         let recording = Recording::demo(label, 3.0);
         let index = recording.index();
         let mut desk = Self {
-            ctx: egui::Context::default(),
+            ctx: crate::testing::context(),
             recording,
             index,
             transport: Transport { cursor: at(2.9), ..Transport::default() },

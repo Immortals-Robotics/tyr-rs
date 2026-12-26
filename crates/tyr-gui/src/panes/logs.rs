@@ -692,6 +692,8 @@ fn line(
     let (full, font, cut) = match widths.len() - column.min(widths.len()) {
         0 | 1 => (text, &style.mono, shown.as_ref() != text),
         2 => (place.as_str(), &style.small, false),
+        // Shown as a sign.
+        4 => (level_name(log.level), &style.small, true),
         _ => return,
     };
     let room = if last { response.rect.right() - left } else { widths[column] };

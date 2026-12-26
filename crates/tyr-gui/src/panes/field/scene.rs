@@ -14,6 +14,7 @@ use super::render::{Instance, InstanceKind};
 use super::world::World;
 use crate::panes::{GONE, Robot, STALE};
 use crate::sites::SiteFilter;
+use crate::theme;
 
 /// Endless lines end this far from the centre of the field, mm per axis. Every view the
 /// camera allows is inside, and it is near enough for the `f32` maths of the shader.
@@ -32,7 +33,11 @@ pub const LINES: Color = Color::rgb(0xc5d8cd);
 const GOALS: Color = Color::rgb(0xe8f0eb);
 pub const WALLS: Color = Color::rgb(0x9caca3);
 /// What is held by hand: the colour of no team and of nothing that is usually drawn.
-const HELD: Color = Color::rgb(0xe879f9);
+const HELD: Color = of(theme::HAND);
+
+const fn of(color: egui::Color32) -> Color {
+    Color::rgb((color.r() as u32) << 16 | (color.g() as u32) << 8 | color.b() as u32)
+}
 
 /// How old what a stream last said is at the cursor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -231,7 +236,7 @@ impl Scene {
                 let ring = fade(Style::outline(Color::WHITE, 20.0), opacity);
                 self.push(origin, ring, Shape::Circle { center: at, radius: radius + 45.0 });
             }
-            let style = Style { fill: Color::team(robot.team), stroke: Color::rgb(0x18181b), width: 5.0 };
+            let style = Style { fill: Color::team(robot.team), stroke: of(theme::PANE), width: 5.0 };
             self.push(origin, fade(style, opacity), Shape::Robot { at, radius, heading: robot.angle });
             let ink = match robot.team {
                 TeamColor::Yellow => Color::BLACK,

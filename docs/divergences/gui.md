@@ -35,7 +35,7 @@ tool, config edits and call-site switches.
 - What C# does: the last frame of a module that stopped is drawn for ever, with nothing
   that says so.
 - What Rust does: a stream whose newest tick is older than 250 ms at the cursor is drawn
-  faded with a notice that names it, and after 2 s it is not drawn. The status line shows
+  faded with a notice that names it, and after 2 s it is not drawn. The bottom row shows
   each module's rate or how long it has been silent, and plot values that old are greyed.
 
 ### Replay shows recorded data only
@@ -111,7 +111,8 @@ tool, config edits and call-site switches.
   every tab, button and row.
 - What Rust does: the same palette, fonts and default places of the panes, from one file
   (`theme.rs`). Colours have a meaning that is the same in every pane. An icon stands alone
-  only on a button of a toolbar, with a hint, and beside its word elsewhere. The text of a
+  only on a button of a toolbar and as the level of a log line, with a hint, and beside its
+  word elsewhere. The text of a
   chosen button is never in a colour that cannot be read on it. There is one cross for each
   group of tabs, so that a tab does not change its width when it comes to the front.
 - The frame rate is not shown: the window is drawn only when something changed.
@@ -188,7 +189,7 @@ tool, config edits and call-site switches.
   a person who did not see the robots for a while decides anew. The same holds for a machine
   that slept, which the clock on the wall shows.
 - A window that was closed, was not drawn or lost its connection leaves its robots halted.
-  Any window, itself included, shows them as left by hand and offers two things in the top
+  Any window, itself included, shows them as left by hand and offers two things in the bottom
   row: Take over, which holds every one of them from this window as it was (standing still,
   or on the bench and halted), and Give all back to the AI. Until one of the two is done no
   robot can be taken by hand. The stack refuses the orders of a new holder that leave one of

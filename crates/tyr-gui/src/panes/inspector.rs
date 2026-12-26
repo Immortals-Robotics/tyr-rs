@@ -163,7 +163,11 @@ fn first_shown(streams: &[(StreamId, String)]) -> Option<&(StreamId, String)> {
 fn pick(ui: &mut Ui, reader: &Reader, streams: &[(StreamId, String)], state: &mut State) -> bool {
     let mut toggled = None;
     let first = first_shown(streams).map(|(_, label)| label);
-    let count = state.selected.as_ref().map_or(1, Vec::len);
+    // What is chosen is kept also while this session does not have it.
+    let is_on = |label: &String, selected: &Option<Vec<String>>| {
+        selected.as_ref().map_or(first == Some(label), |list| list.contains(label))
+    };
+    let count = streams.iter().filter(|(_, label)| is_on(label, &state.selected)).count();
     let title = icons::with(icons::LIST, &format!("Messages ({count} of {})", streams.len()));
     let stays = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     let button = MenuButton::new(title).config(stays).ui(ui, |ui| {
@@ -179,8 +183,7 @@ fn pick(ui: &mut Ui, reader: &Reader, streams: &[(StreamId, String)], state: &mu
                     ui.label(egui::RichText::new(&name).color(color).font(theme::semibold(12.0)));
                     let mine = streams.iter().filter(|(id, _)| (id.source, id.team) == (source, team));
                     for (id, label) in mine {
-                        let mut on =
-                            state.selected.as_ref().map_or(first == Some(label), |list| list.contains(label));
+                        let mut on = is_on(label, &state.selected);
                         let what = label.strip_prefix(&name).unwrap_or(label).trim_start();
                         let hover = format!("{} records", reader.stream(*id).len());
                         if ui.checkbox(&mut on, what).on_hover_text(hover).changed() {

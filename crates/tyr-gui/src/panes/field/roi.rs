@@ -318,7 +318,7 @@ pub fn button(ui: &mut Ui, roi: Option<Roi>, state: &mut State) {
         return;
     };
     let hint = "The region of interest: the part of the field that vision looks at";
-    if ui.add(icons::framed(state.open, text)).on_hover_text(hint).clicked() {
+    if icons::named(ui.add(icons::framed(state.open, text)), Some(state.open), hint).clicked() {
         state.open = !state.open;
     }
 }

@@ -17,7 +17,7 @@ pub fn level_color(level: Level) -> Color32 {
         Level::Error => theme::BAD,
         Level::Warn => theme::WARN,
         Level::Info => theme::TEXT,
-        Level::Debug => theme::DRAWING,
+        Level::Debug => theme::TEXT_WEAK,
         Level::Trace => theme::TEXT_FAINT,
     }
 }

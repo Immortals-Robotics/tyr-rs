@@ -2,8 +2,8 @@
 //! stop, the switch of each team's AI, the robots held by hand, and what the stack refused.
 //!
 //! These are in the bar at the top and the row at the bottom, and not in a pane, because they
-//! must be in reach whatever the dock shows. The stop in particular acts on the stack that is running now, also while the
-//! screen shows an old recording. Nothing here appears or goes in a way that moves another
+//! must be in reach whatever the dock shows. The stop in particular acts on the stack that is
+//! running now, also while the screen shows an old recording. Nothing here appears or goes in a way that moves another
 //! control: a click that was aimed at one thing must not land on another. The button that
 //! lifts the stop has a place where nothing else ever is, and does nothing for the first
 //! moment after a stop came up.
@@ -32,6 +32,8 @@ const REARM_AFTER: Duration = Duration::from_secs(1);
 /// The part of the row that is the stop's alone, and the place of Re-arm at its end.
 const STOP_WIDTH: f32 = 420.0;
 const REARM_WIDTH: f32 = 64.0;
+/// What the names of the held robots leave for a problem that is shown after them.
+const PROBLEM_WIDTH: f32 = 120.0;
 
 /// What a person has to be told once: what the stack refused, and what the window did
 /// without being asked. Each for as long as it is shown.
@@ -163,7 +165,7 @@ pub fn bar(ui: &mut Ui, stack: &Stack<'_>, port: Option<u16>, problem: &str) {
     let recorded = if status.session.is_empty() { "It is not recording." } else { status.session.as_str() };
     let pending = format!("{} config edits are not saved.", status.config_pending);
     if stack.demo {
-        ui.label(RichText::new("DEMO STACK").color(theme::HAND).strong()).on_hover_text(format!(
+        ui.label(RichText::new("DEMO STACK").color(theme::WARN).strong()).on_hover_text(format!(
             "Connected to the stack that the demo plays inside this window. No robot hears it: STOP \
              and Esc stop the demo only.\nFile > Close the demo goes back to a real stack.\n{pending}"
         ));
@@ -230,11 +232,13 @@ pub fn state_row(ui: &mut Ui, row: &mut Row, stack: &mut Stack<'_>, told: &Told<
     ui.horizontal_centered(|ui| {
         placed.rearm = stop_part(ui, row, stack, told, height);
         ui.separator();
-        (placed.give_back, placed.take_over, take_over) = held_part(ui, stack);
+        (placed.give_back, placed.take_over, take_over) = held_buttons(ui, stack);
+        // Before the names, which may be cut: they take all the width there is.
         if told.ignores_halt {
             ui.label(RichText::new("HALT OVERRIDE ON").strong().color(ui.visuals().error_fg_color))
                 .on_hover_text("Robots held by hand move also while the referee says halt (Robots pane)");
         }
+        held_names(ui, stack, if told.problem.is_some() { PROBLEM_WIDTH } else { 0.0 });
         if let Some(problem) = told.problem {
             ui.add(egui::Label::new(RichText::new(problem).color(ui.visuals().error_fg_color)).truncate());
         }
@@ -273,9 +277,9 @@ fn stop_part(ui: &mut Ui, row: &mut Row, stack: &Stack<'_>, told: &Told<'_>, hei
         (None, _) if told.stop_unanswered => {
             says.label(white("STOP NOT CONFIRMED").strong());
             let why = if stack.connected {
-                "The stack has not answered it yet.".to_string()
+                "No answer yet.".to_string()
             } else {
-                format!("No stack answers. It is tried for {kept} s.")
+                format!("No stack. Tried for {kept} s.")
             };
             says.add(egui::Label::new(white(&why)).truncate());
         }
@@ -339,17 +343,21 @@ fn why_not_taken(stack: &Stack<'_>) -> Option<&'static str> {
 const OTHER_HOLDS: &str = "Another window commands them by hand. They can be taken over or given back here \
                            once it is closed or stops answering.";
 
-/// The part for the robots held by hand. Returns the places of the button that gives them
-/// back and of the one that takes over, which are there, and first, whoever is held, and
-/// whether the second was clicked.
-fn held_part(ui: &mut Ui, stack: &mut Stack<'_>) -> (egui::Rect, egui::Rect, bool) {
-    let mine = !stack.held.orders.is_empty();
-    let elsewhere = stack.elsewhere;
-    let nobody = match (stack.connected, stack.holder) {
+/// Why there is nobody to give back or to take over.
+fn nobody(stack: &Stack<'_>) -> &'static str {
+    match (stack.connected, stack.holder) {
         (false, _) => "No stack is connected",
         (true, None) => "The stack has not said yet who is held by hand",
         (true, Some(_)) => "No robot is held by hand",
-    };
+    }
+}
+
+/// Returns the places of the button that gives the held robots back and of the one that takes
+/// over, which are there whoever is held, and whether the second was clicked.
+fn held_buttons(ui: &mut Ui, stack: &mut Stack<'_>) -> (egui::Rect, egui::Rect, bool) {
+    let mine = !stack.held.orders.is_empty();
+    let elsewhere = stack.elsewhere;
+    let nobody = nobody(stack);
     let not_given = match stack.holder {
         _ if mine => None,
         _ if elsewhere.is_empty() => Some(nobody),
@@ -375,14 +383,28 @@ fn held_part(ui: &mut Ui, stack: &mut Stack<'_>) -> (egui::Rect, egui::Rect, boo
              that is on the bench stays there, halted.",
         )
         .on_disabled_hover_text(not_taken.unwrap_or_default());
+    (give_back.rect, take_over.rect, take_over.clicked())
+}
+
+/// Who is held by hand, here and elsewhere, in the width that is left but for `spare`. Each of
+/// the two is cut rather than pushing the other out of the window.
+fn held_names(ui: &mut Ui, stack: &Stack<'_>, spare: f32) {
+    let mine = !stack.held.orders.is_empty();
+    let elsewhere = stack.elsewhere;
+    let mut say = |text: String, parts: f32, why: &str| {
+        let width = ((ui.available_width() - spare) / parts).max(0.0);
+        let label = egui::Label::new(RichText::new(text).strong().color(theme::HAND)).truncate();
+        ui.scope(|ui| {
+            ui.set_max_width(width);
+            ui.add(label).on_hover_text(why);
+        });
+    };
     if mine {
         let team = stack.held.team;
         let text = format!("HELD BY HAND  {}", names(stack.held.orders.ids().map(|id| (team, id))));
-        let label = egui::Label::new(RichText::new(text).strong().color(theme::HAND)).truncate();
-        ui.add(label).on_hover_text(
-            "These robots do what they were told by hand and not what the AI says. They halt when \
-             this window is closed, hidden or stops answering, until they are taken over or given back.",
-        );
+        let why = "These robots do what they were told by hand and not what the AI says. They halt when \
+                   this window is closed, hidden or stops answering, until they are taken over or given back.";
+        say(text, if elsewhere.is_empty() { 1.0 } else { 2.0 }, why);
     }
     if !elsewhere.is_empty() {
         let robots = names(elsewhere.iter().copied());
@@ -397,13 +419,11 @@ fn held_part(ui: &mut Ui, stack: &mut Stack<'_>) -> (egui::Rect, egui::Rect, boo
                        can be taken by hand.";
             (format!("LEFT BY HAND  {robots}"), why)
         };
-        let label = egui::Label::new(RichText::new(text).strong().color(theme::HAND)).truncate();
-        ui.add(label).on_hover_text(why);
+        say(text, 1.0, why);
     }
     if !mine && elsewhere.is_empty() && stack.connected {
-        ui.weak(format!("{nobody}."));
+        ui.weak(format!("{}.", nobody(stack)));
     }
-    (give_back.rect, take_over.rect, take_over.clicked())
 }
 
 /// What the window has to say once, over the top right corner of the panes. It lies on top
@@ -483,10 +503,15 @@ mod tests {
         demo: bool,
         /// Another window commands the ones held elsewhere.
         other: bool,
+        ignores_halt: bool,
+        /// Of the window; 0 is a wide one.
+        width: f32,
     }
 
+    type Texts = Vec<(String, egui::Rect)>;
+
     /// Draws the row once. Returns where its buttons are, and its texts.
-    fn row(ctx: &egui::Context, row: &mut Row, case: Case, held: &mut Manual) -> (Placed, Vec<String>) {
+    fn row(ctx: &egui::Context, row: &mut Row, case: Case, held: &mut Manual) -> (Placed, Texts) {
         held.orders.clear();
         for id in 0..case.held {
             held.orders.insert(RobotId::from_index(id), ManualOrder::Hold);
@@ -495,11 +520,9 @@ mod tests {
             (0..case.elsewhere).map(|id| (TeamColor::Yellow, RobotId::from_index(id))).collect();
         let status = Status { stop: case.stop.then_some(Timestamp::from_nanos(7)), ..Status::default() };
         let mut placed = None;
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 200.0))),
-            ..Default::default()
-        };
-        let mut output = ctx.run_ui(input, |ui| {
+        let size = egui::vec2(if case.width > 0.0 { case.width } else { 1600.0 }, 200.0);
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| {
             let mut stack = Stack {
                 connected: case.connected,
                 live: case.connected,
@@ -512,23 +535,23 @@ mod tests {
             let told = Told {
                 problem: None,
                 esc: Esc::Stops,
-                ignores_halt: false,
+                ignores_halt: case.ignores_halt,
                 stop_unanswered: case.unanswered,
             };
             placed = Some(state_row(ui, row, &mut stack, &told).0);
         });
         output.textures_delta.clear();
-        let texts = crate::testing::texts(&output).into_iter().map(|(text, _)| text);
-        (placed.unwrap(), texts.collect())
+        (placed.unwrap(), crate::testing::texts(&output))
     }
 
     #[test]
     fn whoever_is_held_is_named_with_the_one_who_holds_them() {
-        let (ctx, mut state, mut held) = (egui::Context::default(), Row::default(), Manual::default());
+        let (ctx, mut state, mut held) = (crate::testing::context(), Row::default(), Manual::default());
         let mut shown = |case| -> Vec<String> {
             row(&ctx, &mut state, case, &mut held);
             let texts = row(&ctx, &mut state, case, &mut held).1;
-            texts.into_iter().filter(|text| text.contains("HAND") || text.contains("ANOTHER")).collect()
+            let texts = texts.into_iter().map(|(text, _)| text);
+            texts.filter(|text| text.contains("HAND") || text.contains("ANOTHER")).collect()
         };
         let nobody = Case { connected: true, ..Case::default() };
         assert_eq!(shown(nobody), Vec::<String>::new());
@@ -541,11 +564,42 @@ mod tests {
         );
     }
 
+    /// Prevents: robots move by hand through a halt, and the words that say so are outside the window.
+    #[test]
+    fn a_long_list_of_held_robots_pushes_no_warning_out_of_the_window() {
+        let (ctx, mut state, mut held) = (crate::testing::context(), Row::default(), Manual::default());
+        for width in [crate::SMALLEST[0], 1280.0, 1600.0] {
+            for (here, elsewhere) in [(3, 0), (16, 0), (0, 16), (11, 11)] {
+                let case = Case { connected: true, held: here, elsewhere, width, ..Case::default() };
+                let case = Case { ignores_halt: true, ..case };
+                row(&ctx, &mut state, case, &mut held);
+                let texts = row(&ctx, &mut state, case, &mut held).1;
+                let mut last = 0.0;
+                for (what, shown) in
+                    [("HALT OVERRIDE", true), ("HELD BY", here > 0), ("LEFT BY", elsewhere > 0)]
+                {
+                    let place = texts.iter().find(|(text, _)| text.starts_with(what)).map(|(_, rect)| *rect);
+                    assert_eq!(place.is_some(), shown, "{what} at {width}");
+                    let Some(place) = place else { continue };
+                    let room = place.left() >= last && place.width() > 60.0 && place.right() <= width;
+                    assert!(room, "{what} at {width} with {here} and {elsewhere}: {place:?}, after {last}");
+                    last = place.right();
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_buttons_of_the_row_are_where_they_were_whatever_it_says() {
-        let ctx = egui::Context::default();
+        for width in [500.0, crate::SMALLEST[0], 1600.0] {
+            buttons_stay(width);
+        }
+    }
+
+    fn buttons_stay(width: f32) {
+        let ctx = crate::testing::context();
         let (mut state, mut held) = (Row::default(), Manual::default());
-        let calm = Case { connected: true, ..Case::default() };
+        let calm = Case { connected: true, width, ..Case::default() };
         let first = row(&ctx, &mut state, calm, &mut held).0;
         assert!(first.rearm.is_positive() && first.give_back.is_positive() && first.take_over.is_positive());
         assert!(!first.rearm.intersects(first.give_back), "{first:?}");
@@ -556,8 +610,8 @@ mod tests {
                     for (connected, unanswered) in
                         [(true, false), (true, true), (false, true), (false, false)]
                     {
-                        let case =
-                            Case { connected, stop, held: held_robots, elsewhere, unanswered, demo, other };
+                        let case = Case { connected, stop, unanswered, demo, ..calm };
+                        let case = Case { held: held_robots, elsewhere, other, ignores_halt: other, ..case };
                         // Twice: a text that came new may move what follows it one frame later.
                         row(&ctx, &mut state, case, &mut held);
                         let placed = row(&ctx, &mut state, case, &mut held).0;
@@ -604,7 +658,7 @@ mod tests {
             (Manual::default(), true, Holder::Other, false),
         ];
         for (mut held, live, holder, released) in cases {
-            let (ctx, mut state) = (egui::Context::default(), Row::default());
+            let (ctx, mut state) = (crate::testing::context(), Row::default());
             let mut frame = |events| {
                 let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 200.0));
                 let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };

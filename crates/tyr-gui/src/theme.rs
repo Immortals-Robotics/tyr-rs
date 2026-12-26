@@ -91,10 +91,6 @@ const MONO: f32 = 12.5;
 
 const SEMIBOLD: &str = "semibold";
 
-pub fn small() -> FontId {
-    FontId::proportional(SMALL)
-}
-
 /// For the few words that must be found at a glance.
 pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(SEMIBOLD.into()))

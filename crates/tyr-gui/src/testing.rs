@@ -14,6 +14,13 @@ use crate::panes::Session;
 /// When every session made here starts.
 pub(crate) const START: Timestamp = Timestamp::from_nanos(1_000_000_000_000);
 
+/// A context that looks as the window does. What has a place or is cut depends on the fonts.
+pub(crate) fn context() -> egui::Context {
+    let ctx = egui::Context::default();
+    crate::theme::apply(&ctx);
+    ctx
+}
+
 /// The moment `seconds` into such a session.
 pub(crate) fn at(seconds: f64) -> Timestamp {
     START + Duration::from_secs_f64(seconds)

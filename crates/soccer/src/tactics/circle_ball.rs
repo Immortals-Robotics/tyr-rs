@@ -126,7 +126,7 @@ pub fn tick(ctx: &Ctx<'_>, me: &Me, away_from: Angle, kick: Kick, state: &mut St
         me.position + Vec2::new(0.0, 300.0),
         100.0,
         Align::BottomCenter,
-        Color::GRAY,
+        Color::LIGHT_GRAY.with_alpha(0.8),
         format_args!("{:?}", state.phase),
     );
 }

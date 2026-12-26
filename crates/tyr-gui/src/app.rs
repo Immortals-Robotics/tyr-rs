@@ -1,5 +1,5 @@
-//! The window: a menu and status line at the top, the timeline at the bottom, the dock of
-//! panes between them. It owns the open session, the one time cursor and the connection to
+//! The window: a menu and status line at the top, the timeline and the row with the state of
+//! the robots at the bottom, the dock of panes between them. It owns the open session, the one time cursor and the connection to
 //! the running stack.
 
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use base::msg::Manual;
 use base::{Duration, RobotId, TeamColor};
 use eframe::glow;
 use egui::containers::menu::{MenuButton, MenuConfig};
-use egui::{Color32, Key, Modifiers, RichText, Ui};
+use egui::{Color32, Key, Modifiers, RichText, TextStyle, Ui, WidgetText};
 use egui_tiles::{Tile, TileId, Tiles, Tree, UiResponse};
 use record::reader::State as SessionState;
 use toml_edit::{DocumentMut, Item, Table};
@@ -828,7 +828,7 @@ pub fn step_stream<'a>(
 
 const LIVE: Color32 = theme::GOOD;
 const BEHIND: Color32 = theme::WARN;
-const REPLAY: Color32 = theme::HAND;
+const REPLAY: Color32 = theme::INFO;
 const RECORDED: Color32 = theme::INFO;
 
 /// Always in view: what is being looked at.
@@ -865,34 +865,57 @@ fn status(ui: &mut Ui, cx: &Cx<'_>, problem: Option<&str>, is_replay: bool) {
 /// How fresh each module's data is at the cursor, laid out from right to left. In a narrow
 /// window it gives way to who commands the robots.
 fn rates(ui: &mut Ui, session: &Session<'_>, cursor: base::Timestamp) {
-    for stream in session.index.streams.iter().rev() {
-        if ui.available_width() < 150.0 {
-            break;
-        }
-        let upto = stream.starts.partition_point(|start| *start <= cursor);
+    const GAP: f32 = 6.0;
+    let streams = &session.index.streams;
+    let entries = streams.iter().rev().map(|stream| {
         let name = &stream.name;
-        let Some(last) = upto.checked_sub(1).map(|last| stream.starts[last]) else {
-            ui.weak(format!("{name} –"));
-            continue;
+        let upto = stream.starts.partition_point(|start| *start <= cursor);
+        let age = upto.checked_sub(1).map(|last| cursor - stream.starts[last]);
+        let silent = age.is_some_and(|age| age > STALE);
+        let text = match age {
+            None => RichText::new(format!("{name} –")).weak(),
+            Some(age) if silent => RichText::new(format!("{name} silent for {}", timefmt::span(age)))
+                .color(ui.visuals().error_fg_color),
+            Some(_) => RichText::new(format!("{name} {} Hz", stream.ticks_in_last_second(cursor))).weak(),
         };
-        let age = cursor - last;
-        let text = if age > STALE {
-            RichText::new(format!("{name} silent for {}", timefmt::span(age)))
-                .color(ui.visuals().error_fg_color)
-        } else {
-            RichText::new(format!("{name} {} Hz", stream.ticks_in_last_second(cursor))).weak()
-        };
+        let extend = Some(egui::TextWrapMode::Extend);
+        let galley = WidgetText::from(text).into_galley(ui, extend, f32::INFINITY, TextStyle::Body);
+        (stream, age, silent, galley)
+    });
+    let entries: Vec<_> = entries.collect();
+    let spacing = GAP + 2.0 * ui.spacing().item_spacing.x;
+    let sizes: Vec<_> =
+        entries.iter().map(|(.., silent, galley)| (*silent, galley.size().x + spacing)).collect();
+    let fit = that_fit(&sizes, ui.available_width());
+    for ((stream, age, _, galley), _) in entries.into_iter().zip(fit).filter(|(_, fits)| *fits) {
+        let shown = ui.label(galley);
+        ui.add_space(GAP);
+        let Some(age) = age else { continue };
         let dropped = match (stream.lost, stream.cut) {
             (0, 0) => String::new(),
             (lost, cut) => format!("\n{lost} ticks lost their debug data, {cut} had more than fits"),
         };
-        ui.label(text).on_hover_text(format!(
+        shown.on_hover_text(format!(
             "{} ticks, the last one {} before the cursor{dropped}",
             stream.starts.len(),
             timefmt::span(age)
         ));
-        ui.add_space(6.0);
     }
+}
+
+/// Which of the texts have room in `width`, given whether each is urgent and how wide it is. The
+/// urgent ones are served first.
+fn that_fit(texts: &[(bool, f32)], width: f32) -> Vec<bool> {
+    let (mut fit, mut left) = (vec![false; texts.len()], width);
+    for now in [true, false] {
+        for (fits, (urgent, wide)) in fit.iter_mut().zip(texts) {
+            if *urgent == now && *wide <= left {
+                *fits = true;
+                left -= wide;
+            }
+        }
+    }
+    fit
 }
 
 /// Shows each pane of the dock and gives it the frame's context.
@@ -1045,6 +1068,16 @@ mod tests {
     }
 
     const THREE: RobotId = RobotId::from_index(3);
+
+    #[test]
+    fn a_module_that_went_silent_is_shown_before_the_rates_of_the_others() {
+        let texts = [(false, 100.0), (false, 90.0), (true, 180.0)];
+        assert_eq!(that_fit(&texts, 400.0), [true, true, true]);
+        assert_eq!(that_fit(&texts, 285.0), [true, false, true]);
+        assert_eq!(that_fit(&texts, 185.0), [false, false, true]);
+        assert_eq!(that_fit(&texts, 95.0), [false, true, false]);
+        assert_eq!(that_fit(&texts, 10.0), [false, false, false]);
+    }
 
     #[test]
     fn a_window_that_stalled_says_nothing_more_about_its_robots() {

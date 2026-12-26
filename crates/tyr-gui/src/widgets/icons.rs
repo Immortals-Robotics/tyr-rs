@@ -22,12 +22,10 @@ signs! {
     SESSIONS = "\u{f1c0}",
     ROBOTS = "\u{f544}",
     PLAYS = "\u{f4d7}",
-    SEARCH = "\u{f002}",
     PLAY = "\u{f04b}",
     PAUSE = "\u{f04c}",
     STEP_BACK = "\u{f048}",
     STEP_FORWARD = "\u{f051}",
-    STOP = "\u{f28d}",
     FIT = "\u{f065}",
     FLIP = "\u{f362}",
     WORLD = "\u{f544}",
@@ -36,18 +34,13 @@ signs! {
     RESET = "\u{f2ea}",
     UNDO = "\u{f0e2}",
     REDO = "\u{f2f9}",
-    FOLDER = "\u{f07b}",
     OPEN = "\u{f07c}",
-    FILE = "\u{f15b}",
     SAVE = "\u{f0c7}",
     DELETE = "\u{f1f8}",
     COPY = "\u{f0c5}",
     ADD = "\u{f067}",
-    UP = "\u{f062}",
     DOWN = "\u{f063}",
     HAND = "\u{f256}",
-    GAMEPAD = "\u{f11b}",
-    CONNECTED = "\u{f1e6}",
     WARNING = "\u{f071}",
     ERROR = "\u{f06a}",
     INFO = "\u{f05a}",
@@ -57,12 +50,7 @@ signs! {
     REPEAT = "\u{f363}",
     LIST = "\u{f0ca}",
     GROUP = "\u{f5fd}",
-    FLAG = "\u{f024}",
     AI = "\u{f2db}",
-    EYE = "\u{f06e}",
-    HIDDEN = "\u{f070}",
-    CHECK = "\u{f00c}",
-    CLOCK = "\u{f017}",
     AIM = "\u{f05b}",
 }
 
@@ -76,7 +64,7 @@ pub fn with(sign: &str, text: &str) -> String {
 
 /// A button that shows only a sign. What it does is in the hint, with the key if it has one.
 pub fn button(ui: &mut Ui, sign: &str, hint: &str) -> Response {
-    named(ui.add(Button::new(sign).min_size(BUTTON)), hint)
+    named(ui.add(Button::new(sign).min_size(BUTTON)), None, hint)
 }
 
 /// A sign that is lit while `on`, to be added to a toolbar.
@@ -85,7 +73,7 @@ pub fn framed<'a>(on: bool, sign: impl egui::IntoAtoms<'a>) -> Button<'a> {
 }
 
 pub fn selectable(ui: &mut Ui, on: bool, sign: &str, hint: &str) -> Response {
-    named(ui.add(framed(on, sign)), hint)
+    named(ui.add(framed(on, sign)), Some(on), hint)
 }
 
 /// The same for something that is on or off.
@@ -99,9 +87,12 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, sign: &str, hint: &str) -> Response {
 }
 
 /// For a screen reader, a sign from the private part of Unicode is no name.
-fn named(response: Response, hint: &str) -> Response {
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, response.enabled(), hint));
+/// `on` is for a button that shows whether something is on.
+pub fn named(response: Response, on: Option<bool>, hint: &str) -> Response {
+    response.widget_info(|| {
+        let info = egui::WidgetInfo::labeled(egui::accesskit::Role::Button, response.enabled(), hint);
+        egui::WidgetInfo { selected: on, ..info }
+    });
     response.on_hover_text(hint)
 }
 

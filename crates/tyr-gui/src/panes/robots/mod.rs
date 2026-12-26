@@ -129,7 +129,7 @@ pub fn ui(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     });
 }
 
-/// Takes the robots that are held by hand elsewhere into this window's hands, as the top
+/// Takes the robots that are held by hand elsewhere into this window's hands, as the bottom
 /// row offers it. One that the recording shows on the bench stays there.
 pub fn take_over(cx: &mut Cx<'_>, state: &mut State) {
     if let Some(session) = cx.session {
@@ -201,10 +201,14 @@ fn listed(ops: &TeamOps, world: Option<&World>, team: TeamColor, stack: &Stack<'
 fn heading(ui: &mut Ui, cx: &mut Cx<'_>, state: &mut State) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let low = egui::DragValue::new(&mut state.low_battery).range(LOW_BATTERY).speed(0.05);
-            ui.add(low.fixed_decimals(1).suffix(" V")).on_hover_text("A battery below this is shown in red");
-            ui.weak("low battery");
-            ui.separator();
+            // In a narrower pane the buttons of the teams would lie over the list of the robots.
+            if ui.available_width() > 320.0 {
+                let low = egui::DragValue::new(&mut state.low_battery).range(LOW_BATTERY).speed(0.05);
+                ui.add(low.fixed_decimals(1).suffix(" V"))
+                    .on_hover_text("A battery below this is shown in red");
+                ui.weak("low battery");
+                ui.separator();
+            }
             let team = state.team;
             let list = egui::ComboBox::from_id_salt("any robot").selected_text("any id").width(60.0);
             let list = list.height(400.0).show_ui(ui, |ui| {
@@ -265,7 +269,7 @@ const COLUMNS: [Column; 9] = [
     Column { title: "By", width: 44.0 },
     Column { title: "State", width: 150.0 },
     // Wide enough for `go to -10000, -10000`: a coordinate that is cut reads as another one.
-    Column { title: "Order", width: 130.0 },
+    Column { title: "Order", width: 142.0 },
     Column { title: "Battery", width: 50.0 },
     Column { title: "Kicker", width: 98.0 },
     Column { title: "Ball", width: 34.0 },
