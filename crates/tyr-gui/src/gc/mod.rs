@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use base::TeamColor;
+use base::msg::raw::Command;
 use io::gc::{Page, Request, State};
 use io::net::Error;
 use io::rcon::{self, Remote, Reply};
@@ -18,7 +19,9 @@ pub mod program;
 /// For each step of connecting.
 const CONNECT: base::Duration = base::Duration::from_secs(1);
 /// Until the next attempt.
-const RETRY: Duration = Duration::from_secs(1);
+const RETRY: Duration = Duration::from_millis(250);
+/// A program that was started has to answer within this time, or it did not start.
+const STARTS: Duration = Duration::from_secs(10);
 /// A click waits this long at most before it goes out.
 const LISTEN: base::Duration = base::Duration::from_millis(15);
 /// How often the game controller has to show that it is there, also when nothing happens.
@@ -65,6 +68,7 @@ pub struct View {
 
 enum ToPage {
     LookAt(String),
+    HaltFirst,
     Request(Request),
 }
 
@@ -129,6 +133,12 @@ impl Link {
         }
     }
 
+    /// The next game controller that answers was started just now, and the first that it is told is to halt.
+    /// It goes on where it was when it was ended, and that may have been in the middle of a game.
+    pub fn halt_first(&self) {
+        let _ = self.page.send(ToPage::HaltFirst);
+    }
+
     /// Speaks for `team`, or leaves it to somebody else.
     pub fn want(&self, team: TeamColor, wanted: bool) {
         lock(&self.shared).teams[team.index()].wanted = wanted;
@@ -181,16 +191,22 @@ fn enter(shared: &Mutex<View>, host: &str, changed: &impl Fn(), change: impl FnO
 fn run_page(port: u16, shared: &Mutex<View>, inbox: &Receiver<ToPage>, changed: &impl Fn()) {
     let mut host = String::new();
     let mut wait = Duration::ZERO;
+    let mut started: Option<Instant> = None;
     loop {
         match inbox.recv_timeout(wait) {
-            Ok(ToPage::LookAt(at)) => (host, wait) = (at, Duration::ZERO),
+            Ok(ToPage::LookAt(at)) => (host, wait, started) = (at, Duration::ZERO, None),
+            Ok(ToPage::HaltFirst) => started = Some(Instant::now()),
             // Too late: it is not kept for the next game controller.
             Ok(ToPage::Request(_)) => {}
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) if host.is_empty() => wait = RETRY,
             Err(RecvTimeoutError::Timeout) => {
-                let ended = Page::connect(&host, port, CONNECT)
-                    .and_then(|page| referee(page, &mut host, shared, inbox, changed));
+                let ended = Page::connect(&host, port, CONNECT).and_then(|mut page| {
+                    if started.take().is_some_and(|started| started.elapsed() < STARTS) {
+                        page.send(&Request::Command(Command::Halt))?;
+                    }
+                    referee(page, &mut host, shared, inbox, changed)
+                });
                 match ended {
                     Ok(End::Elsewhere) => wait = Duration::ZERO,
                     Ok(End::Over) => return,
@@ -241,6 +257,8 @@ fn referee(
         loop {
             match inbox.try_recv() {
                 Ok(ToPage::Request(request)) => page.send(&request)?,
+                // It was ended, and that has not been noticed here yet.
+                Ok(ToPage::HaltFirst) => page.send(&Request::Command(Command::Halt))?,
                 Ok(ToPage::LookAt(at)) => {
                     *host = at;
                     return Ok(End::Elsewhere);
@@ -321,7 +339,7 @@ mod tests {
     use std::io::{Read as _, Write as _};
     use std::net::{Ipv4Addr, TcpListener};
 
-    use base::msg::raw::{Command, Stage};
+    use base::msg::raw::Stage;
     use io::gc::Game;
 
     use super::*;
@@ -358,24 +376,31 @@ mod tests {
             let state = r#"{"matchState":{"stage":"POST_GAME","gameState":{"type":"HALT"}}}"#;
             stream.write_all(&[0x81, state.len() as u8]).unwrap();
             stream.write_all(state.as_bytes()).unwrap();
-            // The first that is not a ping.
-            loop {
+            let mut said = Vec::new();
+            while said.len() < 2 {
                 let mut head = [0; 6];
                 stream.read_exact(&mut head).unwrap();
                 let mut payload = vec![0; usize::from(head[1] & 0x7f)];
                 stream.read_exact(&mut payload).unwrap();
                 if head[0] == 0x81 {
-                    return payload.len();
+                    let text = payload.iter().zip(head[2..].iter().cycle()).map(|(byte, mask)| byte ^ mask);
+                    said.push(String::from_utf8(text.collect()).unwrap());
+                } else {
+                    stream.write_all(&[0x8a, 0]).unwrap();
                 }
-                stream.write_all(&[0x8a, 0]).unwrap();
             }
+            said
         });
-        let link = Link::on_ports(HERE, port, nowhere(), || {}).unwrap();
+        let link = Link::on_ports("", port, nowhere(), || {}).unwrap();
+        link.halt_first();
+        link.look_at(HERE);
+        link.halt_first();
         wait(&link, "connected", |view| view.page.connected);
         assert_eq!(link.view().state.stage, Some(Stage::PostGame));
         assert_eq!(link.view().state.game, Some(Game::Halt));
         link.send(Request::Command(Command::Stop));
-        assert!(server.join().unwrap() > 50);
+        let said = server.join().unwrap();
+        assert!(said[0].contains("HALT") && said[1].contains("STOP"), "{said:?}");
         wait(&link, "missed", |view| !view.page.connected);
     }
 

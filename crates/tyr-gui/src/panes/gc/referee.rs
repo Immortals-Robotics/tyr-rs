@@ -35,7 +35,7 @@ fn stage_name(stage: Stage) -> &'static str {
 }
 
 /// Of the list of what can be done next.
-const ROWS: f32 = 4.0;
+const ROWS: f32 = 5.0;
 /// For this long after that list changed, a click on it does nothing: it was meant for what was there.
 const SETTLES: Duration = Duration::from_millis(500);
 
@@ -122,7 +122,7 @@ fn header(ui: &mut Ui, view: &View) {
         ui.separator();
         ui.label(game.stage.map_or("?", stage_name));
         ui.label(clock(game.stage_left)).on_hover_text("What is left of it, or how long it is over");
-        if let Some(next) = game.next {
+        if let Some(next) = game.next.filter(|next| game.command != Some(*next)) {
             ui.separator();
             ui.label(format!("Next: {}", command_name(next)));
         }

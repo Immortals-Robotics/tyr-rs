@@ -59,7 +59,9 @@ machine it connects to it, opens the session it records, and offers the controls
 emergency stop (also Esc, and Start on a gamepad) and re-arm, each team's AI switch, robots
 taken by hand or driven on the bench with keys or a gamepad, config edits that are saved only
 on request, and debug call sites switched on and off. Its Simulator pane starts our simulator for the
-stack to play in, pauses and slows it, and puts the ball and the robots where the field is clicked. It is a separate program: when it is
+stack to play in, pauses and slows it, and puts the ball and the robots where the field is clicked. Its
+Game controller pane downloads and starts the league's game controller, referees a match with it and
+asks it for what a team may ask for. It is a separate program: when it is
 closed or crashes, the robots it held halt, until another window takes them over or gives them
 back to the AI, and the rest play on. It needs OpenGL 3.3 or OpenGL ES 3.0.
 On Linux the window libraries are loaded at run time, as on any desktop: Wayland, or X11

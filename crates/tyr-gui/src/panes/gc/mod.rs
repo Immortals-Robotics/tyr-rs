@@ -242,8 +242,8 @@ fn program_part(ui: &mut Ui, state: &mut State, view: &View) {
             ""
         };
         let start = ui.add_enabled(why_not.is_empty(), Button::new(icons::with(icons::PLAY, "Start")));
-        let start =
-            start.on_hover_text("The league's program, on this machine. It goes on with the last match");
+        let start = start
+            .on_hover_text("The league's program, on this machine. It goes on with the last match, halted");
         if start.on_disabled_hover_text(why_not).clicked()
             && let (Some(installed), Some(home)) = (&state.installed, &state.home)
         {
@@ -254,6 +254,9 @@ fn program_part(ui: &mut Ui, state: &mut State, view: &View) {
                 command
             });
             state.service.start(command);
+            if let Some(link) = state.link.as_ref().filter(|_| state.service.is_running()) {
+                link.halt_first();
+            }
             ui.ctx().request_repaint();
         }
         let stop = ui.add_enabled(running, Button::new(icons::with(icons::STOP, "Stop")));
