@@ -11,7 +11,7 @@ use base::msg::Manual;
 use base::{Duration, RobotId, TeamColor};
 use eframe::glow;
 use egui::containers::menu::{MenuButton, MenuConfig};
-use egui::{Color32, Key, Modifiers, RichText, TextStyle, Ui, WidgetText};
+use egui::{Color32, Key, Modifiers, RichText, TextStyle, Ui, ViewportInfo, WidgetText};
 use record::reader::State as SessionState;
 use toml_edit::{DocumentMut, Item, Table};
 
@@ -296,13 +296,13 @@ impl App {
     /// Repeats the held robots to the stack. Once per frame, after the panes had their say.
     fn hold(&mut self, ctx: &egui::Context) {
         let Some(link) = &self.link else { return };
-        if is_minimized(ctx) && !self.mine.held.orders.is_empty() {
-            // The other windows are still drawn, but at no steady rate, and where robots are given
-            // back is not to be seen.
+        let out_of_sight = ctx.input(|input| out_of_sight(input.viewport(), input.raw.viewports.values()));
+        if out_of_sight && !self.mine.held.orders.is_empty() {
             self.mine.lose();
             self.notices.say(
-                "The main window is minimized, so the robots held by hand are halted. Take them over \
-                 again, or give them back to the AI, in its bottom row."
+                "The main window was minimized, or no window was to be seen, so the robots held by hand \
+                 are halted. Take them over again, or give them back to the AI, in the bottom row of \
+                 the main window."
                     .into(),
             );
         }
@@ -888,13 +888,14 @@ fn keys(ctx: &egui::Context, cx: &mut Cx<'_>, menu: &mut Menu, busy: bool) {
     }
 }
 
-/// Of the window that `ctx` is drawing.
-fn is_minimized(ctx: &egui::Context) -> bool {
-    ctx.input(|input| {
-        let info = input.viewport();
-        // eframe does not say it on macOS, but then leaves out the place of the window.
-        info.minimized == Some(true) || cfg!(target_os = "macos") && info.inner_rect.is_none()
-    })
+/// Whether the robots held by hand have to be let go of although frames are drawn. While the `main`
+/// window is minimized the others are drawn at no steady rate, and where robots are given back is
+/// not to be seen. With every window covered nobody sees that robots are held, and frames are drawn
+/// all the same, see `App::logic`. `all` has the main window too.
+fn out_of_sight<'a>(main: &ViewportInfo, mut all: impl Iterator<Item = &'a ViewportInfo>) -> bool {
+    // eframe does not say it on macOS, but then leaves out the place of the window.
+    let minimized = main.minimized == Some(true) || cfg!(target_os = "macos") && main.inner_rect.is_none();
+    minimized || all.all(|window| window.visible() == Some(false))
 }
 
 /// Shows one of the windows beside the main one, as part of the main one's frame. It has the
@@ -1116,6 +1117,28 @@ mod tests {
         assert_eq!(that_fit(&texts, 185.0), [false, false, true]);
         assert_eq!(that_fit(&texts, 95.0), [false, true, false]);
         assert_eq!(that_fit(&texts, 10.0), [false, false, false]);
+    }
+
+    #[test]
+    fn robots_are_held_only_while_a_window_is_to_be_seen() {
+        let info = |minimized, occluded| ViewportInfo {
+            minimized: Some(minimized),
+            occluded: Some(occluded),
+            inner_rect: Some(egui::Rect::ZERO),
+            ..Default::default()
+        };
+        let (seen, covered, minimized) = (info(false, false), info(false, true), info(true, false));
+        let lost = |main: &ViewportInfo, beside: &[&ViewportInfo]| {
+            out_of_sight(main, std::iter::once(main).chain(beside.iter().copied()))
+        };
+        assert!(!lost(&seen, &[]));
+        assert!(!lost(&seen, &[&covered, &minimized]));
+        assert!(!lost(&covered, &[&minimized, &seen]), "the other window says who is held");
+        assert!(lost(&covered, &[&covered, &minimized]));
+        assert!(lost(&minimized, &[&seen]), "robots cannot be given back");
+        // Not every system says whether a window is covered.
+        let unknown = ViewportInfo { inner_rect: seen.inner_rect, ..Default::default() };
+        assert!(!lost(&unknown, &[&covered]));
     }
 
     #[test]

@@ -137,7 +137,8 @@ tool, config edits and call-site switches.
   over are in the main window only, so each has one place.
 - All windows are drawn in one frame, the main one's. While that is minimized robots held by hand
   are let go of and halt, because the frames come at no steady rate and what gives the robots back
-  is not to be seen. Opening a window may take long enough for the same to happen.
+  is not to be seen. The same happens when no window is to be seen at all, and it can happen when
+  a window takes long to open.
 - The bench needs the focus of the window it is in, and not of any of them.
 - No window waits for the screen when it presents a frame, or two of them would halve the rate.
   `app::Pace` spaces the frames instead. On X11 without a compositor a picture may tear.
