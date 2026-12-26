@@ -232,7 +232,9 @@ mod tests {
         // On Windows this can fail, as nobody is there to take it.
         let _ = socket.send_to(&late.encode_to_vec(), from);
         let simulator = std::thread::spawn(move || {
-            let (len, from) = socket.recv_from(&mut buf).unwrap();
+            // The first time Windows only says here that nobody took the late one.
+            let received = (0..2).find_map(|_| udp::recv(&socket, &mut buf).unwrap());
+            let (len, from) = received.unwrap();
             // No errors at all is a datagram without a byte.
             socket.send_to(&[], from).unwrap();
             sim::SimulatorCommand::decode(&buf[..len]).unwrap()
