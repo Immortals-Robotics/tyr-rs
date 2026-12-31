@@ -29,8 +29,9 @@ use crate::{settings, sites, timefmt};
 
 /// Time per frame for filtering lines that were not looked at yet.
 const BUDGET: Duration = Duration::from_millis(3);
-/// Lines between two looks at the clock.
-const CHUNK: usize = 64;
+/// Lines between two looks at the clock. Reading the text of one can take 0.1 ms, when it is the
+/// first of a packed block.
+const CHUNK: usize = 16;
 /// The most of a line that is laid out in its cell. No column is this wide.
 const CELL_BYTES: usize = 400;
 
@@ -198,11 +199,19 @@ struct Groups {
     by_line: HashMap<(u16, u32, u64), usize>,
     /// Positions in the logs, ascending.
     lines: Vec<Vec<u32>>,
+    /// The start of what each group says, to sort by. Reading the texts for that would unpack
+    /// a good part of the recording at once.
+    starts: Vec<Box<str>>,
 }
+
+/// Bytes of a text that groups are sorted by.
+const START: usize = 64;
 
 /// A group as it stands at the cursor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct GroupRow {
+    /// Its number in [`Groups`].
+    group: usize,
     count: usize,
     last: LogRef,
 }
@@ -215,6 +224,7 @@ impl Groups {
         let group = *self.by_line.entry((log.stream, log.site, hasher.finish())).or_insert(next);
         if group == next {
             self.lines.push(Vec::new());
+            self.starts.push(text[..text.floor_char_boundary(START)].into());
         }
         self.lines[group].push(at);
     }
@@ -225,13 +235,14 @@ impl Groups {
         let mut rows: Vec<(u32, GroupRow)> = self
             .lines
             .iter()
-            .filter_map(|lines| {
+            .enumerate()
+            .filter_map(|(group, lines)| {
                 let count = match lines.last() {
                     Some(last) if (*last as usize) < upto => lines.len(),
                     _ => lines.partition_point(|at| (*at as usize) < upto),
                 };
                 let last = lines[count.checked_sub(1)?];
-                Some((last, GroupRow { count, last: *logs.get(last as usize)? }))
+                Some((last, GroupRow { group, count, last: *logs.get(last as usize)? }))
             })
             .collect();
         rows.sort_unstable_by_key(|(last, _)| *last);
@@ -377,7 +388,7 @@ const GROUPS: [Column; 6] = [
 
 /// Puts the groups, which come in the order of their last line, in the order asked for.
 /// Equal ones stay in time order.
-fn sort_groups(rows: &mut [GroupRow], sort: Option<(usize, bool)>, data: &Data<'_>) {
+fn sort_groups(rows: &mut [GroupRow], groups: &Groups, sort: Option<(usize, bool)>, data: &Data<'_>) {
     let Some((column, descending)) = sort else { return };
     match column {
         1 => rows.sort_by_key(|row| row.count),
@@ -385,7 +396,7 @@ fn sort_groups(rows: &mut [GroupRow], sort: Option<(usize, bool)>, data: &Data<'
         2 => rows.sort_by_key(|row| std::cmp::Reverse(row.last.level)),
         3 => rows.sort_by_key(|row| data.stream(&row.last)),
         4 => rows.sort_by_cached_key(|row| place(data.reader, row.last.site)),
-        5 => rows.sort_by_cached_key(|row| log_text(data.reader, &row.last).unwrap_or_default()),
+        5 => rows.sort_by_key(|row| groups.starts.get(row.group)),
         _ => {}
     }
     if descending {
@@ -625,16 +636,17 @@ fn regroup(ui: &Ui, state: &mut State, data: &Data<'_>, cursor: Timestamp) {
         return;
     }
     let began = Instant::now();
-    state.grouped = if state.at_cursor {
-        let mut groups = Groups::default();
+    let mut of_tick = Groups::default();
+    let (groups, logs) = if state.at_cursor {
         for (at, log) in state.tick.iter().enumerate() {
-            groups.add(at as u32, log, log_text(data.reader, log).unwrap_or_default());
+            of_tick.add(at as u32, log, log_text(data.reader, log).unwrap_or_default());
         }
-        groups.at(&state.tick, cursor)
+        (&of_tick, &state.tick)
     } else {
-        state.lines.shown.groups.at(&data.index.logs, cursor)
+        (&state.lines.shown.groups, &data.index.logs)
     };
-    sort_groups(&mut state.grouped, state.group_table.sort, data);
+    state.grouped = groups.at(logs, cursor);
+    sort_groups(&mut state.grouped, groups, state.group_table.sort, data);
     state.grouped_for = Some(key);
     state.grouped_at = Some((began, began.elapsed()));
 }
@@ -880,7 +892,8 @@ mod tests {
             let mut expected: HashMap<(u16, u32, &str), GroupRow> = HashMap::new();
             for log in logs.iter().filter(|log| log.time <= cursor) {
                 let key = (log.stream, log.site, log_text(&demo.reader, log).unwrap());
-                let row = expected.entry(key).or_insert(GroupRow { count: 0, last: *log });
+                let group = expected.len();
+                let row = expected.entry(key).or_insert(GroupRow { group, count: 0, last: *log });
                 (row.count, row.last) = (row.count + 1, *log);
             }
             let rows = lines.shown.groups.at(logs, cursor);
@@ -894,19 +907,26 @@ mod tests {
     }
 
     #[test]
-    fn groups_sort_by_count_and_level() {
+    fn groups_sort_by_count_level_and_text() {
         let demo = Recording::demo("sort", 7.0);
         let index = demo.index();
         let sites = SiteFilter::default();
         let data = Data::new(&demo.session(&index), &sites);
         let mut lines = Lines::default();
         lines.update(&data, &filter(Level::Debug, "", &sites, &index), || true);
-        let mut rows = lines.shown.groups.at(&index.logs, Timestamp::MAX);
-        sort_groups(&mut rows, Some((1, true)), &data);
+        let groups = &lines.shown.groups;
+        let mut rows = groups.at(&index.logs, Timestamp::MAX);
+        sort_groups(&mut rows, groups, Some((1, true)), &data);
         assert!(rows.is_sorted_by_key(|row| std::cmp::Reverse(row.count)));
-        sort_groups(&mut rows, Some((2, true)), &data);
+        sort_groups(&mut rows, groups, Some((2, true)), &data);
         assert!(rows.is_sorted_by_key(|row| row.last.level), "the most severe first");
-        sort_groups(&mut rows, Some((40, false)), &data);
+        sort_groups(&mut rows, groups, Some((5, false)), &data);
+        let start = |row: &GroupRow| {
+            let text = log_text(&demo.reader, &row.last).unwrap();
+            &text[..text.floor_char_boundary(START)]
+        };
+        assert!(rows.is_sorted_by_key(start) && start(&rows[0]) < start(&rows[rows.len() - 1]));
+        sort_groups(&mut rows, groups, Some((40, false)), &data);
     }
 
     #[test]

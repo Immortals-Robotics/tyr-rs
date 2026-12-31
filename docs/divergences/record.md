@@ -60,3 +60,18 @@
   part of any site id.
 - Test: `record::emit::a_site_is_known_by_its_name_and_not_by_its_line`
 - Parity: none.
+
+### A recording is packed while it is made
+- Kind: design
+- TyrSharp: `Gui/Data/PlaybackSessionManager.cs:247` at 568d84c
+- What C# does: writes two files per call site, whose capacity doubles as they fill, and leaves
+  them so. The viewer can put a finished session into a zip file, which is off by default, and
+  unpacks all of it to a temporary directory to open it. A few matches filled the disk.
+- What Rust does: a thread of low priority packs each segment with LZ4 as soon as it is full, in
+  blocks of 256 KB, and leaves out its unused space. A viewer of the live or the finished session
+  unpacks only the blocks it reads. A match takes less than a fifth of its plain segments. If
+  packing fails, the plain segment stays and the end of the run says so.
+- Test: `record::session::a_packed_session_reads_like_the_plain_one`,
+  `record::session::what_a_packer_left_that_died_does_no_harm`,
+  `record::session::sessions_of_the_version_before_can_be_read`
+- Parity: none.

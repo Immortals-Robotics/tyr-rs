@@ -532,6 +532,12 @@ fn stop_recording(recorder: Recorder, log: &Log) -> Stats {
     if stats.debug_dropped > 0 {
         log.warn(format_args!("{} ticks were recorded without their debug items", stats.debug_dropped));
     }
+    if stats.segments_unpacked > 0 {
+        log.warn(format_args!(
+            "{} segments of the recording could not be packed and take their full size",
+            stats.segments_unpacked
+        ));
+    }
     stats
 }
 

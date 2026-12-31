@@ -3,12 +3,14 @@
 //! A session is a directory on a local disk:
 //!
 //! ```text
-//! 000000.seg  000001.seg  ...   the records, in order
-//! lock                          empty; the writer holds an exclusive file lock on it
+//! 000000.pack  000001.pack  000002.seg   the records, in order
+//! lock                                   empty; the writer holds an exclusive file lock on it
 //! ```
 //!
-//! Each segment is created at its full size, mapped once by the writer and only ever
-//! written through that mapping. All numbers are little-endian.
+//! Each segment is created as a plain `.seg` at its full size, mapped once by the writer and only
+//! ever written through that mapping. Once it is full a thread writes it again as a packed
+//! `.pack` and then deletes the plain one, see [`Writer::pack`]. While both are there they hold
+//! the same. All numbers are little-endian.
 //!
 //! ```text
 //! segment header, 64 bytes
@@ -21,7 +23,8 @@
 //!   32  u64      number of this segment's first record within the session
 //!   40  u64      rows committed so far          (atomic)
 //!   48  u64      0 appending, 1 sealed: the next segment exists, 2 closed   (atomic)
-//!   56  u64      zero
+//!   56  u32      0 plain, 1 packed with LZ4
+//!   60  u32      B, number of blocks of a packed segment
 //!
 //! row table, R rows of 32 bytes, one per record
 //!    0  i64      timestamp, ns
@@ -38,6 +41,24 @@
 //!
 //! payloads, back to back, padded to 8 bytes
 //! ```
+//!
+//! A packed segment has the same header, with R the number of rows there are, and the same rows.
+//! Their offsets still count from the start of the plain segment. After the rows comes, instead
+//! of the payloads:
+//!
+//! ```text
+//! block table, B entries of 16 bytes, in the order of the payloads
+//!    0  u32      offset of the block's first payload in the plain segment
+//!    4  u32      length of the block in the plain segment
+//!    8  u32      offset of the packed block from the start of this file
+//!   12  u32      its length; the same as at 4 when the block is stored as it is
+//!
+//! blocks, in the LZ4 block format
+//! ```
+//!
+//! A payload is never in two blocks, and a block ends with the first one that brings it to 256 KB,
+//! so one record costs the unpacking of that much. The first payload has a block of its own.
+//! Lookups go by the rows and unpack nothing.
 //!
 //! ```text
 //! kind             key                      payload
@@ -103,15 +124,24 @@ use base::ids::TeamColor;
 use base::schema::{Record, TypeDesc, layout_hash};
 use base::time::{Duration, Timestamp};
 
+use crate::pack::Packer;
 use crate::schema;
 use crate::segment::{self, Header, Row, SegmentWriter};
 
-/// The version of the session format that this build writes, and the only one it reads.
+/// The version of the session format that this build writes. [`can_read`] says which it reads.
 ///
 /// It goes up when a build that knows only the old number would misread a session: the layout of
 /// segments, rows or records changes, or what a field means. A message type that changes needs
 /// none, because a session describes its types. Compare it with [`crate::sessions::Session::version`].
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
+
+/// Version 2 had no packed segments, and its plain ones are the same.
+const OLDEST_VERSION: u32 = 2;
+
+/// Whether this build reads sessions of that format version.
+pub fn can_read(version: u32) -> bool {
+    (OLDEST_VERSION..=FORMAT_VERSION).contains(&version)
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -134,7 +164,10 @@ impl std::fmt::Display for Error {
             Self::Io(error) => write!(f, "{error}"),
             Self::NotASession => write!(f, "not a recorded session"),
             Self::Version(version) => {
-                write!(f, "session format version {version}, this build reads {FORMAT_VERSION}")
+                write!(
+                    f,
+                    "session format version {version}, this build reads {OLDEST_VERSION} to {FORMAT_VERSION}"
+                )
             }
             Self::Corrupt(what) => write!(f, "corrupt session: {what}"),
             Self::TooLarge(bytes) => write!(f, "a record of {bytes} bytes does not fit in a segment"),
@@ -364,6 +397,8 @@ pub struct Writer {
     segment_number: u32,
     records: u64,
     types: Vec<KnownType>,
+    /// Before the lock, so that it is done when the lock goes.
+    packer: Option<Packer>,
     /// Held for as long as the session is live.
     _lock: File,
 }
@@ -414,8 +449,16 @@ impl Writer {
             segment_number: 0,
             records: 0,
             types: Vec::new(),
+            packer: None,
             _lock: lock,
         })
+    }
+
+    /// From now on, segments are packed when they are done, on a thread that first runs `setup`:
+    /// the place to lower its priority. Without this call they all stay plain.
+    pub fn pack(&mut self, setup: fn()) -> Result<(), Error> {
+        self.packer = Some(Packer::start(&self.dir, setup)?);
+        Ok(())
     }
 
     pub fn dir(&self) -> &Path {
@@ -503,6 +546,9 @@ impl Writer {
             // Sealed only now that the next one is there for a reader to open.
             self.segment.finish(segment::SEALED);
             self.segment = next;
+            if let Some(packer) = &self.packer {
+                packer.push(self.segment_number);
+            }
             self.segment_number = number;
         }
         let row = Row {
@@ -521,9 +567,16 @@ impl Writer {
         Ok(())
     }
 
-    /// Marks the session as ended.
-    pub fn close(mut self) {
-        self.segment.finish(segment::CLOSED);
+    /// Marks the session as ended, and waits until its segments are packed if they are to be.
+    /// Returns how many could not be and stay plain, which costs only space.
+    pub fn close(self) -> usize {
+        let Self { mut segment, segment_number, packer, _lock, .. } = self;
+        segment.finish(segment::CLOSED);
+        drop(segment);
+        packer.map_or(0, |packer| {
+            packer.push(segment_number);
+            packer.finish(segment_number + 1)
+        })
     }
 }
 

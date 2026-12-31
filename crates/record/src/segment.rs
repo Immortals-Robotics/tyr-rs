@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 use memmap2::{MmapOptions, MmapRaw};
 
-use crate::store::{Error, FORMAT_VERSION};
+use crate::pack::{self, Block, Cache};
+use crate::store::{Error, can_read};
 
 pub(crate) const MAGIC: [u8; 8] = *b"TYRREC\r\n";
 pub(crate) const HEADER_BYTES: usize = 64;
@@ -20,6 +21,11 @@ pub(crate) const ROW_BYTES: usize = 32;
 
 const AT_ROWS: usize = 40;
 const AT_STATE: usize = 48;
+const AT_PACKING: usize = 56;
+const AT_BLOCKS: usize = 60;
+
+/// The payloads are LZ4 blocks with a table in front. 0 is a plain segment.
+const PACKED_LZ4: u32 = 1;
 
 /// Values of the state word, which is 0 while the segment is being appended to.
 ///
@@ -107,7 +113,7 @@ impl Row {
 }
 
 /// These two panic past the end; callers pass slices of a known size.
-fn u32_at(bytes: &[u8], at: usize) -> u32 {
+pub(crate) fn u32_at(bytes: &[u8], at: usize) -> u32 {
     let mut word = [0; 4];
     word.copy_from_slice(&bytes[at..at + 4]);
     u32::from_le_bytes(word)
@@ -122,11 +128,27 @@ pub(crate) fn path(dir: &Path, segment: u32) -> PathBuf {
     dir.join(format!("{segment:06}.seg"))
 }
 
+pub(crate) fn packed_path(dir: &Path, segment: u32) -> PathBuf {
+    dir.join(format!("{segment:06}.pack"))
+}
+
+/// Opens the packed file of a segment, or the plain one while there is no packed one.
+pub(crate) fn open_file(dir: &Path, segment: u32) -> io::Result<File> {
+    let packed = || File::open(packed_path(dir, segment));
+    match packed() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        result => return result,
+    }
+    // The plain file goes only when the packed one is there, which can be since the first look.
+    // Any error can mean that: on Windows access is denied while a deleted file is still mapped.
+    File::open(path(dir, segment)).or_else(|error| packed().map_err(|_| error))
+}
+
 /// Whether the process that was creating a session died before the magic of its first segment
 /// was in place: the file is missing, or shorter than a magic, or starts with zeros.
 pub(crate) fn is_unfinished(session: &Path) -> bool {
     let mut magic = [0; MAGIC.len()];
-    match File::open(path(session, 0)).and_then(|mut file| file.read_exact(&mut magic)) {
+    match open_file(session, 0).and_then(|mut file| file.read_exact(&mut magic)) {
         Ok(()) => magic == [0; MAGIC.len()],
         Err(error) => matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof),
     }
@@ -297,22 +319,52 @@ fn preallocate(_: &File, _: u64) -> io::Result<bool> {
     Ok(false)
 }
 
-/// A segment mapped read-only.
+/// A segment mapped read-only, plain or packed.
 pub(crate) struct SegmentReader {
     map: MmapRaw,
     pub(crate) header: Header,
     /// Rows known to be committed.
     rows: u32,
+    /// `None` when it is plain.
+    blocks: Option<Vec<Block>>,
 }
 
 impl SegmentReader {
     pub(crate) fn open(dir: &Path, segment: u32) -> Result<Self, Error> {
-        let file = File::open(path(dir, segment))?;
+        Self::map(&open_file(dir, segment)?, segment)
+    }
+
+    pub(crate) fn open_plain(dir: &Path, segment: u32) -> Result<Self, Error> {
+        let mut reader = Self::map(&File::open(path(dir, segment))?, segment)?;
+        reader.refresh()?;
+        Ok(reader)
+    }
+
+    /// Goes over to the packed file if there is one by now, which lets go of the plain one.
+    /// Returns whether this segment is a packed one. Not while the plain one has rows that
+    /// [`Self::refresh`] has not picked up.
+    pub(crate) fn adopt_packed(&mut self, dir: &Path) -> bool {
+        if self.blocks.is_some() {
+            return true;
+        }
+        let number = self.header.segment;
+        // Looked at every time a live session is polled, so the usual answer has to be cheap.
+        let Ok(file) = File::open(packed_path(dir, number)) else { return false };
+        let Ok(mut packed) = Self::map(&file, number) else { return false };
+        let same = (packed.header.created, packed.header.first) == (self.header.created, self.header.first)
+            && packed.refresh().is_ok_and(|rows| rows == self.rows);
+        if same {
+            *self = packed;
+        }
+        same
+    }
+
+    fn map(file: &File, segment: u32) -> Result<Self, Error> {
         // A file shorter than its header says is still mapped: what is there stays readable.
         if file.metadata()?.len() < HEADER_BYTES as u64 {
             return Err(Error::NotASession);
         }
-        let map = MmapOptions::new().map_raw_read_only(&file)?;
+        let map = MmapOptions::new().map_raw_read_only(file)?;
         if map.len() < HEADER_BYTES || load(&map, 0).to_le_bytes() != MAGIC {
             return Err(Error::NotASession);
         }
@@ -321,7 +373,7 @@ impl SegmentReader {
         // was just loaded with acquire ordering.
         unsafe { std::ptr::copy_nonoverlapping(map.as_ptr(), bytes.as_mut_ptr(), bytes.len()) };
         let header = Header::decode(&bytes).ok_or(Error::NotASession)?;
-        if header.version != FORMAT_VERSION {
+        if !can_read(header.version) {
             return Err(Error::Version(header.version));
         }
         if header.segment != segment || payload_start(header.row_cap) > header.bytes as usize {
@@ -330,7 +382,51 @@ impl SegmentReader {
         if payload_start(header.row_cap) > map.len() {
             return Err(Error::Corrupt("segment file is shorter than its row table"));
         }
-        Ok(Self { map, header, rows: 0 })
+        let mut reader = Self { map, header, rows: 0, blocks: None };
+        reader.blocks = reader.read_blocks()?;
+        Ok(reader)
+    }
+
+    /// `None` in a plain segment.
+    fn read_blocks(&self) -> Result<Option<Vec<Block>>, Error> {
+        // In both kinds of segment these words are complete before the magic and never change.
+        let words = self.bytes(AT_PACKING, HEADER_BYTES - AT_PACKING).ok_or(Error::NotASession)?;
+        match u32_at(words, 0) {
+            0 => return Ok(None),
+            PACKED_LZ4 => {}
+            _ => return Err(Error::Corrupt("segment header")),
+        }
+        let count = u32_at(words, AT_BLOCKS - AT_PACKING) as usize;
+        let table = self
+            .bytes(payload_start(self.header.row_cap), count * pack::ENTRY_BYTES)
+            .ok_or(Error::Corrupt("block table"))?;
+        Ok(Some(table.as_chunks().0.iter().map(Block::decode).collect()))
+    }
+
+    /// The packed file of this segment up to its block table: the header and the rows there are.
+    pub(crate) fn packed_head(&self, blocks: u32) -> Vec<u8> {
+        let mut out = Header { row_cap: self.rows, ..self.header }.encode().to_vec();
+        out.extend_from_slice(&u64::from(self.rows).to_le_bytes());
+        out.extend_from_slice(&self.state().to_le_bytes());
+        out.extend_from_slice(&PACKED_LZ4.to_le_bytes());
+        out.extend_from_slice(&blocks.to_le_bytes());
+        debug_assert_eq!(out.len(), HEADER_BYTES);
+        out.extend_from_slice(self.bytes(HEADER_BYTES, self.rows as usize * ROW_BYTES).unwrap_or_default());
+        out
+    }
+
+    /// Bytes `start` to `end` of a plain segment, all of them in committed payloads or between two.
+    pub(crate) fn plain(&self, start: u32, end: u32) -> Option<&[u8]> {
+        self.bytes(start as usize, end.checked_sub(start)? as usize)
+    }
+
+    /// What is unpacked of it can be forgotten.
+    pub(crate) fn blocks_mut(&mut self) -> impl Iterator<Item = &mut Block> {
+        self.blocks.iter_mut().flatten()
+    }
+
+    pub(crate) fn rows(&self) -> u32 {
+        self.rows
     }
 
     pub(crate) fn state(&self) -> u64 {
@@ -371,8 +467,28 @@ impl SegmentReader {
         self.bytes(HEADER_BYTES + index as usize * ROW_BYTES, ROW_BYTES).map(Row::decode)
     }
 
-    /// The payload a row points to; `None` when the row points outside the payload area.
-    pub(crate) fn payload(&self, row: &Row) -> Option<&[u8]> {
+    /// The payload a row points to; `None` when the row points outside the payload area, or into
+    /// a block that cannot be unpacked. It stays unpacked until [`pack::trim`].
+    pub(crate) fn payload(&self, row: &Row, cache: &Cache) -> Option<&[u8]> {
+        match &self.blocks {
+            None => self.plain_payload(row),
+            Some(_) if row.len == 0 => Some(&[]),
+            Some(blocks) => {
+                let file = self.bytes(0, self.map.len())?;
+                pack::find(blocks, row.offset, row.len)?.payload(file, row.offset, row.len, cache)
+            }
+        }
+    }
+
+    /// Whether the row points to a payload. Unpacks nothing.
+    pub(crate) fn has_payload(&self, row: &Row) -> bool {
+        match &self.blocks {
+            None => self.plain_payload(row).is_some(),
+            Some(blocks) => row.len == 0 || pack::find(blocks, row.offset, row.len).is_some(),
+        }
+    }
+
+    fn plain_payload(&self, row: &Row) -> Option<&[u8]> {
         if (row.offset as usize) < payload_start(self.header.row_cap) {
             return None;
         }

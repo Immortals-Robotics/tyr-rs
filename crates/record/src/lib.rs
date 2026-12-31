@@ -18,6 +18,7 @@ pub use color::{Color, Style};
 pub use sink::layer;
 
 // Storing.
+mod pack;
 pub mod reader;
 pub mod recorder;
 pub mod schema;

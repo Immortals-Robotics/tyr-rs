@@ -86,6 +86,7 @@ struct Shared {
     records_too_large: AtomicU64,
     debug_dropped: AtomicU64,
     debug_bytes_dropped: AtomicU64,
+    segments_unpacked: AtomicU64,
 }
 
 impl Shared {
@@ -97,6 +98,7 @@ impl Shared {
             records_too_large: self.records_too_large.load(Ordering::Relaxed),
             debug_dropped: self.debug_dropped.load(Ordering::Relaxed),
             debug_bytes_dropped: self.debug_bytes_dropped.load(Ordering::Relaxed),
+            segments_unpacked: self.segments_unpacked.load(Ordering::Relaxed),
             failed: self.failed.load(Ordering::Relaxed),
         }
     }
@@ -123,6 +125,9 @@ pub struct Stats {
     /// Ticks that were recorded without their debug bytes, and how many bytes that was.
     pub debug_dropped: u64,
     pub debug_bytes_dropped: u64,
+    /// Segments that could not be packed, known once the recording has stopped. Nothing is missing
+    /// in them, but they take their full size.
+    pub segments_unpacked: u64,
     /// The disk failed or the recorder thread panicked. Nothing is written any more;
     /// [`Recorder::stop`] returns the reason.
     pub failed: bool,
@@ -147,10 +152,10 @@ pub struct Recorder {
     thread: JoinHandle<Result<(), Error>>,
 }
 
-/// Starts the recorder thread with one producer per entry of `rooms`. `setup` runs first on
-/// the new thread: the place to lower its priority.
+/// Starts the recorder thread with one producer per entry of `rooms`, and the thread that packs
+/// what it has written. `setup` runs first on both: the place to lower their priority.
 pub fn start<const N: usize>(
-    writer: Writer,
+    mut writer: Writer,
     rooms: [Room; N],
     setup: fn(),
 ) -> Result<(Recorder, [Producer; N]), Error> {
@@ -160,6 +165,7 @@ pub fn start<const N: usize>(
             return Err(Error::TooLarge(largest));
         }
     }
+    writer.pack(setup)?;
     // A tick record must fit in a record slot.
     let record_bytes = |room: &Room| room.record_bytes.max(TICK_BYTES);
     let ring = |slots: usize, bytes: usize| -> Ring {
@@ -198,6 +204,7 @@ pub fn start<const N: usize>(
         records_too_large: AtomicU64::new(0),
         debug_dropped: AtomicU64::new(0),
         debug_bytes_dropped: AtomicU64::new(0),
+        segments_unpacked: AtomicU64::new(0),
     });
     // A slot has at most one ticket, so with room for all slots the queue is never full.
     let slots: usize = rooms.iter().map(|room| room.records + room.debug + room.states).sum();
@@ -262,7 +269,7 @@ fn run(mut writer: Writer, shared: &Shared, queue: &Receiver<Ticket>) -> Result<
             }
         };
         if stopping || !connected {
-            writer.close();
+            shared.segments_unpacked.store(writer.close() as u64, Ordering::Relaxed);
             return result;
         }
         // Woken by every push. Blocking on the queue instead would make producers take the
@@ -461,7 +468,7 @@ impl Recorder {
         self.shared.stats()
     }
 
-    /// Writes what is queued, closes the session and returns the final counters and the
+    /// Writes what is queued, closes and packs the session and returns the final counters and the
     /// error that ended the recording early, if one did.
     pub fn stop(self) -> (Stats, Result<(), Error>) {
         self.shared.stop.store(true, Ordering::Release);
