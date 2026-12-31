@@ -369,6 +369,8 @@ fn a_reader_goes_over_to_the_packed_files() {
         }
         count(".seg") <= 2
     });
+    // What was written after the last one.
+    reader.poll().unwrap();
     #[cfg(target_os = "linux")]
     {
         let maps = fs::read_to_string("/proc/self/maps").unwrap();
