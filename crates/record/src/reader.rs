@@ -9,6 +9,10 @@
 //! record, and the payloads of the few that describe types and call sites. After that every
 //! lookup is a binary search in memory plus a few rows: nothing reads the payloads it passes
 //! over.
+//!
+//! A payload in a packed segment is unpacked when it is asked for, together with its neighbours,
+//! and stays in memory until [`Reader::poll`] or [`Reader::trim`]. So whoever goes through a long
+//! session calls one of the two now and then.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,6 +22,7 @@ use base::schema::{Record, layout_hash};
 use base::time::Timestamp;
 
 use crate::item::Sites;
+use crate::pack::{self, Cache};
 use crate::schema::{Schema, Value};
 use crate::segment::{self, Row, SegmentReader};
 use crate::store::{
@@ -30,6 +35,9 @@ const TIME_STEP: u64 = 64;
 pub struct Reader {
     dir: PathBuf,
     segments: Vec<SegmentReader>,
+    /// The first segment that may still be mapped as its plain file.
+    plain: usize,
+    cache: Cache,
     /// Records seen by the last poll.
     records: u64,
     build: String,
@@ -183,7 +191,8 @@ impl Reader {
             return Err(Error::Corrupt("first segment does not start at record 0"));
         }
         let session = first.row(0).ok_or(Error::Corrupt("session record"))?;
-        let build = first.payload(&session).and_then(|bytes| std::str::from_utf8(bytes).ok());
+        let cache = Cache::default();
+        let build = first.payload(&session, &cache).and_then(|bytes| std::str::from_utf8(bytes).ok());
         let build = match build {
             Some(build) if session.kind == Kind::Session as u8 => build.to_owned(),
             _ => return Err(Error::Corrupt("session record")),
@@ -191,6 +200,8 @@ impl Reader {
         let mut reader = Self {
             dir: dir.to_path_buf(),
             segments: vec![first],
+            plain: 0,
+            cache,
             records: 0,
             build,
             started: Timestamp::from_nanos(session.time),
@@ -209,12 +220,30 @@ impl Reader {
     }
 
     /// Takes in what was committed since the last call and returns how many records that
-    /// was. After an error the records taken in so far stay readable.
+    /// was. After an error the records taken in so far stay readable. Does what [`Self::trim`]
+    /// does as well.
     pub fn poll(&mut self) -> Result<u64, Error> {
+        self.trim();
         let before = self.records;
         let result = self.advance();
+        self.adopt_packed();
         self.broken = result.is_err();
         result.map(|()| self.records - before)
+    }
+
+    /// Lets go of payloads that were unpacked and not asked for lately, when there are many.
+    pub fn trim(&mut self) {
+        let blocks = self.segments.iter_mut().flat_map(SegmentReader::blocks_mut);
+        pack::trim(&mut self.cache, blocks);
+    }
+
+    /// Goes over to the packed files of segments that were packed since they were opened. The
+    /// disk space of a plain one is free only when no reader maps it any more.
+    fn adopt_packed(&mut self) {
+        // Not the last one: there may be more to take in from it.
+        while self.plain + 1 < self.segments.len() && self.segments[self.plain].adopt_packed(&self.dir) {
+            self.plain += 1;
+        }
     }
 
     fn advance(&mut self) -> Result<(), Error> {
@@ -251,10 +280,11 @@ impl Reader {
             self.corrupt += 1;
             return;
         };
-        let payload = segment.payload(&row);
+        // Most payloads are not looked at, so they are not unpacked.
+        let payload = || segment.payload(&row, &self.cache);
         let known = self.types.iter().any(|ty| ty.number == row.ty);
         let valid = match id.kind {
-            Kind::Type if !known => match payload.and_then(Schema::parse) {
+            Kind::Type if !known => match payload().and_then(Schema::parse) {
                 Some(schema) => {
                     self.types.push(RecordedType {
                         number: row.ty,
@@ -267,9 +297,9 @@ impl Reader {
                 None => false,
             },
             Kind::Type => false,
-            Kind::Message => known && payload.is_some(),
-            Kind::Sites => payload.map(|bytes| self.sites.add(bytes)).is_some(),
-            _ => payload.is_some(),
+            Kind::Message => known && segment.has_payload(&row),
+            Kind::Sites => payload().map(|bytes| self.sites.add(bytes)).is_some(),
+            _ => segment.has_payload(&row),
         };
         if !valid {
             self.corrupt += 1;
@@ -361,7 +391,7 @@ impl Reader {
     pub fn get(&self, number: u64) -> Result<Entry<'_>, Error> {
         let (segment, row) = self.locate(number).ok_or(Error::Corrupt("no such record"))?;
         let id = stream_id(&row).ok_or(Error::Corrupt("row"))?;
-        let payload = segment.payload(&row).ok_or(Error::Corrupt("payload outside the segment"))?;
+        let payload = segment.payload(&row, &self.cache).ok_or(Error::Corrupt("payload"))?;
         let body = match id.kind {
             Kind::Session => {
                 Body::Session(std::str::from_utf8(payload).map_err(|_| Error::Corrupt("session record"))?)

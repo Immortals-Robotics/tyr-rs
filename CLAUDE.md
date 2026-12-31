@@ -62,7 +62,7 @@ recording, recorded time) and the in-process simulator (virtual time).
 | `base` | time, ids, `Angle`, geometry, containers, messages, record schema, maths | `macros`, glam |
 | `macros` | `#[derive(Config)]`, `#[derive(Record)]` | syn, quote |
 | `config` | `Config` trait, TOML storage, reload, schema | base, macros, toml_edit |
-| `record` | draw, plot, log, per-thread buffers, the recording store and reader | base, memmap2, libc |
+| `record` | draw, plot, log, per-thread buffers, the recording store and reader | base, memmap2, lz4_flex, libc |
 | `proto` | league protobuf types, robot link protocol | prost |
 | `jobs` | parallel-for over a fixed worker pool | nothing |
 | `guard` | a panic in a tick or a planner job as a value | nothing |

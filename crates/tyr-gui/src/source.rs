@@ -77,6 +77,7 @@ impl Source {
     /// Takes in what was recorded since the last call. Once per frame.
     pub fn poll(&mut self) {
         if self.state != State::Live {
+            self.reader.trim();
             return;
         }
         self.problem = self.reader.poll().err().map(|error| error.to_string());

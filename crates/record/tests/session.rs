@@ -54,6 +54,22 @@ fn create(dir: &Path, size: SegmentSize) -> Writer {
     Writer::create(dir, at(0), at(0), "test build", size).unwrap()
 }
 
+fn create_packed(dir: &Path, size: SegmentSize) -> Writer {
+    let mut writer = create(dir, size);
+    writer.pack(|| {}).unwrap();
+    writer
+}
+
+const PLAIN_AND_PACKED: [fn(&Path, SegmentSize) -> Writer; 2] = [create, create_packed];
+
+/// The files of a session but its lock.
+fn files(dir: &Path) -> Vec<String> {
+    let names = fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    let mut names: Vec<_> = names.filter(|name| name != "lock").collect();
+    names.sort_unstable();
+    names
+}
+
 fn tick(module: u8, team: Option<TeamColor>, index: u64, start: Timestamp) -> TickRecord {
     TickRecord {
         module,
@@ -250,45 +266,205 @@ fn varied(i: u64) -> usize {
 
 #[test]
 fn a_reader_thread_follows_the_writer() {
+    for create in PLAIN_AND_PACKED {
+        let temp = TempDir::new();
+        let dir = temp.join("a");
+        std::thread::scope(|scope| {
+            let readers: [_; 2] = std::array::from_fn(|_| scope.spawn(|| tail(&dir, 20_000, varied)));
+            let mut writer = create(&dir, SMALL);
+            write_inputs(&mut writer, 0..20_000, varied);
+            writer.close();
+            for reader in readers {
+                assert_eq!(reader.join().unwrap(), State::Closed);
+            }
+        });
+        check_inputs(&Reader::open(&dir).unwrap(), 0..20_000, varied);
+    }
+}
+
+/// Everything the reader says about each record.
+fn dump(reader: &Reader) -> Vec<String> {
+    let entry = |number| {
+        let entry = reader.get(number).unwrap();
+        let body = match entry.body {
+            Body::Session(build) => build.to_owned(),
+            Body::Type(bytes) | Body::Input(bytes) | Body::Sites(bytes) | Body::Config(_, bytes) => {
+                format!("{bytes:?}")
+            }
+            Body::Message(message) => format!("{} {:?}", message.ty.number, message.bytes),
+            Body::Tick(tick) => {
+                format!("{:?} {:?} {} {}", tick.record, tick.debug, tick.debug_lost, tick.debug_cut)
+            }
+        };
+        format!("{} {} {} {:?} {body}", entry.time, entry.key, entry.source, entry.team)
+    };
+    (0..reader.records()).map(entry).collect()
+}
+
+/// Prevents: a packed session says something else than the plain one, or is no smaller.
+#[test]
+fn a_packed_session_reads_like_the_plain_one() {
+    let temp = TempDir::new();
+    // Segments with several blocks, and one record that is larger than a block.
+    let size = SegmentSize { bytes: 2 << 20, rows: 4096 };
+    let mut noise = base::rng::Rng::new(1);
+    let noise: Vec<u8> = (0..300 << 10).map(|_| noise.next_u64() as u8).collect();
+    let dirs = [temp.join("plain"), temp.join("packed")];
+    for (dir, create) in dirs.iter().zip(PLAIN_AND_PACKED) {
+        let mut writer = create(dir, size);
+        writer.config(ConfigPart::Values, 1, at(0), b"a = 1").unwrap();
+        for i in 0..9000 {
+            let time = at(i as i64);
+            // Does not pack at all, and is empty at times.
+            writer.input(0, i, time, &noise[i as usize..][..varied(i)]).unwrap();
+            writer.message(1, None, i, time, &[i; 16]).unwrap();
+            writer.tick(&tick(1, None, i, time), &[i as u8; 200]).unwrap();
+            if i % 4000 == 0 {
+                writer.config(ConfigPart::Values, 2 + i, time, &noise).unwrap();
+            }
+        }
+        assert_eq!(writer.close(), 0);
+    }
+    let [plain, packed] = dirs.each_ref().map(|dir| Reader::open(dir).unwrap());
+    assert_eq!((packed.state(), packed.corrupt()), (State::Closed, 0));
+    assert!(dump(&plain) == dump(&packed));
+    for ms in (0..9000).step_by(501) {
+        let id = StreamId::tick(1, None);
+        assert_eq!(plain.seek(at(ms)), packed.seek(at(ms)));
+        assert_eq!(plain.window(id, at(ms), at(ms + 9)), packed.window(id, at(ms), at(ms + 9)));
+    }
+
+    let count = files(&dirs[0]).len();
+    assert!(count > 3);
+    assert_eq!(files(&dirs[1]), (0..count).map(|i| format!("{i:06}.pack")).collect::<Vec<_>>());
+    let sessions = sessions::list(&temp.0).unwrap();
+    let bytes = |dir: &Path| sessions.iter().find(|session| session.path == dir).unwrap().bytes;
+    // The noise alone is 4 MB.
+    let sizes = dirs.each_ref().map(|dir| bytes(dir));
+    assert!(sizes[1] < 5 << 20 && sizes[0] > 10 << 20, "{sizes:?}");
+}
+
+/// Prevents: a viewer that is open during a match keeps the disk space of every plain segment.
+#[test]
+fn a_reader_goes_over_to_the_packed_files() {
     let temp = TempDir::new();
     let dir = temp.join("a");
-    std::thread::scope(|scope| {
-        let readers: [_; 2] = std::array::from_fn(|_| scope.spawn(|| tail(&dir, 20_000, varied)));
-        let mut writer = create(&dir, SMALL);
-        write_inputs(&mut writer, 0..20_000, varied);
-        writer.close();
-        for reader in readers {
-            assert_eq!(reader.join().unwrap(), State::Closed);
-        }
+    let mut writer = create_packed(&dir, SMALL);
+    let mut reader = Reader::open(&dir).unwrap();
+    for i in 0..500 {
+        write_inputs(&mut writer, i..i + 1, varied);
+        reader.poll().unwrap();
+    }
+    // On Windows the plain files go only after the reader has let go of them.
+    let mut next = 500;
+    wait_for("the plain files to go", || {
+        write_inputs(&mut writer, next..next + 64, varied);
+        next += 64;
+        reader.poll().unwrap();
+        files(&dir).iter().filter(|name| name.ends_with(".seg")).count() <= 2
     });
+    #[cfg(target_os = "linux")]
+    {
+        let maps = fs::read_to_string("/proc/self/maps").unwrap();
+        let ours = maps.lines().filter(|line| line.contains(dir.to_str().unwrap()) && line.contains(".seg"));
+        // The writer's, and in the reader the last ones.
+        assert!(ours.clone().count() <= 4, "{:?}", ours.collect::<Vec<_>>());
+    }
+    check_inputs(&reader, 0..next, varied);
+    writer.close();
+    assert_eq!(reader.poll().unwrap(), 0);
+    assert_eq!(reader.state(), State::Closed);
+    check_inputs(&reader, 0..next, varied);
+}
+
+/// Prevents: a power cut or a crash while packing loses the segment, or leaves files for good.
+#[test]
+fn what_a_packer_left_that_died_does_no_harm() {
+    let temp = TempDir::new();
+    let [plain, packed] = [temp.join("plain"), temp.join("packed")];
+    for (dir, create) in [&plain, &packed].into_iter().zip(PLAIN_AND_PACKED) {
+        let mut writer = create(dir, SMALL);
+        write_inputs(&mut writer, 0..500, varied);
+        writer.close();
+    }
+    // It died before it had deleted a plain file, and while it wrote the next packed one.
+    fs::copy(packed.join("000000.pack"), plain.join("000000.pack")).unwrap();
+    let half = fs::read(packed.join("000001.pack")).unwrap();
+    fs::write(plain.join("000001.tmp"), &half[..half.len() / 2]).unwrap();
+    fs::write(plain.join("notes.txt"), b"not ours").unwrap();
+    let mut expected = files(&plain);
+    let reader = Reader::open(&plain).unwrap();
+    assert_eq!((reader.state(), reader.corrupt()), (State::Closed, 0));
+    check_inputs(&reader, 0..500, varied);
+    drop(reader);
+
+    // A writer may still be at it.
+    let lock = fs::File::open(plain.join("lock")).unwrap();
+    lock.lock().unwrap();
+    sessions::prune(&temp.0, 10, u64::MAX).unwrap();
+    assert_eq!(files(&plain), expected);
+    drop(lock);
+    wait_for("the lock to be free", || !sessions::list(&temp.0).unwrap().iter().any(|it| it.live));
+    sessions::prune(&temp.0, 10, u64::MAX).unwrap();
+    expected.retain(|name| !["000000.seg", "000001.tmp"].contains(&name.as_str()));
+    assert_eq!(files(&plain), expected);
+    check_inputs(&Reader::open(&plain).unwrap(), 0..500, varied);
+}
+
+/// Prevents: a segment that could not be packed is lost, or nobody hears of it.
+#[test]
+fn a_segment_that_cannot_be_packed_stays_plain() {
+    let temp = TempDir::new();
+    let dir = temp.join("a");
+    let mut writer = create_packed(&dir, SMALL);
+    // In the way of the file it writes first.
+    fs::create_dir(dir.join("000001.tmp")).unwrap();
+    write_inputs(&mut writer, 0..500, varied);
+    assert_eq!(writer.close(), 1);
+    let plain: Vec<_> = files(&dir).into_iter().filter(|name| name.ends_with(".seg")).collect();
+    assert_eq!(plain, ["000001.seg"]);
+    let reader = Reader::open(&dir).unwrap();
+    assert_eq!((reader.state(), reader.corrupt()), (State::Closed, 0));
+    check_inputs(&reader, 0..500, varied);
 }
 
 const CHILD_DIR: &str = "TYR_RECORD_TEST_CHILD_DIR";
+const CHILD_PACKS: &str = "TYR_RECORD_TEST_CHILD_PACKS";
 const CHILD_PACKETS: u64 = 20_000;
 
 /// Not a test of its own: the process that `a_reader_survives_a_writer_that_dies` starts.
 #[test]
 fn child_writer() {
     let Some(dir) = std::env::var_os(CHILD_DIR) else { return };
-    let mut writer = create(Path::new(&dir), SMALL);
+    let packs = std::env::var_os(CHILD_PACKS).is_some();
+    let mut writer = PLAIN_AND_PACKED[usize::from(packs)](Path::new(&dir), SMALL);
     write_inputs(&mut writer, 0..CHILD_PACKETS, varied);
     std::process::abort();
 }
 
 #[test]
 fn a_reader_survives_a_writer_that_dies() {
-    let temp = TempDir::new();
-    let dir = temp.join("a");
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "child_writer", "--nocapture"])
-        .env(CHILD_DIR, &dir)
-        .stderr(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let state = tail(&dir, CHILD_PACKETS, varied);
-    assert!(!child.wait().unwrap().success());
-    assert_eq!(state, State::Crashed);
+    for packs in [false, true] {
+        let temp = TempDir::new();
+        let dir = temp.join("a");
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "child_writer", "--nocapture"])
+            .env(CHILD_DIR, &dir)
+            .stderr(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null());
+        if packs {
+            child.env(CHILD_PACKS, "1");
+        }
+        let mut child = child.spawn().unwrap();
+        let state = tail(&dir, CHILD_PACKETS, varied);
+        assert!(!child.wait().unwrap().success());
+        assert_eq!(state, State::Crashed);
+        // Whatever the packer was at, it is all there for the next one too.
+        let reader = Reader::open(&dir).unwrap();
+        assert_eq!((reader.state(), reader.corrupt()), (State::Crashed, 0));
+        check_inputs(&reader, 0..CHILD_PACKETS, varied);
+    }
 }
 
 #[test]
@@ -345,6 +521,15 @@ fn exercise(reader: &mut Reader) -> usize {
 
 #[test]
 fn damaged_files_give_errors_and_no_panics() {
+    damage(create, "seg");
+}
+
+#[test]
+fn damaged_packed_files_give_errors_and_no_panics() {
+    damage(create_packed, "pack");
+}
+
+fn damage(create: fn(&Path, SegmentSize) -> Writer, extension: &str) {
     let temp = TempDir::new();
     let dir = temp.join("a");
     let mut writer = create(&dir, SegmentSize { bytes: 4096, rows: 16 });
@@ -362,7 +547,8 @@ fn damaged_files_give_errors_and_no_panics() {
     assert_eq!(exercise(&mut Reader::open(&dir).unwrap()), 1, "only the record past the end");
 
     let count = fs::read_dir(&dir).unwrap().count() - 1;
-    let good: Vec<Vec<u8>> = (0..count).map(|i| fs::read(dir.join(format!("{i:06}.seg"))).unwrap()).collect();
+    let good: Vec<Vec<u8>> =
+        (0..count).map(|i| fs::read(dir.join(format!("{i:06}.{extension}"))).unwrap()).collect();
     let seed = 0x2545_f491_4f6c_dd1d_u64;
     let mut state = seed;
     let mut random = |below: usize| {
@@ -389,7 +575,7 @@ fn damaged_files_give_errors_and_no_panics() {
                 bytes.truncate(random(bytes.len()));
             }
             if random(40) != 0 {
-                fs::write(copy.join(format!("{index:06}.seg")), bytes).unwrap();
+                fs::write(copy.join(format!("{index:06}.{extension}")), bytes).unwrap();
             }
         }
         match Reader::open(&copy) {

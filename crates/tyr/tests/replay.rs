@@ -705,7 +705,7 @@ fn copy_files(from: &Path, to: &Path) -> Vec<PathBuf> {
         let file = file.unwrap();
         let copy = to.join(file.file_name());
         fs::copy(file.path(), &copy).unwrap();
-        if copy.extension().is_some_and(|extension| extension == "seg") {
+        if copy.extension().is_some_and(|extension| extension == "pack") {
             segments.push(copy);
         }
     }
@@ -736,8 +736,9 @@ fn a_damaged_session_never_panics() {
         let segments = copy_files(&dir, &copy);
         let segment = &segments[rng.below(segments.len() as u32) as usize];
         let mut bytes = fs::read(segment).unwrap();
-        // The header and the row table are what everything hangs on.
-        let table = 64 + 32 * SIZE.rows;
+        // The header, the rows and the blocks are what everything hangs on.
+        let rows = u32::from_le_bytes(bytes[28..32].try_into().unwrap());
+        let table = (64 + 32 * rows + 1024).min(bytes.len() as u32);
         match seed % 4 {
             0 => bytes.truncate(rng.below(bytes.len() as u32) as usize),
             kind => {
@@ -1216,7 +1217,10 @@ fn a_snapshot_that_finds_no_room_is_tried_again() {
 #[test]
 fn a_damaged_first_tick_is_no_start_in_the_middle() {
     let root = Dir::new("replay-first-tick");
-    let (dir, ..) = record_scenario(&root.0);
+    let (packed, ..) = record_scenario(&root.0);
+    // A plain one, to find the bytes in the file.
+    let dir = root.0.join("plain");
+    copy_some(&packed, &dir, |_| true);
     let reader = Reader::open(&dir).unwrap();
     let first = reader.stream(StreamId::tick(Module::Vision as u8, None))[0];
     let Body::Tick(tick) = reader.get(first).unwrap().body else { panic!() };

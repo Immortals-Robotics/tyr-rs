@@ -199,7 +199,7 @@ impl App {
 
     /// Opens `path` if it is a session; otherwise lists the sessions in it.
     fn open_path(&mut self, path: &Path, ctx: &egui::Context) {
-        if path.join("000000.seg").exists() {
+        if record::sessions::is_session(path) {
             self.open(path, ctx);
         } else {
             self.root = path.to_path_buf();

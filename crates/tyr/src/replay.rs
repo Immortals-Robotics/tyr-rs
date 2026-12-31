@@ -28,6 +28,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::vec::IntoIter;
 
 use base::Record;
 use base::ids::{Module, TeamColor};
@@ -355,9 +356,8 @@ impl Run {
 }
 
 /// The tick records of one stream, in order.
-struct Ticks<'r> {
-    reader: &'r Reader,
-    records: std::slice::Iter<'r, u64>,
+struct Ticks {
+    records: IntoIter<u64>,
     module: Module,
     team: Option<TeamColor>,
     /// No tick is taken after it.
@@ -367,25 +367,25 @@ struct Ticks<'r> {
     expected: u64,
 }
 
-impl<'r> Ticks<'r> {
+impl Ticks {
     /// Those from the index `first` on.
     fn new(
-        reader: &'r Reader,
+        reader: &Reader,
         module: Module,
         team: Option<TeamColor>,
         first: u64,
         until: Timestamp,
         report: &mut Report,
     ) -> Self {
-        let records = reader.from_key(StreamId::tick(module as u8, team), first).iter();
-        let mut ticks = Self { reader, records, module, team, until, next: None, expected: first };
-        ticks.next = ticks.read(report);
+        let records = reader.from_key(StreamId::tick(module as u8, team), first).to_vec().into_iter();
+        let mut ticks = Self { records, module, team, until, next: None, expected: first };
+        ticks.next = ticks.read(reader, report);
         ticks
     }
 
     /// A record that cannot be read shows as a gap in the indices.
-    fn read(&mut self, report: &mut Report) -> Option<TickRecord> {
-        let tick = self.records.find_map(|&number| match self.reader.get(number).ok()?.body {
+    fn read(&mut self, reader: &Reader, report: &mut Report) -> Option<TickRecord> {
+        let tick = self.records.find_map(|number| match reader.get(number).ok()?.body {
             Body::Tick(tick) => Some(tick.record),
             _ => None,
         })?;
@@ -398,18 +398,19 @@ impl<'r> Ticks<'r> {
         Some(tick)
     }
 
-    fn take(&mut self, report: &mut Report) -> Option<TickRecord> {
+    fn take(&mut self, reader: &Reader, report: &mut Report) -> Option<TickRecord> {
         let tick = self.next.take()?;
-        self.next = self.read(report);
+        self.next = self.read(reader, report);
         Some(tick)
     }
 
     /// The worlds that are used before the world `end`.
-    fn worlds(&self, end: u64) -> impl Iterator<Item = u64> {
-        let later = self.records.clone().filter_map(|&number| match self.reader.get(number).ok()?.body {
-            Body::Tick(tick) => Some(tick.record.world),
-            _ => None,
-        });
+    fn worlds(&self, reader: &Reader, end: u64) -> impl Iterator<Item = u64> {
+        let later =
+            self.records.as_slice().iter().filter_map(|&number| match reader.get(number).ok()?.body {
+                Body::Tick(tick) => Some(tick.record.world),
+                _ => None,
+            });
         let next = self.next.as_ref().map(|tick| tick.world);
         next.into_iter().chain(later).map(|world| world.unwrap_or(0)).take_while(move |world| *world < end)
     }
@@ -432,27 +433,25 @@ fn tick_of(reader: &Reader, id: StreamId, index: u64) -> Option<TickRecord> {
 }
 
 /// The recorded packets of both sources, by their common number.
-struct Inputs<'r> {
-    reader: &'r Reader,
+struct Inputs {
     /// What is left of each stream.
-    streams: [&'r [u64]; 2],
+    streams: [IntoIter<u64>; 2],
 }
 
-impl<'r> Inputs<'r> {
+impl Inputs {
     /// Those from the number `first` on. `next` would get there too, but slowly.
-    fn new(reader: &'r Reader, first: u64) -> Self {
-        let streams = Source::ALL.map(|source| reader.from_key(StreamId::input(source as u8), first));
-        Self { reader, streams }
+    fn new(reader: &Reader, first: u64) -> Self {
+        let left = |source| reader.from_key(StreamId::input(source as u8), first).to_vec().into_iter();
+        Self { streams: Source::ALL.map(left) }
     }
 
     /// The next packet in `range`. Those before it belong to a tick that is missing, and are
     /// passed over.
-    fn next(&mut self, range: &Range<u64>) -> Option<(Source, Entry<'r>)> {
-        let reader = self.reader;
+    fn next<'r>(&mut self, reader: &'r Reader, range: &Range<u64>) -> Option<(Source, Entry<'r>)> {
         let mut first: Option<(Source, Entry<'r>)> = None;
         for source in Source::ALL {
             let stream = &mut self.streams[source as usize];
-            while let Some((&number, rest)) = stream.split_first() {
+            while let Some(&number) = stream.as_slice().first() {
                 match reader.get(number) {
                     Ok(entry) if entry.key >= range.start => {
                         let is_first = first.as_ref().is_none_or(|(_, other)| entry.key < other.key);
@@ -461,13 +460,12 @@ impl<'r> Inputs<'r> {
                         }
                         break;
                     }
-                    _ => *stream = rest,
+                    _ => _ = stream.next(),
                 }
             }
         }
         if let Some((source, _)) = first {
-            let stream = &mut self.streams[source as usize];
-            *stream = &stream[1..];
+            self.streams[source as usize].next();
         }
         first
     }
@@ -475,31 +473,30 @@ impl<'r> Inputs<'r> {
 
 /// The recorded messages of one type from one module.
 #[derive(Clone, Copy)]
-struct Messages<'r> {
-    reader: &'r Reader,
+struct Messages {
     /// `None` when the session has none of this layout.
     id: Option<StreamId>,
 }
 
-impl<'r> Messages<'r> {
-    fn new<T: Record>(reader: &'r Reader, module: Module, team: Option<TeamColor>) -> Self {
+impl Messages {
+    fn new<T: Record>(reader: &Reader, module: Module, team: Option<TeamColor>) -> Self {
         let id = reader.type_of::<T>().map(|ty| StreamId::message(module as u8, team, ty.number));
-        Self { reader, id }
+        Self { id }
     }
 
-    fn entry(&self, key: u64) -> Option<Entry<'r>> {
-        self.reader.get(self.reader.with_key(self.id?, key)?).ok()
+    fn entry<'r>(&self, reader: &'r Reader, key: u64) -> Option<Entry<'r>> {
+        reader.get(reader.with_key(self.id?, key)?).ok()
     }
 
-    fn get(&self, key: u64) -> Option<Message<'r>> {
-        match self.entry(key)?.body {
+    fn get<'r>(&self, reader: &'r Reader, key: u64) -> Option<Message<'r>> {
+        match self.entry(reader, key)?.body {
             Body::Message(message) => Some(message),
             _ => None,
         }
     }
 
-    fn read<T: Record>(&self, key: u64) -> Option<T> {
-        self.get(key)?.read().ok()
+    fn read<T: Record>(&self, reader: &Reader, key: u64) -> Option<T> {
+        self.get(reader, key)?.read().ok()
     }
 }
 
@@ -553,8 +550,7 @@ fn messages(
 }
 
 /// The recorded configurations.
-struct Configs<'r> {
-    reader: &'r Reader,
+struct Configs {
     /// By version, ascending.
     all: Vec<(u64, Cfg)>,
     /// Replaces them all.
@@ -565,11 +561,11 @@ struct Configs<'r> {
     /// The version in force, `None` before the first tick.
     selected: Option<u64>,
     /// Values and changes that the new session does not have yet.
-    not_copied: [&'r [u64]; 2],
+    not_copied: [IntoIter<u64>; 2],
 }
 
-impl<'r> Configs<'r> {
-    fn new(reader: &'r Reader, options: &Options, began: Timestamp, report: &mut Report) -> Self {
+impl Configs {
+    fn new(reader: &Reader, options: &Options, began: Timestamp, report: &mut Report) -> Self {
         let mut all: Vec<(u64, Cfg)> = vec![];
         let [values, changes] =
             [ConfigPart::Values, ConfigPart::Change].map(|part| reader.stream(StreamId::config(part)));
@@ -587,7 +583,8 @@ impl<'r> Configs<'r> {
             all.push((entry.key, cfg));
         }
         all.sort_by_key(|(version, _)| *version);
-        Self { reader, all, fixed: options.cfg, began, selected: None, not_copied: [values, changes] }
+        let not_copied = [values, changes].map(|records| Vec::from(records).into_iter());
+        Self { all, fixed: options.cfg, began, selected: None, not_copied }
     }
 
     fn first(&self) -> (u64, Cfg) {
@@ -596,7 +593,7 @@ impl<'r> Configs<'r> {
 
     /// Puts `version` in force, or the one before it if that is missing. Returns whether it is
     /// there.
-    fn select(&mut self, version: u64, headless: &mut Headless) -> bool {
+    fn select(&mut self, reader: &Reader, version: u64, headless: &mut Headless) -> bool {
         if self.fixed.is_some() || self.selected == Some(version) {
             return true;
         }
@@ -604,17 +601,17 @@ impl<'r> Configs<'r> {
         let end = self.all.partition_point(|(recorded, _)| *recorded <= version);
         let found = self.all[..end].last().copied();
         headless.use_config(&found.unwrap_or_else(|| self.first()).1, version);
-        self.copy(version, headless);
+        self.copy(reader, version, headless);
         found.is_some_and(|(recorded, _)| recorded == version)
     }
 
     /// Copies what was recorded up to `version` to the new session, which began with the first.
-    fn copy(&mut self, version: u64, headless: &mut Headless) {
+    fn copy(&mut self, reader: &Reader, version: u64, headless: &mut Headless) {
         let (first, _) = self.first();
         for (part, records) in [ConfigPart::Values, ConfigPart::Change].into_iter().zip(&mut self.not_copied)
         {
-            while let Some((&number, rest)) = records.split_first() {
-                if let Ok(Entry { key, time, body: Body::Config(_, bytes), .. }) = self.reader.get(number) {
+            while let Some(&number) = records.as_slice().first() {
+                if let Ok(Entry { key, time, body: Body::Config(_, bytes), .. }) = reader.get(number) {
                     if key > version {
                         break;
                     }
@@ -624,20 +621,20 @@ impl<'r> Configs<'r> {
                         rec.config(part, key, time.max(self.began), bytes);
                     }
                 }
-                *records = rest;
+                records.next();
             }
         }
     }
 }
 
 /// What is recorded of one team.
-struct TeamReplay<'r> {
-    ticks: Ticks<'r>,
-    commands: Messages<'r>,
-    roles: Messages<'r>,
-    arbitrated: Messages<'r>,
-    operators: Messages<'r>,
-    feedbacks: Messages<'r>,
+struct TeamReplay {
+    ticks: Ticks,
+    commands: Messages,
+    roles: Messages,
+    arbitrated: Messages,
+    operators: Messages,
+    feedbacks: Messages,
     /// The newest that could be read.
     operator: Operator,
     feedback: Feedback,
@@ -650,14 +647,15 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
     report.damage = reader.poll().err().map(|error| error.to_string());
     report.state = Some(reader.state());
     report.corrupt = reader.corrupt();
-    let reader = &reader;
+    let session = &mut reader;
+    let reader = &*session;
 
     let (started, _) = reader.time_range();
     let from = options.from.map(|from| started + from);
     let until = options.to.map_or(Timestamp::from_nanos(i64::MAX), |to| started + to);
     let wanted = |team: &TeamColor| options.teams.is_none_or(|teams| teams.contains(*team));
     let mut team_starts = [None, None];
-    let mut teams: Vec<TeamReplay<'_>> = TeamColor::BOTH
+    let mut teams: Vec<TeamReplay> = TeamColor::BOTH
         .into_iter()
         .filter(wanted)
         .map(|color| {
@@ -682,7 +680,7 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
     let recorded_worlds = Messages::new::<WorldFrame>(reader, Module::Vision, None);
     let start =
         snapshot::<PerceptionMemory>(reader, StreamId::tick(Module::Vision as u8, None), from, |memory| {
-            memory.world == 0 || recorded_worlds.get(memory.world).is_some()
+            memory.world == 0 || recorded_worlds.get(reader, memory.world).is_some()
         });
     let first = start.as_ref().map_or(0, |start| start.key + 1);
     let mut perception = Ticks::new(reader, Module::Vision, None, first, until, &mut report);
@@ -703,17 +701,19 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
     if let Some(Snapshot { key, time, memory }) = start {
         given = memory.world;
         made = Some(given).filter(|world| *world != 0);
-        let mut worlds: BTreeSet<u64> = teams.iter().flat_map(|team| team.ticks.worlds(given)).collect();
+        let mut worlds: BTreeSet<u64> =
+            teams.iter().flat_map(|team| team.ticks.worlds(reader, given)).collect();
         worlds.extend(made);
         for id in worlds {
-            let Some(Entry { time, body: Body::Message(message), .. }) = recorded_worlds.entry(id) else {
+            let Some(Entry { time, body: Body::Message(message), .. }) = recorded_worlds.entry(reader, id)
+            else {
                 continue;
             };
             if let (Some(rec), Ok(frame)) = (headless.rec(), message.read::<WorldFrame>()) {
                 rec.message(Module::Vision as u8, None, id, time, &frame);
             }
         }
-        let frame = recorded_worlds.read(given).unwrap_or_default();
+        let frame = recorded_worlds.read(reader, given).unwrap_or_default();
         let modules = [Module::Vision, Module::Referee];
         let states = modules.map(|module| messages(reader, module, None, key));
         let restored = headless.restore_perception((key, time), &memory, &frame, states);
@@ -729,6 +729,9 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
     }
 
     loop {
+        // Nothing of the step before refers to the recording any more.
+        session.trim();
+        let reader = &*session;
         // The team that needs the oldest world goes next, and perception goes on only until it has
         // made that one. The worlds of a team never go back, so nobody needs an older one again.
         let next_team = teams
@@ -747,12 +750,12 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
             }
         };
         if perceives {
-            let Some(tick) = perception.take(&mut report) else { break };
+            let Some(tick) = perception.take(reader, &mut report) else { break };
             let place = |what| perception.place(what, &tick);
-            let found = configs.select(tick.config_version, &mut headless);
+            let found = configs.select(reader, tick.config_version, &mut headless);
             report.miss(u64::from(!found), place("config"));
             let mut packets = 0;
-            while let Some((source, entry)) = inputs.next(&tick.inputs) {
+            while let Some((source, entry)) = inputs.next(reader, &tick.inputs) {
                 if let Body::Input(bytes) = entry.body {
                     headless.feed(source, entry.time, bytes);
                 }
@@ -774,7 +777,7 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
             }
             // Without a world in one of the two, a panic says why.
             if let (Some(id), Some(world)) = (tick.world, &world) {
-                match recorded_worlds.get(id) {
+                match recorded_worlds.get(reader, id) {
                     None => report.miss(1, place("WorldFrame")),
                     recorded => report.compare(recorded, Some(&world.frame), place("WorldFrame")),
                 }
@@ -782,22 +785,22 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
             made = tick.world.or(made);
         } else {
             let Some((_, team)) = next_team else { break };
-            let Some(tick) = team.ticks.take(&mut report) else { break };
+            let Some(tick) = team.ticks.take(reader, &mut report) else { break };
             let Some(color) = team.ticks.team else { break };
             let place = |what| team.ticks.place(what, &tick);
-            let found = configs.select(tick.config_version, &mut headless);
+            let found = configs.select(reader, tick.config_version, &mut headless);
             report.miss(u64::from(!found), place("config"));
 
             // The tick used the last of each range. An empty one says that it had none.
             let last = |range: &Range<u64>| range.end.checked_sub(1).filter(|_| !range.is_empty());
             if let Some(key) = last(&tick.manual) {
-                match team.operators.read(key) {
+                match team.operators.read(reader, key) {
                     Some(operator) => team.operator = operator,
                     None => report.miss(1, place("Operator")),
                 }
             }
             if let Some(key) = last(&tick.feedback) {
-                match team.feedbacks.read(key) {
+                match team.feedbacks.read(reader, key) {
                     Some(feedback) => team.feedback = feedback,
                     None => report.miss(1, place("Feedback")),
                 }
@@ -808,7 +811,7 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
                 if frame.is_none() {
                     // The step that made it is missing, or was before the start, or panicked in the
                     // replay, which is reported there. The recorded one is as good.
-                    frame = recorded_worlds.read(id);
+                    frame = recorded_worlds.read(reader, id);
                     let missing = made != Some(id) && (id > given || frame.is_none());
                     report.miss(u64::from(missing), place("world"));
                 }
@@ -834,10 +837,18 @@ fn replay_session(dir: &Path, options: &Options, jobs: Jobs) -> Result<Report, E
             report.panics += u64::from(out.panic.is_some());
             report.compare_panic(tick.panicked, out.panic.is_some(), place("tick"));
             if tick.panicked == out.panic.is_some() {
-                report.compare(team.commands.get(tick.index), out.commands.as_ref(), place("Commands"));
-                report.compare(team.roles.get(tick.index), out.roles.as_ref(), place("Roles"));
+                report.compare(
+                    team.commands.get(reader, tick.index),
+                    out.commands.as_ref(),
+                    place("Commands"),
+                );
+                report.compare(team.roles.get(reader, tick.index), out.roles.as_ref(), place("Roles"));
             }
-            report.compare(team.arbitrated.get(tick.index), Some(&out.arbitrated), place("Arbitrated"));
+            report.compare(
+                team.arbitrated.get(reader, tick.index),
+                Some(&out.arbitrated),
+                place("Arbitrated"),
+            );
         }
     }
     Run { headless, recorder }.finish(&mut report);

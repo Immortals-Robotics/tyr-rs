@@ -1,11 +1,12 @@
 //! The directory that holds the sessions: listing it and keeping it from filling the disk.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 use base::time::Timestamp;
 
+use crate::pack;
 use crate::segment::{self, Header};
 use crate::store::{LOCK_FILE, has_writer};
 
@@ -54,9 +55,14 @@ pub fn list(dir: &Path) -> io::Result<Vec<Session>> {
     Ok(sessions)
 }
 
+/// Whether `dir` holds a session, readable or not.
+pub fn is_session(dir: &Path) -> bool {
+    segment::open_file(dir, 0).is_ok()
+}
+
 fn read_header(session: &Path) -> Option<Header> {
     let mut bytes = [0; 40];
-    File::open(segment::path(session, 0)).ok()?.read_exact(&mut bytes).ok()?;
+    segment::open_file(session, 0).ok()?.read_exact(&mut bytes).ok()?;
     Header::decode(&bytes)
 }
 
@@ -100,7 +106,7 @@ pub struct Pruned {
 /// stays and does not count, since nobody knows how old it is or whether it is ours.
 ///
 /// Also deletes what is left of sessions whose writer died while creating them, which
-/// [`list`] does not show. Do not call it while another process may be creating a session:
+/// [`list`] does not show, and files that a writer left which died while packing. Do not call it while another process may be creating a session:
 /// there is a moment in which that looks the same.
 pub fn prune(dir: &Path, max_sessions: usize, max_bytes: u64) -> io::Result<Pruned> {
     let mut pruned = Pruned::default();
@@ -113,6 +119,10 @@ pub fn prune(dir: &Path, max_sessions: usize, max_bytes: u64) -> io::Result<Prun
         {
             pruned.failed += 1;
         }
+    }
+    for session in list(dir)?.iter().filter(|session| session.version.is_some() && !session.live) {
+        // What cannot be deleted now only takes space until the next time.
+        let _ = pack::tidy(&session.path);
     }
     let mut sessions = list(dir)?;
     sessions.retain(|session| session.version.is_some());
