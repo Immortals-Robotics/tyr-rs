@@ -5,6 +5,7 @@
 //! with it, under another name, and then deletes the plain file. Until then the plain one is
 //! complete, so a crash at any point loses nothing.
 
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -16,8 +17,8 @@ use std::thread::{self, JoinHandle};
 use crate::segment::{self, SegmentReader};
 use crate::store::Error;
 
-/// Payload bytes that go into one block, or more when the last record is larger. Reading one
-/// record unpacks its block, which takes some 0.1 ms; larger ones hardly pack better.
+/// A block is full once it has this many payload bytes, so the last record can take it further.
+/// Reading one record unpacks its block, which takes some 0.1 ms; larger ones hardly pack better.
 const BLOCK: usize = 256 << 10;
 /// Bytes of a block in the block table.
 pub(crate) const ENTRY_BYTES: usize = 16;
@@ -45,6 +46,13 @@ pub(crate) struct Block {
 pub(crate) struct Cache {
     turn: AtomicU64,
     bytes: AtomicUsize,
+}
+
+impl Cache {
+    #[cfg(test)]
+    pub(crate) fn unpacked(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
 }
 
 impl Block {
@@ -131,9 +139,10 @@ pub(crate) fn trim<'a>(cache: &mut Cache, blocks: impl Iterator<Item = &'a mut B
 
 /// The thread that packs the segments of one session.
 pub(crate) struct Packer {
+    dir: PathBuf,
     /// `None` once there is nothing more to come.
     queue: Option<Sender<u32>>,
-    thread: Option<JoinHandle<usize>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Packer {
@@ -141,11 +150,12 @@ impl Packer {
     pub(crate) fn start(dir: &Path, setup: fn()) -> io::Result<Self> {
         let (queue, segments) = channel();
         let dir = dir.to_path_buf();
+        let of_thread = dir.clone();
         let thread = thread::Builder::new().name("packer".into()).spawn(move || {
             setup();
-            run(&dir, &segments)
+            run(&of_thread, &segments);
         })?;
-        Ok(Self { queue: Some(queue), thread: Some(thread) })
+        Ok(Self { dir, queue: Some(queue), thread: Some(thread) })
     }
 
     /// The writer is done with this segment and has unmapped it.
@@ -156,14 +166,20 @@ impl Packer {
         }
     }
 
-    /// Waits until everything is packed and returns how many segments could not be.
-    pub(crate) fn finish(mut self) -> usize {
-        self.join()
+    /// Waits until everything is packed and returns how many of the `segments` could not be.
+    pub(crate) fn finish(mut self, segments: u32) -> usize {
+        self.join();
+        // Those of which only the plain file could not be deleted do not count: they go when the
+        // sessions are pruned.
+        (0..segments).filter(|segment| !segment::packed_path(&self.dir, *segment).exists()).count()
     }
 
-    fn join(&mut self) -> usize {
+    fn join(&mut self) {
         self.queue = None;
-        self.thread.take().map_or(0, |thread| thread.join().unwrap_or(usize::MAX))
+        if let Some(thread) = self.thread.take() {
+            // A panic only leaves segments plain.
+            let _ = thread.join();
+        }
     }
 }
 
@@ -173,16 +189,21 @@ impl Drop for Packer {
     }
 }
 
-fn run(dir: &Path, segments: &Receiver<u32>) -> usize {
-    // Those that failed are tried again with each one that follows, and once more at the end:
+fn run(dir: &Path, segments: &Receiver<u32>) {
+    // Those that failed are tried again, one with each segment that follows and all at the end:
     // the disk can have room again, and on Windows a plain file stays as long as a reader maps it.
-    let mut left = vec![];
+    let mut left = VecDeque::new();
     for segment in segments {
-        left.push(segment);
-        left.retain(|segment| pack(dir, *segment).is_err());
+        for segment in [left.pop_front(), Some(segment)].into_iter().flatten() {
+            if pack(dir, segment).is_err() {
+                left.push_back(segment);
+            }
+        }
     }
-    left.retain(|segment| pack(dir, *segment).is_err());
-    left.len()
+    for segment in left {
+        // Nothing more can be done. `Packer::finish` counts them.
+        let _ = pack(dir, segment);
+    }
 }
 
 /// Replaces the plain file of a segment that nobody writes to any more by a packed one.
@@ -233,8 +254,11 @@ fn packed(segment: &SegmentReader) -> Result<Vec<u8>, Error> {
     let mut ranges: Vec<(u32, u32)> = vec![];
     for row in (0..segment.rows()).filter_map(|index| segment.row(index)).filter(|row| row.len > 0) {
         let end = row.offset + row.len;
+        // The first one stays alone. In segment 0 it says what the session is, and damage to a
+        // neighbour must not make all of it unreadable.
+        let alone = ranges.len() == 1;
         match ranges.last_mut() {
-            Some((start, last)) if ((*last - *start) as usize) < BLOCK => *last = end,
+            Some((start, last)) if !alone && ((*last - *start) as usize) < BLOCK => *last = end,
             _ => ranges.push((row.offset, end)),
         }
     }

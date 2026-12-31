@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering, fence};
 use memmap2::{MmapOptions, MmapRaw};
 
 use crate::pack::{self, Block, Cache};
-use crate::store::{Error, FORMAT_VERSION};
+use crate::store::{Error, can_read};
 
 pub(crate) const MAGIC: [u8; 8] = *b"TYRREC\r\n";
 pub(crate) const HEADER_BYTES: usize = 64;
@@ -134,18 +134,14 @@ pub(crate) fn packed_path(dir: &Path, segment: u32) -> PathBuf {
 
 /// Opens the packed file of a segment, or the plain one while there is no packed one.
 pub(crate) fn open_file(dir: &Path, segment: u32) -> io::Result<File> {
-    let missing =
-        |result: &io::Result<File>| matches!(result, Err(error) if error.kind() == io::ErrorKind::NotFound);
-    let packed = File::open(packed_path(dir, segment));
-    if !missing(&packed) {
-        return packed;
-    }
-    let plain = File::open(path(dir, segment));
-    if !missing(&plain) {
-        return plain;
+    let packed = || File::open(packed_path(dir, segment));
+    match packed() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        result => return result,
     }
     // The plain file goes only when the packed one is there, which can be since the first look.
-    File::open(packed_path(dir, segment)).or(plain)
+    // Any error can mean that: on Windows access is denied while a deleted file is still mapped.
+    File::open(path(dir, segment)).or_else(|error| packed().map_err(|_| error))
 }
 
 /// Whether the process that was creating a session died before the magic of its first segment
@@ -345,7 +341,8 @@ impl SegmentReader {
     }
 
     /// Goes over to the packed file if there is one by now, which lets go of the plain one.
-    /// Returns whether this segment is a packed one. Everything of it has to be taken in.
+    /// Returns whether this segment is a packed one. Not while the plain one has rows that
+    /// [`Self::refresh`] has not picked up.
     pub(crate) fn adopt_packed(&mut self, dir: &Path) -> bool {
         if self.blocks.is_some() {
             return true;
@@ -376,7 +373,7 @@ impl SegmentReader {
         // was just loaded with acquire ordering.
         unsafe { std::ptr::copy_nonoverlapping(map.as_ptr(), bytes.as_mut_ptr(), bytes.len()) };
         let header = Header::decode(&bytes).ok_or(Error::NotASession)?;
-        if header.version != FORMAT_VERSION {
+        if !can_read(header.version) {
             return Err(Error::Version(header.version));
         }
         if header.segment != segment || payload_start(header.row_cap) > header.bytes as usize {

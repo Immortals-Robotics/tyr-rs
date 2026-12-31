@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Button, RichText, TextStyle, Ui};
 use record::sessions::Session;
-use record::store::FORMAT_VERSION;
+use record::store::can_read;
 use toml_edit::Table;
 
 use super::{Action, Cx};
@@ -24,7 +24,7 @@ use crate::{settings, timefmt};
 const REFRESH: Duration = Duration::from_secs(2);
 
 fn is_readable(session: &Session) -> bool {
-    session.version == Some(FORMAT_VERSION)
+    session.version.is_some_and(can_read)
 }
 
 const COLUMNS: [Column; 4] = [
@@ -300,6 +300,7 @@ fn rows(sessions: &[Session], query: &Query, sort: Option<(usize, bool)>) -> Vec
 #[cfg(test)]
 mod tests {
     use base::Timestamp;
+    use record::store::FORMAT_VERSION;
 
     use super::*;
     use crate::demo;

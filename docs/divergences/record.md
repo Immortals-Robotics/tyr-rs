@@ -72,5 +72,6 @@
   unpacks only the blocks it reads. A match takes less than a fifth of its plain segments. If
   packing fails, the plain segment stays and the end of the run says so.
 - Test: `record::session::a_packed_session_reads_like_the_plain_one`,
-  `record::session::what_a_packer_left_that_died_does_no_harm`
+  `record::session::what_a_packer_left_that_died_does_no_harm`,
+  `record::session::sessions_of_the_version_before_can_be_read`
 - Parity: none.

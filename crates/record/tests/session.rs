@@ -371,10 +371,71 @@ fn a_reader_goes_over_to_the_packed_files() {
         assert!(ours.clone().count() <= 4, "{:?}", ours.collect::<Vec<_>>());
     }
     check_inputs(&reader, 0..next, varied);
-    writer.close();
-    assert_eq!(reader.poll().unwrap(), 0);
+    write_inputs(&mut writer, next..next + 1, varied);
+    assert_eq!(writer.close(), 0);
+    // The last one has a record that this reader has not taken in, so it cannot go over yet.
+    reader.adopt_packed();
+    assert_eq!((reader.records(), reader.state()), (next + 1, State::Live));
+    assert_eq!(reader.poll().unwrap(), 1);
     assert_eq!(reader.state(), State::Closed);
-    check_inputs(&reader, 0..next, varied);
+    check_inputs(&reader, 0..next + 1, varied);
+    #[cfg(target_os = "linux")]
+    {
+        let maps = fs::read_to_string("/proc/self/maps").unwrap();
+        let ours = maps.lines().filter(|line| line.contains(dir.to_str().unwrap()) && line.contains(".seg"));
+        assert_eq!(ours.count(), 0, "it lets go of the last one too");
+    }
+}
+
+/// Prevents: the matches that were recorded before segments were packed cannot be opened.
+#[test]
+fn sessions_of_the_version_before_can_be_read() {
+    let temp = TempDir::new();
+    let dir = temp.join("a");
+    let mut writer = create(&dir, SMALL);
+    write_inputs(&mut writer, 0..500, varied);
+    writer.close();
+    let set_version = |version: u32| {
+        for name in files(&dir) {
+            let mut bytes = fs::read(dir.join(&name)).unwrap();
+            bytes[8..12].copy_from_slice(&version.to_le_bytes());
+            fs::write(dir.join(&name), bytes).unwrap();
+        }
+    };
+    set_version(2);
+    let reader = Reader::open(&dir).unwrap();
+    assert_eq!((reader.state(), reader.corrupt()), (State::Closed, 0));
+    check_inputs(&reader, 0..500, varied);
+    drop(reader);
+    for version in [1, FORMAT_VERSION + 1] {
+        set_version(version);
+        assert!(matches!(error(Reader::open(&dir)), Error::Version(found) if found == version));
+    }
+}
+
+/// Prevents: one damaged byte among the first records makes the whole match unreadable.
+#[test]
+fn a_session_opens_when_its_first_blocks_are_damaged() {
+    let temp = TempDir::new();
+    let dir = temp.join("a");
+    let mut writer = create_packed(&dir, SMALL);
+    for i in 0..100 {
+        // Packs well: a block that does not is stored as it is, and cannot be seen to be damaged.
+        writer.input(0, i, at(i as i64), &[1; 400]).unwrap();
+    }
+    assert_eq!(writer.close(), 0);
+    let path = dir.join("000000.pack");
+    let mut bytes = fs::read(&path).unwrap();
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let (rows, blocks) = (word(28), word(60));
+    assert_eq!(blocks, 2, "the session record, and the rest of a small segment");
+    let second = word(64 + rows * 32 + 16 + 8);
+    bytes[second..].fill(0xff);
+    fs::write(&path, bytes).unwrap();
+    let reader = Reader::open(&dir).unwrap();
+    assert_eq!(reader.build(), "test build");
+    assert!(reader.get(1).is_err());
+    assert!(reader.get(rows as u64).is_ok(), "the next segment");
 }
 
 /// Prevents: a power cut or a crash while packing loses the segment, or leaves files for good.

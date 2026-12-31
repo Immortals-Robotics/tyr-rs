@@ -78,6 +78,7 @@ impl Source {
     pub fn poll(&mut self) {
         if self.state != State::Live {
             self.reader.trim();
+            self.reader.adopt_packed();
             return;
         }
         self.problem = self.reader.poll().err().map(|error| error.to_string());

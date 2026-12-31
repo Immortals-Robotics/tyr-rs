@@ -56,8 +56,9 @@
 //! blocks, in the LZ4 block format
 //! ```
 //!
-//! A payload is never in two blocks, so one record costs the unpacking of one block, of 256 KB
-//! or one larger record. Lookups go by the rows and unpack nothing.
+//! A payload is never in two blocks, and a block ends with the first one that brings it to 256 KB,
+//! so one record costs the unpacking of that much. The first payload has a block of its own.
+//! Lookups go by the rows and unpack nothing.
 //!
 //! ```text
 //! kind             key                      payload
@@ -127,12 +128,20 @@ use crate::pack::Packer;
 use crate::schema;
 use crate::segment::{self, Header, Row, SegmentWriter};
 
-/// The version of the session format that this build writes, and the only one it reads.
+/// The version of the session format that this build writes. [`can_read`] says which it reads.
 ///
 /// It goes up when a build that knows only the old number would misread a session: the layout of
 /// segments, rows or records changes, or what a field means. A message type that changes needs
 /// none, because a session describes its types. Compare it with [`crate::sessions::Session::version`].
 pub const FORMAT_VERSION: u32 = 3;
+
+/// Version 2 had no packed segments, and its plain ones are the same.
+const OLDEST_VERSION: u32 = 2;
+
+/// Whether this build reads sessions of that format version.
+pub fn can_read(version: u32) -> bool {
+    (OLDEST_VERSION..=FORMAT_VERSION).contains(&version)
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -155,7 +164,10 @@ impl std::fmt::Display for Error {
             Self::Io(error) => write!(f, "{error}"),
             Self::NotASession => write!(f, "not a recorded session"),
             Self::Version(version) => {
-                write!(f, "session format version {version}, this build reads {FORMAT_VERSION}")
+                write!(
+                    f,
+                    "session format version {version}, this build reads {OLDEST_VERSION} to {FORMAT_VERSION}"
+                )
             }
             Self::Corrupt(what) => write!(f, "corrupt session: {what}"),
             Self::TooLarge(bytes) => write!(f, "a record of {bytes} bytes does not fit in a segment"),
@@ -563,7 +575,7 @@ impl Writer {
         drop(segment);
         packer.map_or(0, |packer| {
             packer.push(segment_number);
-            packer.finish()
+            packer.finish(segment_number + 1)
         })
     }
 }

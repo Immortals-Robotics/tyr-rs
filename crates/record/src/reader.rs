@@ -238,10 +238,11 @@ impl Reader {
     }
 
     /// Goes over to the packed files of segments that were packed since they were opened. The
-    /// disk space of a plain one is free only when no reader maps it any more.
-    fn adopt_packed(&mut self) {
-        // Not the last one: there may be more to take in from it.
-        while self.plain + 1 < self.segments.len() && self.segments[self.plain].adopt_packed(&self.dir) {
+    /// disk space of a plain one is free only when no reader maps it any more. [`Self::poll`]
+    /// does it as well, but the last segment is packed after a session has ended, when there is
+    /// no other reason to poll it.
+    pub fn adopt_packed(&mut self) {
+        while self.plain < self.segments.len() && self.segments[self.plain].adopt_packed(&self.dir) {
             self.plain += 1;
         }
     }
@@ -494,4 +495,37 @@ fn stream_id(row: &Row) -> Option<StreamId> {
     // A type row carries the number of the type it defines, which does not split its stream.
     let ty = if kind == Kind::Message { row.ty } else { 0 };
     Some(StreamId { kind, source: row.source, team, ty })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{SegmentSize, Writer};
+
+    /// Prevents: going through a match, live or finished, ends with all of it in memory.
+    #[test]
+    fn a_poll_forgets_what_was_unpacked() {
+        const RECORDS: u64 = 150;
+        let dir = std::env::temp_dir().join(format!("tyr-record-{}-trim", std::process::id()));
+        let size = SegmentSize { bytes: 8 << 20, rows: 64 };
+        let mut writer = Writer::create(&dir, Timestamp::ZERO, Timestamp::ZERO, "test", size).unwrap();
+        writer.pack(|| {}).unwrap();
+        for i in 0..RECORDS {
+            writer.input(0, i, Timestamp::ZERO, &vec![i as u8; 1 << 20]).unwrap();
+        }
+        assert_eq!(writer.close(), 0);
+        let mut reader = Reader::open(&dir).unwrap();
+        let mut most = 0;
+        for number in 1..=RECORDS {
+            assert!(
+                matches!(reader.get(number).unwrap().body, Body::Input(bytes) if bytes[0] == number as u8 - 1)
+            );
+            most = most.max(reader.cache.unpacked());
+            reader.poll().unwrap();
+        }
+        assert!(most > 50 << 20, "{most}: this test is about more than what is kept");
+        assert!(most < 70 << 20, "{most}");
+        drop(reader);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

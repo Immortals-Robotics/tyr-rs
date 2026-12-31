@@ -520,15 +520,18 @@ fn snapshot<T: Record>(
         let Entry { key, time, body: Body::Message(message), .. } = reader.get(*number).ok()? else {
             return None;
         };
-        Some(Snapshot { key, time, memory: message.read().ok()? })
+        Some(Snapshot { key, time, memory: message.read().ok()? }).filter(|it| usable(&it.memory))
     };
-    let mut all = reader.stream(id).iter().filter_map(read).filter(|snapshot| usable(&snapshot.memory));
-    let newest = from.and_then(|from| all.clone().rfind(|snapshot| snapshot.time <= from));
+    // Backwards from that moment, and not through all of them: reading one unpacks what is around it.
+    let newest = from.and_then(|from| {
+        let until = reader.window(id, Timestamp::from_nanos(i64::MIN), from);
+        until.iter().rev().find_map(read)
+    });
     newest.or_else(|| {
         // A session that began in the middle of another has no tick before its first snapshot, and none
         // at all if it ended before the next one.
         let is_first = |key| reader.from_key(ticks, key).len() == reader.stream(ticks).len();
-        all.next().filter(|first| is_first(first.key))
+        reader.stream(id).iter().find_map(read).filter(|first| is_first(first.key))
     })
 }
 

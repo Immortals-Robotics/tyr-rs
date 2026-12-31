@@ -8,7 +8,7 @@ use base::time::Timestamp;
 
 use crate::pack;
 use crate::segment::{self, Header};
-use crate::store::{LOCK_FILE, has_writer};
+use crate::store::{LOCK_FILE, can_read, has_writer};
 
 /// Added to the name of a session just before it is deleted, so that an interrupted
 /// deletion does not leave half a session under its old name.
@@ -18,7 +18,7 @@ pub struct Session {
     pub path: PathBuf,
     /// When it was created, as Unix time. Zero when `version` is `None`.
     pub created: Timestamp,
-    /// The format version in its header. This build reads only [`crate::store::FORMAT_VERSION`].
+    /// The format version in its header. [`can_read`] says whether this build reads it.
     /// `None` when there is a first segment, but its header is damaged or cannot be read.
     pub version: Option<u32>,
     /// A writer has it open.
@@ -106,8 +106,9 @@ pub struct Pruned {
 /// stays and does not count, since nobody knows how old it is or whether it is ours.
 ///
 /// Also deletes what is left of sessions whose writer died while creating them, which
-/// [`list`] does not show, and files that a writer left which died while packing. Do not call it while another process may be creating a session:
-/// there is a moment in which that looks the same.
+/// [`list`] does not show, and the files that are left when a writer died while packing. Do not
+/// call it while another process may be creating a session: there is a moment in which that
+/// looks the same.
 pub fn prune(dir: &Path, max_sessions: usize, max_bytes: u64) -> io::Result<Pruned> {
     let mut pruned = Pruned::default();
     for entry in fs::read_dir(dir)? {
@@ -120,7 +121,9 @@ pub fn prune(dir: &Path, max_sessions: usize, max_bytes: u64) -> io::Result<Prun
             pruned.failed += 1;
         }
     }
-    for session in list(dir)?.iter().filter(|session| session.version.is_some() && !session.live) {
+    // Only a format that is known says which files are not needed.
+    let is_ours = |session: &&Session| session.version.is_some_and(can_read) && !session.live;
+    for session in list(dir)?.iter().filter(is_ours) {
         // What cannot be deleted now only takes space until the next time.
         let _ = pack::tidy(&session.path);
     }
