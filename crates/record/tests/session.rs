@@ -358,10 +358,16 @@ fn a_reader_goes_over_to_the_packed_files() {
     // On Windows the plain files go only after the reader has let go of them.
     let mut next = 500;
     wait_for("the plain files to go", || {
-        write_inputs(&mut writer, next..next + 64, varied);
-        next += 64;
         reader.poll().unwrap();
-        files(&dir).iter().filter(|name| name.ends_with(".seg")).count() <= 2
+        let files = files(&dir);
+        let count = |extension| files.iter().filter(|name| name.ends_with(extension)).count();
+        // It tries again with each segment that follows. Not faster than it can pack them, which
+        // takes a while where syncing a file is slow.
+        if files.last().is_some_and(|last| count(".pack") as u64 >= last[..6].parse().unwrap()) {
+            write_inputs(&mut writer, next..next + 16, varied);
+            next += 16;
+        }
+        count(".seg") <= 2
     });
     #[cfg(target_os = "linux")]
     {
@@ -547,7 +553,7 @@ fn a_session_dropped_without_closing_keeps_its_records() {
 /// A lock can outlive its writer for a moment here: the process that another test of this
 /// binary starts has a copy of every open file until it runs its own program.
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + StdDuration::from_secs(10);
+    let deadline = Instant::now() + StdDuration::from_secs(60);
     while !done() {
         assert!(Instant::now() < deadline, "waited for {what}");
         std::thread::yield_now();

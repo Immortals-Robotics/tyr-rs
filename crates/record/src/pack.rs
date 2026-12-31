@@ -190,42 +190,41 @@ impl Drop for Packer {
 }
 
 fn run(dir: &Path, segments: &Receiver<u32>) {
-    // Those that failed are tried again, one with each segment that follows and all at the end:
-    // the disk can have room again, and on Windows a plain file stays as long as a reader maps it.
-    let mut left = VecDeque::new();
+    let delete = |segment: u32| fs::remove_file(segment::path(dir, segment));
+    // Tried again, one with each segment that follows and all at the end: the disk can have room
+    // again.
+    let mut failed = VecDeque::new();
+    // Packed, but the plain file is still there. On Windows it stays as long as a reader maps it.
+    let mut doubled = Vec::new();
     for segment in segments {
-        for segment in [left.pop_front(), Some(segment)].into_iter().flatten() {
-            if pack(dir, segment).is_err() {
-                left.push_back(segment);
+        for segment in [failed.pop_front(), Some(segment)].into_iter().flatten() {
+            match pack(dir, segment) {
+                Ok(()) => doubled.push(segment),
+                Err(_) => failed.push_back(segment),
             }
         }
+        doubled.retain(|segment| delete(*segment).is_err());
     }
-    for segment in left {
-        // Nothing more can be done. `Packer::finish` counts them.
-        let _ = pack(dir, segment);
-    }
+    // What fails now stays. `Packer::finish` counts the plain ones, and `tidy` deletes the others.
+    doubled.extend(failed.into_iter().filter(|segment| pack(dir, *segment).is_ok()));
+    doubled.retain(|segment| delete(*segment).is_err());
 }
 
-/// Replaces the plain file of a segment that nobody writes to any more by a packed one.
+/// Writes the packed file of a segment that nobody writes to any more. The plain one can go then.
 fn pack(dir: &Path, segment: u32) -> Result<(), Error> {
-    let target = segment::packed_path(dir, segment);
-    // It is there if only the deletion failed the last time.
-    if !target.exists() {
-        let bytes = packed(&SegmentReader::open_plain(dir, segment)?)?;
-        let half = half_path(dir, segment);
-        let written = File::create(&half).and_then(|mut file| {
-            file.write_all(&bytes)?;
-            // The plain file is about to go, so this one has to be on the disk before.
-            file.sync_all()?;
-            fs::rename(&half, &target)
-        });
-        if let Err(error) = written {
-            // Best effort: the error that matters is the first one.
-            let _ = fs::remove_file(&half);
-            return Err(error.into());
-        }
+    let bytes = packed(&SegmentReader::open_plain(dir, segment)?)?;
+    let half = half_path(dir, segment);
+    let written = File::create(&half).and_then(|mut file| {
+        file.write_all(&bytes)?;
+        // The plain file is about to go, so this one has to be on the disk before.
+        file.sync_all()?;
+        fs::rename(&half, segment::packed_path(dir, segment))
+    });
+    if written.is_err() {
+        // Best effort: the error that matters is the first one.
+        let _ = fs::remove_file(&half);
     }
-    Ok(fs::remove_file(segment::path(dir, segment))?)
+    Ok(written?)
 }
 
 /// The name of a packed segment while it is being written.
