@@ -113,6 +113,8 @@ struct Shown {
     sites: u64,
     world_layer: bool,
     selected: Option<Robot>,
+    /// Up on the screen, which a ball in the air is lifted to, depends on it.
+    flip: bool,
     held: Vec<Held>,
 }
 
@@ -312,6 +314,7 @@ fn gather(session: &Session<'_>, cx: &Cx<'_>, state: &State) -> (Shown, Vec<Noti
         sites: cx.sites.generation,
         world_layer: state.world_layer,
         selected: *cx.selected,
+        flip: state.camera.flip,
         held: held_at(cx),
     };
     (shown, notices)
@@ -339,7 +342,8 @@ fn rebuild(session: &Session<'_>, cx: &Cx<'_>, state: &mut State, shown: Shown) 
     state.world = frame.filter(|_| visible);
 
     let layer = state.world.as_ref().zip(freshness);
-    let layer = layer.map(|(world, freshness)| WorldLayer { world, freshness, selected: shown.selected });
+    let (selected, flip) = (shown.selected, shown.flip);
+    let layer = layer.map(|(world, freshness)| WorldLayer { world, freshness, selected, flip });
     let ticks = shown.ticks.iter().filter_map(|&(stream, record, freshness)| {
         let Body::Tick(tick) = session.reader.get(record).ok()?.body else { return None };
         Some(TickLayer { stream, debug: tick.debug, freshness })

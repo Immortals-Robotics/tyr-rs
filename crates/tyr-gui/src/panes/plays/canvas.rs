@@ -287,8 +287,8 @@ fn flying_ball(painter: &Painter, view: &View, ground: Pos2, ball: Vec3) {
     if height > 1.0 {
         painter.circle_filled(ground, radius, Color32::from_black_alpha(150));
     }
-    let grown = radius * (1.0 + ball.z.max(0.0) / 1500.0);
-    painter.circle(ground - vec2(0.0, 0.5 * height), grown, BALL, Stroke::new(1.0, Color32::BLACK));
+    let grown = radius * scene::grown(ball.z);
+    painter.circle(ground - vec2(0.0, scene::LIFT * height), grown, BALL, Stroke::new(1.0, Color32::BLACK));
 }
 
 /// What the simulator made of the play, at `time`, and the ways that our robots and the ball took

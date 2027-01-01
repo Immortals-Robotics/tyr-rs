@@ -48,6 +48,15 @@ tool, config edits and call-site switches.
   cursor, and the config pane shows the recorded schema and the values as they were at the
   cursor, with the changes around it.
 
+### A ball in the air is lifted off its shadow
+- Kind: design
+- TyrSharp: `Vision/Vision.Drawing.cs:35`
+- What C# does: the ball is a circle at its spot on the ground that grows with its height.
+- What Rust does: a ball in the air is drawn larger and up the screen from its shadow, by half
+  its height, with the rest of its way to the ground and a cross in a circle where it lands next.
+  The way is what `base::ball` predicts from the recorded ball, so it is as good as vision's
+  estimate at the cursor: early in a chip the landing point still moves. A lost ball has none.
+
 ### Call sites are hidden in the viewer, by a stable id
 - Kind: design
 - TyrSharp: `Gui/Data/DebugFilter.cs`
