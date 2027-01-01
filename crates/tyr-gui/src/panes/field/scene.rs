@@ -6,12 +6,13 @@
 //! the pane paints its texts.
 
 use base::field::FieldGeometry;
-use base::{Angle, Duration, TeamColor, Vec2};
+use base::msg::BallState;
+use base::{Angle, Duration, TeamColor, Vec2, Vec3, ball};
 use record::item::{Align, Body, Shape as Recorded};
 use record::{Color, Style};
 
 use super::render::{Instance, InstanceKind};
-use super::world::World;
+use super::world::{Ball, World};
 use crate::panes::{GONE, Robot, STALE};
 use crate::sites::SiteFilter;
 use crate::theme;
@@ -24,6 +25,10 @@ const FADED: f32 = 0.35;
 /// The distance from a robot's centre to its flat front, in radii. Where the front of a
 /// common SSL robot is.
 pub const FRONT: f32 = 0.75;
+/// How far up the screen a ball in the air is drawn from its shadow, as a share of its height.
+pub const LIFT: f32 = 0.5;
+/// The pieces that the way of a ball through the air is drawn with.
+const FLIGHT_PIECES: i64 = 24;
 /// Texts longer than this many characters are cut. The recorder cuts them earlier.
 const MAX_TEXT: usize = 200;
 
@@ -37,6 +42,11 @@ const HELD: Color = of(theme::HAND);
 
 const fn of(color: egui::Color32) -> Color {
     Color::rgb((color.r() as u32) << 16 | (color.g() as u32) << 8 | color.b() as u32)
+}
+
+/// How many times its size a ball at `height` is drawn: it is nearer to who looks from above.
+pub fn grown(height: f32) -> f32 {
+    1.0 + height.max(0.0) / 1500.0
 }
 
 /// How old what a stream last said is at the cursor.
@@ -127,6 +137,8 @@ pub struct WorldLayer<'a> {
     pub world: &'a World,
     pub freshness: Freshness,
     pub selected: Option<Robot>,
+    /// The view is turned half a turn, so that up on the screen is -y.
+    pub flip: bool,
 }
 
 /// A robot that a person holds, and the points of its order.
@@ -246,24 +258,44 @@ impl Scene {
             self.push_text(origin, ink, at, radius * 1.2, Align::Center, &robot.id.to_string());
         }
         if let Some(ball) = layer.world.ball {
-            // A lost ball stays in the frame where it was last seen.
-            let opacity = if ball.unseen > STALE { opacity * FADED } else { opacity };
-            let center = ball.position.truncate();
-            let height = ball.position.z;
-            // The outline keeps a ball of 43 mm in sight when the whole field is.
-            let style = Style { fill: Color::ORANGE, stroke: Color::ORANGE, width: 12.0 };
-            self.push(Origin::Ball, fade(style, opacity), Shape::Circle { center, radius: ball.radius });
-            // Below a millimetre it is noise of the filter, not a chip.
-            if height >= 1.0 {
-                // The higher the ball, the wider the ring around the spot below it.
-                let radius = ball.radius + 40.0 + height * 0.2;
-                let ring = fade(Style::outline(Color::ORANGE, 8.0), opacity);
-                self.push(Origin::Ball, ring, Shape::Circle { center, radius });
-                let at = center + Vec2::new(0.0, radius + 20.0);
-                let color = Color::ORANGE.with_alpha(opacity);
-                let text = format!("{height:.0} mm up");
-                self.push_text(Origin::Ball, color, at, 110.0, Align::BottomCenter, &text);
-            }
+            self.add_ball(ball, layer.flip, opacity);
+        }
+    }
+
+    /// The ball, and while it is in the air its shadow, the rest of its way, and where it lands.
+    fn add_ball(&mut self, ball: Ball, flip: bool, opacity: f32) {
+        // A lost ball stays in the frame where it was last seen.
+        let lost = ball.unseen > STALE;
+        let opacity = if lost { opacity * FADED } else { opacity };
+        let up = if flip { -LIFT } else { LIFT };
+        let lifted = |at: Vec3| at.truncate() + Vec2::new(0.0, up * at.z.max(0.0));
+        let (ground, height) = (ball.position.truncate(), ball.position.z);
+
+        let shadow = fade(Style::outline(Color::BLACK.with_alpha(0.45), 10.0), opacity);
+        if let Some(way) = flight(&ball).filter(|_| !lost) {
+            let landing = way[way.len() - 1].truncate();
+            let orange = fade(Style::outline(Color::ORANGE, 12.0), opacity);
+            self.push(Origin::Ball, shadow, Shape::Segment { from: ground, to: landing });
+            self.push_points(Origin::Ball, orange, way.into_iter().map(lifted));
+            self.push(Origin::Ball, orange, Shape::Circle { center: landing, radius: 70.0 });
+            self.push(Origin::Ball, orange, Shape::Point { at: landing });
+        }
+        // Below a millimetre it is noise of the filter, not a chip.
+        let flies = height >= 1.0;
+        // The outline keeps a ball of 43 mm in sight when the whole field is.
+        let (center, radius, outline) = (lifted(ball.position), ball.model.radius * grown(height), 12.0);
+        if flies {
+            let style = Style { fill: shadow.stroke, stroke: shadow.stroke, width: outline };
+            self.push(Origin::Ball, style, Shape::Circle { center: ground, radius: ball.model.radius });
+        }
+        let style = Style { fill: Color::ORANGE, stroke: Color::ORANGE, width: outline };
+        self.push(Origin::Ball, fade(style, opacity), Shape::Circle { center, radius });
+        if flies {
+            // Above the ball on the screen, also in a flipped view, where texts are turned.
+            let (side, align) = if flip { (-1.0, Align::TopCenter) } else { (1.0, Align::BottomCenter) };
+            let at = center + Vec2::new(0.0, side * (radius + 40.0));
+            let text = format!("{height:.0} mm up");
+            self.push_text(Origin::Ball, Color::ORANGE.with_alpha(opacity), at, 110.0, align, &text);
         }
     }
 
@@ -542,6 +574,17 @@ pub fn anchor(align: Align, flip: bool) -> Vec2 {
     if flip { Vec2::new(1.0 - x, 1.0 - y) } else { Vec2::new(x, y) }
 }
 
+/// The way of a ball in the air from where it is to where it meets the ground next. `None` for one
+/// on the ground, and when that cannot be told.
+fn flight(ball: &Ball) -> Option<Vec<Vec3>> {
+    let state = BallState { position: ball.position, velocity: ball.velocity?, ..Default::default() };
+    let landing = ball::next_touchdown(&state, &ball.model)?;
+    let after = |piece| Duration::from_nanos(landing.after.as_nanos() / FLIGHT_PIECES * piece);
+    let way = (0..FLIGHT_PIECES).map(|piece| ball::predict(&state, &ball.model, after(piece)).position);
+    let way: Vec<Vec3> = way.chain([landing.position.extend(0.0)]).collect();
+    way.iter().all(|at| at.is_finite()).then_some(way)
+}
+
 fn fade(style: Style, opacity: f32) -> Style {
     let fade = |color: Color| color.with_alpha(f32::from(color.a) / 255.0 * opacity);
     Style { fill: fade(style.fill), stroke: fade(style.stroke), width: style.width }
@@ -690,7 +733,7 @@ mod tests {
         let frame = reader.at(world::stream(reader).unwrap(), cursor).unwrap();
         let world = world::read(reader, frame).unwrap();
         let selected = Some((TeamColor::Blue, RobotId::from_index(2)));
-        let layer = WorldLayer { world: &world, freshness: Freshness::Fresh, selected };
+        let layer = WorldLayer { world: &world, freshness: Freshness::Fresh, selected, flip: false };
         let tick = TickLayer { stream: 0, debug: tick.debug, freshness: Freshness::Fresh };
         let mut scene = Scene::default();
         let held = Held {
@@ -712,6 +755,88 @@ mod tests {
         assert_eq!(robots.count(), 12 * 2 + 1, "a body and an id each, and a ring around one");
     }
 
+    fn fresh(world: &World, flip: bool) -> WorldLayer<'_> {
+        WorldLayer { world, freshness: Freshness::Fresh, selected: None, flip }
+    }
+
+    /// What is drawn of a ball, back to front.
+    fn ball_shapes(ball: Ball, flip: bool) -> (Scene, Vec<Shape>) {
+        let world = World { ball: Some(ball), ..World::default() };
+        let mut scene = Scene::default();
+        let layer = Some(fresh(&world, flip));
+        scene.rebuild(&FieldGeometry::DIVISION_B, layer, std::iter::empty(), &[], &SiteFilter::default());
+        let shapes = scene.prims.iter().filter(|prim| prim.origin == Origin::Ball);
+        let shapes = shapes.map(|prim| prim.shape).collect();
+        (scene, shapes)
+    }
+
+    /// At the top of a chip that lands 1000 mm further on, 0.4 s later.
+    fn chipped() -> Ball {
+        let height = ball::GRAVITY * 0.4 * 0.4 / 2.0;
+        Ball {
+            position: Vec3::new(100.0, 200.0, height),
+            velocity: Some(Vec3::new(2500.0, 0.0, 0.0)),
+            model: Default::default(),
+            unseen: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn a_ball_in_the_air_is_lifted_up_the_screen_and_shows_where_it_lands() {
+        let ball = chipped();
+        let lift = LIFT * ball.position.z;
+        for (flip, up) in [(false, 1.0), (true, -1.0)] {
+            let (scene, shapes) = ball_shapes(ball, flip);
+            let [
+                Shape::Segment { from, to },
+                Shape::Polyline { points },
+                Shape::Circle { center: ring, .. },
+                Shape::Point { at: cross },
+                Shape::Circle { center: shadow, .. },
+                Shape::Circle { center, radius },
+                Shape::Text { at: label, text, size, align },
+            ] = shapes[..]
+            else {
+                panic!("{shapes:?}")
+            };
+            let landing = v(1100.0, 200.0);
+            assert_eq!((from, shadow), (v(100.0, 200.0), v(100.0, 200.0)));
+            assert!(to.distance(landing) < 0.1 && ring == to && cross == to, "{to}");
+            assert!(center.distance(v(100.0, 200.0 + up * lift)) < 0.1 && radius > ball.model.radius);
+            // The way starts at the ball, ends at the landing, and bends up the screen.
+            let way = &scene.points[points.positions()];
+            assert!(way[0].distance(center) < 0.1 && way[way.len() - 1] == to);
+            let middle = way[way.len() / 2];
+            assert!(middle.distance(v(600.0, 200.0 + up * 0.75 * lift)) < 0.1, "{middle}");
+            // The label is beyond the ball on the screen and does not reach back to it.
+            assert_eq!(scene.text(text), "785 mm up");
+            let (min, max) = TextView { min_size: 0.0, flip }.bounds(label, size, align, "785 mm up");
+            let edges = [min.y, max.y].map(|y| (y - center.y) * up);
+            assert!(edges.iter().all(|edge| *edge > radius), "{edges:?}");
+        }
+    }
+
+    #[test]
+    fn a_ball_that_does_not_fly_or_is_lost_has_no_landing() {
+        let lands = |ball| {
+            let (_, shapes) = ball_shapes(ball, false);
+            shapes.iter().any(|shape| matches!(shape, Shape::Polyline { .. }))
+        };
+        let ball = chipped();
+        assert!(lands(ball));
+        // About to leave the ground.
+        let kicked = Ball { position: Vec3::ZERO, velocity: Some(Vec3::new(2000.0, 0.0, 3000.0)), ..ball };
+        assert!(lands(kicked));
+        let rolling = Ball { position: Vec3::ZERO, ..ball };
+        assert_eq!(ball_shapes(rolling, false).1.len(), 1);
+        assert!(!lands(Ball { unseen: STALE + Duration::from_nanos(1), ..ball }));
+        assert!(!lands(Ball { velocity: None, ..ball }));
+        // Numbers of a broken recording.
+        for speed in [f32::MAX, 1e15] {
+            assert!(!lands(Ball { velocity: Some(Vec3::new(speed, 0.0, speed)), ..ball }));
+        }
+    }
+
     #[test]
     fn a_held_robot_is_framed_and_its_target_marked() {
         let robot = (TeamColor::Blue, RobotId::from_index(3));
@@ -720,7 +845,7 @@ mod tests {
             world::Robot { team: robot.0, id: robot.1, position: at, velocity: v(0.0, 0.0), angle: None };
         let world = World { robots: vec![shown], ..World::default() };
         let marks = |held: Held, world: Option<&World>| {
-            let layer = world.map(|world| WorldLayer { world, freshness: Freshness::Fresh, selected: None });
+            let layer = world.map(|world| fresh(world, false));
             let mut scene = Scene::default();
             let ticks = std::iter::empty();
             scene.rebuild(&FieldGeometry::DIVISION_B, layer, ticks, &[held], &SiteFilter::default());

@@ -603,7 +603,7 @@ fn ball_at(seconds: f32) -> Vec3 {
     let (x, y) = ((seconds * 0.43).sin() * 3600.0, (seconds * 0.71 + 1.0).sin() * 2300.0);
     // A chip now and then.
     let hop = (seconds % 9.0 - 8.0).max(0.0);
-    Vec3::new(x, y, 3000.0 * hop * (1.0 - hop))
+    Vec3::new(x, y, (0.5 * base::ball::GRAVITY * hop * (0.8 - hop)).max(0.0))
 }
 
 fn vision(seconds: f32, world: &WorldFrame) {

@@ -29,7 +29,9 @@ pub struct Robot {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ball {
     pub position: Vec3,
-    pub radius: f32,
+    /// `None` when the recording does not tell: it is then unknown where the ball will land.
+    pub velocity: Option<Vec3>,
+    pub model: BallModel,
     /// How long before the frame it was last detected.
     pub unseen: Duration,
 }
@@ -67,11 +69,11 @@ pub fn from_value(frame: &Value<'_>) -> World {
     let time = frame.field("time").and_then(nanos);
     world.ball = frame.field("ball").and_then(present).and_then(|ball| {
         let position = ball.field("position").and_then(vec3)?;
-        let radius = frame.field("ball_model").and_then(|model| model.field("radius")).and_then(length);
         let seen = ball.field("last_seen").and_then(nanos);
         Some(Ball {
             position,
-            radius: radius.unwrap_or(BallModel::default().radius),
+            velocity: ball.field("velocity").and_then(vec3),
+            model: frame.field("ball_model").map(model_from).unwrap_or_default(),
             unseen: time.zip(seen).map_or(Duration::ZERO, |(time, seen)| age(seen, time)),
         })
     });
@@ -103,6 +105,17 @@ fn geometry_from(value: &Value<'_>) -> FieldGeometry {
         }
     }
     geometry
+}
+
+/// The numbers that matter in the air, where there is no friction. The others are the defaults.
+fn model_from(value: &Value<'_>) -> BallModel {
+    let mut model = BallModel::default();
+    for (name, number) in [("radius", &mut model.radius), ("min_hop_height", &mut model.min_hop_height)] {
+        if let Some(recorded) = value.field(name).and_then(length) {
+            *number = recorded;
+        }
+    }
+    model
 }
 
 fn robot_from(team: TeamColor, id: usize, state: &Value<'_>) -> Option<Robot> {
@@ -189,7 +202,9 @@ mod tests {
             assert_eq!(robot.angle, Some(state.angle));
         }
         let ball = world.ball.unwrap();
-        assert_eq!((ball.position, ball.radius), (typed.ball.unwrap().position, 21.0));
+        let state = typed.ball.unwrap();
+        assert_eq!((ball.position, ball.velocity), (state.position, Some(state.velocity)));
+        assert_eq!(ball.model, typed.ball_model);
         assert_eq!(ball.unseen, Duration::ZERO);
 
         // A record that is no world frame, and one that is not there yet.
@@ -239,7 +254,9 @@ mod tests {
             angle: None,
         };
         assert_eq!(world.robots, [expected]);
-        assert_eq!(world.ball.unwrap().position, Vec3::new(7.0, 8.0, 0.0));
+        let ball = world.ball.unwrap();
+        assert_eq!((ball.position, ball.velocity), (Vec3::new(7.0, 8.0, 0.0), None));
+        assert_eq!(ball.model, BallModel::default());
     }
 
     #[test]
