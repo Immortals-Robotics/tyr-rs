@@ -29,7 +29,7 @@ pub struct Robot {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ball {
     pub position: Vec3,
-    /// `None` when the recording does not tell: it is then unknown where the ball will land.
+    /// `None` when the recording does not tell all of it: it is then unknown where the ball lands.
     pub velocity: Option<Vec3>,
     pub model: BallModel,
     /// How long before the frame it was last detected.
@@ -72,7 +72,7 @@ pub fn from_value(frame: &Value<'_>) -> World {
         let seen = ball.field("last_seen").and_then(nanos);
         Some(Ball {
             position,
-            velocity: ball.field("velocity").and_then(vec3),
+            velocity: ball.field("velocity").filter(|velocity| velocity.field("z").is_some()).and_then(vec3),
             model: frame.field("ball_model").map(model_from).unwrap_or_default(),
             unseen: time.zip(seen).map_or(Duration::ZERO, |(time, seen)| age(seen, time)),
         })
@@ -107,7 +107,7 @@ fn geometry_from(value: &Value<'_>) -> FieldGeometry {
     geometry
 }
 
-/// The numbers that matter in the air, where there is no friction. The others are the defaults.
+/// What drawing the ball and its next landing takes. The other numbers are the defaults.
 fn model_from(value: &Value<'_>) -> BallModel {
     let mut model = BallModel::default();
     for (name, number) in [("radius", &mut model.radius), ("min_hop_height", &mut model.min_hop_height)] {
@@ -242,7 +242,11 @@ mod tests {
                     Value::Robots(vec![(1, Value::Struct(vec![("position", point(0.0, 0.0))]))]),
                 ]),
             ),
-            ("ball", Value::Struct(vec![("position", point(7.0, 8.0))])),
+            ("ball", Value::Struct(vec![("position", point(7.0, 8.0)), ("velocity", point(1.0, 2.0))])),
+            (
+                "ball_model",
+                Value::Struct(vec![("radius", Value::F32(30.0)), ("min_hop_height", Value::F32(50.0))]),
+            ),
         ]);
         let world = from_value(&frame);
         assert_eq!(world.field, FieldGeometry { length: 9000.0, ..FieldGeometry::DIVISION_A });
@@ -256,7 +260,7 @@ mod tests {
         assert_eq!(world.robots, [expected]);
         let ball = world.ball.unwrap();
         assert_eq!((ball.position, ball.velocity), (Vec3::new(7.0, 8.0, 0.0), None));
-        assert_eq!(ball.model, BallModel::default());
+        assert_eq!(ball.model, BallModel { radius: 30.0, min_hop_height: 50.0, ..Default::default() });
     }
 
     #[test]

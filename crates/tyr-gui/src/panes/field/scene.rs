@@ -270,6 +270,10 @@ impl Scene {
         let up = if flip { -LIFT } else { LIFT };
         let lifted = |at: Vec3| at.truncate() + Vec2::new(0.0, up * at.z.max(0.0));
         let (ground, height) = (ball.position.truncate(), ball.position.z);
+        let center = lifted(ball.position);
+        if !center.is_finite() {
+            return;
+        }
 
         let shadow = fade(Style::outline(Color::BLACK.with_alpha(0.45), 10.0), opacity);
         if let Some(way) = flight(&ball).filter(|_| !lost) {
@@ -283,7 +287,7 @@ impl Scene {
         // Below a millimetre it is noise of the filter, not a chip.
         let flies = height >= 1.0;
         // The outline keeps a ball of 43 mm in sight when the whole field is.
-        let (center, radius, outline) = (lifted(ball.position), ball.model.radius * grown(height), 12.0);
+        let (radius, outline) = (ball.model.radius * grown(height), 12.0);
         if flies {
             let style = Style { fill: shadow.stroke, stroke: shadow.stroke, width: outline };
             self.push(Origin::Ball, style, Shape::Circle { center: ground, radius: ball.model.radius });
@@ -292,8 +296,8 @@ impl Scene {
         self.push(Origin::Ball, fade(style, opacity), Shape::Circle { center, radius });
         if flies {
             // Above the ball on the screen, also in a flipped view, where texts are turned.
-            let (side, align) = if flip { (-1.0, Align::TopCenter) } else { (1.0, Align::BottomCenter) };
-            let at = center + Vec2::new(0.0, side * (radius + 40.0));
+            let align = if flip { Align::TopCenter } else { Align::BottomCenter };
+            let at = center + Vec2::new(0.0, up.signum() * (radius + 40.0));
             let text = format!("{height:.0} mm up");
             self.push_text(Origin::Ball, Color::ORANGE.with_alpha(opacity), at, 110.0, align, &text);
         }
@@ -578,11 +582,12 @@ pub fn anchor(align: Align, flip: bool) -> Vec2 {
 /// on the ground, and when that cannot be told.
 fn flight(ball: &Ball) -> Option<Vec<Vec3>> {
     let state = BallState { position: ball.position, velocity: ball.velocity?, ..Default::default() };
-    let landing = ball::next_touchdown(&state, &ball.model)?;
+    let landing =
+        ball::next_touchdown(&state, &ball.model).filter(|landing| landing.after > Duration::ZERO)?;
     let after = |piece| Duration::from_nanos(landing.after.as_nanos() / FLIGHT_PIECES * piece);
     let way = (0..FLIGHT_PIECES).map(|piece| ball::predict(&state, &ball.model, after(piece)).position);
     let way: Vec<Vec3> = way.chain([landing.position.extend(0.0)]).collect();
-    way.iter().all(|at| at.is_finite()).then_some(way)
+    way.iter().all(|at| at.abs().max_element() <= REACH).then_some(way)
 }
 
 fn fade(style: Style, opacity: f32) -> Style {
@@ -831,10 +836,15 @@ mod tests {
         assert_eq!(ball_shapes(rolling, false).1.len(), 1);
         assert!(!lands(Ball { unseen: STALE + Duration::from_nanos(1), ..ball }));
         assert!(!lands(Ball { velocity: None, ..ball }));
-        // Numbers of a broken recording.
-        for speed in [f32::MAX, 1e15] {
-            assert!(!lands(Ball { velocity: Some(Vec3::new(speed, 0.0, speed)), ..ball }));
+        let falling = Ball { position: Vec3::ZERO, velocity: Some(Vec3::new(0.0, 0.0, -3000.0)), ..ball };
+        assert!(!lands(falling), "it has landed");
+        // Numbers of a broken recording: a way without an end, and one that leaves every view.
+        for velocity in [Vec3::splat(f32::MAX), Vec3::new(f32::MAX, 0.0, 6000.0), Vec3::new(1e7, 0.0, 6000.0)]
+        {
+            assert!(!lands(Ball { velocity: Some(velocity), ..ball }));
         }
+        let nowhere = Ball { position: Vec3::new(0.0, f32::MAX, f32::MAX), ..ball };
+        assert!(ball_shapes(nowhere, false).1.is_empty());
     }
 
     #[test]
